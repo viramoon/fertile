@@ -401,6 +401,23 @@ class EncryptedRecovery(unittest.TestCase):
         self.assertEqual(backup.verify(target)["stamp"], full)
         self.assertEqual(set(self.config.parent.iterdir()), {self.config, self.secret_settings})
 
+    def test_restore_rejects_identity_inside_runtime_root_even_via_alias(self):
+        point = self.success("full")["point"]
+        targets = (self.box / "config", self.data, self.box / "run")
+        alias = self.root / "config-alias"
+        alias.symlink_to(targets[0], target_is_directory=True)
+        for directory in targets:
+            identity = directory / "temporary-identity.txt"
+            shutil.copyfile(self.identity, identity)
+            identity.chmod(0o600)
+        for directory in (*targets, alias):
+            with self.subTest(directory=directory.name):
+                target = self.root / "must-remain-absent"
+                status, _, _ = self.invoke("restore", point, "--identity", directory / "temporary-identity.txt",
+                                           "--snapshot-to", target)
+                self.assertIn("runtime root", status or "")
+                self.assertFalse(target.exists())
+
     def test_exact_and_latest_restore_without_local_ledger(self):
         full = self.success("full")["point"]
         self.update_queue(2)
@@ -414,12 +431,87 @@ class EncryptedRecovery(unittest.TestCase):
             for selection, point, count in ((full, full, 1), ("latest", hour, 2)):
                 with self.subTest(selection=selection):
                     target = self.root / f"fresh-{selection}"
-                    self.assertEqual(self.restore_snapshot(selection, target)["point"], point)
+                    result = self.restore_snapshot(selection, target)
+                    self.assertEqual(result["point"], point)
+                    self.assertFalse(result["publication_verified"])
                     self.assertEqual(backup.verify(target)["stamp"], point)
                     with closing(sqlite3.connect(target / "finance-state/queue.sqlite3")) as db:
                         self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone(), (count,))
         self.assertEqual(set((fresh / "secrets").iterdir()),
                          {fresh / "secrets/backup-rclone.conf", fresh / "secrets/backup.env"})
+
+    def test_restore_rejects_reencrypted_manifest_and_latest_uses_trusted_point(self):
+        trusted = self.success("full")["point"]
+        replaced = self.success("full")["point"]
+        commit = self.store / remote_backup.commit_path(replaced)
+        original = commit.read_bytes()
+        manifest = subprocess.check_output([AGE, "--decrypt", "--identity", self.identity, commit])
+        # Re-encrypt an ordinary synthetic manifest as an independent writer
+        # could. It decrypts and describes the same valid payload.
+        replacement = subprocess.check_output([AGE, "--encrypt", "--recipient", self.recipient], input=manifest)
+        self.assertNotEqual(replacement, original)
+        self.assertEqual(subprocess.check_output([AGE, "--decrypt", "--identity", self.identity], input=replacement),
+                         manifest)
+        commit.write_bytes(replacement)
+        snapshot = self.root / "rejected-snapshot"
+        status, _, _ = self.invoke_restore(replaced, "--snapshot-to", snapshot)
+        self.assertIn("publication record", status or "")
+        self.assertFalse(snapshot.exists())
+
+        target = self.root / "isolated-db-data"
+        flags = ("--target-data-root", target, "--target-database", "isolated_fixture")
+        with patch.object(remote_backup, "restore_session") as enter_restore:
+            status, _, _ = self.invoke_restore(replaced, *flags)
+            self.assertIn("publication record", status or "")
+            enter_restore.assert_not_called()
+        self.assertFalse(target.exists())
+
+        with (patch.object(remote_backup, "verify_restore", return_value={}) as inspect,
+              patch.object(remote_backup, "restore") as import_snapshot):
+            status, _, _ = self.invoke_restore("latest", *flags)
+            self.assertIsNone(status)
+            self.assertEqual(inspect.call_args.args[1].name, trusted)
+            self.assertEqual(import_snapshot.call_args.args[1].name, trusted)
+
+    def test_formal_restore_requires_trusted_publication_journal_after_disk_loss(self):
+        full = self.success("full")["point"]
+        point = self.success("hourly")["point"]
+        journal = remote_backup.journal_dir(self.box, self.transport())
+        fresh = self.root / "replacement-box"
+        fresh.mkdir()
+        for name in ("config", "secrets"):
+            shutil.copytree(self.box / name, fresh / name)
+        target = self.root / "isolated-db-data"
+        flags = ("--target-data-root", target, "--target-database", "isolated_fixture")
+        with patch.dict(os.environ, {"FERTILE_ROOT": str(fresh), "FERTILE_DATA_ROOT": str(fresh / "data/replay")}):
+            with patch.object(remote_backup, "restore_session") as enter_restore:
+                for selection in (point, "latest"):
+                    with self.subTest(selection=selection):
+                        status, _, _ = self.invoke_restore(selection, *flags)
+                        self.assertIn("publication record", status or "")
+                enter_restore.assert_not_called()
+            self.assertFalse(target.exists())
+
+            copied = fresh / journal.relative_to(self.box)
+            shutil.copytree(journal, copied)
+            missing_parent = copied / (remote_backup.point_key(full) + ".json")
+            saved_parent = missing_parent.read_bytes()
+            missing_parent.unlink()
+            with patch.object(remote_backup, "restore_session") as enter_restore:
+                status, _, _ = self.invoke_restore(point, *flags)
+                self.assertIn("publication record", status or "")
+                enter_restore.assert_not_called()
+            missing_parent.write_bytes(saved_parent)
+            missing_parent.chmod(0o600)
+            with (patch.object(remote_backup, "verify_restore", return_value={}),
+                  patch.object(remote_backup, "restore") as import_snapshot):
+                status, _, _ = self.invoke_restore(point, *flags)
+                self.assertIsNone(status)
+                self.assertEqual(import_snapshot.call_args.args[1].name, point)
+            (copied / (remote_backup.point_key(point) + ".json")).unlink()
+            result = self.restore_snapshot("latest", self.root / "only-trusted-parent")
+            self.assertEqual(result["point"], full)
+            self.assertTrue(result["publication_verified"])
 
     def test_upload_failure_never_advances_remote_commit_or_cached_point(self):
         full = self.success("full")["point"]
@@ -637,6 +729,38 @@ class EncryptedRecovery(unittest.TestCase):
             code, _, _ = self.invoke("full")
         self.assertIn("key_missing", code)
         self.assertFalse(any(path.is_file() for path in self.store.rglob("*")))
+
+    def test_wrong_recipient_cannot_publish_to_bound_remote(self):
+        full = self.success("full")["point"]
+        cached = remote_backup.state_path(self.box).read_bytes()
+        before = {path: path.read_bytes() if path.is_file() else None for path in self.store.rglob("*")}
+        other = self.generate_identity(self.root / "other-publisher-identity")
+        self.secret_settings.write_text(f"AGE_RECIPIENT={other}\nDRIVE_ACCOUNT=\n")
+        for action in ("full", "hourly"):
+            with self.subTest(action=action):
+                code, _, _ = self.invoke(action)
+                self.assertIn("remote recipient binding differs", code or "")
+                self.assertEqual(remote_backup.state_path(self.box).read_bytes(), cached)
+                self.assertEqual(self.success("status", "--cached")["last_recoverable_point"], full)
+
+        fresh = self.root / "other-box"
+        shutil.copytree(self.box, fresh, symlinks=True, ignore=shutil.ignore_patterns("run", "backups"))
+        with patch.dict(os.environ, {"FERTILE_ROOT": str(fresh), "FERTILE_DATA_ROOT": str(fresh / "data/replay")}):
+            code, _, _ = self.invoke("full")
+            self.assertIn("remote recipient binding differs", code or "")
+        self.assertFalse(remote_backup.state_path(fresh).exists())
+        self.assertEqual({path: path.read_bytes() if path.is_file() else None for path in self.store.rglob("*")}, before)
+
+    def test_full_refuses_nonempty_unbound_remote(self):
+        self.success("full")
+        shutil.rmtree(self.store / remote_backup.RECIPIENT_BINDING)
+        cached = remote_backup.state_path(self.box).read_bytes()
+        before = {path: path.read_bytes() for path in self.store.rglob("*") if path.is_file()}
+        code, _, _ = self.invoke("full")
+        self.assertIn("nonempty backup remote has no recipient binding", code or "")
+        self.assertFalse((self.store / remote_backup.RECIPIENT_BINDING).exists())
+        self.assertEqual(remote_backup.state_path(self.box).read_bytes(), cached)
+        self.assertEqual({path: path.read_bytes() for path in self.store.rglob("*") if path.is_file()}, before)
 
     def test_hourly_rebuilds_corrupt_local_status(self):
         self.success("full")

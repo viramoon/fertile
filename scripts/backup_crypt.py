@@ -214,6 +214,9 @@ class BackupRemote:
     def list_dirs(self, relative=""):
         return sorted(row["Path"] for row in self._list(relative, "--dirs-only"))
 
+    def mkdir(self, relative):
+        self._run("mkdir", self._remote(relative_path(relative)))
+
     def list_files(self, relative):
         files = {}
         for row in self._list(relative, "--recursive", "--files-only"):

@@ -537,7 +537,7 @@ tests/simulate-reboot.sh
 
 执行 `snapshot=$(scripts/backup.sh)` 保存输出的本机快照路径。备份成功后，执行 `scripts/restore.sh "$snapshot" --dry-run` 检查快照，可在 PostgreSQL 停止时执行。要检查目标占用，带上 `--target-data-root` 与 `--target-database` 并保持 PostgreSQL 可用。正式恢复使用同一组目标，且须先停止所有写入方。默认保留 7 个每日和 4 个每周快照。[备份操作](backup.md)
 
-整机或持久盘丢失时，在独立运行根配置原 Drive 目录的读权限和 age recipient 公钥。保有发布记录时执行 `python3 scripts/backup_remote.py status` 查询最后可恢复时间与点 ID。发布记录丢失时可选 `latest` 验证候选链，或使用已知的确切点 ID。由 vira 在运行根外临时提供私钥文件，恢复命令通过 `--identity` 读取该文件，将快照恢复到空数据目录和隔离库。演练结束后移除临时私钥副本。超过一小时的告警优先检查远端容量、Drive 访问权限和父链完整性。由 vira 确定私人 Drive 账户、可用容量与离线密钥保管方式后，再启用异地备份。[异地恢复与演练](backup.md#从远端恢复到指定水位)
+整机或持久盘丢失时，在独立运行根配置原 Drive 目录的读权限和 age recipient 公钥，再从独立可信副本恢复 `run/backup-remote-points/`。执行 `python3 scripts/backup_remote.py status` 查询最后可恢复时间与点 ID。由 vira 在运行根和工作树外临时提供私钥文件。正式恢复通过 `--identity` 读取该文件，在点及父链的清单与可信记录匹配后，恢复到显式指定的空数据目录和隔离库。若缺少可信记录，仅可用 `--snapshot-to` 解包供隔离检查。演练结束后移除临时私钥副本。超过一小时的告警优先检查远端容量、Drive 访问权限和父链完整性。由 vira 确定私人 Drive 账户、可用容量与离线恢复材料的保管方式后，再启用异地备份。[异地恢复与演练](backup.md#从远端恢复到指定水位)
 
 在运行时根检查 logs/alerts/alerts.jsonl 和 logs/healthwatch/samples.jsonl，把服务停用、恢复、公网探测和备份年龄分开阅读。通知默认写入本地，维护人员可按 [监控](monitoring.md) 配置独立 webhook。paper Gateway 的安装、登录失败预算、2FA、每日自动重启和健康检查见 [Gateway 运维](ibgateway.md)。不要在运行记录中复制凭据、完整账号或本机令牌。
 

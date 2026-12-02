@@ -1,17 +1,42 @@
-"""Test the healthwatch backup schedule without starting the sampler or any child."""
+"""Check the backup schedule and deployment command without starting services."""
 
 from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
 import backup_remote
 import healthwatch
+
+
+class BackupManifest(unittest.TestCase):
+    def test_offsite_restore_example_parses_with_explicit_targets(self):
+        manifest = yaml.safe_load((ROOT / "deploy/service.yaml").read_text(encoding="utf-8"))
+        command = shlex.split(manifest["backups"]["offsite"]["restore"])
+        self.assertEqual(command[:3], ["python3", "scripts/backup_remote.py", "restore"])
+        values = {
+            "<point>": "latest",
+            "<temporary-file>": "/tmp/fixture-identity",
+            "<empty-data-root>": "/tmp/fixture-empty-data",
+            "<empty-database>": "fixture_empty_db",
+        }
+        with patch.object(sys, "argv", [values.get(token, token) for token in command[1:]]):
+            args = backup_remote.parse_args()
+        self.assertEqual(args.action, "restore")
+        self.assertEqual(args.point, "latest")
+        self.assertEqual(args.identity, Path(values["<temporary-file>"]))
+        self.assertEqual(args.target_data_root, Path(values["<empty-data-root>"]))
+        self.assertEqual(args.target_database, values["<empty-database>"])
+        self.assertIsNone(args.snapshot_to)
 
 
 class RemoteSchedule(unittest.TestCase):

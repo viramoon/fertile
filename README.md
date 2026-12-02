@@ -40,7 +40,7 @@ curl -fsS http://127.0.0.1:8090/api/v1/system/status
 | 构建、部署、回滚、重启与应急 | [部署清单](deploy/service.yaml) · [Ruler 手册](ops/ruler-runbook.md) |
 | 暂存制品、升级与迁移回退 | [单进程热升级](deploy/hot-upgrade.md) · [受监管启停与手动排空](ops/ruler-runbook.md#受监管启停与手动排空) · [迁移前快照的隔离恢复](ops/ruler-runbook.md#从升级前快照回滚并切回新版) |
 | 本机与公网健康、备份、恢复和告警 | [运维索引](ops/README.md) |
-| 私人 Google Drive 的 age 公钥加密备份、临时私钥恢复和离线演练 | [异地备份](ops/backup.md#私人-google-drive-加密备份) |
+| 私人 Google Drive 的 age 公钥加密备份、发布校验和临时私钥恢复 | [异地备份](ops/backup.md#私人-google-drive-加密备份) |
 | OpenAPI 与生成客户端 | [契约快照与验证](contracts/README.md) |
 | v1 T3c（#60）第 3 批契约与隔离验收 | [集成说明](docs/v1-integration.md#t3c-第-3-批) · [运行时核对](ops/ruler-runbook.md#v1-t3c-第-3-批运行时核对) |
 | v1 T3b（#54）第 2 批集成与隔离验收 | [集成说明](docs/v1-integration.md) · [运行时核对](ops/ruler-runbook.md#v1-t3b-第-2-批运行时核对) |

@@ -80,4 +80,4 @@
 
 创建 secrets 目录时使用 0700，凭据文件为服务属主的 0600 普通文件。运行时 env.sh 只提供工具链路径和缓存配置。备份排除凭据，Git 忽略 secrets/ 和本地 .env 文件。轮换时在盒子本地替换对应文件并重启相应服务，保留脱敏后的就绪和业务验证结果。详情见 [Gateway](../ops/ibgateway.md)、[监控](../ops/monitoring.md) 和 [管理令牌](../ops/ruler-runbook.md)。
 
-备份私钥由 vira 离线保管。远端恢复通过 `--identity` 接收运行根外的一次性私钥文件路径。 [异地恢复](../ops/backup.md#从远端恢复到指定水位)
+备份私钥由 vira 离线保管。远端恢复通过 `--identity` 接收运行根和工作树外的一次性私钥文件路径。正式恢复核对本机 `run/backup-remote-points/` 发布记录。换机时从可信副本装配记录。 [异地恢复](../ops/backup.md#从远端恢复到指定水位)

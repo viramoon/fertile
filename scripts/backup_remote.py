@@ -22,8 +22,10 @@ from backup_crypt import AgeCipher, BackupRemote, CryptError, backup_credentials
 
 UTC = timezone.utc
 FORMAT = 2
-COMMITS = "age-v1/index"
-OBJECTS = "age-v1/data"
+REMOTE_NAMESPACE = "age-v1"
+COMMITS = f"{REMOTE_NAMESPACE}/index"
+OBJECTS = f"{REMOTE_NAMESPACE}/data"
+RECIPIENT_BINDING = f"{REMOTE_NAMESPACE}/recipient"
 REQUIRED = {"postgres.dump", "snapshot.json", "SHA256SUMS"}
 MANAGED = ALLOWED_TREES | {"wal"}
 SHA256 = re.compile(r"[a-f0-9]{64}")
@@ -167,21 +169,35 @@ class Inventory:
         return (self.points[point_id] for point_id in sorted(self.points, reverse=True))
 
 
-def exact_chain(remote, point_id, work):
+def decrypt_commit(remote, encrypted, decoded, record):
+    if record is not None:
+        require(file_info(encrypted) == record[1], "recovery commit differs from trusted publication record")
+    remote.cipher.decrypt(encrypted, decoded)
+    point = Point.read(decoded.read_bytes())
+    if record is not None:
+        require(point.reference() == record[0].reference(), "manifest differs from trusted publication record")
+    return point
+
+
+def exact_chain(remote, point_id, work, recorded):
     point_time(point_id)
     chain = []
     parent = None
     while point_id is not None:
+        record = recorded.get(point_key(point_id))
+        require(not recorded or record is not None, "recovery point is missing a trusted publication record")
         encrypted = work / "manifest.age"
         path = work / "manifest.json"
         try:
             remote.download(commit_path(point_id), encrypted)
-            remote.cipher.decrypt(encrypted, path)
-            point = Point.read(path.read_bytes(), point_id)
+            point = decrypt_commit(remote, encrypted, path, record)
+            require(point.id == point_id, "recovery point and commit name differ")
         except CryptError as error:
             if error.code not in POINT_READ_ERRORS:
                 raise
             raise RecoveryError("recovery point missing or chain is broken") from error
+        except RecoveryError as error:
+            raise RecoveryError(f"recovery point missing or chain is broken: {error}") from error
         except (ValueError, TypeError, KeyError) as error:
             raise RecoveryError("recovery point missing or chain is broken") from error
         require(parent is None or point.reference() == parent, "broken recovery chain")
@@ -216,11 +232,11 @@ def read_journal(root, remote):
     return records
 
 
-def inventory(remote, work, root=None):
+def inventory(remote, work, root=None, *, restore_records=None):
     commits = work / "commits"
     commits.mkdir()
     listed = remote.list_files(COMMITS)
-    recorded = read_journal(root, remote) if root is not None else {}
+    recorded = read_journal(root, remote) if root is not None else (restore_records or {})
     if listed:
         try:
             remote.download_tree(COMMITS, commits)
@@ -239,15 +255,14 @@ def inventory(remote, work, root=None):
         point_id = recorded[key][0].id if key in recorded else key
         try:
             require(filename == key + ".age" and SHA256.fullmatch(key), "invalid commit name")
-            require(root is None or key in recorded, "unknown recovery commit")
+            require((root is None and not recorded) or key in recorded, "unknown recovery commit")
             path = commits / filename
             if not path.is_file():
                 remote.download(f"{COMMITS}/{filename}", path)
             require(path.is_file() and path.stat().st_size == size, "commit download incomplete")
             if root is None:
                 decoded = work / (key + ".json")
-                remote.cipher.decrypt(path, decoded)
-                point = Point.read(decoded.read_bytes())
+                point = decrypt_commit(remote, path, decoded, recorded.get(key))
                 require(point_key(point.id) == key, "recovery point and commit name differ")
             else:
                 point, expected = recorded[key]
@@ -353,10 +368,12 @@ def configured_remote(root, settings, identity=None):
     recipient, account = backup_credentials(secret_dir / "backup.env")
     if identity is not None:
         identity = identity.absolute()
-        blocked = (secret_dir, Path(__file__).resolve().parent.parent)
-        require(not any(identity.resolve().is_relative_to(path) for path in blocked),
-                "the temporary age identity must be outside secrets and the repository")
+        resolved = identity.resolve()
+        blocked = (root.resolve(), Path(__file__).resolve().parent.parent)
+        require(not any(identity.is_relative_to(path) or resolved.is_relative_to(path) for path in blocked),
+                "the temporary age identity must be outside secrets, the runtime root and the repository")
         private_file(identity, "temporary age identity file")
+        identity = resolved
     return BackupRemote(binary, secret_dir / "backup-rclone.conf", name, account, AgeCipher(age, recipient, identity))
 
 
@@ -430,6 +447,18 @@ def check_objects(directory, expected):
     require(all(digest(directory / name) == name for name in expected), "remote recovery object SHA256 mismatch")
 
 
+def check_recipient_binding(remote, *, initialize=False):
+    fingerprint = hashlib.sha256(b"fertile-age-recipient-v1\0" + remote.cipher.recipient.encode()).hexdigest()
+    bindings = remote.list_dirs(RECIPIENT_BINDING)
+    if not bindings:
+        require(not remote.list_files(REMOTE_NAMESPACE), "nonempty backup remote has no recipient binding")
+        if not initialize:
+            return
+        remote.mkdir(f"{RECIPIENT_BINDING}/{fingerprint}")
+        bindings = remote.list_dirs(RECIPIENT_BINDING)
+    require(bindings == [fingerprint], "backup remote recipient binding differs")
+
+
 def publish(remote, root, work, snapshot, meta, kind, chain=()):
     parent = chain[-1] if chain else None
     current = file_map(snapshot)
@@ -466,6 +495,9 @@ def publish(remote, root, work, snapshot, meta, kind, chain=()):
     commit_info = file_info(encrypted_commit)
     expected = point.ciphertext_sizes()
     remote.capacity(sum(expected.values()) + commit_info["bytes"])
+    # Keep initialization separate from the long transfer so both schedules can publish.
+    with locked(root / "run/backup-remote-recipient.lock"):
+        check_recipient_binding(remote, initialize=True)
     # Persist the verification record before any remote upload. An interrupted
     # pre-commit upload can then be identified for retention after the grace period.
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -546,13 +578,13 @@ def materialize(remote, chain, snapshot):
     return snapshot
 
 
-def stage_restore(remote, selection, work, snapshot):
+def stage_restore(remote, selection, work, snapshot, recorded):
     if selection != "latest":
-        chain = exact_chain(remote, selection, work)
+        chain = exact_chain(remote, selection, work, recorded)
         materialize(remote, chain, snapshot)
         return chain[-1]
 
-    found = inventory(remote, work)
+    found = inventory(remote, work, restore_records=recorded)
     for point in found.newest_first():
         chain = found.chain(point.id)
         if any(item.id in found.invalid for item in chain):
@@ -635,6 +667,12 @@ def prune_remote(remote, root, name, work, settings, *, automatic=False):
 def run_backup(args, root, name, remote, work):
     kind = args.action
     with locked(root / f"run/backup-remote-{kind}.lock"), locked(root / "run/backup-remote.lock", fcntl.LOCK_SH):
+        try:
+            check_recipient_binding(remote)
+        except CryptError:
+            if kind == "hourly":
+                update_state(root, name, degraded=True)
+            raise
         snapshot = work / "snapshot"
         snapshot.mkdir()
         with restore_session(root) as fd:
@@ -662,21 +700,30 @@ def run_backup(args, root, name, remote, work):
 
 def run_restore(args, root, name, remote, work):
     with locked(root / "run/backup-remote-restore.lock"), locked(root / "run/backup-remote.lock", fcntl.LOCK_SH):
+        recorded = read_journal(root, remote)
+        if not recorded:
+            try:
+                journal_dir(root, remote).lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise RecoveryError("local recovery journal has no trusted publication records")
         if args.snapshot_to is not None:
             target = args.snapshot_to
             require(target.is_absolute() and target == target.resolve() and target.parent.is_dir()
                     and not target.exists(), "snapshot destination must be an absent absolute path")
             with tempfile.TemporaryDirectory(dir=target.parent, prefix=".backup-receive-") as temporary:
                 stage = Path(temporary) / "snapshot"
-                point = stage_restore(remote, args.point, work, stage)
+                point = stage_restore(remote, args.point, work, stage, recorded)
                 sync_tree(stage)
                 stage.rename(target)
                 sync_dir(target.parent)
-            print(json.dumps({"point": point.id, "snapshot": str(target)}))
+            print(json.dumps({"point": point.id, "snapshot": str(target), "publication_verified": bool(recorded)}))
             return
+        require(recorded, "database restore requires trusted local publication records")
         targets = (args.target_data_root, args.target_database, None)
         stage = work / "snapshot"
-        point = stage_restore(remote, args.point, work, stage)
+        point = stage_restore(remote, args.point, work, stage, recorded)
         stage = stage.rename(work / point.id)
         with restore_session(root, targets, quiet=True) as fd:
             box = Box(restoring=True, quiet=True)

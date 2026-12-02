@@ -23,7 +23,7 @@
 | scripts/backup.sh | 将活动库、队列、catalog 和公开配置备份到持久目录。 |
 | python3 scripts/backup_remote.py full / hourly | 用 age recipient 公钥加密独立日全量或基于已验证父点的小时增量，经 rclone 上传。 |
 | python3 scripts/backup_remote.py status [--cached] | 对照本机发布记录核验远端密文，输出最后可恢复到的时间、点 ID、年龄及告警状态。`--cached` 使用本机上次观测。 |
-| python3 scripts/backup_remote.py restore POINT --identity PATH | `POINT` 使用确切点 ID 或 `latest`，`--identity` 指向一次性私钥文件。`--snapshot-to PATH` 重建独立快照。`--target-data-root PATH --target-database NAME` 执行正式隔离恢复。 |
+| python3 scripts/backup_remote.py restore POINT --identity PATH --target-data-root DATA --target-database NAME | `POINT` 使用确切点 ID 或 `latest`，`--identity` 指向运行根和工作树外的一次性私钥文件。正式恢复要求所选链匹配可信发布记录。也可改传 `--snapshot-to PATH` 解包独立快照。缺少可信发布记录时，解包结果仅供隔离检查。 |
 | python3 scripts/backup_remote.py prune | 在有近期成功恢复凭据时按日、周和父链规则清理远端。详见 [异地备份](../ops/backup.md#私人-google-drive-加密备份)。 |
 | scripts/restore.sh SNAPSHOT --target-data-root PATH --target-database NAME | 校验快照并恢复到显式目标。`--dry-run` 只读校验，在指定目标时也检查占用。`--overwrite` 在正式恢复时允许覆盖，在 dry-run 时警告非空目标的处理方式。`--target-research-root` 单独指定研究 catalog。参见 [备份操作](../ops/backup.md)。 |
 | scripts/check-submodules.sh [--ref BRANCH] | 检查三个 gitlink、干净的递归工作树、远端分支上已推送的提交，默认 main。 |
