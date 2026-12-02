@@ -137,6 +137,26 @@ class UpgradeRunbookTests(unittest.TestCase):
         self.assertIn("旧代码不得连接新版写过的数据库", guide)
         self.assertRegex(guide, r"原目标上的回退只在无新增迁移[^。]*兼容[^。]*未被新版写过时适用")
 
+    def test_t3c_checklist_matches_migration_head_and_t5_recovery(self):
+        guide = section(RUNBOOK, "v1 T3c 第 3 批运行时核对")
+        manifest = (ROOT / "deploy/service.yaml").read_text()
+        migration_head = re.search(r'(?m)^    migration_head: "(\d+)"', manifest)
+        self.assertIsNotNone(migration_head)
+        self.assertIn(f"`{migration_head[1]}`", guide)
+        self.assertIn("从 T3b 升级无新增 SQL 迁移", guide)
+        self.assertIn(f"#{RECOVERY})", guide)
+        self.assertIn("T3b 发布 `aa5d6ce00833af86bddba5dccfa9679b2343241a`", guide)
+        self.assertRegex(
+            guide,
+            r"升级前备份恢复到独立的 `data-paper-rollback-<sha>` 与 `web_rollback_<sha>`，在这对目标上运行旧发布",
+        )
+
+    def test_t3c_checklist_routes_postponed_backtests_and_pagination_to_t7(self):
+        guide = section(RUNBOOK, "v1 T3c 第 3 批运行时核对")
+        self.assertIn("T3b 部署时延后的配置回测提交、结果读回和匿名分页由 T7 补验", guide)
+        self.assertIn('python3 -EB tests/t7_backtest_acceptance.py --release "$release"', guide)
+        self.assertIn("#v1-t7-隔离合成回放验收)", guide)
+
     def test_upgrade_and_ws_guides_link_to_the_runbook(self):
         for document in (INTEGRATION, HOT_UPGRADE):
             with self.subTest(document=document):

@@ -24,6 +24,11 @@ for repo in finance web frontend; do
   printf '%s\n' "$pin" > "$work/$repo.commit"
 done
 
+# The original read-stream export predates the option-flow artifacts.
+if git -C "$root/finance" cat-file -e "$(cat "$work/finance.commit"):protocol/v1/option-flow-ws.schema.json" 2>/dev/null; then
+  stream_files+=(option-flow-ws.schema.json option-flow-sse.schema.json option-flow-stream-examples.json)
+fi
+
 if [[ ${1:-} == --check-pins ]]; then
   cmp "$work/finance.commit" "$root/web/openapi/finance.commit"
   cmp "$work/web.commit" "$root/frontend/openapi/web.commit"
@@ -125,6 +130,9 @@ check_finance_stream() {
   )
   for file in "${stream_files[@]}"; do
     cmp "$work/$source-stream/$file" "$work/$source/protocol/v1/$file"
+    if [[ $source == finance ]]; then
+      cmp "$work/$source-stream/$file" "$root/web/openapi/finance.$file"
+    fi
   done
   printf '%s: regenerated v1 read-stream schemas and examples match commit %s\n' \
     "$source" "$(cat "$work/$source.commit")"

@@ -38,6 +38,12 @@ git -C "$target/frontend" restore openapi/web.commit
 sed -i '1s/^/ /' "$target/web/openapi/finance.market-status-sse.schema.json"
 expect_failure 'consumer versioned read-stream drift' 'finance.market-status-sse.schema.json' --check-pins
 git -C "$target/web" restore openapi/finance.market-status-sse.schema.json
+if [[ -f $target/web/openapi/finance.option-flow-stream-examples.json ]]; then
+    flow_examples=openapi/finance.option-flow-stream-examples.json
+    sed -i '1s/^/ /' "$target/web/$flow_examples"
+    expect_failure 'consumer option-flow stream drift' "$flow_examples" --check-pins
+    git -C "$target/web" restore "$flow_examples"
+fi
 
 # Keep JSON valid: semantically identical reformatting still violates the byte-for-byte export.
 sed -i '1s/^/ /' "$target/contracts/finance.openapi.json"

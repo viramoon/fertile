@@ -68,6 +68,7 @@ jobs:
           gh auth setup-git --hostname github.com
           scripts/check-submodules.sh
           bash scripts/contract-diff.sh --check-pins
+          python3 -B tests/t3c_contract_test.py
           source deploy/toolchain.env
           test "$(git -C finance/vendor/nautilus_trader rev-parse HEAD)" = "$NAUTILUS_COMMIT"
           git config --global --remove-section credential.https://github.com
@@ -236,6 +237,7 @@ jobs:
           (
             cd web
             cargo test --offline --locked --release --lib notifications
+            cargo test --offline --locked --release --lib option_flow_stream
             cargo test --offline --locked --release --test api notifications
             cargo test --offline --locked --release --test quality_publish
           )
@@ -260,6 +262,13 @@ jobs:
           source "$FERTILE_ROOT/env.sh"
           export CARGO_NET_OFFLINE=true
           python3 -B tests/t3b_integration.py --release "$FERTILE_ROOT/current"
+      - name: Exercise T3c budget, silences, subscription demand and resumable option flow
+        run: |
+          source "$FERTILE_ROOT/env.sh"
+          export CARGO_NET_OFFLINE=true
+          python3 -B tests/t3c_integration.py --release "$FERTILE_ROOT/current"
+          (cd frontend && pnpm exec vitest run src/testing/market-web.test.tsx \
+            src/testing/operations-web.test.tsx src/testing/options-flow-live.test.tsx)
       - name: Exercise T7 backtests and pagination with decoy live targets
         run: |
           source deploy/toolchain.env
