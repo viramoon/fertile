@@ -27,7 +27,7 @@ except ModuleNotFoundError as error:
              "from scripts/setup-supervisor.sh, or ask an administrator to install python3-yaml on Debian/Ubuntu.")
 
 from backup import backup_settings
-from backup_remote import point_time, read_state, status_fields
+from backup_remote import disaster_status_fields, point_time, read_state, status_fields
 from http_origin import parse_https_origin
 from runtime_root import resolve_root
 
@@ -260,16 +260,28 @@ class RemoteBackup:
         kinds = ("full", "hourly")
         checks = {}
         try:
-            name = backup_settings(self.root).get("FERTILE_BACKUP_REMOTE")
+            settings = backup_settings(self.root)
+            name = settings.get("FERTILE_BACKUP_REMOTE")
             if name:
                 state = read_state(self.root, name)
                 fields = status_fields(state, instant)
-                checks["backup:remote_age"] = measured(not fields["alert"], "encrypted recovery point", **fields)
+                checks["backup:remote_age"] = measured(
+                    not fields["alert"], "encrypted recovery point with local publication records", **fields,
+                )
             else:
                 checks["backup:remote_age"] = result("skipped", "encrypted backup disabled")
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             checks["backup:remote_age"] = result("failed", "encrypted backup status unavailable")
+            checks["backup:disaster_age"] = result("failed", "whole-disk recovery status unavailable")
             return checks
+        if name:
+            try:
+                fields = disaster_status_fields(self.root, name, settings, instant)
+                checks["backup:disaster_age"] = measured(not fields["disaster_alert"], "whole-disk recovery point", **fields)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                checks["backup:disaster_age"] = result("failed", "whole-disk recovery status unavailable")
+        else:
+            checks["backup:disaster_age"] = result("skipped", "encrypted backup disabled")
         at = conf["backup_at_utc"]
         for kind in kinds:
             key = f"backup:remote_{kind}"

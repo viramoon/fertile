@@ -42,7 +42,10 @@ MAGIC = (
     b"\xfd7zXZ\0", b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07", b"\x28\xb5\x2f\xfd",
     b"\x7fELF", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
 )
-CREDENTIAL_TOKEN_PATTERN = r"(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16})"
+CREDENTIAL_TOKEN_PATTERN = (
+    r"(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[A-Z0-9]{16}"
+    r"|(?:age|age-secret-key-)1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58})"
+)
 PATH_TOKEN = re.compile(CREDENTIAL_TOKEN_PATTERN, re.IGNORECASE)
 TEXT_RULES = {
     "lfs-pointer": r"(?im)^\s*version\s+https://git-lfs\.github\.com/spec/v1\s*$",
@@ -63,6 +66,8 @@ TEXT_RULES = {
         rf"|(?<!\w){CREDENTIAL_TOKEN_PATTERN}(?!\w)"
         r"|^[ \t]*(?:export[ \t]+)?(?:WEB_ADMIN_TOKEN|IBKR_PASSWORD|IBKR_USERNAME|DATABASE_URL|AWS_SECRET_ACCESS_KEY)"
         r"[ \t]*=[ \t]*['\"]?[A-Za-z0-9_@.:/+\-=!%?&*#\[\]]{8,}['\"]?[ \t]*(?:\#[^\r\n]*)?$"
+        r"|^[ \t]*(?:export[ \t]+)?DRIVE_ACCOUNT[ \t]*=[ \t]*['\"]?[ \t]*[^\s'\"#]"
+        r"|^[ \t]*token[ \t]*=[ \t]*\{[^\r\n]*\"(?:access_token|refresh_token)\"[ \t]*:[ \t]*\"[^\s\"]+"
     ),
 }
 TEXT_RULES = {name: re.compile(pattern) for name, pattern in TEXT_RULES.items()}

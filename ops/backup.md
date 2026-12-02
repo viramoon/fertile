@@ -14,15 +14,18 @@
 
 异地备份默认关闭。启用后，日全量默认于 UTC 03:00 创建，每份全量可独立恢复。小时增量以已验证的恢复点为父点，记录增删与变更。PG 与 SQLite 继续使用本机快照的逻辑导出与在线备份方式。每个存储的快照截点独立，恢复后应按作业、策略版本、事件位置与幂等键对账。
 
-上传和读取校验均经 `rclone crypt`。加密覆盖内容、文件名、目录名和清单。工具核对文件集合、长度和 SHA256，在数据对象通过校验后发布恢复点清单。上传失败不会发布新恢复点。保留策略默认选择最近 7 个 UTC 日点、4 个 ISO 周点及这些恢复点所依赖的备份。外部生命周期规则请勿直接作用于该专用备份目录。
+盒子用 age recipient 公钥加密数据对象和恢复清单，再由 rclone 传输密文。远端的目录和对象使用不含快照路径的标识。工具核对密文文件集合、长度和 SHA256，数据对象通过读回校验后最后发布加密清单。数据上传失败时，本次恢复点不会发布。保留策略默认选择最近 7 个 UTC 日点、4 个 ISO 周点及这些恢复点所依赖的备份。外部生命周期规则请勿直接作用于该专用备份目录。
 
 ### 首次启用
 
 由 vira 选择私人 Drive 账户，确认共享配额中可供备份使用的容量，并选择离线恢复密钥保管方式。容量估算应包含每日完整集、小时增量、短期失败重试和保留窗口。按实际快照大小和带宽测量首次全量所需时间。仅将获准用于私人加密备份的数据纳入异地备份。启用前核对传统采集 catalog、研究 catalog 和持久业务状态的配置路径及对应许可。
 
-真实 OAuth 和 `crypt` 密码及独立盐只在部署机的 `$FERTILE_ROOT/secrets/backup-rclone.conf` 中配置。秘密目录由运行账户持有，权限为 `0700`，配置文件为同一账户持有的 `0600` 普通文件。非机密备份选项放 `$FERTILE_ROOT/config/backup.conf`。在本机 rclone 配置中创建命名的私人 `drive` 后端，将 `root_folder_id` 指向专用备份目录，再创建包装该后端的 `crypt` 目标。该根只存放同一套 `crypt` 配置写入的内容，避免其他文件或其他密钥写入的目录导致解密目录名时失败。备份目录下使用 `filename_encryption = standard`、`directory_name_encryption = true` 和默认的内容加密，配置 `password` 和独立的 `password2`。配置文件内 rclone 混淆后的密码和盐仍按明文密钥保管。
+安装 age 和 rclone。从仓库的空值模板在运行根内安装以下两个文件。`$FERTILE_ROOT/secrets` 由运行账户持有，权限为 `0700`，配置文件为同一账户持有的 `0600` 普通文件。
 
-把离线副本与部署盘分开保管。恢复材料包括 `crypt` 密码、盐、文件名加密参数、Drive 账户及专用目录的定位信息，以及在新主机重新取得该 Drive 读权限的方法。在隔离空目录验证可用后记录演练日期与结果。更换密码或盐时，为新配置分配独立的 Drive 目录和命名目标，保有旧密钥及其对应恢复点，直至在新目标上验证独立全量。更换 OAuth 或底层目录后，先执行实时 `status` 刷新本机观测再恢复调度。缓存按命名目标区分，沿用相同目标名时，底层目录变更前应暂停发布，并移除旧的 `run/backup-remote-status.json` 及 `run/backup-remote-restore.json`。切换完成后重新验证恢复。
+- `$FERTILE_ROOT/secrets/backup.env` 填写 `AGE_RECIPIENT` 和 `DRIVE_ACCOUNT`。`AGE_RECIPIENT` 是 vira 离线生成的原生 age X25519 recipient 公钥，`DRIVE_ACCOUNT` 是授权给 rclone 的私人 Drive 账户邮箱。 [公钥与账户模板](../deploy/backup.env.example)
+- `$FERTILE_ROOT/secrets/backup-rclone.conf` 只配置一个命名的 `drive` 后端，必须将 `root_folder_id` 指向私人 Drive 专用目录，OAuth 令牌来自上述账户。`FERTILE_BACKUP_REMOTE` 填写该命名目标，可指定其下的专用子目录。 [传输模板](../deploy/backup-rclone.conf.example)
+
+把 age 私钥与部署盘分开保管。恢复材料包括私钥、公钥、Drive 账户、专用目录定位信息、在新主机重新取得读权限的方法，以及经独立可信渠道保存的发布记录。在隔离空目录验证可用后记录演练日期与结果。每个备份目标在首次上传数据前绑定当前 recipient。更换 recipient 时，为新配置分配独立的 Drive 目录和命名目标，保留旧私钥和对应恢复点，直至在新目标上验证独立全量。开发预览中已有数据但未绑定 recipient 的目标同样需要新的备份目录。T2b 旧格式应留在独立的归档目录。如需恢复旧格式，在隔离环境用对应旧版工具和离线保存的旧解密材料操作。切换到 age 后，盒子的传输配置仅保留 Drive 后端。
 
 ### 调度、状态与轮转
 
@@ -35,19 +38,29 @@ python3 scripts/backup_remote.py status
 python3 scripts/backup_remote.py status --cached
 ```
 
-`status` 实时读取远端候选恢复链的清单和数据对象，解密后核对长度和 SHA256。候选链损坏时报告更早的已验证恢复点，若无完整链则返回空水位。每次小时备份也会核验选用的父链，再上传本次新增或变更的对象。状态和父链校验以流式读取计算对象摘要。估算小时窗口时应计入完整候选链的读取带宽，上传读回和正式恢复另需暂存空间。
+`status` 使用本机 `run/backup-remote-points/` 中的发布记录验证远端候选链，核对加密清单和对象的长度与 SHA256。发布记录绑定远端配置和 recipient，包含快照清单，由运行账户私下保管。候选链损坏时报告更早的已验证恢复点，若无完整链则返回空水位。每次小时备份也会核验选用的父链，再上传本次新增或变更的对象。日常发布、状态和轮转都可使用公钥配置运行。估算小时窗口时应计入候选链的读取带宽，备份暂存需要容纳本次上传的全部密文和最大单个明文对象，正式恢复另需暂存空间。
 
-`status --cached` 和 healthwatch 从 `run/backup-remote-status.json` 读取最近观测，采样无需远端请求。小时任务确认已有点从远端消失或无法通过完整性检查后会更新缓存，即使该次任务未能发布新点。没有有效全量时，缓存中的全量时间为空，日全量按调度规则补跑。远端访问故障导致实时检查无法确认状态时，保留最近已知观测并标记降级，供排障使用。
+`status --cached` 和 healthwatch 从 `run/backup-remote-status.json` 读取最近的本机记录水位，采样不请求备份 Drive。小时任务确认已有点从远端消失或无法通过完整性检查后会更新缓存，即使该次任务未能发布新点。没有有效全量时，缓存中的全量时间为空，日全量按调度规则补跑。远端访问故障导致实时检查无法确认状态时，保留最近已知观测并标记降级，供排障使用。
 
-`last_recoverable_at` 为最后可恢复到的 UTC 时间，`last_recoverable_point` 为可传给恢复命令的点 ID。`age_seconds` 是距该时间的秒数。没有合格点、时间在未来、点龄超过 3600 秒或出现降级时，`alert` 为真。`degraded` 表示远端观测或恢复链出现故障。`last_full_at`、`last_hourly_at` 分别是可用于调度判断的日全量与小时点时间。时间为 UTC，时间和年龄缺值时为 `null`。恢复点时间用于衡量整盘丢失时的恢复进度，行情源自身的缺口和恢复耗时分别记录。
+`last_recoverable_at` 和 `last_recoverable_point` 分别报告依赖本机发布记录的最新可恢复 UTC 时间和点 ID，`last_recoverable_scope` 为 `local_journal`。`age_seconds` 是距该时间的秒数。没有合格点、时间在未来、点龄超过 3600 秒或出现降级时，`alert` 为真。`degraded` 表示远端观测或恢复链出现故障。`last_full_at`、`last_hourly_at` 分别是可用于调度判断的日全量与小时点时间。时间为 UTC，时间和年龄缺值时为 `null`。
 
-日点和周点均从独立全量中选择。保留最近 7 个有全量的 UTC 日期及其小时链、最近 4 个有全量的 ISO 周各自最新的全量、最新可恢复点的父链和演练凭据所引用的父链。执行 `python3 scripts/backup_remote.py prune` 显式轮转。日全量在满足轮转条件时也尝试轮转。两种方式均要求最近 7 天内成功完成一次实际隔离恢复。每次轮转先核对远端清单、父链与对象清册，再流式解密并校验所有保留点及其依赖对象的当前 SHA256。所有校验通过后才开始删除。估算轮转窗口时应计入读取这些数据的带宽和独占锁持有时间。Drive 默认删除到回收站，空间不足时先检查共享配额、回收站和备份规模。将容量调整交给运维。
+日点和周点均从独立全量中选择。保留最近 7 个有全量的 UTC 日期及其小时链、最近 4 个有全量的 ISO 周各自最新的全量，以及最新可恢复点和演练凭据所引用点的完整链。配置独立发布记录副本时，也保留副本覆盖的最新可恢复链。执行 `python3 scripts/backup_remote.py prune` 显式轮转。日全量在满足轮转条件时也尝试轮转。两种方式均要求最近 7 天内成功完成一次实际隔离恢复。每次轮转先核对远端清单、父链与对象清册，再流式核对所有保留点及其依赖对象的密文 SHA256。可信发布记录缺失、已配置的副本没有覆盖完整链，或校验失败时，均停止删除。估算轮转窗口时应计入读取这些数据的带宽和独占锁持有时间。Drive 默认删除到回收站，空间不足时先检查共享配额、回收站和备份规模。将容量调整交给运维。
 
-上传故障后重试会使用新恢复点。无提交清单的对象不会成为恢复点。通过轮转检查后，工具清理超过七天的此类对象。检查发现远端清册异常、保留链对象损坏或读取故障时，本次轮转在删除前终止，保留旧恢复点和未提交对象供排查。本机通常会在命令退出时清理 `$FERTILE_ROOT/backups/.remote-*` 暂存，强制终止后可能留下残余。确认无备份或恢复进程使用对应暂存目录，再按现场空间需求处理。
+上传故障后重试会使用新恢复点。无提交清单的对象不会成为恢复点。通过轮转检查后，工具清理超过七天且有本机发布记录的此类对象。检查发现远端清册异常、保留链对象损坏或读取故障时，本次轮转在删除前终止，保留旧恢复点和未提交对象供排查。本机通常会在命令退出时清理 `$FERTILE_ROOT/backups/.remote-*` 暂存，强制终止后可能留下残余。确认无备份或恢复进程使用对应暂存目录，再按现场空间需求处理。
+
+### 发布记录副本和整盘恢复水位
+
+将 `FERTILE_BACKUP_JOURNAL_COPY` 设为独立可信存储上的绝对目录。选择与部署盘和备份输入不同的文件系统，并确认整机或持久盘丢失后仍可独立取回记录。同一物理盘上的另一分区也会随整盘故障丢失。目录应位于运行根、工作树和所有备份输入目录之外，并与备份 Drive 目录分开保管。
+
+通过保密且能验证来源与完整性的渠道，把本机 `run/backup-remote-points/` 的目录内容完整复制到该位置，保留子目录层级。由运行账户持有，目录权限为 `0700`，记录文件为 `0600` 或 `0400`。每次复制后运行 `python3 scripts/backup_remote.py status`。工具从最新点向前查找，要求点和全部父链的副本记录匹配本机记录，并验证该链的远端密文。应按整盘丢失恢复目标安排复制和复核频率。
+
+`last_disaster_recoverable_at` 和 `last_disaster_recoverable_point` 报告已验证可用独立副本恢复的最新 UTC 时间和点 ID。`disaster_age_seconds` 报告点龄，`disaster_verified_at` 记录最近的有效远端核验时间。仅上传新备份不会推进这项水位。副本缺失或无法验证整条链时，缺值为 `null`，`disaster_alert` 为真。点龄超过 3600 秒、点时间在未来或远端观测降级时也会告警。`status --cached` 和 healthwatch 的 `backup:disaster_age` 使用上次远端核验结果，复核当前备份配置和对应副本。排查整盘丢失风险时使用这组字段。
 
 ### 远端文件与 F3 接口
 
-解密视图中，`commits/<点 ID>.json` 是已提交的恢复点清单。点 ID 为开始采集的 UTC 时间，格式 `YYYYMMDDTHHMMSS.ffffffZ`。清单 v1 的 `format` 为整数 `1`，`id` 为点 ID，`kind` 为 `full` 或 `hourly`。`parent` 是 `null` 或包含父点 `id` 和清单 `sha256` 的对象。`snapshot` 包含本机 `snapshot.json` 的元数据，`snapshot.captured_at` 以相同的时间格式记录已采集的 `postgres`、`finance-state`、`catalog`、`config`、`research` 各自完成时刻。`files` 按相对路径映射为 `{ "sha256": "…", "bytes": 整数 }`，`deleted` 是移除的相对路径数组。`objects/<点 ID>/<SHA256>` 保存本点新写入的不可变对象。小时点继承父点的未变对象，全量的对象都可在本点取得。恢复端按父链核对对象名称、大小、摘要和重建的本机快照。远端清单与本机状态 JSON 为 CLI/文件接口。 [命令索引](../scripts/README.md)
+点 ID 为开始采集的 UTC 时间，格式 `YYYYMMDDTHHMMSS.ffffffZ`。远端的 `age-v1/index/<点散列>.age` 保存加密清单，`age-v1/data/<点散列>/<密文 SHA256>` 保存不可变对象。`age-v1/recipient/<recipient 指纹>/` 是绑定目标的空目录，指纹取域分隔后的原生公钥 SHA256。全量和小时发布都核对该标记。远端密文文件大小及对象数量对 Drive 可见。
+
+解密后的清单 `format` 为整数 `2`，`id` 为点 ID，`kind` 为 `full` 或 `hourly`。`parent` 为 `null` 或包含父点 `id` 和清单 `sha256` 的对象。`files` 按文件相对路径映射明文 `sha256` 与 `bytes`，`deleted` 列出删除路径。`payload` 按明文 SHA256 映射密文 `sha256` 与 `bytes`。`snapshot` 保存本机快照元数据，其 `captured_at` 按点 ID 的时间格式记录已采集的 `postgres`、`finance-state`、`catalog`、`config`、`research` 各自完成时刻。小时点继承父点的未变对象，全量的对象都可在本点取得。恢复端核对父链、密文对象、解密后文件和重建的快照。远端清单与本机状态 JSON 为 CLI/文件接口。 [命令索引](../scripts/README.md)
 
 F3 接口使用 `finance-market-wal --data-root <FERTILE_DATA_ROOT>` 的 `products` 与 `manifest`，并消费封段清单 v1 和清单枚举的文件。该接口必须返回获准用于私人 Drive 备份的已封段前缀。活动段、内部 checkpoint、锁和可重建的 market projection 不进入异地包。配置了 F3 的实例需提供 `FERTILE_BACKUP_WAL_BIN`。默认检查 CLI 枚举的全部产品，其中任一产品缺少许可即停止发布。许可混合时，用 `FERTILE_BACKUP_WAL_PRODUCTS` 以逗号分隔列出获准备份的准确 `source/product` 对。所选产品不存在或缺少 `ProductPolicy` 许可时停止发布。
 
@@ -55,23 +68,33 @@ F3 接口使用 `finance-market-wal --data-root <FERTILE_DATA_ROOT>` 的 `produc
 
 ### 从远端恢复到指定水位
 
-在独立的运行根准备工具、PG 实例和密钥配置，为业务恢复选择快照记录的行情源。密钥丢失时从离线保管处取回命名加密配置所需信息。用 `status` 查最新可恢复点的 ID，或从既有运行记录查历史点 ID。显式指定点 ID 时只读取该点及其父链，独立日全量可在其他清单损坏时恢复。使用 `latest` 时，工具由新到旧验证候选链，较新的清单或对象损坏时回退到仍可验证的点。验证通过后才写入恢复目标。以下第一步只重建普通快照，路径必须为尚不存在的具体绝对目录。
+在独立的运行根准备工具、PG 实例和可信的原 Drive 目录读取配置，为业务恢复选择快照记录的行情源。由 vira 从离线保管处提供一次性 age 私钥文件。把文件放在仅操作账户可访问的临时目录，避开工作树、运行根和所有备份输入，包括外置数据根、`FERTILE_BACKUP_CATALOG` 和 `FERTILE_RESEARCH_ROOT`。其路径和解析后的实际位置均须满足此边界。将临时副本保存为只有一个文件系统链接的 `0600` 普通文件，通过 `--identity` 指定路径。恢复程序直接读取该文件。恢复命令退出后移除临时副本。
+
+正式恢复要求所选点及全部父链的密文清单与可信发布记录匹配，校验通过后才会操作数据库。持有 recipient 公钥的一方可以加密自己的数据，因此仅能解密还不足以验证发布来源。保有发布记录时，可用 `status` 查最新可恢复点的 ID，也可从既有运行记录查历史点 ID。显式指定点 ID 时只读取该点及其父链，独立日全量可在其他清单损坏时恢复。使用 `latest` 时，工具由新到旧验证候选链，较新的清单或对象损坏时回退到仍可验证的点。正式恢复请选择已停止写入的独立空数据根和目标库。
 
 ```bash
-python3 scripts/backup_remote.py restore "$point" --snapshot-to "$snapshot_dir"
-scripts/restore.sh "$snapshot_dir" --dry-run
-python3 scripts/backup_remote.py restore "$point" \
+python3 scripts/backup_remote.py restore "$point" --identity "$identity_file" \
   --target-data-root "$empty_data_root" --target-database "$empty_db"
 ```
 
-正式恢复选择已停止写入的独立空数据根和目标库。成功后在 `run/backup-remote-restore.json` 写入用于轮转的演练凭据。已安装 release 的快照通过 `snapshot.release` 记录 fertile 与三个子仓提交，可据此选择对应的 F2 策略注册表版本。核对 PG 业务表、outbox 去重键、策略版本、SQLite 作业与幂等键、Parquet 清单、各产品封段截点和已知行情缺口。记录恢复点时刻、独立恢复耗时和业务核对结果。链中断时检查密钥与对象完整性，选择较早的完整链或一个独立全量。保留损坏现场供追查。
+正式恢复成功后会在 `run/backup-remote-restore.json` 写入用于轮转的演练凭据。已安装 release 的快照通过 `snapshot.release` 记录 fertile 与三个子仓提交，可据此选择对应的 F2 策略注册表版本。核对 PG 业务表、outbox 去重键、策略版本、SQLite 作业与幂等键、Parquet 清单、各产品封段截点和已知行情缺口。记录恢复点时刻、独立恢复耗时和业务核对结果。链中断时检查密钥与对象完整性，选择较早的完整链或一个独立全量。保留损坏现场供追查。
+
+更换主机时，从独立副本把原有目录层级复制到新运行根的 `run/backup-remote-points/`。记录文件由新运行账户持有，权限维持 `0600` 或 `0400`，目录权限为 `0700`。使用原来的远端名称、目录、Drive 账户、rclone 后端设置和 recipient，让恢复程序能够识别原有记录。OAuth 令牌可重新获取。复制完成后重新执行 `status`，以新运行根实际验得的点为准。此前确认的整盘恢复点可作为核对依据。
+
+也可用 `--snapshot-to` 向尚不存在的绝对路径解包独立快照。有发布记录时，该命令用记录核对来源，通过后在 JSON 输出中报告 `publication_verified: true`。若当前目标的发布记录目录存在但其中没有可信记录，命令会失败。在未装配发布记录的独立运行根，可按点 ID 或 `latest` 解包用于隔离检查，JSON 输出为 `publication_verified: false`。禁止将未经来源验证的解包文件交给 `scripts/restore.sh` 或 PostgreSQL 导入。发布记录遗失时保留旧远端供检查，并在新专用目录从独立全量重新开始发布。
+
+```bash
+python3 scripts/backup_remote.py restore "$point" --identity "$identity_file" --snapshot-to "$snapshot_dir"
+```
 
 ### 隔离演练
 
-演练使 rclone `crypt` 包住一次性 `/tmp` 的 `local` 后端，现场生成测试密钥和盐。用例覆盖加密链恢复、上传失败、断链、缺失密钥和容量不足，以及无关清单损坏、等长对象篡改与全量丢失后的水位。检查底层 local 目录中的名称和原始字节，确认备份文件名、清单和合成数据均已加密。使用合成或回放数据，沿用 IBKR paper 只读边界。
+演练使用一次性 `/tmp` 目录作为 rclone `local` 后端，`DRIVE_ACCOUNT` 留空，在临时目录现场生成 age 密钥对。用例覆盖仅用公钥加密、无私钥无法解密、临时私钥恢复、上传失败、断链和容量不足，以及无关清单损坏、等长对象篡改与全量丢失后的水位。检查 local 目录中的可见名称与原始字节，确认快照路径和合成数据没有明文泄露。使用合成或回放数据，沿用 IBKR paper 只读边界。
 
 ```bash
 export FERTILE_TEST_RCLONE=/absolute/path/to/rclone
+export FERTILE_TEST_AGE=/absolute/path/to/age
+export FERTILE_TEST_AGE_KEYGEN=/absolute/path/to/age-keygen
 python3 -B tests/backup_crypt_test.py
 python3 -B tests/backup_remote_test.py
 python3 -B tests/backup_wal.py
@@ -112,17 +135,21 @@ legacy_backup=$(
 | `FERTILE_BACKUP_DAYS` | 7 | 最近几个有备份的 UTC 日期各保留当日最新一份，最小 1 |
 | `FERTILE_BACKUP_WEEKS` | 4 | 最近几个有备份的 ISO 周各保留当周最新一份，可设 0 |
 | `FERTILE_BACKUP_CATALOG` | `$FERTILE_DATA_ROOT/catalog` | 自定义 collector catalog 时指向实际已挂载的绝对路径 |
-| `FERTILE_BACKUP_REMOTE` | 空 | 启用异地备份时填已命名的 `crypt` 目标，例如 `archive:fertile`。 |
+| `FERTILE_BACKUP_REMOTE` | 空 | 启用异地备份时填已命名的 Drive 目标，例如 `archive:fertile`。 |
+| `FERTILE_BACKUP_JOURNAL_COPY` | 空 | 独立可信存储上发布记录副本的绝对目录，用于确认整盘丢失后的可恢复点。 |
+| `FERTILE_BACKUP_AGE` | `/usr/bin/age` | age 可执行文件的绝对路径。 |
 | `FERTILE_BACKUP_RCLONE` | `/usr/bin/rclone` | rclone v1.76.0 可执行文件的绝对路径。 |
 | `FERTILE_BACKUP_WAL_BIN` | 空 | F3 实例填写 `finance-market-wal` 可执行文件的绝对路径。检测到 F3 数据时需要该配置。 |
 | `FERTILE_BACKUP_WAL_PRODUCTS` | 未设置 | 可选，逗号分隔的 `source/product` 精确列表。省略时要求 F3 枚举的所有产品均获准备份。 |
 
-本机保留集合取日备份与周备份的并集。按周或按日重复命中的同一快照只占一份。本机 `scripts/backup.sh` 发布和轮转本机快照，远端发布由 `scripts/backup_remote.py` 执行。旧配置若曾设 `FERTILE_BACKUP_REMOTE`，启用前先迁移到已命名的 `crypt` 目标和专用本机配置文件。旧远端快照可通过原有归档途径恢复，新链由新日全量起步。
+本机保留集合取日备份与周备份的并集。按周或按日重复命中的同一快照只占一份。本机 `scripts/backup.sh` 发布和轮转本机快照，远端发布由 `scripts/backup_remote.py` 执行。迁移或更换存储目标时先暂停发布，按[首次启用](#首次启用)准备新的命名目标，再验证新全量和隔离恢复后恢复调度。
 
-部署前可在 `config/backup.conf` 保留以下占位，待账户、权限和离线保管条件确认后再填写 `crypt` 目标。
+部署前可在 `config/backup.conf` 保留以下占位，待账户、权限和离线保管条件确认后再填写 Drive 目标。
 
 ```dotenv
 FERTILE_BACKUP_REMOTE=
+FERTILE_BACKUP_JOURNAL_COPY=
+FERTILE_BACKUP_AGE=/usr/bin/age
 FERTILE_BACKUP_RCLONE=/usr/bin/rclone
 # 启用时将 FERTILE_BACKUP_REMOTE 填为命名目标，例如 archive:fertile。
 # 接入 F3 时再设置 FERTILE_BACKUP_WAL_BIN 的绝对路径。

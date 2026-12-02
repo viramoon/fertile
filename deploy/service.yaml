@@ -145,11 +145,19 @@ backups:
     full: python3 scripts/backup_remote.py full
     hourly: python3 scripts/backup_remote.py hourly
     status: python3 scripts/backup_remote.py status
-    restore: python3 scripts/backup_remote.py restore
+    restore: >-
+      python3 scripts/backup_remote.py restore <point> --identity <temporary-file>
+      --target-data-root <empty-data-root> --target-database <empty-database>
     prune: python3 scripts/backup_remote.py prune
     settings_file: config/backup.conf
+    age_binary_env: FERTILE_BACKUP_AGE
+    recipient_file: secrets/backup.env
+    recipient_key: AGE_RECIPIENT
+    drive_account_key: DRIVE_ACCOUNT
     rclone_binary_env: FERTILE_BACKUP_RCLONE
     rclone_config_file: secrets/backup-rclone.conf
+    publication_records: run/backup-remote-points
+    publication_records_copy_env: FERTILE_BACKUP_JOURNAL_COPY
     wal_binary_env: FERTILE_BACKUP_WAL_BIN
     wal_products_env: FERTILE_BACKUP_WAL_PRODUCTS
     full_at_utc: "03:00"

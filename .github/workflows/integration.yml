@@ -204,6 +204,9 @@ jobs:
           "$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/published_queue_readback_test.py
       - name: Prepare locked test dependencies and rclone for the local encrypted remote
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age
+          command -v age age-keygen
           source "$FERTILE_ROOT/env.sh"
           cargo_host=$(rustc -vV | sed -n 's/^host: //p')
           (cd finance && cargo fetch --locked --target "$cargo_host")

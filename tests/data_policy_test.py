@@ -214,6 +214,23 @@ class PublicationPolicy(unittest.TestCase):
                 self.stage("README.md", content)
                 self.assert_rejected(self.guard("index"), reason)
 
+    def test_backup_templates_allowed_and_age_material_blocked(self):
+        for name in ("deploy/backup.env.example", "deploy/backup-rclone.conf.example"):
+            self.stage(name, (ROOT / name).read_bytes())
+        self.assert_passed(self.guard("index"))
+
+        # Shape-only fixtures with a fixed payload and no valid Bech32 checksum.
+        suffix = "q" * 58
+        cases = (("", "age1" + suffix), ("", "AGE-SECRET-KEY-1" + suffix.upper()),
+                 ("DRIVE_ACCOUNT=", "fixture@example.invalid"),
+                 ('token = {"access_token": "', 'synthetic-oauth-value"}'))
+        for index, (prefix, sensitive) in enumerate(cases):
+            with self.subTest(case=index):
+                self.stage("README.md", prefix + sensitive)
+                result = self.guard("index")
+                self.assert_rejected(result, "credential")
+                self.assertNotIn(sensitive, result.stdout + result.stderr)
+
     def test_markdown_market_tables_and_quoted_csv_in_docs_and_prs(self):
         cells = sample_rows().decode().splitlines()[1].split(",")
         header = ("Symbol", "Price", "Size")

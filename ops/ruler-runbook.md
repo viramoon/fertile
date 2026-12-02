@@ -149,7 +149,7 @@ FERTILE_T7_TEST_RELEASE="$release" python3 -EB tests/t7_backtest_acceptance_test
 | F4 与 F12 | `bin/finance-binance` 和两种关闭的 profile 随发布交付，独立服务模板默认关闭。启用前核对产品许可、`FINANCE_BINANCE_CONFIG`、专用数据根和退避策略。F12 是现有 finance 进程内的期权历史库，借用 paper 只读会话和历史任务节流；Databento 默认关闭。 |
 | F13 worker 与决策 | 先排空并停止旧 worker，保留 SQLite 队列及锁文件。现有 `finance-backtest-worker` launcher 启动 F13，在既有队列中自动创建 `job_leases`，租约默认 15 秒。配置策略求值使用同发布的 `FINANCE_STRATEGY_BIN`。额外 worker 与 `finance-live-decision` 模板默认关闭。独立 `finance/scripts/finance-decision` 使用明确的 `--plan`、`--replay` 与绝对数据根，将目标和检查点写入本地决策库。 |
 | 邮件 | `FERTILE_ENABLE_WEB_NOTIFIER=1` 时由守护器启动 `web-notifier`。与 web 共用已迁移数据库，无监听端口。先用专属 `web-notifier.env` 配好固定 SMTP 中继、发件地址、本人收件地址和可选凭据文件引用。启用前用隔离 outbox 复验状态。[进程条件](../deploy/hot-upgrade.md#宿主与持久目录) |
-| 备份 | offsite 默认关闭。仅在确认产品云端备份许可、接收方账户与离线密钥安排后配置 T2b，接入 F3 时显式设置 `FERTILE_BACKUP_WAL_BIN`，按产品授权选择封段。远端和收件人由 vira 决定。[备份与恢复](backup.md#私人-google-drive-加密备份) |
+| 备份 | 异地备份默认关闭。仅在确认产品云端备份许可、Drive 账户与 age 私钥离线保管安排后启用。接入 F3 时显式设置 `FERTILE_BACKUP_WAL_BIN`，按产品授权选择封段。远端和公钥由 vira 决定。[备份与恢复](backup.md#私人-google-drive-加密备份) |
 
 F3 投影和 W3 notifier 默认关闭。`FERTILE_ENABLE_WEB_NOTIFIER=0` 时守护器不启动 `web-notifier`。在应用该配置后，核对 `status --json` 中 notifier 为 `disabled` 且 PID 为 `0`。T3a 验证 W3 邮件 worker 组件，进程清单使用 W3 固定中继设置。Web W11 另行说明直接启动其新版二进制时，显式禁用或缺少可用 SMTP 配置如何安全空转、保留 outbox 且不发送邮件。[web W11 notifier 禁用说明](https://github.com/viramoon/web/blob/be78e8de19754f728710e21294c59fcda6aeb997/RUNBOOK.md#告警与邮件进程)
 
@@ -537,7 +537,7 @@ tests/simulate-reboot.sh
 
 执行 `snapshot=$(scripts/backup.sh)` 保存输出的本机快照路径。备份成功后，执行 `scripts/restore.sh "$snapshot" --dry-run` 检查快照，可在 PostgreSQL 停止时执行。要检查目标占用，带上 `--target-data-root` 与 `--target-database` 并保持 PostgreSQL 可用。正式恢复使用同一组目标，且须先停止所有写入方。默认保留 7 个每日和 4 个每周快照。[备份操作](backup.md)
 
-整机或持久盘丢失时，在独立运行根取得离线恢复材料并装配相同的 `crypt` 配置。执行 `python3 scripts/backup_remote.py status` 查询最后可恢复到的时间与点 ID，再选择一个独立日全量或具有完整父链的小时点，恢复到空数据目录和隔离库。超过一小时的告警优先检查远端容量、密钥访问权限和父链完整性。由 vira 确定私人 Drive 账户、可用容量与离线密钥保管方式后，再启用异地备份。[异地恢复与演练](backup.md#从远端恢复到指定水位)
+整机或持久盘丢失前，从 `status` 的 `last_disaster_recoverable_at` 和 `last_disaster_recoverable_point` 确认独立可信副本覆盖的水位。水位缺失或超过一小时时检查副本复制、Drive 访问权限和父链完整性。事故后在独立运行根配置原 Drive 目录的读权限和 age recipient 公钥，再从独立可信副本恢复 `run/backup-remote-points/`。重新执行 `python3 scripts/backup_remote.py status` 核对新运行根实际可恢复的点。由 vira 在运行根、工作树以及外置数据、catalog 和研究等备份输入外临时提供私钥文件。正式恢复通过 `--identity` 读取该文件，在点及父链的清单与可信记录匹配后，恢复到显式指定的空数据目录和隔离库。若缺少可信记录，仅可用 `--snapshot-to` 解包供隔离检查。演练结束后移除临时私钥副本。 [发布记录副本和水位](backup.md#发布记录副本和整盘恢复水位) · [异地恢复与演练](backup.md#从远端恢复到指定水位)
 
 在运行时根检查 logs/alerts/alerts.jsonl 和 logs/healthwatch/samples.jsonl，把服务停用、恢复、公网探测和备份年龄分开阅读。通知默认写入本地，维护人员可按 [监控](monitoring.md) 配置独立 webhook。paper Gateway 的安装、登录失败预算、2FA、每日自动重启和健康检查见 [Gateway 运维](ibgateway.md)。不要在运行记录中复制凭据、完整账号或本机令牌。
 
