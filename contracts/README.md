@@ -22,11 +22,12 @@ pnpm --dir frontend install --frozen-lockfile
 bash scripts/contract-diff.sh
 bash tests/contract-drift.sh
 python3 -B tests/t3a_contract_test.py
+python3 -B tests/t3c_contract_test.py
 ```
 
-检查将三个子模块的 HEAD 与 fertile 的 Git 索引逐一核对，从锁定提交的临时 Git 归档重新导出两份 OpenAPI，再与快照逐字节比对。消费方记载的提交允许是同树 squash 前提交。若记载的是生产者 gitlink 的祖先，两份独立导出的 HTTP OpenAPI 必须逐字节一致。Finance 祖先还必须有相同的版本化协议文件，两边都重新导出并比对 v1 读流的三份产物。两个消费方继续用原有生成器按各自输入验证客户端。导出使用 `CARGO_TARGET_DIR` 下的独立 `contract-exports` 缓存，持锁按顺序解包，解包时刷新源码时间戳，确保 Cargo 能识别不同提交的源码。依赖已经缓存时可通过 `CARGO_NET_OFFLINE=true` 离线运行。已有固定版本的 OpenAPI Generator JAR 时，可设置 `OPENAPI_GENERATOR_JAR`，web 仍会校验 SHA256。
+检查将三个子模块的 HEAD 与 fertile 的 Git 索引逐一核对，从锁定提交的临时 Git 归档重新导出两份 OpenAPI，再与快照逐字节比对。消费方记载的提交允许是同树 squash 前提交。若记载的是生产者 gitlink 的祖先，两份独立导出的 HTTP OpenAPI 必须逐字节一致。Finance 祖先还必须有相同的版本化协议文件，两边都重新导出并比对 v1 读流产物。两个消费方继续用原有生成器按各自输入验证客户端。导出使用 `CARGO_TARGET_DIR` 下的独立 `contract-exports` 缓存，持锁按顺序解包，解包时刷新源码时间戳，确保 Cargo 能识别不同提交的源码。依赖已经缓存时可通过 `CARGO_NET_OFFLINE=true` 离线运行。已有固定版本的 OpenAPI Generator JAR 时，可设置 `OPENAPI_GENERATOR_JAR`，web 仍会校验 SHA256。
 
-T3b 的 `--check-pins` 先要求两份消费方提交文件精确等于生产者 gitlink，再逐字节比对两份总仓 HTTP 快照与对应的子仓副本，以及 web 所存的三份 finance v1 读流文件与锁定生产者。完整检查重新导出 HTTP 和 v1 读流，并复验两个客户端生成结果。子仓 main 的历史归属由提交检查另行验证。[子仓提交检查](../docs/release.md#验证固定提交)
+T3b 起，`--check-pins` 要求两份消费方提交文件精确等于生产者 gitlink，再逐字节比对两份总仓 HTTP 快照与对应的子仓副本，以及 web 所存的 finance v1 读流文件与锁定生产者。T3c 新增三份期权观察流文件，本批共校验六份读流文件。完整检查重新导出 HTTP 和 v1 读流，并复验两个客户端生成结果。子仓 main 的历史归属由提交检查另行验证。[子仓提交检查](../docs/release.md#验证固定提交)
 
 负向演练在一次性克隆中分别改动快照格式、生产者提交号、Rust 和 TypeScript 生成代码及版本化读流文件。生产者提交号用例覆盖缺失提交和非祖先的不同 Git 树。W4 过渡条件只接受此前核对的固定提交组合。锁定 W6 时，演练还会切换至仍使用 W2a 快照的 U5 gitlink，核对契约检查拒绝该组合。
 
@@ -35,6 +36,14 @@ T3b 的 `--check-pins` 先要求两份消费方提交文件精确等于生产者
 隔离验收经 web 的 `POST /api/v1/strategies/validate`、`POST /api/v1/strategies` 和版本详情选中已登记的策略。以 `Idempotency-Key` 调用 `POST /api/v1/backtests`，核对快照发布前的 `422 no_data` 和发布后的 `202`。通过 `/api/v1/backtests/by-key` 找回作业 ID，在详情核对选中版本、策略哈希、快照哈希和模拟结果。
 
 匿名 `GET /api/v1/backtests?limit=1` 的下一页传回 `next_cursor`。非空游标为本页最后一个公开作业的整数 ID。私有作业间隔超过 100 条时仍须取全公开作业，只有私有尾部时游标为 `null`。匿名读取私有作业详情返回 `404 job_not_found`。这项验收复用现有 HTTP 契约及版本化流协议。[T7 隔离运行命令](../ops/ruler-runbook.md#v1-t7-隔离合成回放验收)
+
+### T3c 第 3 批
+
+F15 新增 `GET/PUT /api/v1/market/subscriptions/demand`。finance 按完整 F1 标的注册表校验需求，已启用的所有者在进程内接收去重后的自选与深度 focus。W15 先保存 web 选择，再向 finance 转发完整需求。成功响应以 `X-Finance-Subscription-State` 标明关闭或接收状态。转发出错时，web 保留已保存的选择，frontend 回读当前状态。[finance HTTP 契约](https://github.com/viramoon/finance/blob/e1c77c8abe12969247817a266c3bdbd3f3efcb87/docs/api.md#行情订阅需求) · [web W15 契约](https://github.com/viramoon/web/blob/87283ffa99ad36d1d57bdd44867741bc23eab247/docs/api.md#w15-订阅需求转发)
+
+F16 与 W16 在各自 HTTP OpenAPI 中新增三条期权观察 GET 路径，分别是 `/api/v1/options/flow/ws`、`/api/v1/options/flow/sse` 和 `/api/v1/options/flow/snapshot`。web 按管理员会话或 bearer 保护请求，保留来源、许可、覆盖和精确十进制数据。SSE 客户端可用不透明 `Last-Event-ID` 续传。收到 `reset_required` 时，U11 关闭流，使用同合约的快照及新游标恢复。W9 历史核验继续使用已有 REST 路径。[web W16 契约](https://github.com/viramoon/web/blob/87283ffa99ad36d1d57bdd44867741bc23eab247/docs/api.md#w16-期权流推送与续传) · [frontend 契约差异](https://github.com/viramoon/frontend/blob/92ca1e06e34d0236dcdb4e0e887e92ab2d058acc/src/api/README.md#第-3-批契约差异)
+
+新增的 `protocol/v1/option-flow-ws.schema.json`、`protocol/v1/option-flow-sse.schema.json` 和 `protocol/v1/option-flow-stream-examples.json` 由 finance 的读流导出流程生成，web 持有带 `finance.` 前缀的对应副本。原市场 WS、行情状态 SSE 与合成回放的三份 1.0 产物保持字节一致。U8 的预算与 U9 的主动静默复用现有 HTTP 路由。[finance 消息格式](https://github.com/viramoon/finance/blob/e1c77c8abe12969247817a266c3bdbd3f3efcb87/docs/market-protocol.md#期权流观察的-ws-与-sse-消息) · [T3c 验收范围](../docs/v1-integration.md#t3c-第-3-批)
 
 ### T3b（#54）第 2 批
 

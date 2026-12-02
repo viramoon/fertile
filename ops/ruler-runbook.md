@@ -88,6 +88,24 @@ curl -fsS http://127.0.0.1:8090/api/v1/backtests/sample
 )
 ```
 
+## v1 T3c 第 3 批运行时核对
+
+使用同一 fertile 提交构建的 finance、web 和完整 frontend `dist`。换版前按[受监管启停与手动排空](#受监管启停与手动排空)保留可恢复备份、排空回测并记录数据根、数据库、迁移台账和旧制品。本批从 T3b 升级无新增 SQL 迁移，web 的 SQLx 终点仍为 `20261127074531`。核对现有台账与校验和。从更早版本升级且需要补迁移时，先完成迁移前快照，在新版业务进程启动前单独运行 `web migrate`。[T3c 集成说明](../docs/v1-integration.md#t3c-第-3-批)
+
+| 核对项 | 第 3 批操作 |
+| --- | --- |
+| 环境、端口和进程 | 沿用 `FINANCE_BASE_URL`、静态目录、端口、进程及数据根。核对 web `8090`、finance API `8081`、collector `8082` 为既有回环监听，浏览器使用原同源入口。行情所有者使用获授权产品和 IBKR paper 只读会话。 |
+| 线路预算 | 使用管理员会话核对 `/api/v1/market/subscriptions/budget` 与行情页的账户上限、预留及常驻、热点、轮换占用。Web 槽位以独立响应为准。接口明确待接入或无法提供有效预算时，面板显示「券商线路额度待接入」。[前端预算核对](https://github.com/viramoon/frontend/blob/92ca1e06e34d0236dcdb4e0e887e92ab2d058acc/RUNBOOK.md#验证券商线路预算) |
+| 自选与深度需求 | web 将已保存的自选和进程内 focus 整合为完整需求并转发给 finance。独立 finance API 默认返回停用状态，web 的写入响应带 `X-Finance-Subscription-State: disabled`。获授权的实例可选配 `api.subscription_owner`，使用独占的 paper client ID。接入所有者后，`enabled` 表示已接收，实际覆盖由预算与场所深度确认。转发报错后先 GET 核对已保存状态及最新 revision，再按需重送。finance 重启后用下一次管理员写入重送，web 重启后按需重选 focus。[web W15 操作](https://github.com/viramoon/web/blob/87283ffa99ad36d1d57bdd44867741bc23eab247/RUNBOOK.md#w15-自选与深度订阅需求) · [finance paper 所有者操作](https://github.com/viramoon/finance/blob/e1c77c8abe12969247817a266c3bdbd3f3efcb87/RUNBOOK.md#行情订阅需求与-API-进程内所有者) |
+| 期权观察 | finance 未装配 F16 发布器时，流的 `status` 事件带 `state: disabled`，web 的恢复快照返回 `503 finance_unavailable`。已装配时核对管理员收帧、重连鉴权、最近游标续传和重置后的同合约快照。前置反向代理时，验证 WS 升级头、同源 `Origin` 和 SSE `Last-Event-ID` 到达 web，SSE 逐帧送达（web 返回 `X-Accel-Buffering: no`），空闲超时允许 15 秒保活。代理默认行为未通过核对时再调整配置。finance 重启会使进程内的旧游标失效。[WebSocket 入口核对](#websocket-入口核对) · [web W16 操作](https://github.com/viramoon/web/blob/87283ffa99ad36d1d57bdd44867741bc23eab247/RUNBOOK.md#w16-期权流推送) |
+| 静默和邮件 | 用隔离用例核对告警和通知规则的静默截止时间、解除与到期状态。`FERTILE_ENABLE_WEB_NOTIFIER=0` 时守护器不启动 `web-notifier`，核对 `disabled` 与 PID `0`。邮件、外部备份及行情可选项的启用条件沿用第 2 批。[第 2 批运行时核对](#v1-t3b-第-2-批运行时核对) |
+
+独立复验使用 `python3 -B tests/t3c_integration.py --release "$release"`。让 `release` 指向本次构建目录。脚本只用临时回环端口、Unix socket 数据库和合成行情所有者。预算、静默、需求与期权续传结论仅记录脱敏状态。[验收范围](../docs/v1-integration.md#t3c-第-3-批)
+
+T3b 部署时延后的配置回测提交、结果读回和匿名分页由 T7 补验。使用同一候选制品运行 `python3 -EB tests/t7_backtest_acceptance.py --release "$release"`。脚本在新建的独立数据根、研究根和 Unix socket 库内发布合成快照，核对已登记策略的提交、结果读回和跨私有作业的匿名续页。[T7 隔离合成回放验收](#v1-t7-隔离合成回放验收)
+
+需回退时按 T5 选用 T3b 发布 `aa5d6ce00833af86bddba5dccfa9679b2343241a`，将该完整提交填入 `old_sha`。暂停 notifier 并清点 outbox 后，将升级前备份恢复到独立的 `data-paper-rollback-<sha>` 与 `web_rollback_<sha>`，在这对目标上运行旧发布。原数据根、数据库和迁移台账保留给新版。切回前核对隔离窗口内的写入。[隔离回退步骤](#从升级前快照回滚并切回新版)
+
 ## v1 T3b 第 2 批运行时核对
 
 换版使用同一 fertile 提交构建的 `finance-api`、worker、`finance-strategy`、`web`、`web-notifier` 与完整 frontend `dist`。维护前按[受监管启停与手动排空](#受监管启停与手动排空)暂停接入，排空回测并保留已验证的备份。记录实际数据根、研究根、目标 PostgreSQL 库、迁移台账和旧制品。[T3b 集成说明](../docs/v1-integration.md)

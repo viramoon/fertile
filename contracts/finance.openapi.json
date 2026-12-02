@@ -1453,6 +1453,35 @@
         ],
         "type": "object"
       },
+      "DepthSubscriptionBudget": {
+        "properties": {
+          "access": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProductPolicy",
+                "description": "Private display policy from the depth owner, when attached."
+              }
+            ]
+          },
+          "page_focus_slots": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pinned_slots": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pinned_slots",
+          "page_focus_slots",
+          "access"
+        ],
+        "type": "object"
+      },
       "DepthSymbol": {
         "enum": [
           "QQQ",
@@ -4364,6 +4393,22 @@
         ],
         "type": "object"
       },
+      "OptionFlowStreamSnapshot": {
+        "properties": {
+          "cursor": {
+            "description": "Resume after this snapshot using the same contract.",
+            "type": "string"
+          },
+          "snapshot": {
+            "$ref": "#/components/schemas/OptionFlowObservationPage"
+          }
+        },
+        "required": [
+          "cursor",
+          "snapshot"
+        ],
+        "type": "object"
+      },
       "OptionFlowVerificationPage": {
         "properties": {
           "access": {
@@ -5715,6 +5760,95 @@
         "required": [
           "start",
           "end"
+        ],
+        "type": "object"
+      },
+      "SubscriptionDemand": {
+        "description": "Additional watchlist and page-depth demand. The owner retains its base allocation.",
+        "properties": {
+          "depth_focus": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InstrumentId"
+              }
+            ]
+          },
+          "watchlist": {
+            "items": {
+              "$ref": "#/components/schemas/InstrumentId"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "watchlist",
+          "depth_focus"
+        ],
+        "type": "object"
+      },
+      "SubscriptionDemandRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "depth_focus": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InstrumentId",
+                "description": "F1 ID eligible for Nasdaq TotalView. Omission or null clears the page focus."
+              }
+            ]
+          },
+          "watchlist": {
+            "description": "F1 instrument IDs. An omitted or empty array clears additional watchlist demand.",
+            "items": {
+              "$ref": "#/components/schemas/InstrumentId"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "SubscriptionDemandState": {
+        "enum": [
+          "disabled",
+          "enabled"
+        ],
+        "type": "string"
+      },
+      "SubscriptionDemandStatus": {
+        "properties": {
+          "budget": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SubscriptionBudget",
+                "description": "Current counts and OPRA display policy from the existing line budget."
+              }
+            ]
+          },
+          "demand": {
+            "$ref": "#/components/schemas/SubscriptionDemand",
+            "description": "Latest demand accepted by the owner, or an empty demand when disabled."
+          },
+          "depth_budget": {
+            "$ref": "#/components/schemas/DepthSubscriptionBudget"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SubscriptionDemandState"
+          }
+        },
+        "required": [
+          "state",
+          "demand",
+          "budget",
+          "depth_budget"
         ],
         "type": "object"
       },
@@ -7979,6 +8113,64 @@
         ]
       }
     },
+    "/api/v1/market/subscriptions/demand": {
+      "get": {
+        "operationId": "get_subscription_demand",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionDemandStatus"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "market_options::demand"
+        ]
+      },
+      "put": {
+        "operationId": "put_subscription_demand",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubscriptionDemandRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubscriptionDemandStatus"
+                }
+              }
+            },
+            "description": ""
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "market_options::demand"
+        ]
+      }
+    },
     "/api/v1/market/wal": {
       "get": {
         "operationId": "wal",
@@ -8453,6 +8645,135 @@
         ]
       }
     },
+    "/api/v1/options/flow/snapshot": {
+      "get": {
+        "operationId": "snapshot",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "con_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "start",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "end",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OptionFlowStreamSnapshot"
+                }
+              }
+            },
+            "description": ""
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": ""
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "option_flow_stream"
+        ]
+      }
+    },
+    "/api/v1/options/flow/sse": {
+      "get": {
+        "operationId": "sse",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "con_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Opaque cursor from the same contract's stream or recovery snapshot.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Opaque resume cursor. Takes precedence over the query cursor when present and nonempty.",
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {}
+            },
+            "description": "Option-flow SSE 1.0. See option-flow-sse.schema.json."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "option_flow_stream"
+        ]
+      }
+    },
     "/api/v1/options/flow/verification": {
       "get": {
         "operationId": "verification",
@@ -8562,6 +8883,46 @@
         "summary": "Existing historical verification for one exact, whole-second trade window.",
         "tags": [
           "market_options::flow"
+        ]
+      }
+    },
+    "/api/v1/options/flow/ws": {
+      "get": {
+        "operationId": "ws",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "con_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Opaque cursor from the same contract's stream or recovery snapshot.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Option-flow WS 1.0. See option-flow-ws.schema.json."
+          },
+          "400": {
+            "description": "Invalid query or WebSocket handshake"
+          },
+          "426": {
+            "description": "HTTP upgrade required"
+          }
+        },
+        "tags": [
+          "option_flow_stream"
         ]
       }
     },

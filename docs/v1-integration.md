@@ -1,5 +1,26 @@
 # v1 跨仓集成与隔离验收
 
+## T3c 第 3 批
+
+本批联调版本为 `0.0.0`。集成 PR 使用 `Closes #60` 与 `Refs #44`。部署及发版另行安排。[T3c 验收合同](https://github.com/viramoon/fertile/issues/60) · [T3 父任务](https://github.com/viramoon/fertile/issues/44)
+
+| 子仓 | T3c gitlink | 交付和锁定关系 |
+| --- | --- | --- |
+| finance | `e1c77c8abe12969247817a266c3bdbd3f3efcb87` | F15 订阅需求、F16 期权流，包含 FCI2 `7b874d78501b861a9bde527a7df644f748fec2d1` 的同步 Parquet 读取修复。等于 web 的 `openapi/finance.commit`。 |
+| web | `87283ffa99ad36d1d57bdd44867741bc23eab247` | W14 契约推进、W15 转发需求、W16 期权流代理。等于 frontend 的 `openapi/web.commit`。 |
+| frontend | `92ca1e06e34d0236dcdb4e0e887e92ab2d058acc` | U8 券商预算、U9 主动静默、U10 生成客户端、U11 期权观察推送和断线恢复。 |
+
+独立复验从干净克隆检出三个 gitlink 并构建制品，运行 `bash scripts/contract-diff.sh --check-pins`、完整契约导出检查及 `python3 -B tests/t3c_contract_test.py`，随后运行 `python3 -B tests/t3c_integration.py --release "$release"`。验收进程使用临时回环监听、Unix socket PostgreSQL 和进程内合成行情所有者，按固定时间与精确十进制数生成期权观察和预算。部署中的 IBKR 仅使用 paper 只读接入。[契约验证](../contracts/README.md#验证) · [跨仓集成工作流](../.github/workflows/integration.yml) · [四仓数据政策](data-policy.md)
+
+| 验收项目 | 路径与判定 |
+| --- | --- |
+| 预算与 Web 槽位 | `subscription_budget_through_web` 从配套 web 读取 finance 所有者的合成预算，保留 Web 槽位独立计数。frontend 的 `market-web.test.tsx` 覆盖空目录、预算失败和兼容字段同时存在时的展示。 |
+| 主动静默 | `notification_rule_silence_through_web` 使用临时数据库执行 W5 规则静默和解除。frontend 的 `operations-web.test.tsx` 以合成响应核对告警与规则状态、写入和授权。 |
+| 订阅需求 | `subscription_demand_through_web` 通过配套 web 转发自选及深度 focus 到 finance 的内存需求通道。 |
+| 期权推送与恢复 | `option_flow_push_resume_through_web` 通过配套 web 验证 F16 推送和续传。frontend 的 `options-flow-live.test.tsx` 验证实时展示、断线续传、重置后的快照恢复和权限状态。 |
+
+web 的 SQLx 迁移终点仍为 `20261127074531`。切换时使用同批次制品，按第 3 批手册核对行情所有者、通知和入口代理。T7 隔离回放补验 T3b 部署时延后的回测提交、结果读回和匿名分页。回退使用 T3b 发布 `aa5d6ce00833af86bddba5dccfa9679b2343241a` 和 T5 的独立恢复目标。[第 3 批运行时核对](../ops/ruler-runbook.md#v1-t3c-第-3-批运行时核对) · [接口差异](../contracts/README.md#t3c-第-3-批)
+
 ## T7 合成回放验收
 
 T3b 部署的验收区间缺少已发布快照，提交曾返回 `422 no_data`。T7 在新建的独立根复现这一响应，然后发布合成快照，使用候选 API、worker 与 web 完成选版、提交、幂等查找和结果读回。匿名列表用真实 API 队列验证超过接口最大页宽的私有作业间隔。用于大间隔与尾部的私有种子作业经本次 finance API 的普通提交入口加入队列，提交发生在 worker 停止后。
@@ -12,7 +33,7 @@ Integration 作业在受监管服务启动前运行 T7 回归。回归向验收�
 
 本批集成 PR 使用 `Closes #54` 与 `Refs #44`。#44 在全部批次验收后关闭。联调版本为 `0.0.0`，部署和发版另行安排。[T3b 验收合同](https://github.com/viramoon/fertile/issues/54) · [T3 父任务](https://github.com/viramoon/fertile/issues/44)
 
-| 子仓 | 当前 gitlink | 交付和锁定关系 |
+| 子仓 | T3b gitlink | 交付和锁定关系 |
 | --- | --- | --- |
 | finance | `86dcc8604b6881d648418a25e6cd13c24d4a9b01` | F9e、F10b、F10c、F10d、F3b、F14。与 web 的 `openapi/finance.commit` 精确匹配。 |
 | web | `fcfda737d5152518d1d77cd55a5287c7185f3fb7` | W2b、W7、W8、W9，含 W10、W11、W13 与同源回环会话。由 frontend 的 `openapi/web.commit` 精确引用。 |
@@ -79,5 +100,5 @@ supervisord 回退期间的启动和巡检须按 `migration-rollback.sha` 重建
 ## 后续批次
 
 - **质量接口。** 断源、补数与浏览器质量报告贯通验收随上游接线推进。
-- **期权部署接线。** T3b 的期权 HTTP 路由和 U7 页面已接入。共享行情所有者的部署接线、实际纸户权限、深度 focus 到行情所有者的联动及期权流主动推送和续传待后续交付。
+- **期权部署接线。** T3c 用合成行情所有者验收需求转发和期权观察流。正式部署的共享行情所有者接线、实际 paper 权限及覆盖验证需在获授权的私有环境完成。
 - **业务邮件与私有部署。** 生产业务事件入 outbox 的接线待后续批次。SMTP/Drive 账户、容量、收件人、离线密钥和行情许可由 vira 确认。外部备份、Binance 与 notifier 保持默认关闭。
