@@ -1,0 +1,6 @@
+# Install as $FERTILE_ROOT/secrets/backup-rclone.conf, mode 0600.
+[archive]
+type = drive
+scope = drive
+root_folder_id =
+token =

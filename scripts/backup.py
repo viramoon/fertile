@@ -23,7 +23,7 @@ BASE_TREES = {"finance-state", "config", "catalog"}
 ALLOWED_TREES = {*BASE_TREES, "research"}
 SIDECARS = ("-wal", "-shm", "-journal")
 BACKUP_SETTINGS = {"FERTILE_BACKUP_CATALOG", "FERTILE_BACKUP_DAYS", "FERTILE_BACKUP_WEEKS",
-                   "FERTILE_BACKUP_REMOTE", "FERTILE_BACKUP_RCLONE", "FERTILE_BACKUP_WAL_BIN",
+                   "FERTILE_BACKUP_REMOTE", "FERTILE_BACKUP_RCLONE", "FERTILE_BACKUP_AGE", "FERTILE_BACKUP_WAL_BIN",
                    "FERTILE_BACKUP_WAL_PRODUCTS"}
 F3_TREES = {"finance-state": {"market-wal", "market-projection"}, "catalog": {"market-events"}}
 

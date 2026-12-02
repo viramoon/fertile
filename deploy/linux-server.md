@@ -106,7 +106,7 @@ unit 指向安装时选定的基准发布。拥有目标 unit 启停权限的运
 
 含新增迁移的发布回退时，先将迁移前备份恢复到 `data-paper-rollback-<sha>` 和 `web_rollback_<sha>`。在独立实例中配置这对目标及旧发布，核对 unit 使用的卷与实际数据库连接后再启动旧版。同一主机上的托管 unit 名固定，切换实例须先停用并移除原实例的 unit。保留原实例的配置和数据供新版切回。[从升级前快照回滚并切回新版](../ops/ruler-runbook.md#从升级前快照回滚并切回新版)
 
-私人 Drive 异地备份默认关闭。启用时按手册准备本机加密配置，并为日全量和小时增量安排独立的 timer。 [异地备份调度](../ops/backup.md#调度状态与轮转)
+私人 Drive 异地备份默认关闭。启用时安装 age 与 rclone，按手册配置 age recipient 公钥和 Drive 传输，再为日全量和小时增量安排独立的 timer。私钥由 vira 离线保管，在隔离恢复时按次提供。 [异地备份调度](../ops/backup.md#调度状态与轮转)
 
 ### supervisord
 

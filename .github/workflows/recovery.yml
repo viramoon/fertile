@@ -51,6 +51,9 @@ jobs:
           python tests/backup_restore.py
       - name: Exercise encrypted recovery points with a local remote
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends age
+          command -v age age-keygen
           cd "$RUNNER_TEMP"
           archive=rclone-v1.76.0-linux-amd64.zip
           curl -fsSLo "$archive" --retry 3 "https://downloads.rclone.org/v1.76.0/$archive"

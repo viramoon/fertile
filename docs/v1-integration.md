@@ -79,7 +79,7 @@ CI 的 Integration 作业从本批 gitlink 构建制品。九只股票的回放 
 | F12 期权历史 | `tests/finance-f12.sh` 校验 finance checkout 与 `HEAD:finance` 一致，从该 gitlink 的独立归档执行 `option_history` 及 `verified_paper_option_history_requests_and_decodes_synthetic_bars`。回归检查确认暂存的 pin 和未提交文件均无法改变测试源码，并拒绝不匹配的 checkout。用例覆盖未到期合约的只读窗口、权限、精确价量、到期零请求及 OPRA 离线估算。 |
 | W3 邮件 worker 组件链 | web 的 `notifications` 库及 API 测试覆盖合成事件写入、去重、outbox、超时重试、静默、限流和 SMTP 恢复。`postgres_rule_silence_records_events_and_summarizes_after_release` 调用 `record_signal`，经临时 PostgreSQL 的 outbox 验证 worker 及 SMTP 替身。另有预置 outbox 的重试用例。生产业务事件接入 outbox 待后续批次。 |
 | F3 WAL 缺口与重置 | `market_ingress` 检查缺口报告、恢复分类及重启，`market_wal_projector` 检查持久水位、封段与投影。隔离恢复核对保留的合成 gap、reset 与新 epoch。断源补数后在 web 和浏览器展示质量待后续接线。 |
-| T2b 全量与增量恢复 | `test_encrypted_wal_full_and_hourly_restore_gap_and_new_epoch` 从合成 WAL 发布 `rclone crypt` 本地全量和小时增量，在空目标核对父链、增量封段、恢复水位及恢复事件。 |
+| 异地全量与增量恢复 | `test_encrypted_wal_full_and_hourly_restore_gap_and_new_epoch` 用临时生成的 age 公钥加密合成 WAL 的全量和小时增量，经 rclone 传输到本地远端，再用临时私钥在空目标核对父链、增量封段、恢复水位及恢复事件。 |
 | 旧回测与迁移 | 现有冒烟继续经 web 提交旧示例与研究 fixture，确认 worker 结果，并检查旧深链返回的 SPA 入口。`published_queue_readback.py` 用两个制品读取扩展后的合成队列。`web-database.py` 检查旧库升级、完整迁移台账、数据库权限和恢复。 |
 | PR 门禁与质量响应 | `tests/t3a_contract_test.py` 执行文档门禁，确认只写 `Refs #44` 会失败。W6 将质量水位与源序号导出为 `QualityWatermarks` 和 `QualitySourceObservation`，质量接口响应字段为 `local_durable`、`projected`、`remote_verified`、`source_latest`。web 的 `quality_publish` 用合成输入验证真实发布命令和 HTTP router，frontend 的 `integrations-web.test.tsx` 检查精确的水位与源观测文本。 |
 

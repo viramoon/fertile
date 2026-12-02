@@ -1,4 +1,4 @@
-"""Encrypted backup transport through a deployment-local rclone profile."""
+"""age file encryption and transport through a dedicated rclone profile."""
 
 from configparser import ConfigParser, Error as ConfigError
 import json
@@ -12,15 +12,8 @@ import subprocess
 
 NAMED_REMOTE = re.compile(r"([A-Za-z0-9_][A-Za-z0-9_-]*):(.*)")
 SHA256_ROW = re.compile(rb"([0-9a-f]{64})  ([0-9a-f]{64})")
-CRYPT_READ_FAILURES = (
-    b"failed to authenticate decrypted block",
-    b"not an encrypted file - bad magic string",
-    b"file is too short to be encrypted",
-)
-CRYPT_OPTIONS = {
-    "type", "remote", "password", "password2", "description", "filename_encryption",
-    "directory_name_encryption", "no_data_encryption", "filename_encoding", "strict_names",
-}
+AGE_RECIPIENT = re.compile(r"age1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}")
+DRIVE_ACCOUNT_EMAIL = re.compile(r"[^@\s]+@[^@\s]+")
 DRIVE_OPTIONS = {
     "type", "token", "scope", "client_id", "client_secret", "root_folder_id", "use_trash",
     "team_drive", "description",
@@ -47,20 +40,75 @@ def relative_path(value):
     return value
 
 
-def private_config(path):
+def private_file(path, label):
     try:
         info = path.lstat()
     except FileNotFoundError:
-        raise CryptError("key_missing", "The local rclone configuration is missing.") from None
+        raise CryptError("key_missing", f"The {label} is missing.") from None
     except OSError:
-        raise CryptError("configuration", "Cannot access the local rclone configuration.") from None
+        raise CryptError("configuration", f"Cannot access the {label}.") from None
     if (not path.is_absolute() or not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) not in {0o400, 0o600}):
-        raise CryptError("configuration", "The rclone configuration needs an owner-only regular file.")
+        raise CryptError("configuration", f"The {label} needs an owner-only regular file.")
+
+
+def backup_credentials(path):
+    private_file(path, "backup environment file")
+    values = {}
+    try:
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, value = line.partition("=")
+            if not sep or key not in {"AGE_RECIPIENT", "DRIVE_ACCOUNT"} or key in values:
+                raise ValueError("invalid backup environment")
+            values[key] = value.strip()
+    except (OSError, ValueError):
+        raise CryptError("configuration", "Invalid backup environment file.") from None
+    recipient = values.get("AGE_RECIPIENT")
+    if not recipient:
+        raise CryptError("key_missing", "The local age recipient is missing.")
+    if not AGE_RECIPIENT.fullmatch(recipient):
+        raise CryptError("configuration", "A native age X25519 recipient is required.")
+    return recipient, values.get("DRIVE_ACCOUNT", "")
+
+
+def subprocess_env():
+    return {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C.UTF-8"}
+
+
+class AgeCipher:
+    def __init__(self, binary, recipient, identity=None):
+        self.binary = binary
+        self.recipient = recipient
+        self.identity = identity
+
+    def encrypt(self, source, destination):
+        self._run(("--encrypt", "--recipient", self.recipient), source, destination, "encryption")
+
+    def decrypt(self, source, destination):
+        if self.identity is None:
+            raise CryptError("key_missing", "Restore requires a temporary age identity file.")
+        private_file(self.identity, "temporary age identity file")
+        self._run(("--decrypt", "--identity", self.identity), source, destination, "remote_integrity")
+
+    def _run(self, mode, source, destination, code):
+        try:
+            result = subprocess.run(
+                [self.binary, *mode, "--output", destination, "--", source],
+                env=subprocess_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, check=False,
+            )
+        except OSError:
+            raise CryptError("age_error", "Cannot start the configured age executable.") from None
+        if result.returncode:
+            raise CryptError(code, "age could not encrypt the backup file." if code == "encryption"
+                             else "The age identity cannot decrypt this backup or the ciphertext is damaged.")
 
 
 def load_config(path):
-    private_config(path)
+    private_file(path, "local rclone configuration")
     parser = ConfigParser(interpolation=None, delimiters=("=",), empty_lines_in_values=False)
     parser.optionxform = str
     try:
@@ -76,51 +124,44 @@ def load_config(path):
     return parser
 
 
-class CryptRemote:
-    def __init__(self, binary: str, config: Path, remote: str):
+class BackupRemote:
+    def __init__(self, binary: str, config: Path, remote: str, account: str, cipher=None):
         self.binary = binary
         self.config = config
+        self.target = remote
+        self.account = account
+        self.cipher = cipher
         self.name, self.prefix = named_remote(remote)
-        if self.prefix:
-            relative_path(self.prefix)
-        crypt, storage, base = self._profiles()
-        self.crypt_profile = dict(crypt)
+        storage = self._profile()
         self.storage_profile = {key: value for key, value in storage.items() if key != "token"}
-        self.namespace_checked = False
         self.local_root = None
-        if storage.get("type") == "local":
-            path = Path(base)
-            if not path.is_absolute() or path == Path("/") or path != path.resolve():
+        if storage["type"] == "local":
+            path = Path(self.prefix)
+            if (not path.is_absolute() or path == Path("/") or path != path.resolve()
+                    or any(c in self.prefix for c in ":\\\r\n\0")):
                 raise CryptError("configuration", "A local test remote needs a dedicated absolute directory.")
             self.local_root = path
-        elif base:
-            relative_path(base)
+        elif self.prefix:
+            relative_path(self.prefix)
 
-    def _profiles(self):
+    def _profile(self):
         profile = load_config(self.config)
-        if not profile.has_section(self.name):
-            raise CryptError("configuration", "Named rclone crypt remote is missing.")
-        crypt = profile[self.name]
-        if (crypt.get("type") != "crypt" or not crypt.keys() <= CRYPT_OPTIONS
-                or crypt.get("filename_encryption", "standard") != "standard"
-                or crypt.get("directory_name_encryption", "true") != "true"
-                or crypt.get("no_data_encryption", "false") != "false"
-                or crypt.get("strict_names", "true") != "true"):
-            raise CryptError("configuration", "The backup remote requires rclone crypt with full encryption.")
-        if not crypt.get("password") or not crypt.get("password2"):
-            raise CryptError("key_missing", "The rclone crypt password or salt is missing.")
-        backend, base = named_remote(crypt.get("remote", ""))
-        if not profile.has_section(backend):
-            raise CryptError("configuration", "The underlying rclone remote is missing.")
-        storage = profile[backend]
+        if profile.sections() != [self.name]:
+            raise CryptError("configuration", "The rclone configuration must contain only the named backup profile.")
+        storage = profile[self.name]
         if storage.get("type") == "local" and storage.keys() <= {"type", "description"}:
-            return crypt, storage, base
+            if self.account:
+                raise CryptError("configuration", "A local test remote requires an empty Drive account setting.")
+            return storage
         if (storage.get("type") != "drive" or not storage.keys() <= DRIVE_OPTIONS
-                or storage.get("team_drive") or storage.get("scope", "drive") not in {"drive", "drive.file"}):
-            raise CryptError("configuration", "The crypt remote requires a private Drive or local test backend.")
+                or storage.get("team_drive") or storage.get("scope", "drive") not in {"drive", "drive.file"}
+                or not storage.get("root_folder_id")):
+            raise CryptError("configuration", "The backup remote requires a dedicated private Drive or local test profile.")
+        if not DRIVE_ACCOUNT_EMAIL.fullmatch(self.account):
+            raise CryptError("configuration", "Set the private Drive account in the backup environment file.")
         if not storage.get("token"):
             raise CryptError("key_missing", "The local Google Drive OAuth token is missing.")
-        return crypt, storage, base
+        return storage
 
     def _remote(self, relative=""):
         if relative:
@@ -129,28 +170,17 @@ class CryptRemote:
         return f"{self.name}:{path}"
 
     def _run(self, command, *paths, flags=(), missing=(), reading=False):
-        crypt, storage, _ = self._profiles()
-        if (dict(crypt) != self.crypt_profile
-                or {key: value for key, value in storage.items() if key != "token"} != self.storage_profile):
-            raise CryptError("configuration", "The encrypted remote configuration changed during the operation.")
-        if not self.namespace_checked:
-            # A wrong key can make an encrypted prefix appear missing. List
-            # the dedicated wrapped root before using or creating a prefix.
-            self._invoke("lsjson", f"{self.name}:", flags=("--no-modtime", "--no-mimetype"), missing=(3,))
-            self.namespace_checked = True
-        return self._invoke(command, *paths, flags=flags, missing=missing, reading=reading)
-
-    def _invoke(self, command, *paths, flags, missing, reading=False):
-        # Explicit arguments and a minimal environment prevent inherited rclone
-        # settings from selecting credentials, disabling crypt, or logging names.
-        env = {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C.UTF-8"}
+        storage = self._profile()
+        if {key: value for key, value in storage.items() if key != "token"} != self.storage_profile:
+            raise CryptError("configuration", "The backup remote configuration changed during the operation.")
+        # Ignore inherited rclone options, credentials and logging settings.
         try:
             result = subprocess.run(
-                [self.binary, command, "--config", self.config, "--crypt-strict-names",
+                [self.binary, command, "--config", self.config,
                  "--contimeout", "15s", "--timeout", "2m", "--low-level-retries", "3", "--retries", "2",
                  *flags, "--", *paths],
-                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE if reading else subprocess.DEVNULL,
+                env=subprocess_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 check=False,
             )
         except OSError:
@@ -160,10 +190,6 @@ class CryptRemote:
         if result.returncode:
             if reading and result.returncode in (3, 4):
                 raise CryptError("remote_missing", "Encrypted remote file or directory is missing.")
-            # rclone's generic nonzero exit also covers network and local I/O
-            # problems. Only known crypt diagnostics establish data corruption.
-            if reading and any(message in result.stderr for message in CRYPT_READ_FAILURES):
-                raise CryptError("remote_integrity", "Encrypted remote content failed authentication.")
             raise CryptError("remote_error", f"Encrypted remote operation failed ({command}).")
         return result.stdout
 
@@ -210,8 +236,7 @@ class CryptRemote:
         self._run("copy", self._remote(relative_path(relative)), local.absolute(), reading=True)
 
     def object_hashes(self, relative: str):
-        # The crypt backend must authenticate and decrypt every byte. Its
-        # metadata and the underlying Drive checksum describe ciphertext.
+        # Read the ciphertext bytes instead of trusting backend metadata.
         data = self._run("hashsum", "SHA256", self._remote(relative_path(relative)),
                          flags=("--download",), reading=True)
         actual = {}
