@@ -157,6 +157,7 @@ backups:
     rclone_binary_env: FERTILE_BACKUP_RCLONE
     rclone_config_file: secrets/backup-rclone.conf
     publication_records: run/backup-remote-points
+    publication_records_copy_env: FERTILE_BACKUP_JOURNAL_COPY
     wal_binary_env: FERTILE_BACKUP_WAL_BIN
     wal_products_env: FERTILE_BACKUP_WAL_PRODUCTS
     full_at_utc: "03:00"

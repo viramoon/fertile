@@ -50,6 +50,12 @@ def private_file(path, label):
     if (not path.is_absolute() or not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) not in {0o400, 0o600}):
         raise CryptError("configuration", f"The {label} needs an owner-only regular file.")
+    return info
+
+
+def private_identity(path):
+    if private_file(path, "temporary age identity file").st_nlink != 1:
+        raise CryptError("configuration", "The temporary age identity file needs a single filesystem link.")
 
 
 def backup_credentials(path):
@@ -90,7 +96,7 @@ class AgeCipher:
     def decrypt(self, source, destination):
         if self.identity is None:
             raise CryptError("key_missing", "Restore requires a temporary age identity file.")
-        private_file(self.identity, "temporary age identity file")
+        private_identity(self.identity)
         self._run(("--decrypt", "--identity", self.identity), source, destination, "remote_integrity")
 
     def _run(self, mode, source, destination, code):

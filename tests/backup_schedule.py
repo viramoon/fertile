@@ -150,6 +150,41 @@ class RemoteSchedule(unittest.TestCase):
         self.assertTrue(checks["backup:remote_age"]["alert"])
         self.assertEqual(self.commands(), ["full", "hourly"])
 
+    def test_disaster_age_uses_the_independent_watermark(self):
+        self.set_state(full=self.instant, hourly=self.instant, last_point=self.instant)
+        checks = self.observe()
+        self.assertEqual(checks["backup:remote_age"]["state"], "ok")
+        self.assertEqual(checks["backup:disaster_age"]["state"], "failed")
+        self.assertIsNone(checks["backup:disaster_age"]["last_disaster_recoverable_point"])
+
+        outdated = self.instant - timedelta(hours=2)
+        for point, alert in ((outdated, True), (self.instant, False)):
+            with self.subTest(point=point):
+                point_id = point.strftime(backup_remote.STAMP)
+                disaster_fields = {
+                    "last_disaster_recoverable_at": backup_remote.iso_point(point_id),
+                    "last_disaster_recoverable_point": point_id,
+                    "disaster_age_seconds": int((self.instant - point).total_seconds()),
+                    "disaster_alert": alert,
+                    "disaster_verified_at": "2026-11-27T03:00:00Z",
+                }
+                with patch.object(healthwatch, "disaster_status_fields", return_value=disaster_fields) as verified:
+                    checks = self.observe()
+                verified.assert_called_once_with(
+                    self.root, self.name, {"FERTILE_BACKUP_REMOTE": self.name}, self.instant,
+                )
+                self.assertEqual(checks["backup:remote_age"]["state"], "ok")
+                self.assertEqual(checks["backup:disaster_age"]["last_disaster_recoverable_point"], point_id)
+                self.assertEqual(checks["backup:disaster_age"]["state"], "failed" if alert else "ok")
+        self.launch.assert_not_called()
+
+    def test_disaster_status_read_error_does_not_block_backup_schedule(self):
+        with patch.object(healthwatch, "disaster_status_fields", side_effect=OSError("replica unavailable")):
+            checks = self.observe()
+        self.assertEqual(checks["backup:disaster_age"]["state"], "failed")
+        self.assertEqual(checks["backup:disaster_age"]["detail"], "whole-disk recovery status unavailable")
+        self.assertEqual(self.commands(), ["full", "hourly"])
+
     def test_disabled_or_one_shot_does_not_launch_uploads(self):
         checks = self.observe(once=True)
         self.assertEqual(checks["backup:remote_full"]["state"], "skipped")
@@ -159,7 +194,9 @@ class RemoteSchedule(unittest.TestCase):
         self.assertEqual(checks["backup:remote_full"]["state"], "skipped")
         self.assertEqual(checks["backup:remote_hourly"]["state"], "skipped")
         self.config.write_text("FERTILE_BACKUP_REMOTE=\n")
-        self.assertEqual(self.observe()["backup:remote_age"]["state"], "skipped")
+        checks = self.observe()
+        self.assertEqual(checks["backup:remote_age"]["state"], "skipped")
+        self.assertEqual(checks["backup:disaster_age"]["state"], "skipped")
         self.launch.assert_not_called()
 
 

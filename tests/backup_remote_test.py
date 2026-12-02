@@ -418,6 +418,49 @@ class EncryptedRecovery(unittest.TestCase):
                 self.assertIn("runtime root", status or "")
                 self.assertFalse(target.exists())
 
+    def test_restore_rejects_identity_inside_external_backup_inputs(self):
+        point = self.success("full")["point"]
+        data = self.root / "mounted-data"
+        catalog = self.root / "mounted-catalog"
+        research = data / "research"
+        inputs = (
+            ("finance-state", data / "finance-state", "temporary-identity.txt"),
+            ("catalog", catalog, "temporary-identity.parquet"),
+            ("research", research, "temporary-identity.parquet"),
+        )
+        for kind, directory, filename in inputs:
+            directory.mkdir(parents=True)
+            identity = directory / filename
+            shutil.copyfile(self.identity, identity)
+            identity.chmod(0o600)
+            for remote in (False, True):
+                self.assertIn(Path(filename), backup.payload_files(directory, kind, remote=remote))
+
+        alias = self.root / "data-alias"
+        alias.symlink_to(data, target_is_directory=True)
+        (self.box / "config/runtime.env").write_text(
+            f"FERTILE_DATA_ROOT={alias}\nFERTILE_RESEARCH_ROOT={research}\n"
+        )
+        with (self.box / "config/backup.conf").open("a") as out:
+            out.write(f"FERTILE_BACKUP_CATALOG={catalog}\n")
+        identities = [directory / filename for _, directory, filename in inputs]
+        identities.append(alias / "finance-state/temporary-identity.txt")
+        linked_identity = self.root / "linked-identity"
+        os.link(identities[0], linked_identity)
+        with patch.dict(os.environ):
+            del os.environ["FERTILE_DATA_ROOT"]
+            for index, identity in enumerate(identities):
+                with self.subTest(identity=identity.parent.name):
+                    target = self.root / f"unsafe-identity-target-{index}"
+                    status, _, _ = self.invoke("restore", point, "--identity", identity, "--snapshot-to", target)
+                    self.assertIn("backup input directories", status or "")
+                    self.assertFalse(target.exists())
+            target = self.root / "linked-identity-target"
+            status, _, _ = self.invoke("restore", point, "--identity", linked_identity, "--snapshot-to", target)
+            self.assertIn("single filesystem link", status or "")
+            self.assertFalse(target.exists())
+            self.assertEqual(self.restore_snapshot(point, self.root / "safe-identity-target")["point"], point)
+
     def test_exact_and_latest_restore_without_local_ledger(self):
         full = self.success("full")["point"]
         self.update_queue(2)
@@ -512,6 +555,78 @@ class EncryptedRecovery(unittest.TestCase):
             result = self.restore_snapshot("latest", self.root / "only-trusted-parent")
             self.assertEqual(result["point"], full)
             self.assertTrue(result["publication_verified"])
+
+    def test_disaster_watermark_requires_an_independent_copy_of_the_complete_chain(self):
+        now = datetime.now(UTC)
+        full = self.success("full", cut=(now - timedelta(hours=2)).strftime(backup.STAMP))["point"]
+        published = self.success("hourly", cut=(now - timedelta(minutes=1)).strftime(backup.STAMP))
+        hourly = published["point"]
+        self.assertEqual(published["last_recoverable_point"], hourly)
+        self.assertFalse(published["alert"])
+        self.assertTrue(published.get("disaster_alert", False), "a fresh upload with no independent copy is a disaster risk")
+        self.assertEqual(published["last_recoverable_scope"], "local_journal")
+        self.assertIsNone(published["last_disaster_recoverable_point"])
+
+        original = remote_backup.journal_dir(self.box, self.transport())
+        copy = self.root / "independent-journal" / original.name
+        copy.mkdir(mode=0o700, parents=True)
+        copy.parent.chmod(0o700)
+        full_record = remote_backup.point_key(full) + ".json"
+        hourly_record = remote_backup.point_key(hourly) + ".json"
+        shutil.copy2(original / hourly_record, copy)
+        with patch.dict(os.environ, {"FERTILE_BACKUP_JOURNAL_COPY": str(copy.parent)}):
+            # A complete copy living on the deployment filesystem cannot qualify.
+            shutil.copy2(original / full_record, copy)
+            self.assertIsNone(self.success("status")["last_disaster_recoverable_point"])
+            (copy / full_record).unlink()
+            # All test fixtures live in /tmp. Substitute only the volume check.
+            with patch.object(remote_backup, "separate_filesystem", return_value=True):
+                self.assertIsNone(self.success("status")["last_disaster_recoverable_point"])
+                (copy / hourly_record).unlink()
+                shutil.copy2(original / full_record, copy)
+                observed = self.success("status")
+                self.assertEqual(observed["last_recoverable_point"], hourly)
+                self.assertEqual(observed["last_disaster_recoverable_point"], full)
+                self.assertEqual(observed["last_disaster_recoverable_at"], remote_backup.iso_point(full))
+                self.assertGreater(observed["disaster_age_seconds"], 3600)
+                self.assertTrue(observed["disaster_alert"])
+
+                fresh = self.root / "disaster-replacement"
+                fresh.mkdir()
+                for name in ("config", "secrets"):
+                    shutil.copytree(self.box / name, fresh / name)
+                shutil.copytree(copy, fresh / original.relative_to(self.box))
+                with (patch.dict(os.environ, {"FERTILE_ROOT": str(fresh), "FERTILE_DATA_ROOT": str(fresh / "data")}),
+                      patch.object(remote_backup, "verify_restore", return_value={}),
+                      patch.object(remote_backup, "restore") as import_snapshot):
+                    status, _, _ = self.invoke_restore("latest", "--target-data-root", self.root / "empty-disaster-data",
+                                                       "--target-database", "disaster_fixture")
+                    self.assertIsNone(status)
+                    self.assertEqual(import_snapshot.call_args.args[1].name, observed["last_disaster_recoverable_point"])
+
+                shutil.copy2(original / hourly_record, copy)
+                self.assertEqual(self.success("status", "--cached")["last_disaster_recoverable_point"], full)
+                observed = self.success("status")
+                self.assertEqual(observed["last_disaster_recoverable_point"], hourly)
+                self.assertIsNotNone(observed["disaster_verified_at"])
+                self.assertFalse(observed["disaster_alert"])
+
+                config = self.config.read_bytes()
+                self.config.write_bytes(config + b"description = another fixture profile\n")
+                self.assertIsNone(self.success("status", "--cached")["last_disaster_recoverable_point"])
+                self.config.write_bytes(config)
+                (copy / full_record).write_text("{}")
+                cached = self.success("status", "--cached")
+                self.assertIsNone(cached["last_disaster_recoverable_point"])
+                self.assertTrue(cached["disaster_alert"])
+                self.assertIsNone(self.success("status")["last_disaster_recoverable_point"])
+
+                shutil.copy2(original / full_record, copy)
+                self.assertEqual(self.success("status")["last_disaster_recoverable_point"], hourly)
+                self.transport().delete(remote_backup.commit_path(hourly))
+                self.success("hourly")
+                self.assertIsNone(self.success("status", "--cached")["last_disaster_recoverable_point"])
+                self.assertEqual(self.success("status")["last_disaster_recoverable_point"], full)
 
     def test_upload_failure_never_advances_remote_commit_or_cached_point(self):
         full = self.success("full")["point"]
@@ -809,6 +924,28 @@ class EncryptedRecovery(unittest.TestCase):
         self.assertEqual(remaining.points.keys(), {*ids[2:], hour})
         self.assertEqual([p.id for p in remaining.chain(hour)], [ids[-1], hour])
         self.restore_snapshot(hour, self.root / "after-prune")
+
+    def test_prune_keeps_the_latest_chain_with_independent_publication_records(self):
+        now = datetime.now(UTC)
+        old_full = self.success("full", cut=(now - timedelta(days=3)).strftime(backup.STAMP))["point"]
+        old_hour = self.success("hourly", cut=(now - timedelta(days=2, hours=23)).strftime(backup.STAMP))["point"]
+        original = remote_backup.journal_dir(self.box, self.transport())
+        copy = self.root / "independent-journal" / original.name
+        shutil.copytree(original, copy)
+        copy.parent.chmod(0o700)
+        latest = self.success("full")["point"]
+        found = self.read_inventory()
+        self.assertEqual(remote_backup.keep_points(found, 1, 0, latest), {latest})
+        backup.atomic_json(remote_backup.receipt_file(self.box), {
+            "remote_id": remote_backup.reference_id(self.remote_name),
+            "restored_at": backup.utc_stamp(),
+            "point": found.points[latest].reference(),
+        })
+        with (patch.dict(os.environ, {"FERTILE_BACKUP_JOURNAL_COPY": str(copy.parent),
+                                      "FERTILE_BACKUP_DAYS": "1", "FERTILE_BACKUP_WEEKS": "0"}),
+              patch.object(remote_backup, "separate_filesystem", return_value=True)):
+            self.assertEqual(self.success("prune"), {"pruned": 0, "retained": 3})
+        self.assertEqual(self.read_inventory().points.keys(), {old_full, old_hour, latest})
 
     def test_prune_preserves_only_healthy_full_when_recently_restored_full_is_corrupt(self):
         now = datetime.now(UTC)

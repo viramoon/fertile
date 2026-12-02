@@ -24,7 +24,7 @@ ALLOWED_TREES = {*BASE_TREES, "research"}
 SIDECARS = ("-wal", "-shm", "-journal")
 BACKUP_SETTINGS = {"FERTILE_BACKUP_CATALOG", "FERTILE_BACKUP_DAYS", "FERTILE_BACKUP_WEEKS",
                    "FERTILE_BACKUP_REMOTE", "FERTILE_BACKUP_RCLONE", "FERTILE_BACKUP_AGE", "FERTILE_BACKUP_WAL_BIN",
-                   "FERTILE_BACKUP_WAL_PRODUCTS"}
+                   "FERTILE_BACKUP_WAL_PRODUCTS", "FERTILE_BACKUP_JOURNAL_COPY"}
 F3_TREES = {"finance-state": {"market-wal", "market-projection"}, "catalog": {"market-events"}}
 
 
@@ -91,27 +91,36 @@ def backup_settings(root):
     return {**settings, **{key: os.environ[key] for key in BACKUP_SETTINGS if key in os.environ}}
 
 
+def backup_runtime_settings(root, overrides):
+    return {**runtime_settings(root / "config/runtime.env"), **overrides, **os.environ}
+
+
+def backup_locations(root, settings, *, restoring=False):
+    source = settings.get("FERTILE_MARKET_SOURCE", "ib")
+    require(source in {"ib", "replay"}, "invalid FERTILE_MARKET_SOURCE")
+    default = root / ("data/replay" if source == "replay" else "data")
+    data = Path(settings.get("FERTILE_DATA_ROOT", default))
+    require(data.is_absolute() and (restoring or data.is_dir()), "active data root is missing")
+    data = data.resolve()
+    catalog = Path(settings.get("FERTILE_BACKUP_CATALOG", data / "catalog"))
+    research_base = root / "data/research"
+    research = Path(settings.get("FERTILE_RESEARCH_ROOT", research_base))
+    require(research.is_relative_to(research_base) or research == data / "research",
+            "research catalog must be within fertile data/research or at FERTILE_DATA_ROOT/research")
+    return source, data, catalog, research
+
+
 class Box:
     def __init__(self, interrupted=None, *, restoring=False, quiet=False):
         self.root = resolve_root().resolve(strict=True)
         self.config = self.root / "config"
         overrides = backup_settings(self.root)
-        settings = {**runtime_settings(self.config / "runtime.env"), **overrides, **os.environ}
+        settings = backup_runtime_settings(self.root, overrides)
         if interrupted:
             settings.update(interrupted["location"])
         self.fds = []
         self.quiet = quiet
-        self.source = settings.get("FERTILE_MARKET_SOURCE", "ib")
-        require(self.source in {"ib", "replay"}, "invalid FERTILE_MARKET_SOURCE")
-        default = self.root / ("data/replay" if self.source == "replay" else "data")
-        self.data = Path(settings.get("FERTILE_DATA_ROOT", default))
-        require(self.data.is_absolute() and (restoring or self.data.is_dir()), "active data root is missing")
-        self.data = self.data.resolve()
-        self.catalog = Path(settings.get("FERTILE_BACKUP_CATALOG", self.data / "catalog"))
-        research_base = self.root / "data/research"
-        self.research = Path(settings.get("FERTILE_RESEARCH_ROOT", research_base))
-        require(self.research.is_relative_to(research_base) or self.research == self.data / "research",
-                "research catalog must be within fertile data/research or at FERTILE_DATA_ROOT/research")
+        self.source, self.data, self.catalog, self.research = backup_locations(self.root, settings, restoring=restoring)
         self.backups = self.root / "backups"
         self.run = self.root / "run"
         self.trees = {"finance-state": self.data / "finance-state", "catalog": self.catalog,

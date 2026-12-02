@@ -21,6 +21,7 @@
 | FERTILE_PUBLIC_ORIGIN | 运维显式启用公网巡检的 HTTPS origin，如 `https://<your-origin>`。非空环境变量优先于覆盖文件。 |
 | FERTILE_BACKUP_DAYS、FERTILE_BACKUP_WEEKS | 本机与异地备份的日、周保留点数。可写入 `config/backup.conf`。 [备份配置](../ops/backup.md#配置) |
 | FERTILE_BACKUP_REMOTE、FERTILE_BACKUP_AGE、FERTILE_BACKUP_RCLONE、FERTILE_BACKUP_WAL_BIN | 在 `config/backup.conf` 配置命名 Drive 目标及 age、rclone 和 F3 CLI 的绝对路径。远端默认关闭。 [异地备份](../ops/backup.md#私人-google-drive-加密备份) |
+| FERTILE_BACKUP_JOURNAL_COPY | 可选，在 `config/backup.conf` 配置独立可信存储上发布记录副本的绝对目录。留空时整盘丢失恢复水位未验证。 [发布记录副本和整盘恢复水位](../ops/backup.md#发布记录副本和整盘恢复水位) |
 | FERTILE_BACKUP_WAL_PRODUCTS | 在 `config/backup.conf` 配置 F3 许可混合时的产品范围，以逗号分隔准确的 `source/product` 对。 [F3 配置](../ops/backup.md#远端文件与-f3-接口) |
 
 控制器为 web 注入同一 release 的 WEB_STATIC_ROOT、finance HTTP 地址和 PostgreSQL socket。本机 web 使用独立的 fertile_web PostgreSQL 登录角色，通过 Unix socket peer 映射认证。运行时角色仅在其私有迁移 schema、app 和 blog 内具有相应权限，首次 SQLx 迁移的数据库 CREATE 权限由控制器临时授予并收回。管理员备份继续使用原 peer 身份。正常运行的外部 `DATABASE_URL` 放在 `secrets/web-database.env`，`FERTILE_WEB_DATABASE` 使用默认值。单进程热升级由控制器持久化服务制品指针和事务，格式与恢复步骤见[热升级与本机接口](../deploy/hot-upgrade.md)。实例日常操作见 [普通服务器部署指南](../deploy/linux-server.md) 与 [Ruler 手册](../ops/ruler-runbook.md)。
@@ -80,4 +81,4 @@
 
 创建 secrets 目录时使用 0700，凭据文件为服务属主的 0600 普通文件。运行时 env.sh 只提供工具链路径和缓存配置。备份排除凭据，Git 忽略 secrets/ 和本地 .env 文件。轮换时在盒子本地替换对应文件并重启相应服务，保留脱敏后的就绪和业务验证结果。详情见 [Gateway](../ops/ibgateway.md)、[监控](../ops/monitoring.md) 和 [管理令牌](../ops/ruler-runbook.md)。
 
-备份私钥由 vira 离线保管。远端恢复通过 `--identity` 接收运行根和工作树外的一次性私钥文件路径。正式恢复核对本机 `run/backup-remote-points/` 发布记录。换机时从可信副本装配记录。 [异地恢复](../ops/backup.md#从远端恢复到指定水位)
+备份私钥由 vira 离线保管。远端恢复通过 `--identity` 接收运行根、工作树和所有备份输入目录外的一次性私钥文件路径，包含单独挂载的数据根、catalog 和研究目录。正式恢复核对本机 `run/backup-remote-points/` 发布记录。换机时从可信副本装配记录。 [异地恢复](../ops/backup.md#从远端恢复到指定水位)
