@@ -40,7 +40,7 @@ Markdown 表格和 HTML 表格依据列组合识别行情，支持中英文的�
 
 若需发布合成行情表或合成示意图，将完整的 `.md` 或 `.markdown` 文件按路径、SHA-256 和合成来源登记到 `documents`。图像例外限于 Markdown 行内 Base64 PNG，支持无附加块、非交错的 8 位灰度、RGB 及其带 alpha 格式。检查块边界、顺序、CRC、压缩流和扫描行，要求 `IEND` 是末块，解压后的扫描行总大小上限为 16 MiB。图像字节随文档摘要锁定。外部或单独引用的图片、通用 data URI、凭据、日志、LFS 和不透明二进制仍适用原检查。白名单只适用于登记的 Git 文件，PR 正文和 Git 消息按默认规则扫描。
 
-总仓还检查 UTF-8 文本、文件签名、常见 JSON 行情记录、日志或 SQL 转储、文件名和正文中的常见凭据、GitHub 附件链接、LFS 指针与 `.gitattributes` 中的 LFS 规则。扫描是特征匹配，评审仍须确认来源与内容。诊断输出使用规则代码、输入类别或 Git 对象 ID，原始路径和匹配内容仅供本地核对。[总仓检查器](../scripts/data-guard.py)
+总仓还检查 UTF-8 文本、文件签名、常见 JSON 行情记录、日志或 SQL 转储、文件名和正文中的常见凭据、GitHub 附件链接、LFS 指针与 `.gitattributes` 中的 LFS 规则。异地备份的原生 age 公钥、私钥、非空 `DRIVE_ACCOUNT` 和 rclone OAuth 令牌也视为凭据。扫描是特征匹配，评审仍须确认来源与内容。诊断输出使用规则代码、输入类别或 Git 对象 ID，原始路径和匹配内容仅供本地核对。[总仓检查器](../scripts/data-guard.py)
 
 ## 总仓接入
 
