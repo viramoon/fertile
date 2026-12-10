@@ -139,6 +139,48 @@ class RuntimePlan(unittest.TestCase):
                 self.assertEqual(services["finance-live-decision"]["skip"], "disabled")
                 self.assertEqual(services["finance-collector-binance"]["skip"], "disabled")
 
+    def test_core_finance_volume_modes_match_their_data_ownership(self):
+        self.releases()
+        data = self.root / "fixture-data"
+        research = data / "research"
+        with (patch.dict(os.environ, {"PATH": os.defpath, "FERTILE_MARKET_SOURCE": "replay",
+                "FERTILE_DATA_ROOT": str(data), "FERTILE_RESEARCH_ROOT": str(research)}, clear=True),
+              patch.object(ctl.shutil, "which", return_value="/bin/true")):
+            services = ctl.build_plan()["services"]
+        state = data / "finance-state"
+        worker_volumes = {str(state / "backtests"): "rw", str(research): "ro"}
+        self.assertEqual(services["finance-backtest-worker"]["volumes"], worker_volumes)
+        self.assertEqual(services["finance-backtest-worker-f13"]["volumes"], worker_volumes)
+        self.assertEqual(services["finance-api"]["volumes"], {
+            **worker_volumes,
+            **{str(state / path): "ro" for path in (
+                "bars", "collector", "decisions", "factor-research", "market-projection", "market-wal",
+            )},
+            str(data / "catalog"): "ro",
+        })
+        self.assertEqual(services["finance-collector"]["volumes"], {
+            str(data / "catalog"): "rw",
+            str(state / "collector"): "rw",
+        })
+
+    def test_web_is_started_even_when_the_worker_is_fatal(self):
+        self.releases()
+        with (patch.dict(os.environ, {"PATH": os.defpath, "FERTILE_MARKET_SOURCE": "replay"}, clear=True),
+              patch.object(ctl.shutil, "which", return_value="/bin/true")):
+            plan = ctl.build_plan()
+        states = {"postgres": "RUNNING", "finance-backtest-worker": "FATAL", "web": "STOPPED"}
+        plan["services"] = {name: plan["services"][name] for name in states}
+        self.assertEqual(plan["services"]["web"]["after"], ["postgres"])
+        supervisor = Mock()
+        supervisor.reloadConfig.return_value = [([], [], [])]
+        supervisor.getProcessInfo.side_effect = lambda name: {"statename": states[name]}
+        with (patch.object(ctl, "connection", return_value=supervisor),
+              patch.object(ctl, "prepare_web") as prepare,
+              self.assertRaisesRegex(RuntimeError, "finance-backtest-worker: FATAL")):
+            ctl.reconcile(plan)
+        prepare.assert_called_once_with(plan)
+        supervisor.startProcess.assert_called_once_with("web", True)
+
     def test_pinned_web_uses_selected_payload_without_reconfiguring_collector(self):
         base, previous = self.releases()
         old = ctl.manifest_rows(previous / "fertile/deploy/services.yaml")
