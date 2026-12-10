@@ -1,6 +1,6 @@
 # 配置与密钥
 
-应用按 config/base.yaml、config/<profile>.yaml、显式环境变量顺序加载，后者覆盖前者。部署 profile 为 cloudbox 或 stable。Nautilus 的回测 / 沙盒 / Live 是另一个维度；当前 Gateway 仅接受 paper 账户。frontend 只访问同源 web API。
+应用按 config/base.yaml、config/<profile>.yaml、显式环境变量顺序加载，后者覆盖前者。部署 profile 为 cloudbox 或 stable。Nautilus 的回测 / 沙盒 / Live 和 IBKR 的 paper / live 账户模式各有独立配置。frontend 只访问同源 web API。
 
 ## 持久运行配置
 
@@ -15,7 +15,9 @@
 | FERTILE_POSTGRES_PORT | 受管 PostgreSQL 的 Unix socket 端口编号，默认 5432。 |
 | FERTILE_RESEARCH_ROOT | 默认为当前 FERTILE_ROOT 下的 data/research，API、worker、备份共用。可显式设置为该目录本身或其具体子目录，恢复到独立数据根时也可设为 `$FERTILE_DATA_ROOT/research`。使用具体的绝对路径。 |
 | FERTILE_WEB_DATABASE | 受管本机 web 的数据库名称，默认 `web`。可通过控制器命令环境临时选择已恢复的库。使用普通 PostgreSQL 库名，开头为字母或下划线，随后可含字母、数字或下划线，最多 63 字符。 |
-| FINANCE_COLLECTOR_CONFIG、IB_GATEWAY_ADDRESS | 指向当前行情源的配置和本机 paper 接口 127.0.0.1:4002。 |
+| FINANCE_COLLECTOR_CONFIG | 指向当前行情源的配置。 |
+| IB_GATEWAY_ADDRESS | 本机 Gateway 地址 `host:port`。默认 paper 为 `127.0.0.1:4002`，live 为 `127.0.0.1:4001`。端口须与所属账户模式匹配。`localhost` 按 `127.0.0.1` 处理，受管 Gateway 只监听 IPv4 回环。 |
+| IB_GATEWAY_AUTO_RESTART_TIME | IBC 每日自动重启时间，24 小时制 `HH:MM`，时区为 UTC，默认 `23:45`。live 每周日 01:00 `America/New_York` 的 IB Key 验证按交易方时区执行。 |
 | FERTILE_ENABLE_FINANCE_PROJECTOR、FERTILE_ENABLE_WEB_NOTIFIER | 值为 `1` 时启用对应进程。projector 需要 F3 模块和 WAL 命令，notifier 需要 W3 制品、已迁移的数据库及专用环境文件。默认关闭。[进程条件与交接](../deploy/hot-upgrade.md#宿主与持久目录) |
 | FERTILE_HEALTH_CONFIG | 站点巡检覆盖文件的路径。可在未来生产服务器的文件里显式填写 `public_origin`。 |
 | FERTILE_PUBLIC_ORIGIN | 运维显式启用公网巡检的 HTTPS origin，如 `https://<your-origin>`。非空环境变量优先于覆盖文件。 |
@@ -31,6 +33,18 @@
 重复准备受管库时复用带部署标记且符合权限约束的 `fertile_web` 角色，并保留角色 OID。遇到标记缺失或不符、角色属性不符合要求，或存在角色成员关系时，准备步骤会拒绝继续并保留原角色。集成演练分别检查旧库接管、受管身份复用和非受管角色拒绝。
 
 本机只做本地压力测试和部署复验。保持 `FERTILE_PUBLIC_ORIGIN` 未设置，巡检覆盖文件中的 `public_origin` 省略或设为 `null`。公网采样记录为跳过，部署冒烟使用 `tests/e2e-smoke.sh local --paper-only`。未来的生产服务器由运维配置自己的 HTTPS origin。公网冒烟还需在 `tests/e2e-smoke.sh public` 后显式传入该 origin。[巡检与告警](../ops/monitoring.md)
+
+## IBKR 账户模式
+
+运行账户在 `$FERTILE_ROOT/secrets/ibkr.env` 填写以下设置。新文件存在时优先使用。纸面实例仍可用旧版 `secrets/ibkr-paper.env`，其中仅填写两项登录凭据。使用 `FERTILE_MARKET_SOURCE=ib` 时，每个实例只使用一个账户模式。准备 live 专用第二用户名、开通权限及回退步骤见 [Gateway 运维](../ops/ibgateway.md)。
+
+| 设置 | 取值 |
+| --- | --- |
+| `IB_ACCOUNT_MODE` | `paper`（默认）或 `live`，其它取值拒绝启动。 |
+| `IB_ALLOWED_ACCOUNT` | 单个允许查询的账户。live 必填，格式 `^U[0-9]+$`。paper 可选，填写时必须以 `DU` 开头。 |
+| `IBKR_USERNAME`、`IBKR_PASSWORD` | IBC 登录凭据。live 使用取得只读权限和独立行情订阅的专用第二用户名。 |
+
+`IB_GATEWAY_ADDRESS` 和 `IB_GATEWAY_AUTO_RESTART_TIME` 为非机密运行配置。账户模式和白名单由服务从私有文件读取，通过探针校验。用户名和密码只用于本机 Gateway 登录。常见错误码和 `waiting_for_2fa` 的恢复步骤见 [故障与演练](../ops/ibgateway.md#故障与演练)。
 
 ## finance 独立程序参数
 
@@ -73,7 +87,8 @@
 | secrets/web-database.env | 可选，web 专用的 DATABASE_URL。 |
 | secrets/web-rollback-database.env | supervisord 外部库迁移回退专用。属主为运行账户，权限 0600。`DATABASE_URL` 的 URI 路径须是恢复库名。 |
 | secrets/web-notifier.env | 启用 notifier 时配置固定 SMTP 中继、发件和收件地址及可选的凭据文件引用。notifier 与 web 使用同一 DATABASE_URL。 |
-| secrets/ibkr-paper.env | 路径相对于 `$FERTILE_ROOT`。仅 Gateway 的 IBC 包装器读取 IBKR_USERNAME、IBKR_PASSWORD。健康检查只输出服务器时间和 DU 账户前缀。 |
+| secrets/ibkr.env | 相对于 `$FERTILE_ROOT`。用于 paper 或 live 的 Gateway 登录、账户模式与白名单，详见 [IBKR 账户模式](#ibkr-账户模式)。 |
+| secrets/ibkr-paper.env | 兼容的 paper 登录文件，在没有 `secrets/ibkr.env` 时使用。仅包含用户名和密码。 |
 | secrets/alerts.env | 可选 ALERT_WEBHOOK_URL。默认告警写本机 JSONL。 |
 | secrets/backup.env | 启用异地备份时设置 `AGE_RECIPIENT` 和 `DRIVE_ACCOUNT`。 [空值模板](../deploy/backup.env.example) |
 | secrets/backup-rclone.conf | 启用异地备份时配置命名 Drive 后端、专用根目录及 OAuth 令牌。 [空值模板](../deploy/backup-rclone.conf.example) |

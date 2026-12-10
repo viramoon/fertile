@@ -1,6 +1,6 @@
 # fertile
 
-fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部署在同一台 Linux 主机上。浏览器访问 web，web 经 HTTP 调用 finance。finance 将行情写入 Nautilus Parquet catalog，worker 从持久队列执行回测。PostgreSQL 保存 web 的 app 和 blog 数据。券商接入范围为 IBKR paper 只读行情。
+fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部署在同一台 Linux 主机上。浏览器访问 web，web 经 HTTP 调用 finance。finance 将行情写入 Nautilus Parquet catalog，worker 从持久队列执行回测。PostgreSQL 保存 web 的 app 和 blog 数据。券商接入范围为 IBKR 只读行情，默认 paper，live 需要专用用户名和账户白名单。
 
 ## 如何使用
 
@@ -19,7 +19,7 @@ source "$FERTILE_ROOT/env.sh"
 scripts/fertile build
 ~~~
 
-以下示例选择 replay 行情并由 supervisord 启动。paper 部署先按 [Gateway 操作说明](docs/ibkr-gateway.md) 安装并配置只读登录，使用与 replay 独立的数据目录。
+以下示例选择 replay 行情并由 supervisord 启动。接入 IBKR 行情时，按 [Gateway 操作说明](docs/ibkr-gateway.md) 安装并配置只读登录，使用与 replay 独立的数据目录。
 
 ~~~sh
 mkdir -p "$FERTILE_ROOT/config"

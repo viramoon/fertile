@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import socket
@@ -119,11 +120,15 @@ def local_market(api):
 
 def paper_probe(release, fixture):
     if fixture:
-        env = dict(os.environ, FINANCE_CONFIG_DIR=str(release / "finance/config"), IB_GATEWAY_ADDRESS="127.0.0.1:4002")
+        env = {key: value for key, value in os.environ.items()
+               if key not in {"IB_ALLOWED_ACCOUNT", "IBKR_USERNAME", "IBKR_PASSWORD"}}
+        env.update(FINANCE_CONFIG_DIR=str(release / "finance/config"), IB_GATEWAY_ADDRESS="127.0.0.1:4002",
+                   IB_ACCOUNT_MODE="paper", IB_LIVE_TEST="1")
         out = subprocess.check_output([release / "bin/finance-ib", "probe"], env=env, stderr=subprocess.DEVNULL, timeout=15)
         report = json.loads(out)
-        accounts = report["paper_accounts"]
-        require(accounts and all(a.startswith("DU") for a in accounts), "fixture paper prefix mismatch")
+        accounts = report.get("managed_accounts")
+        require(isinstance(accounts, list) and accounts and all(isinstance(a, str) and
+                re.fullmatch(r"DU\*\*\*(?:[A-Za-z0-9]{3})?", a) for a in accounts), "fixture paper identity is missing or unmasked")
     else:
         report = json.loads(subprocess.check_output([drill.CLI.with_name("ib-check.sh")], timeout=20))
         require(report.get("state") == "ready" and report.get("account_prefix") == "DU",
@@ -212,6 +217,7 @@ def run(args):
     data = Path(coll["FERTILE_DATA_ROOT"])
     config = yaml.safe_load(Path(coll["FINANCE_COLLECTOR_CONFIG"]).read_bytes())
     require(config["source"] == "ib" and config["bar_spec"] == "1-MINUTE-LAST" and
+            coll.get("IB_ACCOUNT_MODE", "paper") == "paper" and
             coll.get("IB_GATEWAY_ADDRESS", "127.0.0.1:4002") == "127.0.0.1:4002", "requires local paper and one-minute real-time TRADES")
     catalog = data / config["catalog"]
     state = data / "finance-state/collector"

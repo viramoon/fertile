@@ -214,6 +214,22 @@ class PublicationPolicy(unittest.TestCase):
                 self.stage("README.md", content)
                 self.assert_rejected(self.guard("index"), reason)
 
+    def test_ibkr_account_assignments_are_blocked_but_masks_and_template_pass(self):
+        template = "deploy/ibkr.env.example"
+        self.stage(template, (ROOT / template).read_bytes())
+        self.stage("README.md", "`IB_ALLOWED_ACCOUNT=`\n`IB_ALLOWED_ACCOUNT: U***123`\n")
+        self.assert_passed(self.guard("index"))
+
+        live = "U" + str(127_003)
+        paper = "DU" + str(127_004)
+        for content, sensitive in (("export IB_ALLOWED_ACCOUNT=" + live, live),
+                                   ('"IB_ALLOWED_ACCOUNT": "' + paper + '"', paper)):
+            with self.subTest(mode=sensitive[:1]):
+                self.stage("README.md", content)
+                result = self.guard("index")
+                self.assert_rejected(result, "credential")
+                self.assertNotIn(sensitive, result.stdout + result.stderr)
+
     def test_backup_templates_allowed_and_age_material_blocked(self):
         for name in ("deploy/backup.env.example", "deploy/backup-rclone.conf.example"):
             self.stage(name, (ROOT / name).read_bytes())

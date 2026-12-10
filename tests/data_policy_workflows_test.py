@@ -197,8 +197,18 @@ sys.exit(int(status))
         self.assertEqual(save["with"], cache_inputs)
         self.assertEqual(save["if"], "steps.restore-openapi.outputs.cache-hit != 'true'")
         self.assertEqual(contract["env"]["OPENAPI_GENERATOR_JAR"], jar)
-        self.assertIn("scripts/contract-diff.sh", contract["run"])
+        self.assertIn("scripts/contract-diff.sh", contract["run"].splitlines())
         self.assertIn("bash tests/contract-drift.sh", contract["run"])
+
+    def test_integration_pin_check_is_followed_by_unconditional_exports(self):
+        steps = yaml.safe_load((ROOT / ".github/workflows/integration.yml").read_text())["jobs"]["integration"]["steps"]
+        preflight = next(i for i, step in enumerate(steps) if step.get("name") == "Verify published gitlinks and their working trees")
+        exports = next(i for i, step in enumerate(steps) if step.get("name") == "Re-export contracts and regenerate both clients")
+        self.assertIn("bash scripts/contract-diff.sh --check-integration-pins", steps[preflight]["run"].splitlines())
+        self.assertLess(preflight, exports)
+        for gate in (steps[preflight], steps[exports]):
+            self.assertNotIn("if", gate)
+            self.assertFalse(gate.get("continue-on-error"))
 
     def test_pin_reads_web_version_digest_and_url_without_executing_script(self):
         result = self.shell(step_script("integration", "integration", "Read the OpenAPI Generator pin from web"))

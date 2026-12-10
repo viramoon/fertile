@@ -23,6 +23,7 @@ import supervision as ctl
 import service_releases
 import supervisor_drill as drill
 from runtime_root import resolve_root
+from ibkr_config import gateway_settings
 
 
 PUBLIC_PROBE = "https://supervision.example.test/healthz/live"
@@ -262,6 +263,31 @@ class RuntimePlan(unittest.TestCase):
         self.assertEqual(code, 302)
         self.assert_probe(transport, LOCAL_PROBE, "fertile-supervision")
 
+    def test_status_reports_ib_key_wait_without_repeating_private_values(self):
+        gateway_dir = self.run / "ibgateway"
+        gateway_dir.mkdir()
+        (gateway_dir / "state.json").write_text(json.dumps({"state": "waiting_for_2fa",
+            "code": "fixture-private-value", "username": "fixture-private-value", "attempts": 0}))
+        (self.run / "services.json").write_text(json.dumps({"services": {"ib-gateway": {
+            "enabled": True, "skip": "", "live_url": None, "ready_url": None}}}))
+        connection = Mock()
+        connection.getAllProcessInfo.return_value = [{"name": "ib-gateway", "statename": "RUNNING", "pid": 12}]
+        with (patch.object(ctl, "daemon_pid", return_value=10),
+              patch.object(ctl, "connection", return_value=connection)):
+            for flags in ([], ["--json"]):
+                with self.subTest(flags=flags):
+                    output = StringIO()
+                    with patch.object(sys, "argv", ["fertile", "status", *flags]), redirect_stdout(output):
+                        ctl.main()
+                    text = output.getvalue()
+                    self.assertNotIn("fixture-private-value", text)
+                    if flags:
+                        status = json.loads(text)["services"]["ib-gateway"]
+                        self.assertEqual(status["application_state"], "waiting_for_2fa")
+                        self.assertEqual(status["application_code"], "ib_key_confirmation_required")
+                    else:
+                        self.assertIn("waiting_for_2fa (ib_key_confirmation_required)", text)
+
     def test_drill_probe_rejects_redirect_without_contacting_public_target(self):
         api = {"live_url": LOCAL_PROBE, "live": 200, "pid": 12}
         responses = [probe_response(LOCAL_PROBE, PUBLIC_PROBE), probe_response(PUBLIC_PROBE)]
@@ -299,11 +325,95 @@ class RuntimePlan(unittest.TestCase):
 
     def test_paper_credential_probe_uses_effective_root(self):
         self.write(ib=True)
-        with (patch.dict(os.environ, {"FERTILE_ROOT": str(self.root), "FERTILE_MARKET_SOURCE": "ib"}),
-              patch.object(ctl, "check_secret", return_value="needs_credentials") as check):
+        with patch.dict(os.environ, {"FERTILE_ROOT": str(self.root), "FERTILE_MARKET_SOURCE": "ib"}):
+            self.assertEqual(ctl.build_plan()["services"]["test"]["skip"], "needs_credentials")
+            self.write_ibkr_secret("ibkr-paper.env")
+            service = ctl.build_plan()["services"]["test"]
+        self.assertEqual(service["skip"], "")
+        self.assertEqual(service["ibkr_selection"]["mode"], "paper")
+        self.assertEqual(ctl.local_environment(service)["IB_GATEWAY_ADDRESS"], "127.0.0.1:4002")
+
+    def write_ibkr_secret(self, filename="ibkr.env", settings=""):
+        path = self.root / "secrets" / filename
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("IBKR_USERNAME=synthetic-login\nIBKR_PASSWORD=synthetic-password\n" + settings)
+        path.chmod(0o600)
+        return path
+
+    def test_live_settings_are_loaded_only_into_finance_client_processes(self):
+        fixture = self.root / "finance-environment.py"
+        fixture.write_text("import os\n"
+                           "assert os.environ['IB_ACCOUNT_MODE'] == 'live'\n"
+                           "assert os.environ['IB_ALLOWED_ACCOUNT'] == 'U' + str(314159)\n"
+                           "assert os.environ['IB_GATEWAY_ADDRESS'] == '127.0.0.1:4001'\n"
+                           "assert 'IBKR_PASSWORD' not in os.environ\n")
+        self.manifest.write_text(json.dumps({"services": [
+            {"name": "finance-api", "command": ["/bin/true"]},
+            {"name": "finance-collector", "command": [sys.executable, str(fixture)]},
+            {"name": "ib-gateway", "command": ["/bin/true"], "ib": True},
+            {"name": "web", "command": ["/bin/true"]},
+        ]}))
+        account = "U" + str(314_159)
+        self.write_ibkr_secret("ibkr-paper.env")
+        path = self.write_ibkr_secret(settings=f"IB_ACCOUNT_MODE=live\nIB_ALLOWED_ACCOUNT={account}\n")
+        (self.root / "config/runtime.env").write_text("IB_GATEWAY_ADDRESS=localhost:4001\n"
+                                                    "IB_GATEWAY_AUTO_RESTART_TIME=02:17\n")
+        with patch.dict(os.environ, {"IB_ACCOUNT_MODE": "paper", "IB_ALLOWED_ACCOUNT": "ambient-account"}):
             plan = ctl.build_plan()
-        self.assertEqual(plan["services"]["test"]["skip"], "needs_credentials")
-        check.assert_called_once_with(self.root / "secrets/ibkr-paper.env")
+        programs = self.rendered_programs(plan)
+        private = {account, "synthetic-login", "synthetic-password", "ambient-account"}
+        for artifact in self.run.rglob("*"):
+            if artifact.is_file():
+                rendered = artifact.read_text()
+                self.assertFalse(any(value in rendered for value in private))
+
+        services = plan["services"]
+        for name in ("finance-api", "finance-collector", "ib-gateway", "web"):
+            with self.subTest(name=name):
+                service = services[name]
+                self.assertEqual(service["skip"], "")
+                env = ctl.local_environment(service)
+                self.assertTrue({"IBKR_USERNAME", "IBKR_PASSWORD"}.isdisjoint(env))
+                if name.startswith("finance-"):
+                    self.assertEqual((env["IB_ACCOUNT_MODE"], env["IB_ALLOWED_ACCOUNT"], env["IB_GATEWAY_ADDRESS"]),
+                                     ("live", account, "127.0.0.1:4001"))
+                else:
+                    self.assertTrue({"IB_ACCOUNT_MODE", "IB_ALLOWED_ACCOUNT"}.isdisjoint(env))
+        self.assertEqual(ctl.local_environment(services["ib-gateway"])["IB_GATEWAY_AUTO_RESTART_TIME"], "02:17")
+
+        command = shlex.split(programs["program:finance-collector"]["command"])
+        subprocess.run(command, env={**os.environ, "FERTILE_ROOT": str(self.root)}, check=True)
+
+        path.rename(path.with_suffix(".old"))
+        self.write_ibkr_secret(settings=f"IB_ACCOUNT_MODE=live\nIB_ALLOWED_ACCOUNT=U{271_828}\n")
+        with self.assertRaisesRegex(ValueError, "^ibkr_configuration_changed$"):
+            ctl.local_environment(services["finance-collector"])
+
+    def test_invalid_unified_ibkr_file_never_falls_back_to_paper(self):
+        self.write(ib=True)
+        self.write_ibkr_secret("ibkr-paper.env")
+        path = self.write_ibkr_secret(settings="IB_ACCOUNT_MODE=live\n")
+        self.assertEqual(ctl.build_plan()["services"]["test"]["skip"], "missing_allowed_account")
+        path.chmod(0o644)
+        self.assertEqual(ctl.build_plan()["services"]["test"]["skip"], "invalid_credentials_permissions")
+        with patch.dict(os.environ, {"FERTILE_MARKET_SOURCE": "replay"}):
+            self.assertEqual(ctl.build_plan()["services"]["test"]["skip"], "disabled")
+
+    def test_ibkr_files_are_reserved_from_generic_service_environment(self):
+        for filename in ("ibkr.env", "ibkr-paper.env"):
+            with self.subTest(filename=filename):
+                self.write(env_file=filename)
+                with self.assertRaisesRegex(ValueError, "invalid service env_file"):
+                    ctl.build_plan()
+
+    def test_direct_gateway_settings_read_only_nonsecret_overrides(self):
+        runtime = self.root / "config/runtime.env"
+        runtime.write_text('IB_GATEWAY_ADDRESS="127.0.0.1:4001"\nIB_GATEWAY_AUTO_RESTART_TIME=01:13\n'
+                           'IB_ACCOUNT_MODE=live\nFERTILE_PROFILE=stable\n')
+        with patch.dict(os.environ, {"IB_GATEWAY_AUTO_RESTART_TIME": "02:17"}):
+            self.assertEqual(gateway_settings(self.root), {
+                "IB_GATEWAY_ADDRESS": "127.0.0.1:4001", "IB_GATEWAY_AUTO_RESTART_TIME": "02:17",
+            })
 
     def test_restore_recovery_prevents_all_service_starts_and_switches(self):
         (self.run / "restore-journal.json").write_text("{}")

@@ -15,7 +15,7 @@ systemd 模式的 PostgreSQL unit 启动时等待 Unix socket 通过 `pg_isready
 | web | 8090 /healthz/live | /healthz/ready 检查数据库、静态首页和 finance；默认 finance 中断返回 degraded，/api/v1/system/status 提供分项结果 |
 | frontend | web 的首页及带摘要的 assets | 浏览器深链刷新成功，读取状态与示例回测 |
 | 外部 HTTPS（仅未来生产服务器显式启用） | 运维配置 HTTPS origin | `https://<your-origin>/healthz/ready`，与本机结果分别记录 |
-| ib-gateway | 本机 4002 监听检查 | finance-ib probe 完成握手、取时间并验证 DU 账户；账户标识在日志中脱敏 |
+| ib-gateway | 选定模式的本机回环监听检查，paper 4002 或 live 4001 | `finance-ib probe` 完成握手、取时间并验证账户模式和白名单。账户信息脱敏 |
 
 ```sh
 curl -fsS http://127.0.0.1:8081/healthz/ready
@@ -24,6 +24,6 @@ curl -fsS http://127.0.0.1:8090/api/v1/system/status
 curl -fsS http://127.0.0.1:8090/api/v1/backtests/sample
 ```
 
-Gateway 缺凭据时先处理 needs_credentials。行情陈旧时核对数据源、交易时段、最后 bar、水位和补数日志。网页可用与 collector 就绪分别记录；交易开放另受风控与对账约束。
+Gateway 缺凭据时先处理 `needs_credentials`。`scripts/fertile status --json`、`scripts/ibgateway.sh status` 和 `scripts/ib-check.sh` 可报告 live 的 `waiting_for_2fa` 和错误码 `ib_key_confirmation_required`。巡检的 `service:ib-gateway:ib-key` 检查在等待时显示失败，`detail` 为 `waiting_for_2fa (ib_key_confirmation_required)`，`code` 为 `ib_key_confirmation_required`。验证通过后复查就绪。行情陈旧时核对数据源、交易时段、最后 bar、水位和补数日志。网页可用与 collector 就绪分别记录。[Gateway 运维](ibgateway.md)
 
 巡检进程把采样写入 `logs/healthwatch/samples.jsonl`，故障和恢复写入 `logs/alerts/alerts.jsonl`。核对同一服务先出现故障、随后恢复，并保留起止时间。备份年龄从已完成且有校验清单的快照读取。本机用于本地压力测试，部署复验使用 `tests/e2e-smoke.sh local --paper-only`，公网巡检记录为跳过。未来生产服务器由运维显式启用后，公网 `/healthz/ready` 与本机 web 就绪分别采样。详见 [巡检与告警](monitoring.md)。

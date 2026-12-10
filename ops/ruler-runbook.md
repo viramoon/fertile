@@ -8,7 +8,7 @@
 
 ## 私有目录与验收记录
 
-持久根和任何单独指定的行情、研究、数据库、导出、截图、日志及备份目录必须在四仓工作树外。配置前按 [数据发布政策](../docs/data-policy.md#私有目录) 检查实际路径。真实行情及授权证明保存在本机私有环境。GitHub 只记录获准公开的能力、价格及合成测试摘要，附件和 Actions 制品同样适用。真实账户验证由获授权人员在私有部署进行，仅使用 IBKR paper 只读权限。
+持久根和任何单独指定的行情、研究、数据库、导出、截图、日志及备份目录必须在四仓工作树外。配置前按 [数据发布政策](../docs/data-policy.md#私有目录) 检查实际路径。真实行情及授权证明保存在本机私有环境。GitHub 只记录获准公开的能力、价格及合成测试摘要，附件和 Actions 制品同样适用。获授权人员在私有部署核对所选模式的 IBKR 只读权限。[Gateway 运维](ibgateway.md)
 
 ## 首次启动
 
@@ -376,7 +376,7 @@ fi
 
    记录最后一次核对时间和计数。超时或有孤立作业、租约时暂停换版，按旧版作业恢复流程核对进程与锁，保留队列和锁文件。[finance worker 运行与恢复](https://github.com/viramoon/finance/blob/fc5e153e9727181f5748659c0610b2fbc2b49769/docs/backtest-jobs.md#worker-运行与恢复)
 
-3. **确认排空后才由守护器停止。** 对已启用的 notifier，先清点待发及已静默项，确认停止宽限覆盖当前尝试的结算时限。采集器若支持交接，在停机前按源记录封段截点和最后水位。supervisord 实例先执行 `scripts/fertile stop finance-backtest-worker`，核对原 worker 与引擎均已退出，再用 `scripts/fertile down` 停整栈。systemd 实例先执行 `sudo systemctl stop fertile-finance-backtest-worker.service`，核对该 unit 已停止且无残留引擎，再用 `sudo systemctl stop fertile.target` 停整栈。若另有受管 worker 共用队列，逐一核对并在停整栈前停止。停栈后确认 notifier 的在途尝试已结算，并核对旧采集器已退出、写者锁及源订阅已释放，再允许新采集器接手。IBKR 继续使用 paper 只读，保持唯一行情订阅拥有者。[采集交接与缺口](../deploy/hot-upgrade.md#应用-hook-协议-v1)
+3. **确认排空后才由守护器停止。** 对已启用的 notifier，先清点待发及已静默项，确认停止宽限覆盖当前尝试的结算时限。采集器若支持交接，在停机前按源记录封段截点和最后水位。supervisord 实例先执行 `scripts/fertile stop finance-backtest-worker`，核对原 worker 与引擎均已退出，再用 `scripts/fertile down` 停整栈。systemd 实例先执行 `sudo systemctl stop fertile-finance-backtest-worker.service`，核对该 unit 已停止且无残留引擎，再用 `sudo systemctl stop fertile.target` 停整栈。若另有受管 worker 共用队列，逐一核对并在停整栈前停止。停栈后确认 notifier 的在途尝试已结算，并核对旧采集器已退出、写者锁及源订阅已释放，再允许新采集器接手。默认 IBKR 继续使用 paper 只读。已配置 live 的实例继续使用获授权的只读账户及其白名单。两种模式均保持唯一行情订阅拥有者。[采集交接与缺口](../deploy/hot-upgrade.md#应用-hook-协议-v1)
 4. **切换并受监管启动。** 业务写入停止后按[备份手册](backup.md)保留迁移前快照，含旧队列、web 库和所需配套文件。备份受管库需要 PostgreSQL 时单独启动数据库。对快照运行 `scripts/restore.sh <快照> --dry-run`。在停栈状态归档逐服务发布指针，用 `scripts/fertile build --ref "$candidate"` 验证并启用已暂存制品，核对 `current` 与 manifest 中的三个 gitlink。
 
    含新增迁移时，在启动新版业务进程前单独执行新版 `web migrate`，并核对目标库的 SQLx 台账。此时只运行 PostgreSQL，保持 finance API、collector、worker、web 和 notifier 停止。
@@ -539,7 +539,7 @@ tests/simulate-reboot.sh
 
 整机或持久盘丢失前，从 `status` 的 `last_disaster_recoverable_at` 和 `last_disaster_recoverable_point` 确认独立可信副本覆盖的水位。水位缺失或超过一小时时检查副本复制、Drive 访问权限和父链完整性。事故后在独立运行根配置原 Drive 目录的读权限和 age recipient 公钥，再从独立可信副本恢复 `run/backup-remote-points/`。重新执行 `python3 scripts/backup_remote.py status` 核对新运行根实际可恢复的点。由 vira 在运行根、工作树以及外置数据、catalog 和研究等备份输入外临时提供私钥文件。正式恢复通过 `--identity` 读取该文件，在点及父链的清单与可信记录匹配后，恢复到显式指定的空数据目录和隔离库。若缺少可信记录，仅可用 `--snapshot-to` 解包供隔离检查。演练结束后移除临时私钥副本。 [发布记录副本和水位](backup.md#发布记录副本和整盘恢复水位) · [异地恢复与演练](backup.md#从远端恢复到指定水位)
 
-在运行时根检查 logs/alerts/alerts.jsonl 和 logs/healthwatch/samples.jsonl，把服务停用、恢复、公网探测和备份年龄分开阅读。通知默认写入本地，维护人员可按 [监控](monitoring.md) 配置独立 webhook。paper Gateway 的安装、登录失败预算、2FA、每日自动重启和健康检查见 [Gateway 运维](ibgateway.md)。不要在运行记录中复制凭据、完整账号或本机令牌。
+在运行时根检查 logs/alerts/alerts.jsonl 和 logs/healthwatch/samples.jsonl，把服务停用、恢复、公网探测和备份年龄分开阅读。通知默认写入本地，维护人员可按 [监控](monitoring.md) 配置独立 webhook。Gateway live 使用专用第二用户名、单独获批行情订阅、只读 API 和单账户白名单。每周日 01:00 `America/New_York` 重新认证时，由账户持有人在手机 IB Key 确认。看到 `waiting_for_2fa` 和 `ib_key_confirmation_required` 时按二次验证流程处理，保留登录预算。默认每日 23:45 UTC 重启，可在私有运行配置中覆盖。安装、故障处理与回到 paper 的步骤见 [Gateway 运维](ibgateway.md)。运行记录只保留脱敏结果。
 
 ## 整栈冒烟与故障验收
 

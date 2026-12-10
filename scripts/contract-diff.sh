@@ -5,8 +5,8 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 case ${1:-} in
   ''|--check) write=false ;;
   --write) write=true ;;
-  --check-pins) write=false ;;
-  *) echo 'Usage: scripts/contract-diff.sh [--check|--write|--check-pins]' >&2; exit 2 ;;
+  --check-pins|--check-integration-pins) write=false ;;
+  *) echo 'Usage: scripts/contract-diff.sh [--check|--write|--check-pins|--check-integration-pins]' >&2; exit 2 ;;
 esac
 [[ $# -le 1 ]] || exit 2
 work=$(mktemp -d)
@@ -29,16 +29,56 @@ if git -C "$root/finance" cat-file -e "$(cat "$work/finance.commit"):protocol/v1
   stream_files+=(option-flow-ws.schema.json option-flow-sse.schema.json option-flow-stream-examples.json)
 fi
 
-if [[ ${1:-} == --check-pins ]]; then
-  cmp "$work/finance.commit" "$root/web/openapi/finance.commit"
-  cmp "$work/web.commit" "$root/frontend/openapi/web.commit"
+read_producer_revision() {
+  local marker=$1 recorded
+  if ! IFS= read -r recorded < "$marker" || [[ ! $recorded =~ ^[0-9a-f]{40}$ ]] ||
+    ! printf '%s\n' "$recorded" | cmp -s - "$marker"; then
+    printf '%s: expected one full producer commit SHA\n' "$marker" >&2
+    return 1
+  fi
+  printf '%s\n' "$recorded"
+}
+
+check_integration_pin() {
+  local producer=$1 consumer=$2 contract=$3 marker recorded pin
+  marker="$root/$consumer/openapi/$producer.commit"
+  if ! git -C "$root/$consumer" show "HEAD:openapi/$producer.commit" | cmp -s - "$marker"; then
+    printf '%s: differs from the consumer gitlink\n' "$marker" >&2
+    return 1
+  fi
+  if cmp -s "$work/$producer.commit" "$marker"; then return; fi
+  recorded=$(read_producer_revision "$marker")
+  pin=$(cat "$work/$producer.commit")
+  if ! git -C "$root/$producer" merge-base --is-ancestor "$recorded" "$pin"; then
+    printf '%s: recorded commit is not an ancestor of the producer gitlink\n' "$marker" >&2
+    return 1
+  fi
+  if ! git -C "$root/$producer" diff --quiet "$recorded" "$pin" -- "$contract"; then
+    printf '%s: recorded ancestor and gitlink differ in %s\n' "$marker" "$contract" >&2
+    return 1
+  fi
+  # CI follows this source check with independent exports of both producer revisions.
+  printf '%s: contract files match the recorded ancestor %s at gitlink %s\n' "$producer" "$recorded" "$pin"
+}
+
+if [[ ${1:-} == --check-pins || ${1:-} == --check-integration-pins ]]; then
+  mode=Integration
+  if [[ $1 == --check-pins ]]; then
+    mode=Exact
+    cmp "$work/finance.commit" "$root/web/openapi/finance.commit"
+    cmp "$work/web.commit" "$root/frontend/openapi/web.commit"
+  else
+    check_integration_pin finance web protocol/
+    check_integration_pin web frontend openapi/web.openapi.json
+  fi
   cmp "$root/contracts/finance.openapi.json" "$root/web/openapi/finance.openapi.json"
   cmp "$root/contracts/web.openapi.json" "$root/web/openapi/web.openapi.json"
   cmp "$root/contracts/web.openapi.json" "$root/frontend/openapi/web.openapi.json"
   for file in "${stream_files[@]}"; do
     cmp "$root/finance/protocol/v1/$file" "$root/web/openapi/finance.$file"
   done
-  printf 'Exact contract pins match; finance=%s web=%s frontend=%s\n' \
+  printf '%s contract pins match; finance=%s web=%s frontend=%s\n' \
+    "$mode" \
     "$(cat "$work/finance.commit")" "$(cat "$work/web.commit")" "$(cat "$work/frontend.commit")"
   exit 0
 fi
@@ -66,11 +106,7 @@ record_batch_one_web_baseline() {
 check_producer_revision() {
   local producer=$1 marker=$2 recorded pin recorded_tree pin_tree
   if cmp -s "$work/$producer.commit" "$marker"; then return; fi
-  if ! IFS= read -r recorded < "$marker" || [[ ! $recorded =~ ^[0-9a-f]{40}$ ]] ||
-    ! printf '%s\n' "$recorded" | cmp -s - "$marker"; then
-    printf '%s: expected one full producer commit SHA\n' "$marker" >&2
-    return 1
-  fi
+  recorded=$(read_producer_revision "$marker")
   if [[ $(git -C "$root/$producer" rev-parse --verify --quiet --end-of-options "$recorded^{commit}") != "$recorded" ]]; then
     printf '%s: recorded %s commit %s is unavailable\n' "$marker" "$producer" "$recorded" >&2
     return 1

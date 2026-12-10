@@ -10,7 +10,7 @@
 | web | `87283ffa99ad36d1d57bdd44867741bc23eab247` | W14 契约推进、W15 转发需求、W16 期权流代理。等于 frontend 的 `openapi/web.commit`。 |
 | frontend | `92ca1e06e34d0236dcdb4e0e887e92ab2d058acc` | U8 券商预算、U9 主动静默、U10 生成客户端、U11 期权观察推送和断线恢复。 |
 
-独立复验从干净克隆检出三个 gitlink 并构建制品，运行 `bash scripts/contract-diff.sh --check-pins`、完整契约导出检查及 `python3 -B tests/t3c_contract_test.py`，随后运行 `python3 -B tests/t3c_integration.py --release "$release"`。验收进程使用临时回环监听、Unix socket PostgreSQL 和进程内合成行情所有者，按固定时间与精确十进制数生成期权观察和预算。部署中的 IBKR 仅使用 paper 只读接入。[契约验证](../contracts/README.md#验证) · [跨仓集成工作流](../.github/workflows/integration.yml) · [四仓数据政策](data-policy.md)
+独立复验从干净克隆检出三个 gitlink 并构建制品，运行 `bash scripts/contract-diff.sh --check-integration-pins`、完整契约导出检查及 `python3 -B tests/t3c_contract_test.py`，随后运行 `python3 -B tests/t3c_integration.py --release "$release"`。验收进程使用临时回环监听、Unix socket PostgreSQL 和进程内合成行情所有者，按固定时间与精确十进制数生成期权观察和预算。部署中的 IBKR 默认使用 paper，可配置 [live 只读接入](ibkr-gateway.md)。[契约验证](../contracts/README.md#验证) · [跨仓集成工作流](../.github/workflows/integration.yml) · [四仓数据政策](data-policy.md)
 
 | 验收项目 | 路径与判定 |
 | --- | --- |
@@ -39,7 +39,7 @@ Integration 作业在受监管服务启动前运行 T7 回归。回归向验收�
 | web | `fcfda737d5152518d1d77cd55a5287c7185f3fb7` | W2b、W7、W8、W9，含 W10、W11、W13 与同源回环会话。由 frontend 的 `openapi/web.commit` 精确引用。 |
 | frontend | `731d73dfaa10e726ee60e152c3b93f591c78728f` | U7 使用锁定的生成客户端，接入策略、回测、因子与期权页面。`?market=replay` 或 `?research=replay` 分别选择显式合成回放。 |
 
-独立复验使用从干净克隆构建的锁定制品。先运行 `bash scripts/contract-diff.sh --check-pins` 和完整导出检查，再运行 `python3 -B tests/t3b_integration.py --release "$release"`，其中 `release` 指向本次构建目录。编译复用锁定的离线 Cargo 依赖。隔离验收仅使用合成回放、进程内合成行情、临时回环进程和 Unix socket PostgreSQL，退出时停止进程。IBKR 部署接入仅为 paper 只读。测试结果保留用例状态与计数，数据正文、数据库、日志和截图使用本地临时目录。[契约验证](../contracts/README.md#验证) · [跨仓集成工作流](../.github/workflows/integration.yml) · [四仓数据政策](data-policy.md)
+独立复验使用从干净克隆构建的锁定制品。先运行 `bash scripts/contract-diff.sh --check-integration-pins` 和完整导出检查，再运行 `python3 -B tests/t3b_integration.py --release "$release"`，其中 `release` 指向本次构建目录。编译复用锁定的离线 Cargo 依赖。隔离验收仅使用合成回放、进程内合成行情、临时回环进程和 Unix socket PostgreSQL，退出时停止进程。测试结果保留用例状态与计数，数据正文、数据库、日志和截图使用本地临时目录。[契约验证](../contracts/README.md#验证) · [跨仓集成工作流](../.github/workflows/integration.yml) · [四仓数据政策](data-policy.md)
 
 | 验收项目 | 路径与判定 |
 | --- | --- |

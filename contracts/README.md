@@ -17,7 +17,7 @@
 
 ```sh
 git submodule update --init --recursive
-bash scripts/contract-diff.sh --check-pins
+bash scripts/contract-diff.sh --check-integration-pins
 pnpm --dir frontend install --frozen-lockfile
 bash scripts/contract-diff.sh
 bash tests/contract-drift.sh
@@ -27,9 +27,11 @@ python3 -B tests/t3c_contract_test.py
 
 检查将三个子模块的 HEAD 与 fertile 的 Git 索引逐一核对，从锁定提交的临时 Git 归档重新导出两份 OpenAPI，再与快照逐字节比对。消费方记载的提交允许是同树 squash 前提交。若记载的是生产者 gitlink 的祖先，两份独立导出的 HTTP OpenAPI 必须逐字节一致。Finance 祖先还必须有相同的版本化协议文件，两边都重新导出并比对 v1 读流产物。两个消费方继续用原有生成器按各自输入验证客户端。导出使用 `CARGO_TARGET_DIR` 下的独立 `contract-exports` 缓存，持锁按顺序解包，解包时刷新源码时间戳，确保 Cargo 能识别不同提交的源码。依赖已经缓存时可通过 `CARGO_NET_OFFLINE=true` 离线运行。已有固定版本的 OpenAPI Generator JAR 时，可设置 `OPENAPI_GENERATOR_JAR`，web 仍会校验 SHA256。
 
-T3b 起，`--check-pins` 要求两份消费方提交文件精确等于生产者 gitlink，再逐字节比对两份总仓 HTTP 快照与对应的子仓副本，以及 web 所存的 finance v1 读流文件与锁定生产者。T3c 新增三份期权观察流文件，本批共校验六份读流文件。完整检查重新导出 HTTP 和 v1 读流，并复验两个客户端生成结果。子仓 main 的历史归属由提交检查另行验证。[子仓提交检查](../docs/release.md#验证固定提交)
+T3b 起，`--check-pins` 要求两份消费方提交文件精确等于生产者 gitlink。`--check-integration-pins` 要求提交文件来自消费方锁定提交，且记录的生产者提交等于 gitlink 或是其祖先。祖先情形下，finance 的版本化 `protocol/` 及 web 的 `openapi/web.openapi.json` 必须与对应 gitlink 一致。两项预检均逐字节比对两份总仓 HTTP 快照与对应的子仓副本，以及 web 所存的六份 finance v1 读流文件与锁定生产者。L1b 升级 finance gitlink 后，web 继续使用此前生成的同契约客户端。
 
-负向演练在一次性克隆中分别改动快照格式、生产者提交号、Rust 和 TypeScript 生成代码及版本化读流文件。生产者提交号用例覆盖缺失提交和非祖先的不同 Git 树。W4 过渡条件只接受此前核对的固定提交组合。锁定 W6 时，演练还会切换至仍使用 W2a 快照的 U5 gitlink，核对契约检查拒绝该组合。
+CI 在同一作业继续执行完整导出和生成检查。若祖先和新 gitlink 对应不同源码树，完整检查会从两个修订分别重新导出 HTTP OpenAPI，验证二者字节一致。Finance 还会从两个修订分别导出并验证 v1 读流。完整检查同时校验快照和两个生成客户端。子仓 main 的历史归属由提交检查另行验证。[子仓提交检查](../docs/release.md#验证固定提交)
+
+负向演练在一次性克隆中分别改动快照格式、生产者提交号、Rust 和 TypeScript 生成代码及版本化读流文件。生产者提交号用例覆盖缺失提交、无祖先关系、未提交的消费方标记和祖先契约字节变化。只运行依赖 Git 的指针用例时，可使用 `bash tests/contract-drift.sh --pins-only`。W4 过渡条件只接受此前核对的固定提交组合。锁定 W6 时，演练还会切换至仍使用 W2a 快照的 U5 gitlink，核对契约检查拒绝该组合。
 
 ### T7 回测提交与匿名续页
 

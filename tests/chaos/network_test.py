@@ -27,6 +27,26 @@ def plan_for(env):
 
 
 class NetworkDrillTests(unittest.TestCase):
+    def test_fixture_probe_requires_masked_paper_accounts_and_an_isolated_environment(self):
+        release = Path("/synthetic-release")
+        inherited = {"IB_GATEWAY_ADDRESS": "127.0.0.1:4001", "IB_ACCOUNT_MODE": "live",
+                     "IB_ALLOWED_ACCOUNT": "fixture-account", "IBKR_USERNAME": "fixture-user",
+                     "IBKR_PASSWORD": "fixture-password"}
+        with (patch.dict(os.environ, inherited), patch.object(network.drill, "report") as evidence,
+              patch.object(network.subprocess, "check_output") as probe):
+            probe.return_value = json.dumps({"server_time_unix": int(time.time()), "managed_accounts": ["DU***123"]})
+            network.paper_probe(release, fixture=True)
+            env = probe.call_args.kwargs["env"]
+            self.assertEqual(env["IB_GATEWAY_ADDRESS"], "127.0.0.1:4002")
+            self.assertEqual(env["IB_ACCOUNT_MODE"], "paper")
+            self.assertEqual(env["IB_LIVE_TEST"], "1")
+            for key in ("IB_ALLOWED_ACCOUNT", "IBKR_USERNAME", "IBKR_PASSWORD"):
+                self.assertNotIn(key, env)
+            self.assertNotIn("DU***123", str(evidence.call_args))
+            probe.return_value = json.dumps({"server_time_unix": int(time.time()), "managed_accounts": ["DUFIXTURE"]})
+            with self.assertRaisesRegex(RuntimeError, "unmasked"):
+                network.paper_probe(release, fixture=True)
+
     def test_local_fixture_cannot_reach_a_candidate_public_origin(self):
         args = flags(protocol_fixture=True, fixture_origin="https://outside.invalid")
         plan = plan_for({"FERTILE_PUBLIC_ORIGIN": args.fixture_origin})

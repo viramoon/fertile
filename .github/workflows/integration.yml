@@ -67,7 +67,7 @@ jobs:
         run: |
           gh auth setup-git --hostname github.com
           scripts/check-submodules.sh
-          bash scripts/contract-diff.sh --check-pins
+          bash scripts/contract-diff.sh --check-integration-pins
           python3 -B tests/t3c_contract_test.py
           source deploy/toolchain.env
           test "$(git -C finance/vendor/nautilus_trader rev-parse HEAD)" = "$NAUTILUS_COMMIT"

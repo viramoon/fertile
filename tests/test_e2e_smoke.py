@@ -159,6 +159,15 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn(b"unrecognized arguments", proc.stderr)
 
+    def test_fixture_rejects_unified_credentials_and_live_mode(self):
+        root = self.secret.parent
+        with patch.object(check.os.path, "lexists", side_effect=lambda path: path == root / "fertile/secrets/ibkr.env"):
+            with self.assertRaisesRegex(check.SmokeError, "live or paper credentials"):
+                check.require_fixture_environment(root, root)
+        with patch.dict(os.environ, {"IB_ACCOUNT_MODE": "live"}):
+            with self.assertRaisesRegex(check.SmokeError, "requires paper mode"):
+                check.require_fixture_environment(root, root)
+
     def test_fixture_verifies_which_process_owns_the_socket(self):
         script = self.secret.parent / "peer.py"
         script.write_text("import socket, sys\ns = socket.socket()\ns.bind(('127.0.0.1', 0))\ns.listen()\n"

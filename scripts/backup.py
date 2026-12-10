@@ -26,6 +26,7 @@ BACKUP_SETTINGS = {"FERTILE_BACKUP_CATALOG", "FERTILE_BACKUP_DAYS", "FERTILE_BAC
                    "FERTILE_BACKUP_REMOTE", "FERTILE_BACKUP_RCLONE", "FERTILE_BACKUP_AGE", "FERTILE_BACKUP_WAL_BIN",
                    "FERTILE_BACKUP_WAL_PRODUCTS", "FERTILE_BACKUP_JOURNAL_COPY"}
 F3_TREES = {"finance-state": {"market-wal", "market-projection"}, "catalog": {"market-events"}}
+IB_GATEWAY_STATE_DIRS = ("data/ibgateway", "data/ibgateway-live")
 
 
 def utc_stamp():
@@ -107,6 +108,10 @@ def backup_locations(root, settings, *, restoring=False):
     research = Path(settings.get("FERTILE_RESEARCH_ROOT", research_base))
     require(research.is_relative_to(research_base) or research == data / "research",
             "research catalog must be within fertile data/research or at FERTILE_DATA_ROOT/research")
+    gateway_state = [(root / name).resolve() for name in IB_GATEWAY_STATE_DIRS]
+    require(all(not overlaps(tree.resolve(), state)
+                for tree in (catalog, research, data / "finance-state") for state in gateway_state),
+            "backup source overlaps private IB Gateway state")
     return source, data, catalog, research
 
 
@@ -163,7 +168,8 @@ class Box:
                 "--target-data-root must be an absolute concrete directory with an existing parent")
         require(not self.root.is_relative_to(data), "restore target overlaps FERTILE_ROOT")
         protected = [(self.root / name).resolve() for name in ("config", "secrets", "run", "backups", "releases",
-                                                              "current", "tools", "logs", "data/postgres", "data/ibgateway")]
+                                                              "current", "tools", "logs", "data/postgres",
+                                                              *IB_GATEWAY_STATE_DIRS)]
         require(all(not data.is_relative_to(path) for path in protected), "restore target is a protected directory")
         active = (self.data, self.catalog, self.research)
         if data != self.data:

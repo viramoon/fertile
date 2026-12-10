@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Exercise real drift detection in disposable checkouts; never alter a developer's snapshots or clients.
 set -euo pipefail
+case ${1:-} in
+    ''|--pins-only) ;;
+    *) echo 'Usage: tests/contract-drift.sh [--pins-only]' >&2; exit 2 ;;
+esac
+[[ $# -le 1 ]] || exit 2
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -10,8 +15,6 @@ git -C "$target" checkout --quiet --detach "$(git -C "$root" rev-parse HEAD)"
 git -C "$target" -c protocol.file.allow=always \
     -c "submodule.finance.url=$root/finance" -c "submodule.web.url=$root/web" \
     -c "submodule.frontend.url=$root/frontend" submodule update --quiet --init
-[[ -d $root/frontend/node_modules ]] || { echo 'Install frontend dependencies with pnpm first' >&2; exit 1; }
-ln -s "$root/frontend/node_modules" "$target/frontend/node_modules"
 
 expect_failure() {
     local case_name=$1 match=$2
@@ -26,15 +29,36 @@ expect_failure() {
     printf 'Detected %s\n' "$case_name"
 }
 
+checkout_gitlink() {
+    git -C "$target/$1" checkout --quiet --detach "$2"
+    git -C "$target" add "$1"
+}
+
+commit_gitlink_fixture() {
+    local component=$1 file=$2 message=$3
+    git -C "$target/$component" add -- "$file"
+    git -C "$target/$component" -c user.name='Contract test' -c user.email='contract-test@example.invalid' \
+        commit --quiet -m "$message"
+    git -C "$target" add "$component"
+}
+
+bash "$target/scripts/contract-diff.sh" --check-integration-pins
+
+# The exact-pin command still requires every consumer to record the current producer gitlink.
+git -C "$target/finance" rev-parse HEAD > "$target/web/openapi/finance.commit"
+git -C "$target/web" rev-parse HEAD > "$target/frontend/openapi/web.commit"
 bash "$target/scripts/contract-diff.sh" --check-pins
 git -C "$target/finance" rev-parse HEAD^ > "$target/web/openapi/finance.commit"
 expect_failure 'finance ancestor substituted for the exact pin' 'finance.commit' --check-pins
-git -C "$target/web" restore openapi/finance.commit
+git -C "$target/finance" rev-parse HEAD > "$target/web/openapi/finance.commit"
 same_web_tree=$(git -C "$target/web" -c user.name='Contract test' -c user.email='contract-test@example.invalid' \
     commit-tree 'HEAD^{tree}' -p HEAD -m 'Fixture with the same web tree and a different SHA')
 printf '%s\n' "$same_web_tree" > "$target/frontend/openapi/web.commit"
 expect_failure 'same web tree substituted for the exact pin' 'web.commit' --check-pins
-git -C "$target/frontend" restore openapi/web.commit
+git -C "$target/web" restore openapi/finance.commit
+expect_failure 'uncommitted producer marker' 'web.commit: differs from the consumer gitlink' --check-integration-pins
+git -C "$target/finance" rev-parse HEAD > "$target/web/openapi/finance.commit"
+git -C "$target/web" rev-parse HEAD > "$target/frontend/openapi/web.commit"
 sed -i '1s/^/ /' "$target/web/openapi/finance.market-status-sse.schema.json"
 expect_failure 'consumer versioned read-stream drift' 'finance.market-status-sse.schema.json' --check-pins
 git -C "$target/web" restore openapi/finance.market-status-sse.schema.json
@@ -44,6 +68,37 @@ if [[ -f $target/web/openapi/finance.option-flow-stream-examples.json ]]; then
     expect_failure 'consumer option-flow stream drift' "$flow_examples" --check-pins
     git -C "$target/web" restore "$flow_examples"
 fi
+git -C "$target/web" restore openapi/finance.commit
+git -C "$target/frontend" restore openapi/web.commit
+
+# Exercise actual ancestry and require unchanged producer contracts in both layers.
+web_pin=$(git -C "$target/web" rev-parse HEAD)
+checkout_gitlink web "$same_web_tree"
+bash "$target/scripts/contract-diff.sh" --check-integration-pins
+web_snapshot=openapi/web.openapi.json
+sed -i '1s/^/ /' "$target/web/$web_snapshot"
+commit_gitlink_fixture web "$web_snapshot" 'Fixture with changed web OpenAPI snapshot'
+expect_failure 'web ancestor differs in OpenAPI snapshot' 'differ in openapi/web.openapi.json' --check-integration-pins
+unrelated_web=$(git -C "$target/web" -c user.name='Contract test' -c user.email='contract-test@example.invalid' \
+    commit-tree "$web_pin^{tree}" -m 'Fixture with the same web tree and unrelated history')
+checkout_gitlink web "$unrelated_web"
+expect_failure 'same web tree from unrelated history' 'not an ancestor' --check-integration-pins
+checkout_gitlink web "$web_pin"
+
+finance_pin=$(git -C "$target/finance" rev-parse HEAD)
+next_finance=$(git -C "$target/finance" -c user.name='Contract test' -c user.email='contract-test@example.invalid' \
+    commit-tree 'HEAD^{tree}' -p HEAD -m 'Fixture with the same finance tree and a different SHA')
+checkout_gitlink finance "$next_finance"
+bash "$target/scripts/contract-diff.sh" --check-integration-pins
+stream=protocol/v1/market-status-sse.schema.json
+sed -i '1s/^/ /' "$target/finance/$stream"
+commit_gitlink_fixture finance "$stream" 'Fixture with changed versioned stream schema'
+expect_failure 'finance ancestor differs in checked protocol' 'differ in protocol/' --check-integration-pins
+checkout_gitlink finance "$finance_pin"
+
+if [[ ${1:-} == --pins-only ]]; then exit 0; fi
+[[ -d $root/frontend/node_modules ]] || { echo 'Install frontend dependencies with pnpm first' >&2; exit 1; }
+ln -s "$root/frontend/node_modules" "$target/frontend/node_modules"
 
 # Keep JSON valid: semantically identical reformatting still violates the byte-for-byte export.
 sed -i '1s/^/ /' "$target/contracts/finance.openapi.json"
@@ -88,10 +143,6 @@ if [[ $(git -C "$target/frontend" rev-parse HEAD) == 3788ae986ea61762b4219fd1754
 fi
 
 git -C "$target/finance" rev-parse HEAD > "$target/web/openapi/finance.commit"
-stream=protocol/v1/market-status-sse.schema.json
 sed -i '1s/^/ /' "$target/finance/$stream"
-git -C "$target/finance" add -- "$stream"
-git -C "$target/finance" -c user.name='Contract test' -c user.email='contract-test@example.invalid' \
-    commit --quiet -m 'Fixture with changed versioned stream schema'
-git -C "$target" add finance
+commit_gitlink_fixture finance "$stream" 'Fixture with changed versioned stream schema'
 expect_failure 'finance ancestor differs in stream schema' 'differ in versioned protocol files'
