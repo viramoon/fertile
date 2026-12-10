@@ -4,6 +4,7 @@ from decimal import Decimal
 import hashlib
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -126,6 +127,26 @@ class IntegrationReplayPolicy(unittest.TestCase):
         self.assertEqual(cleanup["if"], "always()")
         self.assertLess(cleanup["run"].index("scripts/fertile down"), cleanup["run"].index("sudo umount"))
         self.assertLess(cleanup["run"].index("sudo umount"), cleanup["run"].index("release-manifest.py verify"))
+
+    def test_shutdown_failure_leaves_the_synthetic_overlay_in_place(self):
+        script = step_script("integration", "integration", "Shut down the private test instance")
+        with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as supervisor:
+            root = Path(directory)
+            (root / "run").mkdir()
+            (root / "scripts").mkdir()
+            supervisor.bind(str(root / "run/supervisor.sock"))
+            launcher = root / "scripts/fertile"
+            launcher.write_text("#!/bin/sh\nexit 43\n")
+            launcher.chmod(0o700)
+            mountpoint = root / "mountpoint"
+            mountpoint.write_text("#!/bin/sh\ntouch tried-unmount\nexit 0\n")
+            mountpoint.chmod(0o700)
+            result = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True, env={
+                **os.environ, "PATH": f"{root}:{os.environ['PATH']}", "FERTILE_ROOT": str(root),
+                "FERTILE_TEST_DEMO_CSV_TARGET": str(root / "demo-overlay"),
+            })
+            self.assertEqual(result.returncode, 43)
+            self.assertFalse((root / "tried-unmount").exists())
 
     def test_demo_csv_covers_smoke_window_without_replacing_release_file(self):
         with tempfile.TemporaryDirectory() as directory:

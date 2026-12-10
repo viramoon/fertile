@@ -40,7 +40,7 @@ finance CI 从上游源码构建 wheel，缓存以 source commit + 工具链 / l
 
 集成作业在临时 PostgreSQL 中验证旧连接布局下的空库可由真实的 `web migrate` 初始化。作业另行恢复仅含 W1 前迁移记录的库，验证受管角色应用 `20261126000000`、保留既有数据并支持重复迁移。
 
-Cross-repository integration 的 PR 与分支推送流程保留受监管合成回放冒烟。制品核验后，工作流用只读绑定挂载将确定性合成 CSV 临时提供给已锁定的 DemoStrategy 示例。示例摘要和 worker 冒烟执行原实现。作业停止服务后卸载该文件，再校验原制品的摘要和提交来源。T7 通过手动工作流的 `run_t7` 选项单独开启，默认关闭。[T7 验收说明](v1-integration.md#t7-合成回放验收)
+Cross-repository integration 的 PR 与分支推送流程保留受监管合成回放冒烟。制品核验后，工作流用只读绑定挂载将确定性合成 CSV 临时提供给已锁定的 DemoStrategy 示例。示例摘要和 worker 冒烟执行原实现。作业停止服务后卸载该文件，再校验原制品的摘要和提交来源。若停止失败，合成挂载保留至 runner 销毁。T7 通过手动工作流的 `run_t7` 选项单独开启，默认关闭。[T7 验收说明](v1-integration.md#t7-合成回放验收)
 
 ### 总仓集成作业的 Nautilus wheel 缓存
 

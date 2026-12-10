@@ -330,14 +330,12 @@ jobs:
       - name: Shut down the private test instance
         if: always()
         run: |
-          status=0
-          if [[ -S "$FERTILE_ROOT/run/supervisor.sock" ]]; then scripts/fertile down || status=$?; fi
-          if [[ -n ${FERTILE_TEST_DEMO_CSV_TARGET:-} ]] && mountpoint -q -- "$FERTILE_TEST_DEMO_CSV_TARGET"; then
-            if sudo umount -- "$FERTILE_TEST_DEMO_CSV_TARGET"; then
-              python3 scripts/release-manifest.py verify "$FERTILE_ROOT/current" "$GITHUB_SHA" \
-                "$(git rev-parse HEAD:finance)" "$(git rev-parse HEAD:web)" "$(git rev-parse HEAD:frontend)" || status=$?
-            else
-              status=1
-            fi
+          set -eu
+          if [[ -n ${FERTILE_ROOT:-} && -S "$FERTILE_ROOT/run/supervisor.sock" ]]; then
+            scripts/fertile down
           fi
-          exit "$status"
+          if [[ -n ${FERTILE_TEST_DEMO_CSV_TARGET:-} ]] && mountpoint -q -- "$FERTILE_TEST_DEMO_CSV_TARGET"; then
+            sudo umount -- "$FERTILE_TEST_DEMO_CSV_TARGET"
+            python3 scripts/release-manifest.py verify "$FERTILE_ROOT/current" "$GITHUB_SHA" \
+              "$(git rev-parse HEAD:finance)" "$(git rev-parse HEAD:web)" "$(git rev-parse HEAD:frontend)"
+          fi
