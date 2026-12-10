@@ -5,7 +5,7 @@ fertile 是金融看板 + 自动交易系统的总仓库，负责初始化、集
 ```text
 本机浏览器 → web（axum，API + frontend 静态文件）→ HTTP → finance api
               ↓                                           ↕（持久化状态）
-        PostgreSQL app / blog                   worker / collector → 回放或 paper Gateway
+        PostgreSQL app / blog                   worker / collector → 回放或只读 IB Gateway
                                                      ↕
                                               Nautilus Parquet catalog
 研究 / 回测（Rust + Python / PyO3）← 历史 catalog

@@ -151,7 +151,7 @@ class Snapshots(unittest.TestCase):
                       result.stderr)
         self.assertEqual(filesystem_state(self.root), occupied)
 
-        for path in (root, root / "config", live / "nested"):
+        for path in (root, root / "config", live / "nested", root / "data/ibgateway", root / "data/ibgateway-live"):
             result = run("--dry-run", "--target-data-root", path, *flags[2:])
             self.assertNotEqual(result.returncode, 0)
         payload.write_text("corrupted")
@@ -162,6 +162,19 @@ class Snapshots(unittest.TestCase):
         self.assertFalse((root / "run").exists())
         self.assertFalse((root / "config").exists())
         self.assertEqual((live / "active").read_text(), "new version")
+
+    def test_gateway_login_state_cannot_be_a_backup_source(self):
+        data = self.root / "data"
+        data.mkdir()
+        self.assertEqual(backup.backup_locations(self.root, {})[1], data)
+        for name in ("ibgateway", "ibgateway-live"):
+            directory = data / name
+            directory.mkdir()
+            for settings in ({"FERTILE_DATA_ROOT": str(directory)},
+                             {"FERTILE_BACKUP_CATALOG": str(directory / "nested")}):
+                with self.subTest(settings=settings):
+                    with self.assertRaisesRegex(ValueError, "backup source overlaps private IB Gateway state"):
+                        backup.backup_locations(self.root, settings)
 
     def test_archive_manifest_and_format_checked_before_mapping(self):
         box = SimpleNamespace(source="ib", db="mapped", data=self.root, trees={})

@@ -1,6 +1,6 @@
 # 普通 Linux 服务器部署
 
-本指南适用于 Ubuntu 24.04 和 Debian 12 的 x86_64 主机。首次部署可用随构建提供的 replay 行情验证看板，再接入已授权的 IBKR paper 只读行情。部署需要能下载锁定的工具与构建依赖，以及足以容纳 Rust、Python wheel、前端构建和备份的持久磁盘。
+本指南适用于 Ubuntu 24.04 和 Debian 12 的 x86_64 主机。首次部署可用随构建提供的 replay 行情验证看板，再接入已授权的 IBKR 只读行情。IBKR 默认使用 paper，可显式配置 live。部署需要能下载锁定的工具与构建依赖，以及足以容纳 Rust、Python wheel、前端构建和备份的持久磁盘。
 
 ## 1. 准备运行账户、源码与工具
 
@@ -54,9 +54,11 @@ mkdir -p "$FERTILE_ROOT/config"
     > "$FERTILE_ROOT/config/runtime.env" )
 ```
 
-replay 使用构建中的样例行情，数据与回测队列位于 `$FERTILE_ROOT/data/replay`。paper 模式则在同一个文件内保留 `FERTILE_PROFILE=stable`，将行情源改为 `FERTILE_MARKET_SOURCE=ib`。IB 数据默认写入 `$FERTILE_ROOT/data`。如需独立挂载，在首次启动前创建目录，并将 `FERTILE_DATA_ROOT` 设为实际的绝对路径。默认 paper Gateway 地址为 `127.0.0.1:4002`，可用 `IB_GATEWAY_ADDRESS` 改为管理员配置的本机 paper 地址。
+replay 使用构建中的样例行情，数据与回测队列位于 `$FERTILE_ROOT/data/replay`。接入 IBKR 时，在同一个文件内保留 `FERTILE_PROFILE=stable`，将行情源改为 `FERTILE_MARKET_SOURCE=ib`。IB 数据默认写入 `$FERTILE_ROOT/data`。如需独立挂载，在首次启动前创建目录，并将 `FERTILE_DATA_ROOT` 设为实际的绝对路径。核对 `IB_GATEWAY_ADDRESS` 的覆盖值与所选模式匹配，paper 默认为 `127.0.0.1:4002`，live 默认为 `127.0.0.1:4001`。
 
-纸面行情需要已授权的 DU 账户、只读 API 和人工确认 2FA。使用 supervisord 时，可按 [Gateway 运维](../ops/ibgateway.md) 安装本机 Gateway、配置 `$FERTILE_ROOT/secrets/ibkr-paper.env` 并由 fertile 启动 Xvfb 和 Gateway。systemd 五项核心服务可连接由运维单独管理的本机 paper Gateway。Gateway 未就绪时，collector 可能返回就绪状态 503，检查 `market/status` 确认原因。
+使用 supervisord 时，按 [Gateway 运维](../ops/ibgateway.md) 安装本机 Gateway 和 Xvfb，并在 `$FERTILE_ROOT/secrets/ibkr.env` 配置账户模式。paper 兼容旧 `ibkr-paper.env`。live 需要专用第二用户名、独立获批行情订阅、只读权限和单一账户白名单。普通 systemd 核心服务也从 `secrets/ibkr.env` 读取 live 模式和白名单，并接入由运维单独管理的本机只读 Gateway。运维核对相应模式、端口、Read-Only API 和会话保护。Gateway 未就绪时，collector 可能返回就绪状态 503，先检查 Gateway 状态和 `market/status`。
+
+live 的周日 01:00 `America/New_York` 重新认证由账户持有人通过手机 IB Key 确认。每日自动重启和二次验证等待期间的故障恢复按 [IB Key 与重启步骤](../ops/ibgateway.md#每周二次验证与每日重启) 操作。需要恢复纸面服务时，按 [回滚到 paper](../ops/ibgateway.md#回滚到-paper) 一并切换账户文件与端口。
 
 只读看板无需 `WEB_ADMIN_TOKEN`。启用提交回测等写操作时，以运行账户在 `$FERTILE_ROOT/secrets/web.env` 写入唯一的 `WEB_ADMIN_TOKEN` 赋值，文件须为该账户所有的 0600 普通文件。下面的命令首次生成随机令牌，保留已有文件。授权客户端用 `Authorization: Bearer <token>` 请求头提交写操作，令牌由运维通过受控渠道发放。轮换后重启 web。
 
@@ -136,7 +138,7 @@ curl -fsS http://127.0.0.1:8090/api/v1/system/status
 curl -fsS -o /dev/null http://127.0.0.1:8090/dashboard
 ```
 
-在部署机的浏览器打开 `http://127.0.0.1:8090/dashboard`。若部署机只有 SSH，可在自己电脑上执行 `ssh -N -L 8090:127.0.0.1:8090 <登录用户>@<服务器>`，再在自己电脑的浏览器打开同一个地址。用 `scripts/fertile status --json` 核对进程和 HTTP 状态。collector 在 paper Gateway 未登录或行情陈旧时可能未就绪，应连同 `system/status` 一起判断。[健康检查](../ops/health-checks.md)
+在部署机的浏览器打开 `http://127.0.0.1:8090/dashboard`。若部署机只有 SSH，可在自己电脑上执行 `ssh -N -L 8090:127.0.0.1:8090 <登录用户>@<服务器>`，再在自己电脑的浏览器打开同一个地址。用 `scripts/fertile status --json` 核对进程和 HTTP 状态。collector 在 Gateway 未登录或行情陈旧时可能未就绪，应连同 `system/status` 一起判断。[健康检查](../ops/health-checks.md)
 
 在部署机核对根路径 `/NOTICE` 和第三方许可证路径的状态码及制品正文。[第三方许可证复验](../ops/ruler-runbook.md#第三方许可证复验)
 

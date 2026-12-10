@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# IBC 3.24.2 can loop internally even with --on2fatimeout=exit.
+set -euo pipefail
+umask 077
+
+reject() {
+    printf '%s\n' fertile_ib_java_start_rejected
+    exit 77
+}
+
+reject_readonly() {
+    printf '%s\n' fertile_ib_java_readonly_rejected
+    exit 77
+}
+
+java=${FERTILE_IB_REAL_JAVA:-}
+guard=${FERTILE_IB_JAVA_GUARD_DIR:-}
+[[ $java == /* && -x $java && $guard == /* && -d $guard ]] || reject
+unset JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS
+
+# The vendor wrapper probes the JVM version twice before starting Gateway.
+if [[ $# == 1 && $1 == -XshowSettings:properties ]]; then
+    exec "$java" "$@"
+fi
+
+args=("$@")
+[[ $# -ge 3 && ${args[-3]} == ibcalpha.ibc.IbcGateway && ${args[-1]} == live ]] || reject
+vm_arg_count=$(($# - 3))
+warm=no
+option_value=no
+for arg in "${args[@]:0:vm_arg_count}"; do
+    if [[ $option_value == yes ]]; then
+        [[ $arg != @* ]] || reject
+        option_value=no
+        continue
+    fi
+    case $arg in
+        -cp|-classpath|--class-path|--add-exports|--add-opens|--add-reads|--add-modules|--enable-native-access)
+            option_value=yes
+            ;;
+        -Drestart=?*)
+            [[ $warm == no ]] || reject
+            warm=yes
+            ;;
+        -Drestart|-Drestart=|-jar|-m|--module|--module=*|--source|--source=*)
+            reject
+            ;;
+        -*) ;;
+        *) reject ;;
+    esac
+done
+[[ $option_value == no ]] || reject
+
+# Verify the generated config again in every JVM generation and hand Java the
+# verified open file so a subsequent atomic replacement cannot change it.
+expected_digest=${FERTILE_IB_INI_SHA256:-}
+[[ $expected_digest =~ ^[a-f0-9]{64}$ && -f ${args[-2]} ]] || reject_readonly
+exec {ini}<"${args[-2]}" || reject_readonly
+digest=$(sha256sum <&"$ini") || reject_readonly
+[[ ${digest%% *} == "$expected_digest" ]] || reject_readonly
+args[-2]=/proc/self/fd/$ini
+
+# A successful probe can authorize exactly one session-token restart of the
+# current JVM generation. Never allow a second credential-based start here.
+exec {lock}>"$guard/lock"
+flock -x "$lock" || reject
+generation=1
+if [[ -e $guard/generation ]]; then
+    previous=$(< "$guard/generation")
+    [[ $warm == yes && $previous =~ ^[1-9][0-9]{0,8}$ && -f $guard/restart-allowed ]] || reject
+    [[ $(< "$guard/restart-allowed") == "$previous" ]] || reject
+    rm -- "$guard/restart-allowed" || reject
+    generation=$((previous + 1))
+fi
+temp=$(mktemp "$guard/.generation.XXXXXXXX") || reject
+trap 'rm -f -- "$temp"' EXIT
+printf '%s\n' "$generation" > "$temp"
+mv -T -- "$temp" "$guard/generation" || reject
+trap - EXIT
+flock -u "$lock"
+exec {lock}>&-
+
+printf 'fertile_ib_java_started %s\n' "$generation"
+exec "$java" "${args[@]:0:vm_arg_count}" -Djava.net.preferIPv4Stack=true "${args[@]:vm_arg_count}"

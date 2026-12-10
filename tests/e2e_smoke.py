@@ -155,8 +155,10 @@ def require_fixture_environment(root, box=None):
         box = Path(box_home)
     locations = {root, box / "fertile"} if box is not None else {root}
     for location in locations:
-        require(not any(os.path.lexists(location / "secrets" / file) for file in ("ibkr-paper.env", "alerts.env")),
-                "paper credentials or an alert destination are present; fixture mode refused")
+        require(not any(os.path.lexists(location / "secrets" / file)
+                        for file in ("ibkr.env", "ibkr-paper.env", "alerts.env")),
+                "live or paper credentials or an alert destination are present; fixture mode refused")
+    require(os.environ.get("IB_ACCOUNT_MODE", "paper") == "paper", "protocol fixture requires paper mode")
     require(os.environ.get("IB_GATEWAY_ADDRESS", "127.0.0.1:4002") == "127.0.0.1:4002",
             "protocol fixture requires a loopback Gateway")
     require_fixture_listener(int(os.environ.get("FERTILE_SMOKE_FIXTURE_PID", "0")))

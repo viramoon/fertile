@@ -66,6 +66,7 @@ TEXT_RULES = {
         rf"|(?<!\w){CREDENTIAL_TOKEN_PATTERN}(?!\w)"
         r"|^[ \t]*(?:export[ \t]+)?(?:WEB_ADMIN_TOKEN|IBKR_PASSWORD|IBKR_USERNAME|DATABASE_URL|AWS_SECRET_ACCESS_KEY)"
         r"[ \t]*=[ \t]*['\"]?[A-Za-z0-9_@.:/+\-=!%?&*#\[\]]{8,}['\"]?[ \t]*(?:\#[^\r\n]*)?$"
+        r"|(?<!\w)IB_ALLOWED_ACCOUNT['\"`]?[ \t]*[:=][ \t]*['\"`]?(?:DU[A-Za-z0-9]+|U[0-9]+)(?![\w*])"
         r"|^[ \t]*(?:export[ \t]+)?DRIVE_ACCOUNT[ \t]*=[ \t]*['\"]?[ \t]*[^\s'\"#]"
         r"|^[ \t]*token[ \t]*=[ \t]*\{[^\r\n]*\"(?:access_token|refresh_token)\"[ \t]*:[ \t]*\"[^\s\"]+"
     ),

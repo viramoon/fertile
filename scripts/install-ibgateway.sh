@@ -64,4 +64,4 @@ cc -Wall -Wextra -Werror -shared -fPIC -O2 "$repo/deploy/ibgateway/loopback.c" -
 if ! cmp -s "$stage/loopback.so" "$tools/ibgateway/loopback.so"; then
     mv -T -- "$stage/loopback.so" "$tools/ibgateway/loopback.so"
 fi
-printf 'Ready: Gateway %s + IBC %s; paper loopback policy installed\n' "$IB_GATEWAY_VERSION" "$IBC_VERSION"
+printf 'Ready: Gateway %s + IBC %s; loopback policy installed for paper/live\n' "$IB_GATEWAY_VERSION" "$IBC_VERSION"

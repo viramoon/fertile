@@ -22,7 +22,7 @@
 | 进程 | 启用与交接 |
 | --- | --- |
 | `finance-api`、`web` | 环回 HTTP 读者候选检查 live、ready 和运行时兼容性。web 候选使用本次发布的静态制品。 |
-| `finance-collector` | 从实例配置选择 `ib` 或 `replay`。IBKR 只允许 paper 只读，切换中维持单一订阅拥有者。 |
+| `finance-collector` | 从实例配置选择 `ib` 或 `replay`。IBKR 使用实例配置的 paper 或 live 只读模式，切换中维持单一订阅拥有者。 |
 | `finance-collector-binance`、`finance-collector-hyperliquid` | 独立行情源的部署模板，默认关闭。Binance 的 finance 制品为 `bin/finance-binance`，`cloudbox` 和 `stable` 配置均为 `enabled: false`。首次启用前确认产品用途许可与来源交接条件。 |
 | `finance-projector` | F3 制品带 `fertile_finance.market_projector` 和 `bin/finance-market-wal` 时，可用 `FERTILE_ENABLE_FINANCE_PROJECTOR=1` 显式启用。使用 WAL 水位与投影游标判断就绪，活动投影的发布权只交给一个进程。 |
 | `finance-backtest-worker` | 现有 launcher 接入所选发布的 F13 worker 及同一发布的 `finance-strategy`。worker 启动时创建 SQLite `job_leases`，租约默认 15 秒。升级先排空并停止旧 worker，再启动新版。 |
@@ -72,7 +72,7 @@ F3 投影候选使用隔离的投影状态和 catalog。用 `finance-market-wal 
 
 发生中断时先查看 `hot-upgrade-status`，依据实际管理器、服务发布、候选进程、队列及单写者归属核对状态，再执行 `scripts/fertile hot-upgrade-reconcile "$transaction_id" --hook "$approved_hook"`。操作账户负责清理外部启动的 projector 候选。只接受与前后发布之一相符的恢复证据。若目标服务已停止，hook 必须检查租约与未完成写入，并以 `safe_to_start:true` 允许控制器启动所选版本。supervisord 已退出时，恢复命令会重新拉起守护器，并按需启动该服务的依赖。其它进程待事务完成后走常规启动流程。
 
-若实例的 `ib` collector 依赖同一 supervisord 管理的 paper Gateway，恢复依次启动缺失的 Xvfb 和 Gateway，再启动 collector。collector 已运行时重试也会补齐停止的依赖。Gateway 登录或 2FA 尚未完成时，collector 保持未就绪，事务可在确认登录后重试。Replay 与由运维单独管理 Gateway 的实例沿用各自的启动流程。
+若实例的 `ib` collector 依赖同一 supervisord 管理的 Gateway，恢复时依次启动缺失的 Xvfb 和 Gateway，再启动 collector。collector 已运行时重试也会补齐停止的依赖。Gateway 登录或 2FA 尚未完成时，collector 保持未就绪，事务可在确认登录后重试。Replay 与由运维单独管理 Gateway 的实例沿用各自的启动流程。[Gateway 运维](../ops/ibgateway.md)
 
 未完成的事务阻止两类守护器自行启动受影响服务。控制器仅在对应交接步骤或确认安全恢复后发放一次性启动许可。每次 reconcile 都要通过应用的 `reconcile-ready`，包括上次启动后就绪失败、重试时 PID 仍存在的情况。中断且未证实恢复的采集区间仍标记连续性未知。常规整栈切换与启动问题见[Ruler 手册](../ops/ruler-runbook.md#整栈维护)。
 

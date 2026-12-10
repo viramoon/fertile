@@ -151,6 +151,27 @@ class HealthwatchTest(unittest.TestCase):
         self.assertEqual([r["event"] for r in alerts], ["failure", "recovery", "failure", "recovery"])
         self.assertEqual(len({r["id"] for r in alerts}), 4)
 
+    def test_ib_key_waiting_status_notifies_once_and_clears_when_ready(self):
+        key = "service:ib-gateway:ib-key"
+        row = {"enabled": True, "state": "RUNNING", "pid": 123,
+               "application_state": "waiting_for_2fa", "application_code": "fixture-private-value"}
+        report = {"supervisor": "RUNNING", "services": {"ib-gateway": row}}
+        checks = watch.service_checks(report)
+        self.assertEqual(checks["service:ib-gateway:process"]["state"], "ok")
+        self.assertEqual(checks[key], watch.result("failed", "waiting_for_2fa (ib_key_confirmation_required)",
+                                                  code="ib_key_confirmation_required"))
+        self.alerts.notify(self.dt, checks)
+        self.alerts.notify(self.dt + timedelta(seconds=1), checks)
+        row["application_state"] = "ready"
+        checks = watch.service_checks(report)
+        self.assertEqual(checks[key], watch.result("ok", "ready"))
+        self.alerts.notify(self.dt + timedelta(seconds=2), checks)
+        self.assertEqual([(x["check"], x["event"], x["detail"]) for x in flow(self.alerts.path)],
+                         [(key, "failure", "waiting_for_2fa (ib_key_confirmation_required)"),
+                          (key, "recovery", "ready")])
+        row.update(state="disabled", application_state="waiting_for_2fa")
+        self.assertEqual(watch.service_checks(report)[key], watch.result("skipped", "disabled"))
+
     def test_public_https_failure_is_independent_and_requires_a_real_json_ready(self):
         tls = self.tls()
         with serving() as local:

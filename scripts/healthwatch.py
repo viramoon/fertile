@@ -149,6 +149,16 @@ def service_checks(report):
             name == "healthwatch" and item["state"] == "STARTING" and item["pid"] == os.getpid())
         checks[base + "process"] = (result("skipped", "disabled") if disabled else
                                    measured(running, item["state"], pid=item["pid"]))
+        if name == "ib-gateway":
+            application = item.get("application_state") if running and not disabled else None
+            if application == "waiting_for_2fa":
+                code = "ib_key_confirmation_required"
+                check = result("failed", f"waiting_for_2fa ({code})", code=code)
+            elif application == "ready":
+                check = result("ok", "ready")
+            else:
+                check = result("skipped", "disabled" if disabled else "Gateway authentication status unavailable")
+            checks[base + "ib-key"] = check
         for kind in ("live", "ready"):
             if item.get(kind + "_url"):
                 code = item[kind]

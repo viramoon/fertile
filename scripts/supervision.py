@@ -68,16 +68,18 @@ NOTIFIER_SETTINGS = {
 }
 ENABLE_SETTINGS = {"FERTILE_ENABLE_FINANCE_PROJECTOR", "FERTILE_ENABLE_WEB_NOTIFIER"}
 ROLLBACK_DB_ENV_FILE = "web-rollback-database.env"
+IB_RUNTIME_SETTINGS = {"IB_GATEWAY_ADDRESS", "IB_GATEWAY_AUTO_RESTART_TIME"}
 SUPPORTED = {
-    *WEB_RUNTIME_SETTINGS, *ENABLE_SETTINGS,
+    *WEB_RUNTIME_SETTINGS, *ENABLE_SETTINGS, *IB_RUNTIME_SETTINGS,
     "FERTILE_PROFILE", "FERTILE_MARKET_SOURCE", "FERTILE_DATA_ROOT", "FERTILE_POSTGRES_PORT",
     "FERTILE_RESEARCH_ROOT", "FERTILE_WEB_DATABASE",
-    "FINANCE_API_PORT", "FINANCE_COLLECTOR_PORT", "WEB_PORT", "IB_GATEWAY_ADDRESS",
+    "FINANCE_API_PORT", "FINANCE_COLLECTOR_PORT", "WEB_PORT",
     "FINANCE_COLLECTOR_CONFIG", "WEB_REQUIRE_FINANCE", "FERTILE_HEALTH_CONFIG", "FERTILE_PUBLIC_ORIGIN",
     "FERTILE_BACKUP_DAYS", "FERTILE_BACKUP_WEEKS", "FERTILE_BACKUP_REMOTE",
 }
 INHERIT = {
-    *(SUPPORTED - WEB_RUNTIME_SETTINGS - ENABLE_SETTINGS), "HOME", "PATH", "LANG", "LC_ALL", "TZ", "USER", "LOGNAME",
+    *(SUPPORTED - WEB_RUNTIME_SETTINGS - ENABLE_SETTINGS - IB_RUNTIME_SETTINGS),
+    "HOME", "PATH", "LANG", "LC_ALL", "TZ", "USER", "LOGNAME",
     "FERTILE_BOX_HOME", "FERTILE_ROOT", "LD_LIBRARY_PATH", "UV_CACHE_DIR",
     "FERTILE_CONTROL_PYTHON", "FERTILE_SUPERVISOR_BIN", "FERTILE_SERVICE_MANIFEST",
     "SSL_CERT_FILE", "CURL_CA_BUNDLE", "XDG_RUNTIME_DIR", "PYTHONDONTWRITEBYTECODE",
@@ -203,6 +205,10 @@ def manifest_rows(path):
     return {row["name"]: row for row in rows}
 
 
+def ibkr_selection(config):
+    return dict(mode=config.mode, secret_version=list(config.secret_version or ()))
+
+
 def local_environment(service):
     env = dict(service["env"])
     if service["env_file"]:
@@ -217,6 +223,23 @@ def local_environment(service):
                                                      ("WEB_SMTP_HOST", "WEB_SMTP_FROM", "WEB_SMTP_TO")):
             raise ValueError("invalid web-notifier settings")
         env.update(local)
+    if selected := service.get("ibkr_selection"):
+        from ibkr_config import ACCOUNT_KEYS, AUTO_RESTART_TIME, GATEWAY_ADDRESS, LOGIN_KEYS, load_ibkr
+
+        for key in ACCOUNT_KEYS | LOGIN_KEYS | IB_RUNTIME_SETTINGS:
+            env.pop(key, None)
+        config = load_ibkr(ROOT, address=service["env"].get(GATEWAY_ADDRESS),
+                           restart_time=service["env"].get(AUTO_RESTART_TIME),
+                           read=False, required=bool(selected["secret_version"]))
+        if ibkr_selection(config) != selected:
+            raise ValueError("ibkr_configuration_changed")
+        env[GATEWAY_ADDRESS] = config.address
+        if service.get("ibkr_client"):
+            env["IB_ACCOUNT_MODE"] = config.mode
+            if config.allowed_account is not None:
+                env["IB_ALLOWED_ACCOUNT"] = config.allowed_account
+        else:
+            env[AUTO_RESTART_TIME] = config.restart_time
     if service.get("pinned") and "WEB_STATIC_ROOT" in env:
         env["WEB_AUTO_MIGRATE"] = "false"
     return env
@@ -232,6 +255,9 @@ def rollback_database_url(value, database):
 
 
 def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=None):
+    from ibkr_config import (ACCOUNT_KEYS, AUTO_RESTART_TIME, GATEWAY_ADDRESS, LEGACY_SECRET, LOGIN_KEYS,
+                             UNIFIED_SECRET, GatewayError, load_ibkr)
+
     if use_pins is None:
         use_pins = release is None
     release = release_path() if release is None else release
@@ -250,6 +276,13 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
     if profile not in ("cloudbox", "stable"):
         raise ValueError("unsupported profile")
     source, data = market_data(settings)
+    ib_config, ib_error = None, ""
+    if source == "ib":
+        try:
+            ib_config = load_ibkr(ROOT, address=settings.get(GATEWAY_ADDRESS),
+                                  restart_time=settings.get(AUTO_RESTART_TIME), read=False, required=False)
+        except GatewayError as error:
+            ib_error = str(error)
     research_base = ROOT / "data/research"
     research = Path(settings.get("FERTILE_RESEARCH_ROOT", research_base))
     if (not (research.is_relative_to(research_base) or research == data / "research")
@@ -275,7 +308,8 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                   PGPORT=port(settings.get("FERTILE_POSTGRES_PORT", 5432)), PGDATABASE=web_db)
     web_settings = {key: value for key, value in settings.items() if key in WEB_RUNTIME_SETTINGS}
     common.update({key: value for key, value in settings.items()
-                   if key not in common and key not in web_settings and key not in ENABLE_SETTINGS})
+                   if key not in common and key not in web_settings and key not in ENABLE_SETTINGS
+                   and key not in IB_RUNTIME_SETTINGS})
     common["FERTILE_POSTGRES_PORT"] = common["PGPORT"]
     base = {k: os.environ[k] for k in INHERIT if k in os.environ}
     services = {}
@@ -342,14 +376,32 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                 raise ValueError(f"{setting} must be 0 or 1")
             if value == "0":
                 skip = "disabled"
-        if not skip and row.get("ib"):
-            secret_dir = ROOT / "secrets"
-            if source == "replay":
+        ib_client = name in {"finance-api", "finance-collector"}
+        ib_gateway = row.get("ib")
+        ib_selected = None
+        if ib_client or ib_gateway:
+            for key in ACCOUNT_KEYS | LOGIN_KEYS | IB_RUNTIME_SETTINGS:
+                env.pop(key, None)
+            if not skip and source == "ib":
+                skip = ib_error
+                if not skip and ib_gateway and ib_config.secret_version is None:
+                    skip = "needs_credentials"
+                if not skip:
+                    mode_aware = custom or all((path / "fertile/scripts/ibkr_config.py").is_file()
+                                               for path in (release, service_release))
+                    if mode_aware:
+                        ib_selected = ibkr_selection(ib_config)
+                        env[GATEWAY_ADDRESS] = ib_config.address
+                        if ib_gateway:
+                            env[AUTO_RESTART_TIME] = ib_config.restart_time
+                    elif ib_config.mode == "live" or ib_config.allowed_account is not None:
+                        skip = "ibkr_release_incompatible"
+                    elif ib_gateway:
+                        skip = check_secret(ROOT / "secrets" / LEGACY_SECRET)
+                    else:
+                        env[GATEWAY_ADDRESS] = ib_config.address
+            elif not skip and ib_gateway:
                 skip = "disabled"
-            elif secret_dir.resolve() != secret_dir:
-                skip = "invalid_credentials_permissions"
-            else:
-                skip = check_secret(secret_dir / "ibkr-paper.env")
         extra = [expand(s) for s in row.get("requires_bins", [])]
         if not skip and any(not shutil.which(binary, path=env.get("PATH")) for binary in [cmd[0], *extra]):
             skip = "missing_binary"
@@ -365,7 +417,7 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         if rollback_web_process:
             env_file = ROLLBACK_DB_ENV_FILE
         elif env_file and (not skip or not setting):
-            if Path(env_file).name != env_file or env_file == "ibkr-paper.env":
+            if Path(env_file).name != env_file or env_file in {UNIFIED_SECRET, LEGACY_SECRET}:
                 raise ValueError("invalid service env_file")
             secret_path = ROOT / "secrets" / env_file
             secret_state = check_secret(secret_path)
@@ -399,6 +451,8 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                               limits={"nofile": nofile, "stop_seconds": stop_seconds}, volumes=volumes,
                               live_url=expand(row["live"]) if row.get("live") else None,
                               ready_url=expand(row["ready"]) if row.get("ready") else None)
+        if ib_selected is not None:
+            services[name].update(ibkr_selection=ib_selected, ibkr_client=ib_client)
         if rollback_web_process:
             services[name]["rollback_external_database"] = web_db
     web = services.get("web")
@@ -858,10 +912,12 @@ def report():
             if name == "ib-gateway" and not svc["skip"] and state == "RUNNING":
                 try:
                     gateway = json.loads((RUN / "ibgateway/state.json").read_text())
-                    app_state = gateway.get("state")
-                    if app_state in ("startup", "ready", "backoff", "needs_credentials", "needs_attention"):
+                    app_state = gateway.get("state") if isinstance(gateway, dict) else None
+                    if app_state in ("startup", "ready", "backoff", "needs_credentials", "needs_attention", "waiting_for_2fa"):
                         services[name]["application_state"] = app_state
-                        if gateway.get("code") == "login_or_2fa":
+                        if app_state == "waiting_for_2fa":
+                            services[name]["application_code"] = "ib_key_confirmation_required"
+                        elif gateway.get("code") == "login_or_2fa":
                             services[name]["application_code"] = "login_or_2fa"
                 except (OSError, ValueError):
                     pass  # Process startup may precede the first published state.
@@ -955,6 +1011,8 @@ def main():
             print(f"supervisord {data['supervisor']} pid={data['supervisor_pid']}")
             for name, item in data["services"].items():
                 extra = " " + item["application_state"] if "application_state" in item else ""
+                if "application_code" in item:
+                    extra += " (" + item["application_code"] + ")"
                 print(f"{name:24} {item['state']:24} pid={item['pid']} live={item['live']} ready={item['ready']}{extra}")
         return
     if args.action == "logs":

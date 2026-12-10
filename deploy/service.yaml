@@ -10,11 +10,9 @@ release:
 profiles:
   cloudbox:
     persistent_root: /home/box/fertile
-    account_policy: paper-only
     managers: [supervisord, tini-supervisord]
   stable:
     persistent_root: /var/lib/fertile
-    account_policy: paper-only
     managers: [systemd, supervisord, tini-supervisord]
 components:
   - name: finance
@@ -69,16 +67,28 @@ infrastructure:
     public_origin: null
   ib_gateway:
     host: 127.0.0.1
-    paper_port: 4002
-    account: paper
+    default_account_mode: paper
+    account_mode_key: IB_ACCOUNT_MODE
+    allowed_account_key: IB_ALLOWED_ACCOUNT # live 必填，paper 可选
+    address_env: IB_GATEWAY_ADDRESS
+    ports: {paper: 4002, live: 4001}
     read_only: true
-    credentials_file: secrets/ibkr-paper.env # 相对于所选持久根目录
+    credentials_file: secrets/ibkr.env # 运行账户所有的 0600 普通文件，相对于持久根
+    legacy_paper_credentials_file: secrets/ibkr-paper.env
+    daily_restart: {env: IB_GATEWAY_AUTO_RESTART_TIME, default_utc: "23:45"}
+    live_ib_key:
+      reauthentication: {day: Sunday, time: "01:00", timezone: America/New_York}
+      waiting_state: waiting_for_2fa
+      error_code: ib_key_confirmation_required
     install: scripts/install-ibgateway.sh
     check: scripts/ib-check.sh
+    status: scripts/ibgateway.sh status
     run: scripts/ibgateway.sh run
     display: scripts/ibgateway.sh xvfb
     state: data/ibgateway
+    live_state: data/ibgateway-live
     logs: logs/ibgateway
+    runbook: ops/ibgateway.md
 paths: # 均相对于持久根，默认值见 profiles，可用 FERTILE_ROOT / FERTILE_BOX_HOME 覆盖。
   # 持久根、独立数据根和运维导出目录均须在四仓工作树外，见 data_publication_policy。
   releases: releases
