@@ -74,6 +74,62 @@ class T3aContractTests(unittest.TestCase):
                     if expected:
                         self.assertIn("PR 描述缺少 Closes #<号>", result.stderr)
 
+    def test_docs_pr_gate_limits_refs_only_to_the_exact_w17_update(self):
+        script = step_script("docs-check", "docs", "检查文档与 PR 描述")
+        body = "Refs #44\n\n## 测试结果\n合成检查。"
+        old = "87283ffa99ad36d1d57bdd44867741bc23eab247"
+        new = "9bab40608606489b3ef2ffaaab05e496d2fc3f3d"
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            write_python_launcher(directory, sys.executable)
+            checkout = directory / "checkout"
+            subprocess.run(["git", "clone", "--quiet", "--no-hardlinks", str(ROOT), str(checkout)],
+                           check=True, capture_output=True, text=True, timeout=15)
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-c", "user.name=Synthetic Test", "-c", "user.email=test@example.invalid",
+                     "-c", "commit.gpgsign=false", *args], cwd=checkout,
+                    check=True, capture_output=True, text=True, timeout=15,
+                ).stdout.strip()
+
+            original = git("rev-parse", "HEAD")
+
+            def synthetic_merge(prior, target, *, mode="160000", extra="contracts/README.md"):
+                git("reset", "--hard", original)
+                git("update-index", "--cacheinfo", f"160000,{prior},web")
+                base = git("commit-tree", git("write-tree"), "-p", original, "-m", "Synthetic base")
+                git("update-index", "--cacheinfo", f"{mode},{target},web")
+                path = checkout / extra
+                path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+                git("add", "--", extra)
+                tree = git("write-tree")
+                tip = git("commit-tree", tree, "-p", base, "-m", "Synthetic change")
+                merge = git("commit-tree", tree, "-p", base, "-p", tip, "-m", "Synthetic merge")
+                git("reset", "--hard", merge)
+                return base
+
+            def check(base, description, expected_error=None):
+                env = {**os.environ, "PATH": f"{directory}:{os.environ['PATH']}",
+                       "HEAD_REF": "issue-44-web-w17-gitlink", "BASE_SHA": base, "PR_BODY": description}
+                result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=checkout,
+                                        env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, int(expected_error is not None), result.stderr)
+                if expected_error is not None:
+                    self.assertIn(expected_error, result.stderr)
+
+            base = synthetic_merge(old, new)
+            check(base, body)
+            check(base, body.replace("#44", "#45"), "缺少 Refs #44")
+            check(base, f"{body}\nFixes viramoon/fertile#44", "W17 PR 只引用 issue")
+            check(base, "Refs #44", "PR 描述缺少测试结果")
+            check(original, body, "W17 PR 基准与检出提交不符")
+            check(base[:7], body, "W17 PR 缺少基准提交")
+            check(synthetic_merge(new, old), body, "W17 PR 的 web gitlink 不符")
+            blob = git("rev-parse", "HEAD:README.md")
+            check(synthetic_merge(old, blob, mode="100644"), body, "W17 PR 的 web gitlink 不符")
+            check(synthetic_merge(old, new, extra="README.md"), body, "W17 PR 变更超出允许路径")
+
     def test_docs_python_launcher_preserves_virtualenv(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)

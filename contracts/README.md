@@ -33,6 +33,10 @@ CI 在同一作业继续执行完整导出和生成检查。若祖先和新 gitl
 
 负向演练在一次性克隆中分别改动快照格式、生产者提交号、Rust 和 TypeScript 生成代码及版本化读流文件。生产者提交号用例覆盖缺失提交、无祖先关系、未提交的消费方标记和祖先契约字节变化。只运行依赖 Git 的指针用例时，可使用 `bash tests/contract-drift.sh --pins-only`。W4 过渡条件只接受此前核对的固定提交组合。锁定 W6 时，演练还会切换至仍使用 W2a 快照的 U5 gitlink，核对契约检查拒绝该组合。
 
+### W17 指针更新
+
+W17 将 web 的 finance 客户端按路由组隔离熔断状态，继续使用既有 HTTP 与读流契约。fertile 在 `issue-44-web-w17-gitlink` 更新 web gitlink 并运行上述集成验证。PR 使用 `Refs #44`，端到端验收继续由 #44 跟踪。文档门禁从 GitHub 提供的 PR 基准比较合并候选，只接受 `87283ffa99ad36d1d57bdd44867741bc23eab247` 到 `9bab40608606489b3ef2ffaaab05e496d2fc3f3d` 的 web gitlink 变更及本次门禁、回归和文档更新。所有 PR 均需填写测试结果，其余分支继续使用 `Closes #<号>`。[W17](https://github.com/viramoon/web/pull/58) · [端到端验收](https://github.com/viramoon/fertile/issues/44)
+
 ### T7 回测提交与匿名续页
 
 隔离验收经 web 的 `POST /api/v1/strategies/validate`、`POST /api/v1/strategies` 和版本详情选中已登记的策略。以 `Idempotency-Key` 调用 `POST /api/v1/backtests`，核对快照发布前的 `422 no_data` 和发布后的 `202`。通过 `/api/v1/backtests/by-key` 找回作业 ID，在详情核对选中版本、策略哈希、快照哈希和模拟结果。
