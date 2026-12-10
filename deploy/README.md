@@ -7,3 +7,17 @@ finance API 和采集器分别在本机环回的 8081、8082 端口提供健康�
 上述文件和工具保存在部署根内，`stable` 默认使用 `/var/lib/fertile`，`cloudbox` 默认使用 `/home/box/fertile`。环境变量 `FERTILE_ROOT`、`FERTILE_BOX_HOME` 可覆盖默认根。部署锁定三个 gitlink，按 fertile 提交写入 `releases/`，`current` 指向整栈基准。完成应用兼容检查与就绪门槛后，可单独更新服务的发布指针。[热升级与本机接口](hot-upgrade.md)
 
 生产发版的统一版本来自 VERSION。工具引导和云盒子恢复见 [bootstrap](bootstrap.md)，云盒子的守护选型见 [ADR-002](../docs/adr/ADR-002-process-supervision.md)。
+
+## 核心服务的目录与启动边界
+
+| 进程 | 在 `${data}` 内声明为可写 | 只读数据目录 |
+| --- | --- | --- |
+| `finance-api` | `finance-state/backtests` | `catalog`、`finance-state/{bars,collector,decisions,factor-research,market-projection,market-wal}` 以及 `${research}` |
+| `finance-collector` | `catalog`、`finance-state/collector` | |
+| `finance-backtest-worker` | `finance-state/backtests` | `${research}` |
+
+API 的队列数据库同时承载作业、策略登记和回放输入快照。worker 的租约锁、临时作业目录、日志和结果都在队列目录下。首次建立队列或采集状态时仍可创建所需父目录。核心采集器写 Nautilus catalog、采集状态和回放起点，并在 catalog 根探测可写性。WAL 由独立行情生产者写入。
+
+`ro` 与 `rw` 声明进程的预期读写归属。systemd 使用声明路径生成 `RequiresMountsFor`，核对为这些目录提供存储的文件系统。可选数据子目录可以尚未生成。实际访问沿用宿主文件系统权限。单服务热升级的兼容检查要求 `after` 和卷布局一致，卷布局变化属于整栈维护范围。[热升级边界](hot-upgrade.md#升级与兼容回退)
+
+web 的 systemd 启动关系面向 PostgreSQL。回测 worker 停止时，web 可提供页面和状态查询。finance API 不可用时，默认 `/healthz/ready` 在 PostgreSQL 和静态首页正常的前提下返回 `200 degraded`。启用 `WEB_REQUIRE_FINANCE` 时，finance 不可用返回 `503 not_ready`。回测作业执行仍依赖 worker。

@@ -75,11 +75,18 @@ class Render(unittest.TestCase):
                 rendered = units.render(root, "a" * 40, "trader", "trading", mounts={mount})
             units.validate_units(rendered)
             collector = rendered["fertile-finance-collector.service"]
-            self.assertIn(f'RequiresMountsFor="{root}" "{data}"\n', collector)
+            self.assertIn(f'RequiresMountsFor="{root}" "{data}/catalog" '
+                          f'"{data}/finance-state/collector"\n', collector)
             self.assertIn(f'Environment="FERTILE_SYSTEMD_DATA_ROOT={data}"\n', collector)
             self.assertIn(units.quote(f"FERTILE_SYSTEMD_MOUNTS={json.dumps([str(mount)])}"), collector)
-            self.assertIn(f'RequiresMountsFor="{root}" "{data}" "{research}"\n',
-                          rendered["fertile-finance-api.service"])
+            api = rendered["fertile-finance-api.service"]
+            self.assertIn(f'RequiresMountsFor="{root}" "{data}/finance-state/backtests" "{data}/catalog" '
+                          f'"{data}/finance-state/bars" "{data}/finance-state/collector" '
+                          f'"{data}/finance-state/decisions" "{data}/finance-state/factor-research" '
+                          f'"{data}/finance-state/market-projection" "{data}/finance-state/market-wal" '
+                          f'"{research}"\n', api)
+            worker = rendered["fertile-finance-backtest-worker.service"]
+            self.assertIn(f'RequiresMountsFor="{root}" "{data}/finance-state/backtests" "{research}"\n', worker)
             self.assertNotIn(str(data), rendered["fertile-web.service"].split("[Service]")[0])
 
     def test_replay_uses_its_own_data_path_by_default(self):
@@ -87,7 +94,8 @@ class Render(unittest.TestCase):
             root = Path(directory)
             rendered = units.render(root, "a" * 40, "trader", "trading",
                                     settings={"FERTILE_MARKET_SOURCE": "replay"}, mounts=set())
-            self.assertIn(f'RequiresMountsFor="{root}" "{root}/data/replay"\n',
+            self.assertIn(f'RequiresMountsFor="{root}" "{root}/data/replay/catalog" '
+                          f'"{root}/data/replay/finance-state/collector"\n',
                           rendered["fertile-finance-collector.service"])
 
     def test_configured_external_root_without_known_parent_requires_mount(self):
@@ -131,7 +139,13 @@ class Render(unittest.TestCase):
         manifest = yaml.safe_load((REPO / "deploy/services.yaml").read_text())["services"]
         self.assertEqual(tuple(rendered), (*map(units.service_unit, [row["name"] for row in manifest[:5]]), units.TARGET))
         units.validate_units(rendered)
-        previous = None
+        startup_edges = {
+            "postgres": [],
+            "finance-api": ["postgres"],
+            "finance-collector": ["finance-api"],
+            "finance-backtest-worker": ["finance-collector"],
+            "web": ["postgres"],
+        }
         for name in units.SERVICES:
             unit = units.service_unit(name)
             content = rendered[unit]
@@ -139,9 +153,10 @@ class Render(unittest.TestCase):
             self.assertIn('Environment="FERTILE_ROOT=/srv/fertile \\"%%i\\"$stack"', content)
             self.assertIn(f'ExecStart=:/bin/bash "{units.quote(root)[1:-1]}/releases/', content)
             self.assertIn(f" run {name}", content)
-            if previous:
-                self.assertIn(f"After={previous}", content)
-            previous = unit
+            after = [line.removeprefix("After=") for line in content.splitlines() if line.startswith("After=")]
+            expected = " ".join(map(units.service_unit, startup_edges[name]))
+            self.assertEqual(after, [expected] if expected else [])
+        self.assertIn("Wants=fertile-postgres.service\n", rendered["fertile-web.service"])
         self.assertIn("ExecStartPost=", rendered["fertile-postgres.service"])
         with self.assertRaisesRegex(ValueError, "non-root"):
             units.render(root, "a" * 40, "root", "trading")

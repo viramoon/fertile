@@ -40,6 +40,8 @@ finance CI 从上游源码构建 wheel，缓存以 source commit + 工具链 / l
 
 集成作业在临时 PostgreSQL 中验证旧连接布局下的空库可由真实的 `web migrate` 初始化。作业另行恢复仅含 W1 前迁移记录的库，验证受管角色应用 `20261126000000`、保留既有数据并支持重复迁移。
 
+Cross-repository integration 的 PR 与分支推送流程保留受监管合成回放冒烟。制品核验后，工作流用只读绑定挂载将确定性合成 CSV 临时提供给已锁定的 DemoStrategy 示例。示例摘要和 worker 冒烟执行原实现。作业停止服务后卸载该文件，再校验原制品的摘要和提交来源。若停止失败，合成挂载保留至 runner 销毁。T7 通过手动工作流的 `run_t7` 选项单独开启，默认关闭。[T7 验收说明](v1-integration.md#t7-合成回放验收)
+
 ### 总仓集成作业的 Nautilus wheel 缓存
 
 [集成工作流](../.github/workflows/integration.yml) 先完成锁定工具链的安装和校验，再按精确 key 恢复 `$FINANCE_BUILD_ROOT/wheels`。该目录含源码构建的 wheel、`SHA256SUMS` 和 `source-commit`。key 将 finance gitlink（含构建脚本、锁文件、Nautilus gitlink）与总仓工具链配置、bootstrap 与发布构建脚本、工作流、runner 镜像版本、系统库版本绑定，并包含构建模式、精度、架构、Rust 和 Clang 版本输出及 Python SOABI。命中后，finance 仍按冻结锁文件同步环境，校验 wheel 的 SHA256 与源码提交，重新安装并导入原生扩展。发布构建也会验证 wheel 与发布目录。

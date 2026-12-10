@@ -11,7 +11,17 @@
     {
       "name": "finance-api", "systemd": true, "role": "reader", "after": ["postgres"],
       "directory": "${release}/finance", "command": ["${release}/bin/finance-api"],
-      "volumes": {"${data}": "rw", "${research}": "ro"},
+      "volumes": {
+        "${data}/finance-state/backtests": "rw",
+        "${data}/catalog": "ro",
+        "${data}/finance-state/bars": "ro",
+        "${data}/finance-state/collector": "ro",
+        "${data}/finance-state/decisions": "ro",
+        "${data}/finance-state/factor-research": "ro",
+        "${data}/finance-state/market-projection": "ro",
+        "${data}/finance-state/market-wal": "ro",
+        "${research}": "ro"
+      },
       "limits": {"nofile": 4096},
       "live": "http://127.0.0.1:${finance_port}/healthz/live",
       "ready": "http://127.0.0.1:${finance_port}/healthz/ready"
@@ -21,7 +31,7 @@
       "source": "${market_source}", "sources": ["ib", "replay"],
       "directory": "${release}/finance", "command": ["${release}/bin/finance-collector"],
       "requires_bins": ["${release}/runtime/venv/bin/python"],
-      "volumes": {"${data}": "rw"},
+      "volumes": {"${data}/catalog": "rw", "${data}/finance-state/collector": "rw"},
       "limits": {"nofile": 4096},
       "live": "http://127.0.0.1:${collector_port}/healthz/live",
       "ready": "http://127.0.0.1:${collector_port}/healthz/ready"
@@ -31,11 +41,11 @@
       "directory": "${release}/finance", "command": ["${release}/finance/scripts/finance-backtest-worker"],
       "environment": {"FINANCE_STRATEGY_BIN": "${release}/bin/finance-strategy"},
       "requires_bins": ["${release}/runtime/venv/bin/python", "uv"],
-      "volumes": {"${data}": "rw", "${research}": "ro"},
+      "volumes": {"${data}/finance-state/backtests": "rw", "${research}": "ro"},
       "limits": {"nofile": 8192, "stop_seconds": 60}
     },
     {
-      "name": "web", "systemd": true, "role": "reader", "after": ["finance-backtest-worker", "postgres"],
+      "name": "web", "systemd": true, "role": "reader", "after": ["postgres"],
       "wants": ["postgres"], "local_database_role": "fertile_web",
       "directory": "${release}/web", "command": ["${release}/bin/web"],
       "env_file": "web-database.env", "env_file_optional": true,
