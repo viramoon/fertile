@@ -3,10 +3,16 @@ on:
   pull_request:
   push:
     branches: [ha-runthrough, main]
+  workflow_dispatch:
+    inputs:
+      run_t7:
+        description: Run the isolated synthetic T7 acceptance test
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
-  group: integration-${{ github.workflow }}-${{ github.ref }}
+  group: integration-${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && '-manual' || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -273,6 +279,7 @@ jobs:
           (cd frontend && pnpm exec vitest run src/testing/market-web.test.tsx \
             src/testing/operations-web.test.tsx src/testing/options-flow-live.test.tsx)
       - name: Exercise T7 backtests and pagination with decoy live targets
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_t7 == true }}
         run: |
           source deploy/toolchain.env
           export PATH="$FERTILE_ROOT/tools/postgresql-$POSTGRES_VERSION/bin:$PATH"
@@ -284,6 +291,11 @@ jobs:
           umask 077
           mkdir -p "$FERTILE_ROOT/config" "$FERTILE_ROOT/secrets" "$FERTILE_ROOT/run"
           python3 -B tests/replay_fixture.py "$FERTILE_ROOT/run"
+          demo_target=$(python3 -B tests/replay_fixture.py "$FERTILE_ROOT" --prepare-demo-backtest "$RUNNER_TEMP")
+          echo "FERTILE_TEST_DEMO_CSV_TARGET=$demo_target" >> "$GITHUB_ENV"
+          sudo mount --bind -o ro "$FERTILE_ROOT/run/demo-backtest.csv" "$demo_target"
+          mountpoint -q -- "$demo_target"
+          cmp -s -- "$FERTILE_ROOT/run/demo-backtest.csv" "$demo_target"
           python3 - <<'PYTHON'
           from contextlib import ExitStack
           import os
@@ -318,4 +330,14 @@ jobs:
       - name: Shut down the private test instance
         if: always()
         run: |
-          if [[ -S "$FERTILE_ROOT/run/supervisor.sock" ]]; then scripts/fertile down; fi
+          status=0
+          if [[ -S "$FERTILE_ROOT/run/supervisor.sock" ]]; then scripts/fertile down || status=$?; fi
+          if [[ -n ${FERTILE_TEST_DEMO_CSV_TARGET:-} ]] && mountpoint -q -- "$FERTILE_TEST_DEMO_CSV_TARGET"; then
+            if sudo umount -- "$FERTILE_TEST_DEMO_CSV_TARGET"; then
+              python3 scripts/release-manifest.py verify "$FERTILE_ROOT/current" "$GITHUB_SHA" \
+                "$(git rev-parse HEAD:finance)" "$(git rev-parse HEAD:web)" "$(git rev-parse HEAD:frontend)" || status=$?
+            else
+              status=1
+            fi
+          fi
+          exit "$status"

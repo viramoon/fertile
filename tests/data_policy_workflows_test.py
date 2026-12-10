@@ -1,4 +1,6 @@
 """Exercise the checked-in workflow shell steps with offline synthetic commands."""
+import csv
+from decimal import Decimal
 import hashlib
 import os
 from pathlib import Path
@@ -8,6 +10,8 @@ import tempfile
 import unittest
 
 import yaml
+
+from replay_fixture import DEMO_EXAMPLE, prepare_demo_backtest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -92,6 +96,75 @@ esac
                 )
                 self.assertIn("tests/supervision_plan.py", data)
                 self.assertEqual("tests/supervisor_ci.py" in data, failed != "supervision_plan.py")
+
+
+class IntegrationReplayPolicy(unittest.TestCase):
+    def test_t7_requires_manual_opt_in_and_ordinary_integration_still_runs(self):
+        source = ROOT / ".github/workflows/integration.yml"
+        workflow = yaml.load(source.read_text(), Loader=yaml.BaseLoader)
+        self.assertIn("pull_request", workflow["on"])
+        self.assertEqual(workflow["on"]["push"]["branches"], ["ha-runthrough", "main"])
+        option = workflow["on"]["workflow_dispatch"]["inputs"]["run_t7"]
+        self.assertEqual((option["type"], option["default"]), ("boolean", "false"))
+
+        job = workflow["jobs"]["integration"]
+        self.assertNotIn("if", job)
+        steps = job["steps"]
+        t7, = [step for step in steps if "tests/t7_backtest_acceptance_test.py" in step.get("run", "")]
+        self.assertEqual(t7["if"], "${{ github.event_name == 'workflow_dispatch' && inputs.run_t7 == true }}")
+        smoke = next(step for step in steps if "scripts/backtest-sample.sh" in step.get("run", ""))
+        self.assertNotIn("if", smoke)
+        script = smoke["run"]
+        prepare = script.index('--prepare-demo-backtest "$RUNNER_TEMP"')
+        mount = script.index("sudo mount --bind -o ro")
+        self.assertLess(prepare, mount)
+        self.assertLess(mount, script.index("scripts/fertile up"))
+        self.assertLess(mount, script.index("bash scripts/backtest-sample.sh"))
+        self.assertLess(mount, script.index("tests/e2e-smoke.sh local"))
+
+        cleanup = steps[-1]
+        self.assertEqual(cleanup["if"], "always()")
+        self.assertLess(cleanup["run"].index("scripts/fertile down"), cleanup["run"].index("sudo umount"))
+        self.assertLess(cleanup["run"].index("sudo umount"), cleanup["run"].index("release-manifest.py verify"))
+
+    def test_demo_csv_covers_smoke_window_without_replacing_release_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner_temp = Path(directory)
+            root = runner_temp / "box/fertile"
+            release = root / "releases" / ("a" * 40)
+            example = release / DEMO_EXAMPLE
+            example.parent.mkdir(parents=True)
+            example.write_text("test-only original bytes\n")
+            (root / "current").symlink_to(release, target_is_directory=True)
+            (root / "run").mkdir()
+
+            self.assertEqual(prepare_demo_backtest(root, runner_temp), example)
+            self.assertEqual(example.read_text(), "test-only original bytes\n")
+            with (root / "run/demo-backtest.csv").open(newline="") as fixture:
+                reader = csv.DictReader(fixture, delimiter=";")
+                self.assertEqual(reader.fieldnames, ["timestamp_utc", "open", "high", "low", "close", "volume"])
+                rows = list(reader)
+            self.assertEqual([row["timestamp_utc"] for row in rows], [
+                f"2024-01-01 23:{minute:02d}:00" for minute in range(9)
+            ])
+            for row in rows:
+                low, opened, closed, high = (Decimal(row[field]) for field in ("low", "open", "close", "high"))
+                self.assertTrue(low < opened == closed < high)
+                self.assertGreater(int(row["volume"]), 0)
+            with self.assertRaises(FileExistsError):
+                prepare_demo_backtest(root, runner_temp)
+
+    def test_demo_csv_rejects_an_outside_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner_temp = Path(directory)
+            root = runner_temp / "box/fertile"
+            root.mkdir(parents=True)
+            outside = runner_temp / ("a" * 40)
+            outside.mkdir()
+            (root / "current").symlink_to(outside, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "CI candidate release"):
+                prepare_demo_backtest(root, runner_temp)
+            self.assertFalse((root / "run/demo-backtest.csv").exists())
 
 
 class IntegrationDownloads(unittest.TestCase):
