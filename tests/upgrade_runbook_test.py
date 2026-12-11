@@ -137,12 +137,9 @@ class UpgradeRunbookTests(unittest.TestCase):
         self.assertIn("旧代码不得连接新版写过的数据库", guide)
         self.assertRegex(guide, r"原目标上的回退只在无新增迁移[^。]*兼容[^。]*未被新版写过时适用")
 
-    def test_t3c_checklist_matches_migration_head_and_t5_recovery(self):
+    def test_t3c_checklist_preserves_historical_migration_head_and_t5_recovery(self):
         guide = section(RUNBOOK, "v1 T3c 第 3 批运行时核对")
-        manifest = (ROOT / "deploy/service.yaml").read_text()
-        migration_head = re.search(r'(?m)^    migration_head: "(\d+)"', manifest)
-        self.assertIsNotNone(migration_head)
-        self.assertIn(f"`{migration_head[1]}`", guide)
+        self.assertIn("`20261127074531`", guide)
         self.assertIn("从 T3b 升级无新增 SQL 迁移", guide)
         self.assertIn(f"#{RECOVERY})", guide)
         self.assertIn("T3b 发布 `aa5d6ce00833af86bddba5dccfa9679b2343241a`", guide)

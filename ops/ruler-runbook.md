@@ -40,6 +40,10 @@ source "${FERTILE_ROOT:?先设置实例的持久根}/env.sh"
 curl -fsS http://127.0.0.1:8090/api/v1/backtests/sample
 ~~~
 
+## 当前 Web 数据库迁移
+
+当前锁定的 Web 新增业务告警条件、外部市场日历和博客文章三项迁移。保留迁移前快照，在新版业务进程启动前执行候选制品的 `web migrate`。核对目标库的 SQLx 台账已成功应用到候选版本部署清单的 `migration_head`。[部署清单](../deploy/service.yaml) · [迁移与受监管启动](#受监管启停与手动排空)
+
 ## v1 阶段 0 重新部署
 
 在维护窗口部署通过集成验收的 fertile 提交。该版本锁定 finance `b21f241`、web `90662db` 和 frontend `6eedc3d`。

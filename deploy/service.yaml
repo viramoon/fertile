@@ -39,7 +39,7 @@ components:
     target: cloudbox # 当前压测部署，普通服务器使用 stable profile
     command: current/bin/web serve
     migrate: current/bin/web migrate
-    migration_head: "20261127074531" # T3c 沿用 W5 主动静默迁移；从 T3b 升级无新增 SQL 文件。
+    migration_head: "20261210001000"
     host: 127.0.0.1
     port: 8090
     health: {live: /healthz/live, ready: /healthz/ready, system: /api/v1/system/status}
