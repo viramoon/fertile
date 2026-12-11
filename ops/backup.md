@@ -2,6 +2,10 @@
 
 巡检默认每天 UTC 03:00 调用一次 `scripts/backup.sh`。时间和备份过期阈值由 [巡检配置](../deploy/healthwatch.yaml) 决定。手动执行相同命令会输出完成的目录名。每个快照保存在 `$FERTILE_ROOT/backups/<UTC 时间戳>/`，只有在文件落盘、生成 SHA256 清单后才以该名称发布。并发备份与正式恢复由 `run/backup.lock` 串行化。
 
+备份账户无法列出待复制的目录或暂存目录时，命令会退出并报告出错路径。上一次成功的恢复点仍可使用。检查该路径的挂载状态和目录权限，修复后重新运行 `scripts/backup.sh`。
+
+快照按实际复制的目录记录 `snapshot.json` 的 `trees` 字段。如果旧快照将目录标为缺失，却保存了该目录下的内容，恢复预检会点名该目录并终止，避免正式恢复时遗漏文件。
+
 ## 数据与位置
 
 - PostgreSQL 17 使用 `pg_dump --format=custom --create` 导出整个 web 库，包含表、数据、自增序列和数据库级权限。集群角色、服务器扩展或自定义表空间须在目标 PG 实例先准备好。
@@ -171,6 +175,8 @@ scripts/restore.sh "$snapshot" --dry-run
 ```
 
 `--dry-run` 核对所有文件的 SHA256、快照结构、行情来源和 PG 归档格式。仅传快照时可在 PostgreSQL 停止期间运行。同时指定 `--target-data-root` 和 `--target-database` 后，dry-run 还会核对路径和库名是否合法，并检查数据根、各目标目录及目标库是否被占用。检查需要连到 PostgreSQL 的 `postgres` 维护库。目标库不存在时视为空，已存在时须能连接该库并读取其应用 schema、对象定义和大对象元数据。数据库不可达或查询失败时，命令会在标准错误中点名目标库并退出 1。
+
+预检先将快照中的文件名与 `SHA256SUMS` 核对。缺件或多件时直接报告相对路径，文件集合一致后才读取内容。遇到首个摘要不符的文件时，错误信息含 `checksum differs for` 和该文件的相对路径。含封存 WAL 的快照在这次预检中对每个段计算一次 SHA256，同时核对快照清单和 WAL 清单。发现差异时可改选其他恢复点，再次运行 `--dry-run`。
 
 发现占用且未加 `--overwrite` 时，命令在标准错误中输出 `non-empty restore directory` 或 `non-empty target database`，点名目标并退出 1。加 `--overwrite` 后，占用目标会收到 `Warning:`，说明正式恢复会替换、移除或保留哪些内容。其余检查都通过时退出 0。以退出码判断整次检查是否通过，因为 `SHA256 verified` 可能先于占用错误输出。dry-run 只读检查，不创建目录、数据库、锁、恢复日志或临时归档。正式恢复仍需停止写入方，并在未加 `--overwrite` 时重新检查占用。
 

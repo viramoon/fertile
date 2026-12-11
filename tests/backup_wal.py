@@ -11,6 +11,7 @@ import tempfile
 import textwrap
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from backup import capture_snapshot, verify
@@ -165,6 +166,38 @@ class BackupWal(unittest.TestCase):
             activate_wal(self.binary, self.stage, self.archive)
         self.assertFalse((self.stage / WAL_ROOT).exists())
 
+    def test_unreadable_archive_directory_cannot_hide_extra_segments(self):
+        capture_wal(self.binary, self.data, self.archive)
+        hidden = self.archive / "segments" / "extra"
+        hidden.mkdir()
+        (hidden / "extra.wal").write_bytes(self.payload)
+        hidden.chmod(0)
+        try:
+            if os.access(hidden, os.R_OK):
+                self.skipTest("test user can read mode-000 directories")
+            with self.assertRaises(PermissionError):
+                validate_wal(self.archive)
+        finally:
+            hidden.chmod(0o700)
+
+    def test_reused_segment_digests_still_require_complete_regular_files(self):
+        capture_wal(self.binary, self.data, self.archive)
+        segment = self.archive / "segments" / SEGMENT
+        digests = {SEGMENT: hashlib.sha256(self.payload).hexdigest()}
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            validate_wal(self.archive, verified_segments={})
+        extra = segment.with_name("extra.wal")
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, "unexpected F3 WAL archive segments"):
+            validate_wal(self.archive, verified_segments=digests)
+        extra.unlink()
+        segment.write_bytes(b"short")
+        with self.assertRaisesRegex(ValueError, "missing or has the wrong size"):
+            validate_wal(self.archive, verified_segments=digests)
+        segment.unlink()
+        with self.assertRaisesRegex(ValueError, "missing or has the wrong size"):
+            validate_wal(self.archive, verified_segments=digests)
+
     def test_empty_sealed_prefix(self):
         manifest = synthetic_manifest(self.payload)
         manifest["wal"].update(sealed_through="0", segments=[])
@@ -195,6 +228,31 @@ class BackupWal(unittest.TestCase):
         self.assertFalse((self.stage / WAL_ROOT).exists())
         self.assertFalse((self.stage / "finance-state/market-projection").exists())
         self.assertFalse((self.stage / "catalog/market-events").exists())
+
+    def test_snapshot_verifies_segment_once_against_both_manifests(self):
+        box = SimpleNamespace(
+            root=self.base, data=self.data, db="test_db", source="replay",
+            trees={"finance-state": self.data / "finance-state", "catalog": self.data / "catalog"},
+            exists=lambda _: False, wal_bin=self.binary, wal_products=None,
+        )
+        metadata = capture_snapshot(box, self.stage, remote=True, recovery=True)
+        segment = self.stage / "wal/segments" / SEGMENT
+        with patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as hashed:
+            self.assertEqual(verify(self.stage), metadata)
+        reads = [Path(call.args[0].name) for call in hashed.call_args_list]
+        self.assertEqual(reads.count(segment), 1)
+
+        checksums = self.stage / "SHA256SUMS"
+        original = hashlib.sha256(self.payload).hexdigest()
+        changed = self.payload[:-1] + b"x"
+        updated = hashlib.sha256(changed).hexdigest()
+        checksums.write_text(checksums.read_text().replace(original, updated))
+        with self.assertRaisesRegex(ValueError, "SHA256SUMS mismatch"):
+            verify(self.stage)
+        # The altered bytes now match SHA256SUMS but disagree with the F3 manifest.
+        segment.write_bytes(changed)
+        with self.assertRaisesRegex(ValueError, "F3 WAL segment digest mismatch"):
+            verify(self.stage)
 
     @unittest.skipUnless(os.environ.get("FERTILE_BACKUP_TEST_WAL"), "local F3 CLI binary not supplied")
     def test_local_f3_cli_restores_and_reads_synthetic_event(self):
