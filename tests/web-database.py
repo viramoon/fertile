@@ -94,18 +94,6 @@ def check_unmanaged_role_refusal(plan):
 
 
 def audit():
-    # Compare the binary ledger to the SQL files of the locked web source.
-    versions = sorted(
-        path.name.split("_", 1)[0]
-        for path in MIGRATIONS.glob("*_*.sql")
-        if not path.name.endswith(".down.sql")
-    )
-    assert versions[:2] == [INITIAL, W1], versions
-    manifest = supervision.yaml.safe_load((REPO / "deploy/service.yaml").read_text())
-    web_release = next(row for row in manifest["components"] if row["name"] == "web")
-    declared_head = web_release["migration_head"]
-    assert declared_head == versions[-1], (declared_head, versions[-1])
-    expected_applied = ",".join(versions)
     source = Path(os.environ["WEB_DATABASE_TEST_BIN"]).resolve(strict=True)
     config = Path(os.environ["WEB_DATABASE_TEST_CONFIG"]).resolve(strict=True)
     admin_name = pwd.getpwuid(os.getuid()).pw_name
@@ -166,6 +154,18 @@ def audit():
             assert sql(admin, "SELECT to_regnamespace('app') IS NULL AND to_regnamespace('blog') IS NULL "
                               "AND to_regclass('public._sqlx_migrations') IS NULL") == "t"
             run(source, "migrate", env=candidate)
+            # Compare the binary ledger to the SQL files of the locked web source.
+            versions = sorted(
+                path.name.split("_", 1)[0]
+                for path in MIGRATIONS.glob("*_*.sql")
+                if not path.name.endswith(".down.sql")
+            )
+            assert versions[:2] == [INITIAL, W1], versions
+            manifest = supervision.yaml.safe_load((REPO / "deploy/service.yaml").read_text())
+            web_release = next(row for row in manifest["components"] if row["name"] == "web")
+            declared_head = web_release["migration_head"]
+            assert declared_head == versions[-1], (declared_head, versions[-1])
+            expected_applied = ",".join(versions)
             assert applied_migrations(admin, "public") == expected_applied
             assert sql(admin, "SELECT to_regclass('app.integration_configs') IS NOT NULL") == "t"
             print("previous bundle: migrated an empty database with the original peer identity and HBA")
