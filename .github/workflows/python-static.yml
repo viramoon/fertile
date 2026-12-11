@@ -1,0 +1,30 @@
+name: Python script checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  python-static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read Python version
+        id: toolchain
+        run: |
+          source deploy/toolchain.env
+          echo "python=$PYTHON_VERSION" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ steps.toolchain.outputs.python }}
+      - name: Install static analysis tools
+        run: python -m pip install --disable-pip-version-check -r scripts/requirements-python-static.txt
+      - name: Check scripts with Ruff and Pyright
+        run: python -B scripts/check_python_static.py
