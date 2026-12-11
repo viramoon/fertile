@@ -1,6 +1,34 @@
 # 开发与云盒子环境
 
-版本的唯一维护源为 [deploy/toolchain.env](../deploy/toolchain.env)。本批选择 NautilusTrader v1.231.0（27a8e54e7ac3c57d6cbf8891f0283dfbaee97317），这是 GitHub Latest 且 prerelease=false 的 release；项目自身仍标 Beta。其 rust-toolchain / MSRV 为 1.97.1，Python 范围 >=3.12,<3.15，uv 必须 0.11.33。上游要求 clang 与 lld，未指定最低 clang 版本；本系统锁定 LLVM 22.1.8。其他精确版本见该文件，不在本文维护第二张版本表。
+构建和运行工具版本的维护源为 [deploy/toolchain.env](../deploy/toolchain.env)。本批选择 NautilusTrader v1.231.0（27a8e54e7ac3c57d6cbf8891f0283dfbaee97317），这是 GitHub Latest 且 prerelease=false 的 release；项目自身仍标 Beta。其 rust-toolchain / MSRV 为 1.97.1，Python 范围 >=3.12,<3.15，uv 必须 0.11.33。上游要求 clang 与 lld，未指定最低 clang 版本；本系统锁定 LLVM 22.1.8。其他精确版本见该文件，不在本文维护第二张版本表。
+
+## 在开发机运行分仓检查
+
+在独立开发检出中准备锁定工具链、子模块和各仓依赖。可从 just 的官方发布页下载适合本机的二进制，按同版本 `SHA256SUMS` 校验后解压到开发目录，并把该目录加入 `PATH`。目前用 just 1.54.0 验证。各入口由 [Justfile](../Justfile) 编排。[just 官方发布](https://github.com/casey/just/releases)
+
+为总仓静态检查准备开发虚拟环境。Finance 的 unittest 使用该仓已按锁文件和 Nautilus 源码准备好的 Python 环境，可给 `FERTILE_FINANCE_CHECK_PYTHON` 指定解释器的绝对路径。默认使用 `PATH` 中的 `python`。
+
+```sh
+check_tools=$(mktemp -d)
+python -m venv "$check_tools"
+"$check_tools/bin/python" -m pip install -r scripts/requirements-python-static.txt
+export PATH="$check_tools/bin:$PATH"
+export FERTILE_FINANCE_CHECK_PYTHON=/path/to/finance/venv/bin/python
+just check-all
+```
+
+| 入口 | 检查内容 |
+| --- | --- |
+| `just check-frontend` | `pnpm typecheck`、`pnpm lint`、`pnpm test`、`pnpm build`。格式、生成客户端、浏览器及数据守卫继续由前端 CI 执行。 |
+| `just check-web` | Rust 格式、SQLx 离线模式下的全目标 Clippy、现有 `finance_client_wire` 和 `quality_publish` 测试及文档测试。Web CI 另外运行需要临时 PostgreSQL 和进程的完整测试。 |
+| `just check-finance` | `cargo test --workspace --locked`、`PYTHONPATH=python python -m unittest discover -s tests -v`、Ruff lint、Ruff format 检查、Pyright。测试的数据根为执行期间的临时目录。`FINANCE_STRATEGY_BIN` 默认指向当前 Cargo target 的 debug 二进制。 |
+| `just check-scripts` | 总仓 `scripts/` 的 Ruff 与 Pyright 检查。 |
+| `just check-contracts` | 分别运行 `bash scripts/contract-diff.sh` 和 `bash tests/contract-drift.sh`。需要仓库契约检查使用的生成器依赖。 |
+| `just check-all` | 依次运行以上检查，保留各步骤的输出，任一失败即返回非零。 |
+
+各子模块入口打印实际检出的完整提交。总仓 gitlink 可能落后于子仓 main。对于尚无独立静态配置的 Finance 检出，入口直接检查其 `python/`、`tests/`、`scripts/` 并保留存量诊断的非零退出。若契约检出与 gitlink 或消费方标记的版本不同，请保留原检查的输出供定位。[契约快照说明](../contracts/README.md)
+
+总仓静态检查与现有集成工作流分别运行。存量格式和 Pyright 诊断的处理见 [scripts 静态检查说明](../scripts/README.md#python-静态检查)。
 
 ## 新盒子与重启后
 
