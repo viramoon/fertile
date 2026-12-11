@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Record and verify the locally built deployment; no release tag is created."""
+
 import hashlib
 import json
 import os
@@ -28,7 +29,11 @@ def wheel_for(commit):
     expected, filename = (wheel.parent / "SHA256SUMS").read_text().strip().split(maxsplit=1)
     if (wheel.parent / "source-commit").read_text().strip() != commit:
         raise ValueError("wheel source does not match the locked gitlink")
-    if filename.removeprefix("./") != wheel.name or digest(wheel) != expected or (installed_hash and installed_hash != expected):
+    if (
+        filename.removeprefix("./") != wheel.name
+        or digest(wheel) != expected
+        or (installed_hash and installed_hash != expected)
+    ):
         raise ValueError("wheel filename or SHA256 differs from the source build")
     return wheel
 
@@ -52,12 +57,22 @@ def main():
     if command == "optional-bins":
         component, source = args
         allowed = {
-            "finance": {"finance-binance", "finance-decision", "finance-market-wal", "finance-strategy"},
+            "finance": {
+                "finance-binance",
+                "finance-decision",
+                "finance-hyperliquid",
+                "finance-market-wal",
+                "finance-strategy",
+            },
             "web": {"web-notifier"},
         }[component]
         packages = json.loads(Path(source).read_text())["packages"]
-        built = {target["name"] for package in packages for target in package["targets"]
-                 if "bin" in target["kind"] and not target.get("required-features")}
+        built = {
+            target["name"]
+            for package in packages
+            for target in package["targets"]
+            if "bin" in target["kind"] and not target.get("required-features")
+        }
         for name in sorted(allowed & built):
             print(name)
         return
@@ -70,25 +85,46 @@ def main():
         return
     directory, ref, finance, web, frontend, *extra = args
     root = Path(directory)
-    for name in ("bin/finance-api", "bin/finance-collector", "bin/finance-ib", "bin/web",
-                 "finance/scripts/finance-backtest-worker", "runtime/venv/bin/python"):
+    for name in (
+        "bin/finance-api",
+        "bin/finance-collector",
+        "bin/finance-ib",
+        "bin/web",
+        "finance/scripts/finance-backtest-worker",
+        "runtime/venv/bin/python",
+    ):
         if not os.access(root / name, os.X_OK):
             raise ValueError(f"missing deployment executable: {name}")
-    for name in ("static/index.html", "web/config/base.yaml", "finance/sql/backtest-queue.sql",
-                 "finance/pyproject.toml", "finance/vendor/nautilus_trader/pyproject.toml",
-                 "finance/vendor/nautilus_trader/examples/backtest/example_01_load_bars_from_custom_csv/run_example.py"):
+    for name in (
+        "static/index.html",
+        "web/config/base.yaml",
+        "finance/sql/backtest-queue.sql",
+        "finance/pyproject.toml",
+        "finance/vendor/nautilus_trader/pyproject.toml",
+        "finance/vendor/nautilus_trader/examples/backtest/example_01_load_bars_from_custom_csv/run_example.py",
+    ):
         if not (root / name).is_file():
             raise ValueError(f"missing deployment file: {name}")
     common = {
         "format": 1,
         "fertile": ref,
         "components": {"finance": finance, "web": web, "frontend": frontend},
-        "sha256": {part: tree_digest(root / part) for part in ("bin", "static", "web", "finance", "fertile")},
+        "sha256": {
+            part: tree_digest(root / part)
+            for part in ("bin", "static", "web", "finance", "fertile")
+        },
     }
     manifest = root / "manifest.json"
     if command == "create":
         commit, wheel = extra
-        value = {**common, "nautilus": {"commit": commit, "wheel": Path(wheel).name, "sha256": digest(Path(wheel))}}
+        value = {
+            **common,
+            "nautilus": {
+                "commit": commit,
+                "wheel": Path(wheel).name,
+                "sha256": digest(Path(wheel)),
+            },
+        }
         manifest.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
     elif command == "verify":
         recorded = json.loads(manifest.read_text())
@@ -96,12 +132,20 @@ def main():
             raise ValueError("installed payload or its locked revisions differ from manifest.json")
         python = root / "runtime/venv/bin/python"
         installed = json.loads(subprocess.check_output([str(python), __file__, "distribution"]))
-        if installed["wheel"] != recorded["nautilus"]["wheel"] or (installed["sha256"] and installed["sha256"] != recorded["nautilus"]["sha256"]):
+        if installed["wheel"] != recorded["nautilus"]["wheel"] or (
+            installed["sha256"] and installed["sha256"] != recorded["nautilus"]["sha256"]
+        ):
             raise ValueError("installed Nautilus distribution differs from the recorded wheel")
-        subprocess.run([str(python), str(root / "finance/scripts/verify-source.py")],
-                       env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, check=True)
-        source = dict(line.split("=", 1) for line in (root / "finance/toolchain.env").read_text().splitlines()
-                      if line and not line.startswith("#"))
+        subprocess.run(
+            [str(python), str(root / "finance/scripts/verify-source.py")],
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            check=True,
+        )
+        source = dict(
+            line.split("=", 1)
+            for line in (root / "finance/toolchain.env").read_text().splitlines()
+            if line and not line.startswith("#")
+        )
         if recorded["nautilus"]["commit"] != source["NAUTILUS_COMMIT"]:
             raise ValueError("Nautilus manifest commit differs from finance toolchain")
     else:

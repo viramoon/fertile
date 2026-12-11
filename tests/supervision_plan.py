@@ -63,8 +63,8 @@ class FinanceReleaseArtifacts(unittest.TestCase):
         with TemporaryDirectory() as directory:
             source = Path(directory) / "cargo-metadata.json"
             for declared, expected in (
-                (("finance-binance", "finance-market-wal", "finance-strategy"),
-                 ["finance-binance", "finance-market-wal", "finance-strategy"]),
+                (("finance-binance", "finance-hyperliquid", "finance-market-wal", "finance-strategy"),
+                 ["finance-binance", "finance-hyperliquid", "finance-market-wal", "finance-strategy"]),
                 (("finance-market-wal",), ["finance-market-wal"]),
             ):
                 source.write_text(json.dumps({"packages": [{"targets": [
@@ -248,6 +248,34 @@ class RuntimePlan(unittest.TestCase):
                     ctl.prepare_notifier(enabled)
         self.assertFalse(any(b"relay.example.invalid" in path.read_bytes()
                              for path in self.run.rglob("*") if path.is_file()))
+
+    def test_hyperliquid_requires_opt_in_artifacts_and_instance_config(self):
+        release, _ = self.releases()
+        name = "finance-collector-hyperliquid"
+        binary = release / "bin/finance-hyperliquid"
+        python = release / "runtime/venv/bin/python"
+        config = self.root / "config/hyperliquid.yaml"
+        runtime = self.root / "config/runtime.env"
+
+        with patch.dict(os.environ, {"PATH": os.defpath, "FERTILE_MARKET_SOURCE": "replay"}, clear=True):
+            self.assertEqual(ctl.build_plan(names=[name])["services"][name]["skip"], "disabled")
+            runtime.write_text("FERTILE_ENABLE_FINANCE_HYPERLIQUID=1\n")
+            self.assertEqual(ctl.build_plan(names=[name])["services"][name]["skip"], "missing_binary")
+            binary.parent.mkdir()
+            binary.symlink_to("/bin/true")
+            self.assertEqual(ctl.build_plan(names=[name])["services"][name]["skip"], "missing_binary")
+            python.parent.mkdir(parents=True)
+            python.symlink_to("/bin/true")
+            self.assertEqual(ctl.build_plan(names=[name])["services"][name]["skip"], "missing_configuration")
+            config.touch()
+            plan = ctl.build_plan(names=[name])
+            service = plan["services"][name]
+            self.assertEqual(service["skip"], "")
+            self.assertEqual(service["command"], [str(binary), str(config)])
+            self.assertEqual(service["env"]["FINANCE_PYTHON"], str(python))
+            self.assertEqual(service["env"]["PYTHONPATH"], str(release / "finance/python"))
+            self.assertEqual(service["env"]["FERTILE_DATA_ROOT"], str(self.root / "data/replay"))
+            self.assertIn(f"program:{name}", self.rendered_programs(plan))
 
     def test_container_uses_tini_and_a_foreground_supervisor(self):
         self.write()

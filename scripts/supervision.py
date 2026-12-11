@@ -1,4 +1,5 @@
 """Local, single-user supervisor control through its private Unix-domain RPC socket."""
+
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Any, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -32,8 +34,10 @@ try:
 except ModuleNotFoundError as error:
     advice = "Use scripts/fertile with the control Python from scripts/setup-supervisor.sh"
     if error.name == "yaml":
-        sys.exit(f"fertile: PyYAML is missing. {advice}, "
-                 "or ask an administrator to install python3-yaml on Debian/Ubuntu.")
+        sys.exit(
+            f"fertile: PyYAML is missing. {advice}, "
+            "or ask an administrator to install python3-yaml on Debian/Ubuntu."
+        )
     if error.name == "supervisor":
         sys.exit(f"fertile: supervisor is missing. {advice}.")
     raise
@@ -56,33 +60,75 @@ NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]*\Z")
 SETTING = re.compile(r"[A-Z_][A-Z_0-9]*\Z")
 EXTERNAL_PROGRAMS = {"cloudflared", "tunnel", "viramoon-site", "watchdog", "viramoon-watchdog"}
 WEB_RUNTIME_SETTINGS = {
-    "WEB_PUBLIC_ORIGIN", "WEB_ADMIN_SESSION_TTL_SECONDS",
-    "WEB_CREDENTIAL_DIR", "WEB_CREDENTIAL_RECIPIENT_PUBLIC_KEY_FILE",
+    "WEB_PUBLIC_ORIGIN",
+    "WEB_ADMIN_SESSION_TTL_SECONDS",
+    "WEB_CREDENTIAL_DIR",
+    "WEB_CREDENTIAL_RECIPIENT_PUBLIC_KEY_FILE",
 }
 NOTIFIER_SETTINGS = {
-    "WEB_SMTP_HOST", "WEB_SMTP_PORT", "WEB_SMTP_TLS", "WEB_SMTP_FROM", "WEB_SMTP_TO",
-    "WEB_SMTP_CREDENTIAL_FILE", "WEB_SMTP_TIMEOUT_SECONDS", "WEB_NOTIFIER_QUIET_TIME_ZONE",
-    "WEB_NOTIFIER_QUIET_START", "WEB_NOTIFIER_QUIET_END", "WEB_NOTIFIER_COOLDOWN_SECONDS",
-    "WEB_NOTIFIER_NORMAL_HOURLY_LIMIT", "WEB_NOTIFIER_URGENT_HOURLY_LIMIT",
+    "WEB_SMTP_HOST",
+    "WEB_SMTP_PORT",
+    "WEB_SMTP_TLS",
+    "WEB_SMTP_FROM",
+    "WEB_SMTP_TO",
+    "WEB_SMTP_CREDENTIAL_FILE",
+    "WEB_SMTP_TIMEOUT_SECONDS",
+    "WEB_NOTIFIER_QUIET_TIME_ZONE",
+    "WEB_NOTIFIER_QUIET_START",
+    "WEB_NOTIFIER_QUIET_END",
+    "WEB_NOTIFIER_COOLDOWN_SECONDS",
+    "WEB_NOTIFIER_NORMAL_HOURLY_LIMIT",
+    "WEB_NOTIFIER_URGENT_HOURLY_LIMIT",
     "WEB_NOTIFIER_URGENT_BYPASS_QUIET",
 }
-ENABLE_SETTINGS = {"FERTILE_ENABLE_FINANCE_PROJECTOR", "FERTILE_ENABLE_WEB_NOTIFIER"}
+ENABLE_SETTINGS = {
+    "FERTILE_ENABLE_FINANCE_HYPERLIQUID",
+    "FERTILE_ENABLE_FINANCE_PROJECTOR",
+    "FERTILE_ENABLE_WEB_NOTIFIER",
+}
 ROLLBACK_DB_ENV_FILE = "web-rollback-database.env"
 IB_RUNTIME_SETTINGS = {"IB_GATEWAY_ADDRESS", "IB_GATEWAY_AUTO_RESTART_TIME"}
 SUPPORTED = {
-    *WEB_RUNTIME_SETTINGS, *ENABLE_SETTINGS, *IB_RUNTIME_SETTINGS,
-    "FERTILE_PROFILE", "FERTILE_MARKET_SOURCE", "FERTILE_DATA_ROOT", "FERTILE_POSTGRES_PORT",
-    "FERTILE_RESEARCH_ROOT", "FERTILE_WEB_DATABASE",
-    "FINANCE_API_PORT", "FINANCE_COLLECTOR_PORT", "WEB_PORT",
-    "FINANCE_COLLECTOR_CONFIG", "WEB_REQUIRE_FINANCE", "FERTILE_HEALTH_CONFIG", "FERTILE_PUBLIC_ORIGIN",
-    "FERTILE_BACKUP_DAYS", "FERTILE_BACKUP_WEEKS", "FERTILE_BACKUP_REMOTE",
+    *WEB_RUNTIME_SETTINGS,
+    *ENABLE_SETTINGS,
+    *IB_RUNTIME_SETTINGS,
+    "FERTILE_PROFILE",
+    "FERTILE_MARKET_SOURCE",
+    "FERTILE_DATA_ROOT",
+    "FERTILE_POSTGRES_PORT",
+    "FERTILE_RESEARCH_ROOT",
+    "FERTILE_WEB_DATABASE",
+    "FINANCE_API_PORT",
+    "FINANCE_COLLECTOR_PORT",
+    "WEB_PORT",
+    "FINANCE_COLLECTOR_CONFIG",
+    "WEB_REQUIRE_FINANCE",
+    "FERTILE_HEALTH_CONFIG",
+    "FERTILE_PUBLIC_ORIGIN",
+    "FERTILE_BACKUP_DAYS",
+    "FERTILE_BACKUP_WEEKS",
+    "FERTILE_BACKUP_REMOTE",
 }
 INHERIT = {
     *(SUPPORTED - WEB_RUNTIME_SETTINGS - ENABLE_SETTINGS - IB_RUNTIME_SETTINGS),
-    "HOME", "PATH", "LANG", "LC_ALL", "TZ", "USER", "LOGNAME",
-    "FERTILE_BOX_HOME", "FERTILE_ROOT", "LD_LIBRARY_PATH", "UV_CACHE_DIR",
-    "FERTILE_CONTROL_PYTHON", "FERTILE_SUPERVISOR_BIN", "FERTILE_SERVICE_MANIFEST",
-    "SSL_CERT_FILE", "CURL_CA_BUNDLE", "XDG_RUNTIME_DIR", "PYTHONDONTWRITEBYTECODE",
+    "HOME",
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "USER",
+    "LOGNAME",
+    "FERTILE_BOX_HOME",
+    "FERTILE_ROOT",
+    "LD_LIBRARY_PATH",
+    "UV_CACHE_DIR",
+    "FERTILE_CONTROL_PYTHON",
+    "FERTILE_SUPERVISOR_BIN",
+    "FERTILE_SERVICE_MANIFEST",
+    "SSL_CERT_FILE",
+    "CURL_CA_BUNDLE",
+    "XDG_RUNTIME_DIR",
+    "PYTHONDONTWRITEBYTECODE",
 }
 
 
@@ -106,8 +152,9 @@ def read_env(path, secret=False):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd) as stream:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or (secret and
-            (stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid())):
+        if not stat.S_ISREG(info.st_mode) or (
+            secret and (stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid())
+        ):
             raise ValueError(f"expected a user-owned mode 0600 regular file: {path}")
         result = {}
         for line in stream:
@@ -150,7 +197,11 @@ def check_secret(path):
         st = path.lstat()
     except FileNotFoundError:
         return "needs_credentials"
-    if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600 or st.st_uid != os.getuid():
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or stat.S_IMODE(st.st_mode) != 0o600
+        or st.st_uid != os.getuid()
+    ):
         return "invalid_credentials_permissions"
     return ""
 
@@ -163,16 +214,24 @@ def port(value):
 
 
 def validate_web_database(name):
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", name) or name in {"postgres", "template0", "template1"}:
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", name) or name in {
+        "postgres",
+        "template0",
+        "template1",
+    }:
         raise ValueError("invalid FERTILE_WEB_DATABASE")
 
 
 def active_programs(api):
     rows = api.getAllProcessInfo()
-    if any({row["name"], row["group"]} & EXTERNAL_PROGRAMS
-           and (row["pid"] or row["statename"] not in {"STOPPED", "FATAL"})
-           for row in rows):
-        raise RuntimeError("A legacy supervisor contains a running Ruler-managed service. Ruler must resolve ownership first.")
+    if any(
+        {row["name"], row["group"]} & EXTERNAL_PROGRAMS
+        and (row["pid"] or row["statename"] not in {"STOPPED", "FATAL"})
+        for row in rows
+    ):
+        raise RuntimeError(
+            "A legacy supervisor contains a running Ruler-managed service. Ruler must resolve ownership first."
+        )
     return rows
 
 
@@ -180,7 +239,9 @@ def runtime_settings():
     runtime = ROOT / "config/runtime.env"
     settings = read_env(runtime) if runtime.exists() else {}
     if settings.keys() - SUPPORTED:
-        raise ValueError("unknown key in config/runtime.env: " + ", ".join(sorted(settings.keys() - SUPPORTED)))
+        raise ValueError(
+            "unknown key in config/runtime.env: " + ", ".join(sorted(settings.keys() - SUPPORTED))
+        )
     settings.update({k: os.environ[k] for k in SUPPORTED if k in os.environ})
     return settings
 
@@ -214,23 +275,38 @@ def local_environment(service):
     if service["env_file"]:
         settings = read_env(ROOT / "secrets" / service["env_file"], secret=True)
         if database := service.get("rollback_external_database"):
-            if settings.keys() != {"DATABASE_URL"} or not rollback_database_url(settings["DATABASE_URL"], database):
-                raise ValueError("external rollback DATABASE_URL must explicitly select the restored database")
+            if settings.keys() != {"DATABASE_URL"} or not rollback_database_url(
+                settings["DATABASE_URL"], database
+            ):
+                raise ValueError(
+                    "external rollback DATABASE_URL must explicitly select the restored database"
+                )
         env.update(settings)
     if local_file := service.get("local_env_file"):
         local = read_env(ROOT / "secrets" / local_file, secret=True)
-        if local.keys() - NOTIFIER_SETTINGS or not all(local.get(key) for key in
-                                                     ("WEB_SMTP_HOST", "WEB_SMTP_FROM", "WEB_SMTP_TO")):
+        if local.keys() - NOTIFIER_SETTINGS or not all(
+            local.get(key) for key in ("WEB_SMTP_HOST", "WEB_SMTP_FROM", "WEB_SMTP_TO")
+        ):
             raise ValueError("invalid web-notifier settings")
         env.update(local)
     if selected := service.get("ibkr_selection"):
-        from ibkr_config import ACCOUNT_KEYS, AUTO_RESTART_TIME, GATEWAY_ADDRESS, LOGIN_KEYS, load_ibkr
+        from ibkr_config import (
+            ACCOUNT_KEYS,
+            AUTO_RESTART_TIME,
+            GATEWAY_ADDRESS,
+            LOGIN_KEYS,
+            load_ibkr,
+        )
 
         for key in ACCOUNT_KEYS | LOGIN_KEYS | IB_RUNTIME_SETTINGS:
             env.pop(key, None)
-        config = load_ibkr(ROOT, address=service["env"].get(GATEWAY_ADDRESS),
-                           restart_time=service["env"].get(AUTO_RESTART_TIME),
-                           read=False, required=bool(selected["secret_version"]))
+        config = load_ibkr(
+            ROOT,
+            address=service["env"].get(GATEWAY_ADDRESS),
+            restart_time=service["env"].get(AUTO_RESTART_TIME),
+            read=False,
+            required=bool(selected["secret_version"]),
+        )
         if ibkr_selection(config) != selected:
             raise ValueError("ibkr_configuration_changed")
         env[GATEWAY_ADDRESS] = config.address
@@ -248,15 +324,26 @@ def local_environment(service):
 def rollback_database_url(value, database):
     try:
         url = urlsplit(value)
-        return (url.scheme in {"postgres", "postgresql"} and url.path == f"/{database}"
-                and not any(key == "dbname" for key, _ in parse_qsl(url.query, keep_blank_values=True)))
+        return (
+            url.scheme in {"postgres", "postgresql"}
+            and url.path == f"/{database}"
+            and not any(key == "dbname" for key, _ in parse_qsl(url.query, keep_blank_values=True))
+        )
     except ValueError:
         return False
 
 
 def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=None):
-    from ibkr_config import (ACCOUNT_KEYS, AUTO_RESTART_TIME, GATEWAY_ADDRESS, LEGACY_SECRET, LOGIN_KEYS,
-                             UNIFIED_SECRET, GatewayError, load_ibkr)
+    from ibkr_config import (
+        ACCOUNT_KEYS,
+        AUTO_RESTART_TIME,
+        GATEWAY_ADDRESS,
+        LEGACY_SECRET,
+        LOGIN_KEYS,
+        UNIFIED_SECRET,
+        GatewayError,
+        load_ibkr,
+    )
 
     if use_pins is None:
         use_pins = release is None
@@ -279,37 +366,73 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
     ib_config, ib_error = None, ""
     if source == "ib":
         try:
-            ib_config = load_ibkr(ROOT, address=settings.get(GATEWAY_ADDRESS),
-                                  restart_time=settings.get(AUTO_RESTART_TIME), read=False, required=False)
+            ib_config = load_ibkr(
+                ROOT,
+                address=settings.get(GATEWAY_ADDRESS),
+                restart_time=settings.get(AUTO_RESTART_TIME),
+                read=False,
+                required=False,
+            )
         except GatewayError as error:
             ib_error = str(error)
     research_base = ROOT / "data/research"
     research = Path(settings.get("FERTILE_RESEARCH_ROOT", research_base))
-    if (not (research.is_relative_to(research_base) or research == data / "research")
-            or research.resolve() != research):
-        raise ValueError("FERTILE_RESEARCH_ROOT must be a concrete path within fertile data/research or at FERTILE_DATA_ROOT/research")
+    if (
+        not (research.is_relative_to(research_base) or research == data / "research")
+        or research.resolve() != research
+    ):
+        raise ValueError(
+            "FERTILE_RESEARCH_ROOT must be a concrete path within fertile data/research or at FERTILE_DATA_ROOT/research"
+        )
     web_db = settings.get("FERTILE_WEB_DATABASE", "web")
     validate_web_database(web_db)
     rollback_mode = os.environ.get("FERTILE_ROLLBACK_EXTERNAL_DB", "")
     external_rollback = rollback_mode == "1"
-    if rollback_mode and (not external_rollback or custom or not re.fullmatch(r"web_rollback_[0-9a-f]{40}", web_db)):
-        raise ValueError("FERTILE_ROLLBACK_EXTERNAL_DB requires an explicit web_rollback_<sha> database and the release manifest")
-    fields = dict(root=str(ROOT), data=str(data), research=str(research), run=str(RUN), logs=str(LOGS),
-                  market_source=source, finance_port=port(settings.get("FINANCE_API_PORT", 8081)),
-                  collector_port=port(settings.get("FINANCE_COLLECTOR_PORT", 8082)), web_port=port(settings.get("WEB_PORT", 8090)))
+    if rollback_mode and (
+        not external_rollback or custom or not re.fullmatch(r"web_rollback_[0-9a-f]{40}", web_db)
+    ):
+        raise ValueError(
+            "FERTILE_ROLLBACK_EXTERNAL_DB requires an explicit web_rollback_<sha> database and the release manifest"
+        )
+    fields = dict(
+        root=str(ROOT),
+        data=str(data),
+        research=str(research),
+        run=str(RUN),
+        logs=str(LOGS),
+        market_source=source,
+        finance_port=port(settings.get("FINANCE_API_PORT", 8081)),
+        collector_port=port(settings.get("FINANCE_COLLECTOR_PORT", 8082)),
+        web_port=port(settings.get("WEB_PORT", 8090)),
+    )
     if "8080" in (fields["finance_port"], fields["collector_port"], fields["web_port"]):
         raise ValueError("port 8080 belongs to the existing Ruler-managed website")
 
     def expand(item):
         return Template(str(item)).substitute(fields)
 
-    common = dict(PYTHONDONTWRITEBYTECODE="1", FERTILE_ROOT=str(ROOT), FERTILE_PROFILE=profile, FERTILE_MARKET_SOURCE=source,
-                  FERTILE_DATA_ROOT=str(data), FERTILE_RESEARCH_ROOT=str(research), PGHOST=str(RUN / "postgres"),
-                  PGPORT=port(settings.get("FERTILE_POSTGRES_PORT", 5432)), PGDATABASE=web_db)
+    common = dict(
+        PYTHONDONTWRITEBYTECODE="1",
+        FERTILE_ROOT=str(ROOT),
+        FERTILE_PROFILE=profile,
+        FERTILE_MARKET_SOURCE=source,
+        FERTILE_DATA_ROOT=str(data),
+        FERTILE_RESEARCH_ROOT=str(research),
+        PGHOST=str(RUN / "postgres"),
+        PGPORT=port(settings.get("FERTILE_POSTGRES_PORT", 5432)),
+        PGDATABASE=web_db,
+    )
     web_settings = {key: value for key, value in settings.items() if key in WEB_RUNTIME_SETTINGS}
-    common.update({key: value for key, value in settings.items()
-                   if key not in common and key not in web_settings and key not in ENABLE_SETTINGS
-                   and key not in IB_RUNTIME_SETTINGS})
+    common.update(
+        {
+            key: value
+            for key, value in settings.items()
+            if key not in common
+            and key not in web_settings
+            and key not in ENABLE_SETTINGS
+            and key not in IB_RUNTIME_SETTINGS
+        }
+    )
     common["FERTILE_POSTGRES_PORT"] = common["PGPORT"]
     base = {k: os.environ[k] for k in INHERIT if k in os.environ}
     services = {}
@@ -328,7 +451,9 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         service_release = pin or release
         if service_release != release:
             if service_release not in selected_rows:
-                selected_rows[service_release] = manifest_rows(service_release / "fertile/deploy/services.yaml")
+                selected_rows[service_release] = manifest_rows(
+                    service_release / "fertile/deploy/services.yaml"
+                )
             row = selected_rows[service_release][name]
         fields["release"] = str(service_release)
         contract = defaults.get(name, {})
@@ -337,17 +462,32 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         # when the controller starts a release that predates either setting.
         if not custom and name == "postgres" and web_db != "web":
             cmd[0] = str(SCRIPTS / "postgres.sh")
-        if not custom and name == "healthwatch" and research == data / "research" and research != research_base:
+        if (
+            not custom
+            and name == "healthwatch"
+            and research == data / "research"
+            and research != research_base
+        ):
             cmd[0] = str(SCRIPTS / "healthwatch")
         directory = expand(row.get("directory", str(service_release)))
         env = {**base, **common}
         rollback_web_process = external_rollback and name in {"web", "web-notifier"}
         if name.startswith("finance-") or name == "healthwatch":
-            env.update(FINANCE_CONFIG_DIR=str(service_release / "finance/config"), FINANCE_API_PORT=fields["finance_port"],
-                       FINANCE_COLLECTOR_BIND=f"127.0.0.1:{fields['collector_port']}",
-                       FINANCE_BUILD_ROOT=str(service_release / "runtime"), FINANCE_PYTHON=str(service_release / "runtime/venv/bin/python"),
-                       FINANCE_COLLECTOR_CONFIG=settings.get("FINANCE_COLLECTOR_CONFIG", str(
-                           service_release / "finance/config/collector" / (f"{profile}.yaml" if source == "replay" else "ib-cloudbox.yaml"))))
+            env.update(
+                FINANCE_CONFIG_DIR=str(service_release / "finance/config"),
+                FINANCE_API_PORT=fields["finance_port"],
+                FINANCE_COLLECTOR_BIND=f"127.0.0.1:{fields['collector_port']}",
+                FINANCE_BUILD_ROOT=str(service_release / "runtime"),
+                FINANCE_PYTHON=str(service_release / "runtime/venv/bin/python"),
+                FINANCE_COLLECTOR_CONFIG=settings.get(
+                    "FINANCE_COLLECTOR_CONFIG",
+                    str(
+                        service_release
+                        / "finance/config/collector"
+                        / (f"{profile}.yaml" if source == "replay" else "ib-cloudbox.yaml")
+                    ),
+                ),
+            )
         if name in {"web", "web-notifier"}:
             env.update(web_settings)
             # The controlling CLI can be newer than the selected release. Earlier
@@ -356,15 +496,23 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             if not custom:
                 declared = rows.get("web", {}).get("local_database_role")
                 if declared and (declared != "fertile_web" or not sql_available):
-                    raise ValueError("incomplete or unsupported web database provisioning in release")
+                    raise ValueError(
+                        "incomplete or unsupported web database provisioning in release"
+                    )
                 database = "managed" if sql_available else "legacy"
             authority = "fertile_web@localhost" if database == "managed" else "localhost"
             if not rollback_web_process:
-                env.update(DATABASE_URL=f"postgresql://{authority}/{web_db}?host={quote(common['PGHOST'], safe='')}&port={common['PGPORT']}")
+                env.update(
+                    DATABASE_URL=f"postgresql://{authority}/{web_db}?host={quote(common['PGHOST'], safe='')}&port={common['PGPORT']}"
+                )
         if name == "web":
-            env.update(WEB_PORT=fields["web_port"], WEB_CONFIG_DIR=str(service_release / "web/config"),
-                       WEB_STATIC_ROOT=str(service_release / "static"), WEB_ADMIN_TOKEN_FILE=str(ROOT / "secrets/web.env"),
-                       FINANCE_BASE_URL=f"http://127.0.0.1:{fields['finance_port']}")
+            env.update(
+                WEB_PORT=fields["web_port"],
+                WEB_CONFIG_DIR=str(service_release / "web/config"),
+                WEB_STATIC_ROOT=str(service_release / "static"),
+                WEB_ADMIN_TOKEN_FILE=str(ROOT / "secrets/web.env"),
+                FINANCE_BASE_URL=f"http://127.0.0.1:{fields['finance_port']}",
+            )
             if pin:
                 env["WEB_AUTO_MIGRATE"] = "false"
         env.update({k: expand(v) for k, v in row.get("environment", {}).items()})
@@ -387,8 +535,10 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                 if not skip and ib_gateway and ib_config.secret_version is None:
                     skip = "needs_credentials"
                 if not skip:
-                    mode_aware = custom or all((path / "fertile/scripts/ibkr_config.py").is_file()
-                                               for path in (release, service_release))
+                    mode_aware = custom or all(
+                        (path / "fertile/scripts/ibkr_config.py").is_file()
+                        for path in (release, service_release)
+                    )
                     if mode_aware:
                         ib_selected = ibkr_selection(ib_config)
                         env[GATEWAY_ADDRESS] = ib_config.address
@@ -403,10 +553,16 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             elif not skip and ib_gateway:
                 skip = "disabled"
         extra = [expand(s) for s in row.get("requires_bins", [])]
-        if not skip and any(not shutil.which(binary, path=env.get("PATH")) for binary in [cmd[0], *extra]):
+        if not skip and any(
+            not shutil.which(binary, path=env.get("PATH")) for binary in [cmd[0], *extra]
+        ):
             skip = "missing_binary"
         if not skip and not Path(directory).is_dir():
             skip = "missing_directory"
+        if not skip and any(
+            not Path(expand(path)).is_file() for path in row.get("requires_files", [])
+        ):
+            skip = "missing_configuration"
         if not custom and not skip and name == "finance-collector":
             cfg = Path(env["FINANCE_COLLECTOR_CONFIG"])
             if not cfg.is_file():
@@ -421,7 +577,10 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                 raise ValueError("invalid service env_file")
             secret_path = ROOT / "secrets" / env_file
             secret_state = check_secret(secret_path)
-            if row.get("env_file_optional", rows[name].get("env_file_optional")) and secret_state == "needs_credentials":
+            if (
+                row.get("env_file_optional", rows[name].get("env_file_optional"))
+                and secret_state == "needs_credentials"
+            ):
                 env_file = None
             else:
                 skip = skip or secret_state
@@ -434,23 +593,42 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         limits = metadata.get("limits", {})
         nofile = limits.get("nofile", 1024)
         stop_seconds = limits.get("stop_seconds", 30)
-        if type(nofile) is not int or not 256 <= nofile <= 65536 or type(stop_seconds) is not int or not 1 <= stop_seconds <= 120:
+        if (
+            type(nofile) is not int
+            or not 256 <= nofile <= 65536
+            or type(stop_seconds) is not int
+            or not 1 <= stop_seconds <= 120
+        ):
             raise ValueError(f"{name}: invalid service limits")
         volumes = {expand(path): mode for path, mode in metadata.get("volumes", {}).items()}
-        if any(not Path(path).is_absolute() or mode not in {"ro", "rw"} for path, mode in volumes.items()):
+        if any(
+            not Path(path).is_absolute() or mode not in {"ro", "rw"}
+            for path, mode in volumes.items()
+        ):
             raise ValueError(f"{name}: invalid service volumes")
         startup = metadata.get("startup", "process")
         if startup not in {"postgres", "process"}:
             raise ValueError(f"{name}: invalid startup check")
-        services[name] = dict(command=cmd, directory=directory, env=env, env_file=env_file, local_env_file=local_file,
-                              enabled=row.get("enabled", True), skip=skip,
-                              release=str(service_release), pinned=pin is not None,
-                              systemd=metadata.get("systemd", False), role=metadata.get("role"),
-                              source=expand(metadata["source"]) if "source" in metadata else None,
-                              after=metadata.get("after", []), startup=startup,
-                              limits={"nofile": nofile, "stop_seconds": stop_seconds}, volumes=volumes,
-                              live_url=expand(row["live"]) if row.get("live") else None,
-                              ready_url=expand(row["ready"]) if row.get("ready") else None)
+        services[name] = dict(
+            command=cmd,
+            directory=directory,
+            env=env,
+            env_file=env_file,
+            local_env_file=local_file,
+            enabled=row.get("enabled", True),
+            skip=skip,
+            release=str(service_release),
+            pinned=pin is not None,
+            systemd=metadata.get("systemd", False),
+            role=metadata.get("role"),
+            source=expand(metadata["source"]) if "source" in metadata else None,
+            after=metadata.get("after", []),
+            startup=startup,
+            limits={"nofile": nofile, "stop_seconds": stop_seconds},
+            volumes=volumes,
+            live_url=expand(row["live"]) if row.get("live") else None,
+            ready_url=expand(row["ready"]) if row.get("ready") else None,
+        )
         if ib_selected is not None:
             services[name].update(ibkr_selection=ib_selected, ibkr_client=ib_client)
         if rollback_web_process:
@@ -464,18 +642,30 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         external = file and "DATABASE_URL" in read_env(ROOT / "secrets" / file, secret=True)
         if external:
             if web_db != "web":
-                raise ValueError("FERTILE_WEB_DATABASE cannot be combined with an external DATABASE_URL")
+                raise ValueError(
+                    "FERTILE_WEB_DATABASE cannot be combined with an external DATABASE_URL"
+                )
             database = "external"
         elif database == "managed":
             services["postgres"]["env"]["FERTILE_WEB_PEER"] = "1"
-    return dict(release=str(release), data=str(data), create_data="FERTILE_DATA_ROOT" not in settings,
-                default=not bool(custom), services=services, web_database=database)
+    return dict(
+        release=str(release),
+        data=str(data),
+        create_data="FERTILE_DATA_ROOT" not in settings,
+        default=not bool(custom),
+        services=services,
+        web_database=database,
+    )
 
 
 def run_child(path, name, controller=None):
     # Keep PID supervision effective when supervisord itself receives SIGKILL.
     parent = os.getppid()
-    if parent == 1 or ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM, 0, 0, 0) or os.getppid() != parent:
+    if (
+        parent == 1
+        or ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM, 0, 0, 0)
+        or os.getppid() != parent
+    ):
         raise RuntimeError("lost supervisor during startup")
     svc = json.loads(Path(path).read_text())
     if controller:
@@ -514,7 +704,9 @@ def render(plan):
         controller = SCRIPTS if svc.get("rollback_external_database") else runtime / "scripts"
         if controller not in launchers:
             code = (controller / "supervision.py").read_text()
-            child_script = RUN / "programs" / ("launcher-" + hashlib.sha256(code.encode()).hexdigest() + ".py")
+            child_script = (
+                RUN / "programs" / ("launcher-" + hashlib.sha256(code.encode()).hexdigest() + ".py")
+            )
             atomic(child_script, code)
             launchers[controller] = child_script
         logfile = LOGS / name / "stdout.log"
@@ -528,8 +720,16 @@ def render(plan):
             argv.append(str(runtime / "scripts"))
         command = shlex.join(argv)
         stop_seconds = svc.get("limits", {}).get("stop_seconds", 30)
-        chunks.append(program.substitute(name=name, priority=idx*10, directory=esc(svc["directory"]),
-                                         command=esc(command), logfile=esc(logfile), stop_seconds=stop_seconds))
+        chunks.append(
+            program.substitute(
+                name=name,
+                priority=idx * 10,
+                directory=esc(svc["directory"]),
+                command=esc(command),
+                logfile=esc(logfile),
+                stop_seconds=stop_seconds,
+            )
+        )
     programs = RUN / "programs.conf"
     atomic(programs, "\n".join(chunks))
     template = Template((templates / "supervisord.conf.tmpl").read_text())
@@ -549,7 +749,7 @@ def wait_daemon(process=None):
             return
         if process is not None and process.poll() is not None:
             break
-        time.sleep(.1)
+        time.sleep(0.1)
     raise RuntimeError("supervisord did not open its private socket")
 
 
@@ -583,17 +783,21 @@ def run_container():
         with lock():
             require_clear(ROOT)
             if daemon_pid():
-                raise RuntimeError("stop the existing supervisord instance before starting the container")
+                raise RuntimeError(
+                    "stop the existing supervisord instance before starting the container"
+                )
             plan = prepare_supervisor_plan()
             if stopping:
                 return 0
-            process = subprocess.Popen([BINDIR / "supervisord", "-n", "-c", CONF], env=daemon_environment())
+            process = subprocess.Popen(
+                [BINDIR / "supervisord", "-n", "-c", CONF], env=daemon_environment()
+            )
             wait_daemon(process)
             if not stopping:
                 reconcile(plan)
         while not stopping:
             try:
-                code = process.wait(timeout=.2)
+                code = process.wait(timeout=0.2)
                 return code if code >= 0 else 128 - code
             except subprocess.TimeoutExpired:
                 continue
@@ -629,7 +833,11 @@ def stop_postgres(api, pid):
             parent = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[1])
         except FileNotFoundError:
             return False
-        if not is_postmaster or parent != api.getPID() or api.getProcessInfo("postgres")["pid"] != pid:
+        if (
+            not is_postmaster
+            or parent != api.getPID()
+            or api.getProcessInfo("postgres")["pid"] != pid
+        ):
             return False
         # First ask supervisord to stop it: the autorestart policy must already
         # see an intentional stop before the postmaster receives fast shutdown.
@@ -647,7 +855,7 @@ def stop_postgres(api, pid):
                 if info["exitstatus"] != 0:
                     raise RuntimeError(f"postgres shutdown exited with {info['exitstatus']}")
                 return True
-            time.sleep(.05)
+            time.sleep(0.05)
         raise RuntimeError("postgres did not complete clean shutdown within 30 seconds")
     finally:
         os.close(fd)
@@ -682,7 +890,7 @@ def down():
     for _ in range(350):
         if not daemon_pid():
             return
-        time.sleep(.1)
+        time.sleep(0.1)
     raise RuntimeError("supervisord shutdown timed out")
 
 
@@ -697,9 +905,13 @@ def prepare_web(plan):
     release = Path(web.get("release", plan["release"]))
     database = plan.get("web_database")
     if database is None:  # restart may load a snapshot written by an older CLI
-        if web.get("env_file") and "DATABASE_URL" in read_env(ROOT / "secrets" / web["env_file"], secret=True):
+        if web.get("env_file") and "DATABASE_URL" in read_env(
+            ROOT / "secrets" / web["env_file"], secret=True
+        ):
             return
-        database = "managed" if (release / "fertile/scripts/prepare-web-db.sql").is_file() else "legacy"
+        database = (
+            "managed" if (release / "fertile/scripts/prepare-web-db.sql").is_file() else "legacy"
+        )
     if database == "external":
         return
     web_db = web["env"].get("FERTILE_WEB_DATABASE", "web")
@@ -708,41 +920,110 @@ def prepare_web(plan):
     for _ in range(50):
         if subprocess.run(["pg_isready", "-q"], env=admin).returncode == 0:
             break
-        time.sleep(.1)
+        time.sleep(0.1)
     if web_db != "web":
-        exists = subprocess.check_output(["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-c",
-            f"SELECT 1 FROM pg_database WHERE datname='{web_db}'"], env=admin, text=True)
+        exists = subprocess.check_output(
+            [
+                "psql",
+                "-XAt",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-c",
+                f"SELECT 1 FROM pg_database WHERE datname='{web_db}'",
+            ],
+            env=admin,
+            text=True,
+        )
         if exists.strip() != "1":
             raise ValueError("restore the configured FERTILE_WEB_DATABASE before starting web")
     if database == "legacy":
         if web_db != "web":
             return
-        exists = subprocess.check_output(["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-c",
-            "SELECT 1 FROM pg_database WHERE datname='web'"], env=admin, text=True)
+        exists = subprocess.check_output(
+            [
+                "psql",
+                "-XAt",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-c",
+                "SELECT 1 FROM pg_database WHERE datname='web'",
+            ],
+            env=admin,
+            text=True,
+        )
         if exists.strip() != "1":
             subprocess.run(["createdb", "web"], env=admin, check=True)
         return
-    provision = (release / "fertile/scripts/prepare-web-db.sql" if web_db == "web" else SCRIPTS / "prepare-web-db.sql")
-    subprocess.run(["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-v", f"web_database={web_db}", "-f",
-                    provision], env=admin, check=True)
+    provision = (
+        release / "fertile/scripts/prepare-web-db.sql"
+        if web_db == "web"
+        else SCRIPTS / "prepare-web-db.sql"
+    )
+    subprocess.run(
+        [
+            "psql",
+            "-X",
+            "-q",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-v",
+            f"web_database={web_db}",
+            "-f",
+            provision,
+        ],
+        env=admin,
+        check=True,
+    )
     admin["PGDATABASE"] = web_db
     # The initial web migration creates app and blog. Permission is limited to this
     # database and ends before the API starts. A retried ensure recovers an interrupted grant.
-    revoke = ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-c", f'REVOKE CREATE ON DATABASE "{web_db}" FROM fertile_web']
+    revoke = [
+        "psql",
+        "-Xq",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-c",
+        f'REVOKE CREATE ON DATABASE "{web_db}" FROM fertile_web',
+    ]
     subprocess.run(revoke, env=admin, check=True)
-    initial = subprocess.check_output(
-        ["psql", "-XAt", "-c", "SELECT to_regnamespace('app') IS NULL AND to_regnamespace('blog') IS NULL"],
-        env=admin, text=True).strip() == "t"
+    initial = (
+        subprocess.check_output(
+            [
+                "psql",
+                "-XAt",
+                "-c",
+                "SELECT to_regnamespace('app') IS NULL AND to_regnamespace('blog') IS NULL",
+            ],
+            env=admin,
+            text=True,
+        ).strip()
+        == "t"
+    )
     try:
         if initial:
-            subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-c",
-                            f'GRANT CREATE ON DATABASE "{web_db}" TO fertile_web'], env=admin, check=True)
-        subprocess.run([release / "bin/web", "migrate"], cwd=web["directory"], env=web["env"], check=True)
+            subprocess.run(
+                [
+                    "psql",
+                    "-Xq",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-c",
+                    f'GRANT CREATE ON DATABASE "{web_db}" TO fertile_web',
+                ],
+                env=admin,
+                check=True,
+            )
+        subprocess.run(
+            [release / "bin/web", "migrate"], cwd=web["directory"], env=web["env"], check=True
+        )
     finally:
         if initial:
             subprocess.run(revoke, env=admin, check=True)
-    subprocess.run(["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "finish=1", "-f",
-                    provision], env=admin, check=True)
+    subprocess.run(
+        ["psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-v", "finish=1", "-f", provision],
+        env=admin,
+        check=True,
+    )
 
 
 def prepare_notifier(plan):
@@ -760,8 +1041,13 @@ def prepare_notifier(plan):
         "WHERE attrelid = to_regclass('app.notification_outbox') "
         "AND attname = 'replaces_id' AND NOT attisdropped)"
     )
-    check = subprocess.run(["psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-c", sql], env=env,
-                           capture_output=True, text=True, timeout=5)
+    check = subprocess.run(
+        ["psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-c", sql],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
     if check.returncode or check.stdout.strip() != "t":
         raise RuntimeError("web-notifier requires the web W3 database migrations")
 
@@ -770,7 +1056,10 @@ def check_queue_compatibility(plan, *, release=None):
     if release is None:
         from_service = plan.get("services", {}).get("finance-api", {})
         release = Path(from_service.get("release", plan["release"]))
-    if not plan["default"] or (release / "finance/python/fertile_finance/backtest_research.py").is_file():
+    if (
+        not plan["default"]
+        or (release / "finance/python/fertile_finance/backtest_research.py").is_file()
+    ):
         return
     queue = Path(plan["data"]) / "finance-state/backtests/jobs.sqlite3"
     if not queue.is_file():
@@ -783,7 +1072,9 @@ def check_queue_compatibility(plan, *, release=None):
     except sqlite3.Error as error:
         raise ValueError("Could not verify legacy backtest queue compatibility") from error
     if incompatible:
-        raise ValueError("This bundle cannot read the existing research queue. Retain it and select a compatible data snapshot.")
+        raise ValueError(
+            "This bundle cannot read the existing research queue. Retain it and select a compatible data snapshot."
+        )
 
 
 def prepare_data_root(plan):
@@ -805,8 +1096,11 @@ def prepare_supervisor_plan():
     if plan["default"]:
         prepare_data_root(plan)
         if "postgres" in svc and not svc["postgres"]["skip"]:
-            subprocess.run([Path(plan["release"]) / "fertile/scripts/postgres.sh", "init"],
-                           env=svc["postgres"]["env"], check=True)
+            subprocess.run(
+                [Path(plan["release"]) / "fertile/scripts/postgres.sh", "init"],
+                env=svc["postgres"]["env"],
+                check=True,
+            )
     render(plan)
     return plan
 
@@ -816,7 +1110,7 @@ def await_postgres(service):
     for _ in range(100):
         if subprocess.run(["pg_isready", "-q"], env=env).returncode == 0:
             return
-        time.sleep(.1)
+        time.sleep(0.1)
     raise RuntimeError("PostgreSQL did not become ready")
 
 
@@ -887,17 +1181,29 @@ def http_status(url, user_agent):
 
 def report():
     # Read the version in the controller. Rendered _exec launchers have no VERSION file.
-    user_agent = "fertile-supervision/" + (SCRIPTS.parent / "VERSION").read_text(encoding="utf-8").strip()
+    user_agent = (
+        "fertile-supervision/" + (SCRIPTS.parent / "VERSION").read_text(encoding="utf-8").strip()
+    )
     if SNAPSHOT.exists():
         plan = json.loads(SNAPSHOT.read_text())
     elif not (ROOT / "current").exists() and not os.environ.get("FERTILE_SERVICE_MANIFEST"):
         rows = yaml.safe_load((SCRIPTS.parent / "deploy/services.yaml").read_text())["services"]
-        plan = {"services": {row["name"]: {"enabled": row.get("enabled", True), "skip": "missing_release",
-                            "live_url": None, "ready_url": None} for row in rows}}
+        plan = {
+            "services": {
+                row["name"]: {
+                    "enabled": row.get("enabled", True),
+                    "skip": "missing_release",
+                    "live_url": None,
+                    "ready_url": None,
+                }
+                for row in rows
+            }
+        }
     else:
         plan = build_plan()
     pid = daemon_pid()
-    infos = {r["name"]:r for r in connection().getAllProcessInfo()} if pid else {}
+    rows = cast(list[dict[str, Any]], connection().getAllProcessInfo()) if pid else []
+    infos = {row["name"]: row for row in rows}
     services = {}
     with ThreadPoolExecutor(max_workers=12) as pool:
         pending = {}
@@ -906,14 +1212,28 @@ def report():
                 continue
             info = infos.get(name, {})
             state = svc["skip"] or info.get("statename", "STOPPED")
-            services[name] = dict(enabled=svc["enabled"], state=state, pid=info.get("pid", 0),
-                                  live=None, ready=None, live_url=svc["live_url"], ready_url=svc["ready_url"],
-                                  release=svc.get("release", plan.get("release")))
+            services[name] = dict(
+                enabled=svc["enabled"],
+                state=state,
+                pid=info.get("pid", 0),
+                live=None,
+                ready=None,
+                live_url=svc["live_url"],
+                ready_url=svc["ready_url"],
+                release=svc.get("release", plan.get("release")),
+            )
             if name == "ib-gateway" and not svc["skip"] and state == "RUNNING":
                 try:
                     gateway = json.loads((RUN / "ibgateway/state.json").read_text())
                     app_state = gateway.get("state") if isinstance(gateway, dict) else None
-                    if app_state in ("startup", "ready", "backoff", "needs_credentials", "needs_attention", "waiting_for_2fa"):
+                    if app_state in (
+                        "startup",
+                        "ready",
+                        "backoff",
+                        "needs_credentials",
+                        "needs_attention",
+                        "waiting_for_2fa",
+                    ):
                         services[name]["application_state"] = app_state
                         if app_state == "waiting_for_2fa":
                             services[name]["application_code"] = "ib_key_confirmation_required"
@@ -923,7 +1243,7 @@ def report():
                     pass  # Process startup may precede the first published state.
             if not svc["skip"]:
                 for check in ("live", "ready"):
-                    pending[name,check] = pool.submit(http_status, svc[check+"_url"], user_agent)
+                    pending[name, check] = pool.submit(http_status, svc[check + "_url"], user_agent)
         for (name, check), result in pending.items():
             services[name][check] = result.result()
     return dict(supervisor="RUNNING" if pid else "STOPPED", supervisor_pid=pid, services=services)
@@ -941,31 +1261,48 @@ def rollback(ref, switch_only=False):
         raise RuntimeError("stop supervisord with fertile down before switching a release")
     if not re.fullmatch("[0-9a-f]{7,40}", ref):
         raise ValueError("expected a built commit")
-    matches = [p for p in (ROOT/"releases").glob(ref+"*")
-               if re.fullmatch("[0-9a-f]{40}", p.name) and not p.is_symlink() and p.is_dir()]
+    matches = [
+        p
+        for p in (ROOT / "releases").glob(ref + "*")
+        if re.fullmatch("[0-9a-f]{40}", p.name) and not p.is_symlink() and p.is_dir()
+    ]
     if len(matches) != 1:
         raise ValueError("no unique built release for that commit")
     target, previous = matches[0], release_path()
-    for item in ("fertile/scripts/fertile", "fertile/deploy/services.yaml", "bin/web", "bin/finance-api"):
-        if not (target/item).is_file():
+    for item in (
+        "fertile/scripts/fertile",
+        "fertile/deploy/services.yaml",
+        "bin/web",
+        "bin/finance-api",
+    ):
+        if not (target / item).is_file():
             raise ValueError(f"incomplete rollback release: {item}")
     recorded = json.loads((target / "manifest.json").read_text())
     components = recorded["components"]
-    subprocess.run([sys.executable, SCRIPTS / "release-manifest.py", "verify", target, target.name,
-                    *(components[k] for k in ("finance", "web", "frontend"))], check=True)
+    subprocess.run(
+        [
+            sys.executable,
+            SCRIPTS / "release-manifest.py",
+            "verify",
+            target,
+            target.name,
+            *(components[k] for k in ("finance", "web", "frontend")),
+        ],
+        check=True,
+    )
     if target == previous:
         if not switch_only:
             ensure()
         return
     check_queue_compatibility(build_plan(), release=target)
     # Reconcile only changed groups, including when reversing a failed switch.
-    switch(ROOT/"current", target)
+    switch(ROOT / "current", target)
     if switch_only:
         return
     try:
         ensure()
     except Exception:
-        switch(ROOT/"current", previous)
+        switch(ROOT / "current", previous)
         ensure()
         raise
 
@@ -990,11 +1327,17 @@ def main():
         sub.add_parser(action).add_argument("name")
     rollback_cmd = sub.add_parser("rollback")
     rollback_cmd.add_argument("ref")
-    rollback_cmd.add_argument("--switch-only", action="store_true", help="switch the verified release with supervisord stopped")
+    rollback_cmd.add_argument(
+        "--switch-only",
+        action="store_true",
+        help="switch the verified release with supervisord stopped",
+    )
     args = parser.parse_args()
     if args.action in {"container", "_container"}:
         if (RUN / "restore-journal.json").exists():
-            raise RuntimeError("unfinished restore; run scripts/restore.sh before starting services")
+            raise RuntimeError(
+                "unfinished restore; run scripts/restore.sh before starting services"
+            )
         if args.action == "_container":
             return run_container()
         command = container_command()
@@ -1013,7 +1356,9 @@ def main():
                 extra = " " + item["application_state"] if "application_state" in item else ""
                 if "application_code" in item:
                     extra += " (" + item["application_code"] + ")"
-                print(f"{name:24} {item['state']:24} pid={item['pid']} live={item['live']} ready={item['ready']}{extra}")
+                print(
+                    f"{name:24} {item['state']:24} pid={item['pid']} live={item['live']} ready={item['ready']}{extra}"
+                )
         return
     if args.action == "logs":
         if not NAME.fullmatch(args.name):
@@ -1021,7 +1366,9 @@ def main():
         os.execlp("tail", "tail", "-n", "100", str(LOGS / args.name / "stdout.log"))
     with lock():
         if args.action not in ("down", "stop") and (RUN / "restore-journal.json").exists():
-            raise RuntimeError("unfinished restore; run scripts/restore.sh to recover before starting services")
+            raise RuntimeError(
+                "unfinished restore; run scripts/restore.sh to recover before starting services"
+            )
         if args.action not in ("down", "stop"):
             from hot_upgrade import require_clear
 
@@ -1062,5 +1409,12 @@ if __name__ == "__main__":
             run_child(*sys.argv[2:])
         else:
             sys.exit(main())
-    except (OSError, ValueError, RuntimeError, KeyError, subprocess.CalledProcessError, Fault) as exc:
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        KeyError,
+        subprocess.CalledProcessError,
+        Fault,
+    ) as exc:
         sys.exit(f"fertile: {exc}")
