@@ -1,4 +1,5 @@
 """True PG17 drop/restore with a live WAL writer and precision-sensitive Parquet."""
+import fcntl
 import importlib.util
 import json
 import os
@@ -54,6 +55,81 @@ class Snapshots(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+
+    def test_versioned_history_round_trip_without_postgres(self):
+        root = self.root / "box"
+        data = root / "data"
+        series_rel = Path("historical/yahoo/SYN.XNYS")
+        series = data / "catalog" / series_rel
+        current, previous = ("generation-" + letter * 32 for letter in ("a", "b"))
+        for name in (current, previous, ".staging"):
+            generation = series / name
+            generation.mkdir(parents=True)
+            (generation / "dataset.json").write_text(json.dumps({
+                "schema": 1, "source": "yahoo", "series_id": "SYN.XNYS",
+            }))
+            (generation / "source.parquet").write_bytes(b"generated " + name.encode())
+        (series / ".lock").touch()
+        (series / "current").symlink_to(current)
+        research_root = data / "research"
+        research = research_root / "SYN.XNYS"
+        research.mkdir(parents=True)
+        (research / "dataset.json").write_text('{"price_basis":"yahoo_chart_split_normalized"}')
+        (research / "yahoo-lineage.json").write_text('{"evidence":"synthetic"}')
+        with patch.dict(os.environ, {"FERTILE_ROOT": str(root), "FERTILE_RESEARCH_ROOT": str(research_root)}, clear=True):
+            box = backup.Box()
+            copy_payload = backup.copy_payload_file
+
+            def verify_lock(*args):
+                if args[-1] == series_rel / current / "source.parquet":
+                    with (series / ".lock").open("rb") as other:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return copy_payload(*args)
+
+            with (patch.object(backup.Box, "exists", return_value=False),
+                  patch.object(backup.Box, "sql", return_value="0"),
+                  patch.object(backup, "copy_payload_file", side_effect=verify_lock)):
+                snapshot = backup.backup(box, recovery=True)
+                archived = snapshot / "catalog" / series_rel
+                self.assertEqual(set(p.name for p in archived.iterdir()), {"current.json", current})
+                self.assertEqual(json.loads((archived / "current.json").read_bytes()), {"generation": current})
+                self.assertEqual((snapshot / "research/SYN.XNYS/yahoo-lineage.json").read_bytes(),
+                                 (research / "yahoo-lineage.json").read_bytes())
+                target = self.root / "restored"
+                targets = target, "restored_web", None
+                meta = backup.verify_restore(box, snapshot, targets)
+                backup.restore(box, snapshot, meta, False, targets)
+        restored = target / "catalog" / series_rel
+        self.assertEqual(os.readlink(restored / "current"), current)
+        self.assertTrue((restored / ".lock").is_file())
+        self.assertEqual((restored / "current/source.parquet").read_bytes(),
+                         (archived / current / "source.parquet").read_bytes())
+        self.assertEqual((restored / "current/dataset.json").read_bytes(),
+                         (archived / current / "dataset.json").read_bytes())
+        self.assertFalse((restored / "current.json").exists())
+        self.assertEqual((target / "research/SYN.XNYS/yahoo-lineage.json").read_bytes(),
+                         (research / "yahoo-lineage.json").read_bytes())
+        self.assertEqual(backup.verify(snapshot), meta)
+
+        (archived / "current.json").write_text('{"generation":"../../elsewhere"}')
+        with self.assertRaisesRegex(ValueError, "SHA256SUMS mismatch"):
+            backup.verify(snapshot)
+        write_checksums(snapshot)
+        with self.assertRaisesRegex(ValueError, "invalid historical generation pointer"):
+            backup.verify(snapshot)
+
+    def test_historical_backup_refuses_non_local_current_pointer(self):
+        catalog = self.root / "catalog"
+        series = catalog / "historical/yahoo/SYN.XNYS"
+        series.mkdir(parents=True)
+        (series / ".lock").touch()
+        (series / "current").symlink_to("../other")
+        for remote in (True, False):
+            with self.subTest(remote=remote):
+                with self.assertRaisesRegex(ValueError, "invalid historical generation pointer"):
+                    target = self.root / f"snapshot-{remote}"
+                    backup.copy_tree_payload(catalog, target, "catalog", None, remote=remote)
 
     def test_explicit_targets_and_dry_run_offline(self):
         root = self.root / "box"

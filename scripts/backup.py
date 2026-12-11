@@ -1,4 +1,5 @@
 """Snapshot and restore the cloud-box database, published catalog and application state."""
+
 import argparse
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
@@ -10,10 +11,12 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+from typing import TypedDict
 import uuid
 
 from runtime_root import resolve_root
@@ -22,10 +25,21 @@ STAMP = "%Y%m%dT%H%M%S.%fZ"
 BASE_TREES = {"finance-state", "config", "catalog"}
 ALLOWED_TREES = {*BASE_TREES, "research"}
 SIDECARS = ("-wal", "-shm", "-journal")
-BACKUP_SETTINGS = {"FERTILE_BACKUP_CATALOG", "FERTILE_BACKUP_DAYS", "FERTILE_BACKUP_WEEKS",
-                   "FERTILE_BACKUP_REMOTE", "FERTILE_BACKUP_RCLONE", "FERTILE_BACKUP_AGE", "FERTILE_BACKUP_WAL_BIN",
-                   "FERTILE_BACKUP_WAL_PRODUCTS", "FERTILE_BACKUP_JOURNAL_COPY"}
+BACKUP_SETTINGS = {
+    "FERTILE_BACKUP_CATALOG",
+    "FERTILE_BACKUP_DAYS",
+    "FERTILE_BACKUP_WEEKS",
+    "FERTILE_BACKUP_REMOTE",
+    "FERTILE_BACKUP_RCLONE",
+    "FERTILE_BACKUP_AGE",
+    "FERTILE_BACKUP_WAL_BIN",
+    "FERTILE_BACKUP_WAL_PRODUCTS",
+    "FERTILE_BACKUP_JOURNAL_COPY",
+}
 F3_TREES = {"finance-state": {"market-wal", "market-projection"}, "catalog": {"market-events"}}
+HISTORICAL_GENERATION = re.compile(r"generation-[0-9a-f]{32}")
+HISTORICAL_POINTER = "current.json"
+RESEARCH_METADATA = {"dataset.json", "yahoo-lineage.json"}
 IB_GATEWAY_STATE_DIRS = ("data/ibgateway", "data/ibgateway-live")
 
 
@@ -39,8 +53,11 @@ def require(condition, message):
 
 
 def valid_database(name):
-    return (isinstance(name, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", name)
-            and name not in {"postgres", "template0", "template1"})
+    return (
+        isinstance(name, str)
+        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", name)
+        and name not in {"postgres", "template0", "template1"}
+    )
 
 
 def sync_dir(path):
@@ -106,12 +123,19 @@ def backup_locations(root, settings, *, restoring=False):
     catalog = Path(settings.get("FERTILE_BACKUP_CATALOG", data / "catalog"))
     research_base = root / "data/research"
     research = Path(settings.get("FERTILE_RESEARCH_ROOT", research_base))
-    require(research.is_relative_to(research_base) or research == data / "research",
-            "research catalog must be within fertile data/research or at FERTILE_DATA_ROOT/research")
+    require(
+        research.is_relative_to(research_base) or research == data / "research",
+        "research catalog must be within fertile data/research or at FERTILE_DATA_ROOT/research",
+    )
     gateway_state = [(root / name).resolve() for name in IB_GATEWAY_STATE_DIRS]
-    require(all(not overlaps(tree.resolve(), state)
-                for tree in (catalog, research, data / "finance-state") for state in gateway_state),
-            "backup source overlaps private IB Gateway state")
+    require(
+        all(
+            not overlaps(tree.resolve(), state)
+            for tree in (catalog, research, data / "finance-state")
+            for state in gateway_state
+        ),
+        "backup source overlaps private IB Gateway state",
+    )
     return source, data, catalog, research
 
 
@@ -125,74 +149,136 @@ class Box:
             settings.update(interrupted["location"])
         self.fds = []
         self.quiet = quiet
-        self.source, self.data, self.catalog, self.research = backup_locations(self.root, settings, restoring=restoring)
+        self.source, self.data, self.catalog, self.research = backup_locations(
+            self.root, settings, restoring=restoring
+        )
         self.backups = self.root / "backups"
         self.run = self.root / "run"
-        self.trees = {"finance-state": self.data / "finance-state", "catalog": self.catalog,
-                      "config": self.config, "research": self.research}
+        self.trees = {
+            "finance-state": self.data / "finance-state",
+            "catalog": self.catalog,
+            "config": self.config,
+            "research": self.research,
+        }
         roots = [self.backups, self.root / "secrets", self.run, *self.trees.values()]
         for path in roots:
             require(path.is_absolute() and path == path.resolve(), f"unsafe directory: {path}")
-            require(all(not q.is_relative_to(path) for q in roots if q != path)
-                    and roots.count(path) == 1, "overlapping application and backup directories")
+            require(
+                all(not q.is_relative_to(path) for q in roots if q != path)
+                and roots.count(path) == 1,
+                "overlapping application and backup directories",
+            )
         self.db = settings.get("PGDATABASE", settings.get("FERTILE_WEB_DATABASE", "web"))
         if not restoring or interrupted is not None:
             require(valid_database(self.db), "invalid application database")
-        self.pg = dict(os.environ, LC_ALL="C", PGHOST=settings.get("PGHOST", str(self.run / "postgres")),
-                       PGPORT=settings.get("PGPORT", settings.get("FERTILE_POSTGRES_PORT", "5432")),
-                       PGCONNECT_TIMEOUT=settings.get("PGCONNECT_TIMEOUT", "5"))
+        self.pg = dict(
+            os.environ,
+            LC_ALL="C",
+            PGHOST=settings.get("PGHOST", str(self.run / "postgres")),
+            PGPORT=settings.get("PGPORT", settings.get("FERTILE_POSTGRES_PORT", "5432")),
+            PGCONNECT_TIMEOUT=settings.get("PGCONNECT_TIMEOUT", "5"),
+        )
         self.days = int(settings.get("FERTILE_BACKUP_DAYS", 7))
         self.weeks = int(settings.get("FERTILE_BACKUP_WEEKS", 4))
         require(self.days >= 1 and self.weeks >= 0, "retention requires days>=1 and weeks>=0")
         self.wal_bin = overrides.get("FERTILE_BACKUP_WAL_BIN")
-        require(not self.wal_bin or Path(self.wal_bin).is_absolute(), "FERTILE_BACKUP_WAL_BIN must be absolute")
+        require(
+            not self.wal_bin or Path(self.wal_bin).is_absolute(),
+            "FERTILE_BACKUP_WAL_BIN must be absolute",
+        )
         self.wal_products = overrides.get("FERTILE_BACKUP_WAL_PRODUCTS")
 
     def command(self, *args, input_data=None, text=True):
-        output = subprocess.run(args, input=input_data, env=self.pg, check=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL if self.quiet else None,
-                                text=text, pass_fds=self.fds).stdout
+        output = subprocess.run(
+            args,
+            input=input_data,
+            env=self.pg,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL if self.quiet else None,
+            text=text,
+            pass_fds=self.fds,
+        ).stdout
         return output.strip() if text else output
 
     def sql(self, sql, database="postgres"):
-        return self.command("psql", "-XqAt", "--set", "ON_ERROR_STOP=1",
-                            "--dbname", database, input_data=sql)
+        return self.command(
+            "psql", "-XqAt", "--set", "ON_ERROR_STOP=1", "--dbname", database, input_data=sql
+        )
 
     def exists(self, db):
         return self.sql(f"SELECT EXISTS(SELECT FROM pg_database WHERE datname='{db}')") == "t"
 
     def select_targets(self, data, database, research):
         require(valid_database(database), "invalid --target-database")
-        require(data.is_absolute() and data == data.resolve() and data.parent.is_dir()
-                and (not data.exists() or data.is_dir()),
-                "--target-data-root must be an absolute concrete directory with an existing parent")
+        require(
+            data.is_absolute()
+            and data == data.resolve()
+            and data.parent.is_dir()
+            and (not data.exists() or data.is_dir()),
+            "--target-data-root must be an absolute concrete directory with an existing parent",
+        )
         require(not self.root.is_relative_to(data), "restore target overlaps FERTILE_ROOT")
-        protected = [(self.root / name).resolve() for name in ("config", "secrets", "run", "backups", "releases",
-                                                              "current", "tools", "logs", "data/postgres",
-                                                              *IB_GATEWAY_STATE_DIRS)]
-        require(all(not data.is_relative_to(path) for path in protected), "restore target is a protected directory")
+        protected = [
+            (self.root / name).resolve()
+            for name in (
+                "config",
+                "secrets",
+                "run",
+                "backups",
+                "releases",
+                "current",
+                "tools",
+                "logs",
+                "data/postgres",
+                *IB_GATEWAY_STATE_DIRS,
+            )
+        ]
+        require(
+            all(not data.is_relative_to(path) for path in protected),
+            "restore target is a protected directory",
+        )
         active = (self.data, self.catalog, self.research)
         if data != self.data:
-            require(all(not overlaps(data, path) for path in [*protected, *active]),
-                    "restore target overlaps an active or protected directory")
+            require(
+                all(not overlaps(data, path) for path in [*protected, *active]),
+                "restore target overlaps an active or protected directory",
+            )
         if research is not None:
-            require(research.is_relative_to(self.root / "data/research") and research.parent.is_dir(),
-                    "--target-research-root must be within fertile data/research with an existing parent")
-            require(not overlaps(research, self.research) or data == self.data and research == self.research,
-                    "restore research target overlaps the active research catalog")
+            require(
+                research.is_relative_to(self.root / "data/research") and research.parent.is_dir(),
+                "--target-research-root must be within fertile data/research with an existing parent",
+            )
+            require(
+                not overlaps(research, self.research)
+                or data == self.data
+                and research == self.research,
+                "restore research target overlaps the active research catalog",
+            )
             if data != self.data:
-                require(all(not overlaps(research, path) for path in active),
-                        "restore research target overlaps an active directory")
+                require(
+                    all(not overlaps(research, path) for path in active),
+                    "restore research target overlaps an active directory",
+                )
         self.data = data
         self.catalog = data / "catalog"
         self.research = research if research is not None else data / "research"
         self.db = database
-        self.trees = {"finance-state": data / "finance-state", "catalog": self.catalog, "research": self.research}
+        self.trees = {
+            "finance-state": data / "finance-state",
+            "catalog": self.catalog,
+            "research": self.research,
+        }
         for key, path in self.trees.items():
-            require(path == path.resolve() and (not path.exists() or path.is_dir())
-                    and all(not overlaps(path, other) for other in protected)
-                    and all(not overlaps(path, other) for name, other in self.trees.items() if name != key),
-                    f"unsafe restore destination: {path}")
+            require(
+                path == path.resolve()
+                and (not path.exists() or path.is_dir())
+                and all(not overlaps(path, other) for other in protected)
+                and all(
+                    not overlaps(path, other) for name, other in self.trees.items() if name != key
+                ),
+                f"unsafe restore destination: {path}",
+            )
 
 
 def overlaps(path, other):
@@ -214,9 +300,16 @@ def digest(path):
 
 def secret_name(name):
     lower = name.lower()
-    return (lower.startswith((".env", ".pgpass")) or lower in {"secrets", ".cloudflared"}
-            or any(word in lower for word in ("credential", "private_key", "private-key", "password", "secret"))
-            or lower.endswith((".env", ".pem", ".key", ".p12", ".pfx")) and lower != "runtime.env")
+    return (
+        lower.startswith((".env", ".pgpass"))
+        or lower in {"secrets", ".cloudflared"}
+        or any(
+            word in lower
+            for word in ("credential", "private_key", "private-key", "password", "secret")
+        )
+        or lower.endswith((".env", ".pem", ".key", ".p12", ".pfx"))
+        and lower != "runtime.env"
+    )
 
 
 def payload_files(tree, kind, *, remote=False):
@@ -228,23 +321,48 @@ def payload_files(tree, kind, *, remote=False):
         dirs.sort()
         for name in dirs.copy():
             path = base / name
-            if (remote and base == tree and name in F3_TREES.get(kind, ())
-                    or secret_name(name) or name.startswith(("run-", ".")) and kind == "finance-state"
-                    or path == tree / ".finance-collector/active" and kind == "catalog"
-                    or kind == "research" and name.startswith(".")):
+            if kind == "catalog" and path == tree / "historical":
+                # Capture versioned series separately, under their publication locks.
+                dirs.remove(name)
+            elif (
+                remote
+                and base == tree
+                and name in F3_TREES.get(kind, ())
+                or secret_name(name)
+                or name.startswith(("run-", "."))
+                and kind == "finance-state"
+                or path == tree / ".finance-collector/active"
+                and kind == "catalog"
+                or kind == "research"
+                and name.startswith(".")
+            ):
                 dirs.remove(name)
             else:
                 require(not path.is_symlink(), f"symlink found in {kind}")
         for name in sorted(names):
             path = base / name
             rel = path.relative_to(tree)
-            if (remote and base == tree and name in F3_TREES.get(kind, ())
-                    or name.endswith(".lock") or secret_name(name) or name.startswith(".") and kind == "finance-state"):
+            if (
+                remote
+                and base == tree
+                and name in F3_TREES.get(kind, ())
+                or name.endswith(".lock")
+                or secret_name(name)
+                or name.startswith(".")
+                and kind == "finance-state"
+            ):
                 continue
-            if kind == "catalog" and path.suffix != ".parquet" and rel.as_posix() != ".finance-collector/source.json":
+            if (
+                kind == "catalog"
+                and path.suffix != ".parquet"
+                and rel.as_posix() != ".finance-collector/source.json"
+            ):
                 continue
-            if kind == "research" and path.suffix != ".parquet" and not (
-                    len(rel.parts) == 2 and name == "dataset.json"):
+            if (
+                kind == "research"
+                and path.suffix != ".parquet"
+                and not (len(rel.parts) == 2 and name in RESEARCH_METADATA)
+            ):
                 continue
             if kind == "finance-state" and name.endswith(SIDECARS):
                 continue
@@ -253,7 +371,10 @@ def payload_files(tree, kind, *, remote=False):
 
 
 def copy_sqlite(src, dst):
-    with closing(sqlite3.connect(src.as_uri() + "?mode=ro", uri=True)) as db, closing(sqlite3.connect(dst)) as copy:
+    with (
+        closing(sqlite3.connect(src.as_uri() + "?mode=ro", uri=True)) as db,
+        closing(sqlite3.connect(dst)) as copy,
+    ):
         deadline = time.monotonic() + 300
         least_pages = float("inf")
 
@@ -264,26 +385,122 @@ def copy_sqlite(src, dst):
                 deadline = time.monotonic() + 300
             require(time.monotonic() < deadline, "SQLite backup has stalled for five minutes")
 
-        db.backup(copy, pages=1024, progress=progress, sleep=.1)
+        db.backup(copy, pages=1024, progress=progress, sleep=0.1)
         require(copy.execute("PRAGMA quick_check").fetchall() == [("ok",)], "SQLite check failed")
         copy.execute("PRAGMA journal_mode=DELETE").fetchone()
+
+
+def copy_payload_file(src, dst, kind, previous, rel):
+    source, target = src / rel, dst / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "finance-state" and source.suffix in (".db", ".sqlite", ".sqlite3"):
+        copy_sqlite(source, target)
+        return
+    if kind in {"catalog", "research"} and previous and rel.suffix == ".parquet":
+        old = previous / kind / rel
+        if old.is_file() and not old.is_symlink() and digest(source) == digest(old):
+            os.link(old, target)
+            return
+    shutil.copyfile(source, target)
+
+
+def historical_generation(series, name):
+    require(
+        isinstance(name, str) and HISTORICAL_GENERATION.fullmatch(name),
+        "invalid historical generation pointer",
+    )
+    generation = series / name
+    require(
+        generation.is_dir() and not generation.is_symlink(),
+        "missing concrete historical generation",
+    )
+    manifest = generation / "dataset.json"
+    require(manifest.is_file() and not manifest.is_symlink(), "missing historical dataset.json")
+    metadata = json.loads(manifest.read_bytes())
+    require(
+        isinstance(metadata, dict)
+        and (metadata.get("schema"), metadata.get("source"), metadata.get("series_id"))
+        == (1, series.parent.name, series.name),
+        "historical catalog provenance does not match its path",
+    )
+    return generation
+
+
+def copy_historical_catalog(src, dst, previous):
+    historical = src / "historical"
+    require(not historical.is_symlink(), "symlink found in catalog historical root")
+    if not historical.exists():
+        return
+    require(historical.is_dir(), "invalid catalog historical root")
+    for source in sorted(historical.iterdir()):
+        require(source.is_dir() and not source.is_symlink(), "invalid historical source directory")
+        for series in sorted(source.iterdir()):
+            require(
+                series.is_dir() and not series.is_symlink(), "invalid historical series directory"
+            )
+            pointer = series / "current"
+            published = os.path.lexists(pointer)
+            try:
+                fd = os.open(series / ".lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                # Newly created series may be present before their first publication.
+                require(not published, "published historical series is missing its lock")
+                continue
+            with os.fdopen(fd, "rb") as lock:
+                require(
+                    stat.S_ISREG(os.fstat(lock.fileno()).st_mode), "invalid historical series lock"
+                )
+                fcntl.flock(lock, fcntl.LOCK_SH)
+                try:
+                    name = str(pointer.readlink())
+                except FileNotFoundError:
+                    continue
+                generation = historical_generation(series, name)
+                cut = generation.relative_to(src)
+                copy_payload_file(src, dst, "catalog", previous, cut / "dataset.json")
+                for rel in payload_files(generation, "catalog"):
+                    copy_payload_file(src, dst, "catalog", previous, cut / rel)
+                atomic_json(
+                    dst / series.relative_to(src) / HISTORICAL_POINTER, {"generation": name}
+                )
+
+
+def archived_historical_generations(catalog):
+    # Older snapshots have no pointer records. New ones store a checksummed
+    # record per published series and contain only regular files.
+    generations = []
+    for pointer in sorted((catalog / "historical").glob(f"*/*/{HISTORICAL_POINTER}")):
+        series = pointer.parent
+        require(
+            pointer.is_file() and not pointer.is_symlink(), "invalid archived historical pointer"
+        )
+        metadata = json.loads(pointer.read_bytes())
+        require(
+            isinstance(metadata, dict) and metadata.keys() == {"generation"},
+            "invalid archived historical pointer",
+        )
+        require(
+            not any(os.path.lexists(series / entry) for entry in ("current", ".lock")),
+            "unexpected runtime files in archived historical series",
+        )
+        generations.append((pointer, historical_generation(series, metadata["generation"])))
+    return generations
+
+
+def activate_historical_catalog(catalog):
+    for pointer, generation in archived_historical_generations(catalog):
+        series = pointer.parent
+        (series / ".lock").touch(mode=0o600, exist_ok=False)
+        (series / "current").symlink_to(generation.name)
+        pointer.unlink()
 
 
 def copy_tree_payload(src, dst, kind, previous, *, remote=False):
     dst.mkdir()
     for rel in payload_files(src, kind, remote=remote):
-        source, target = src / rel, dst / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if kind == "finance-state" and source.suffix in (".db", ".sqlite", ".sqlite3"):
-            copy_sqlite(source, target)
-        elif kind in {"catalog", "research"} and previous and rel.suffix == ".parquet":
-            old = previous / kind / rel
-            if old.is_file() and not old.is_symlink() and digest(source) == digest(old):
-                os.link(old, target)
-            else:
-                shutil.copyfile(source, target)
-        else:
-            shutil.copyfile(source, target)
+        copy_payload_file(src, dst, kind, previous, rel)
+    if kind == "catalog" and src is not None:
+        copy_historical_catalog(src, dst, previous)
 
 
 def check_provenance(snapshot):
@@ -291,11 +508,16 @@ def check_provenance(snapshot):
     binding = collector / "catalog.json"
     marker = snapshot / "catalog/.finance-collector/source.json"
     if marker.exists() or binding.exists() or (collector / "watermarks.json").exists():
-        require(marker.is_file() and binding.is_file() and
-                json.loads(marker.read_bytes()) == json.loads(binding.read_bytes()),
-                "collector and catalog have different provenance")
-        require(isinstance(json.loads((collector / "watermarks.json").read_bytes()), dict),
-                "collector checkpoint is missing or invalid")
+        require(
+            marker.is_file()
+            and binding.is_file()
+            and json.loads(marker.read_bytes()) == json.loads(binding.read_bytes()),
+            "collector and catalog have different provenance",
+        )
+        require(
+            isinstance(json.loads((collector / "watermarks.json").read_bytes()), dict),
+            "collector checkpoint is missing or invalid",
+        )
 
 
 def members(snapshot):
@@ -306,11 +528,16 @@ def members(snapshot):
         for name in names:
             path = base / name
             rel = path.relative_to(snapshot)
-            require(path.is_file() and not any(ord(c) < 32 or c == "\\" for c in str(rel)),
-                    "unsupported snapshot member")
+            require(
+                path.is_file() and not any(ord(c) < 32 or c == "\\" for c in str(rel)),
+                "unsupported snapshot member",
+            )
             if rel.as_posix() != "SHA256SUMS":
-                require(rel.parts[0] in ALLOWED_TREES | {"wal"} or str(rel) in {"postgres.dump", "snapshot.json"},
-                        "unexpected snapshot member")
+                require(
+                    rel.parts[0] in ALLOWED_TREES | {"wal"}
+                    or str(rel) in {"postgres.dump", "snapshot.json"},
+                    "unexpected snapshot member",
+                )
                 yield rel
 
 
@@ -321,33 +548,59 @@ def verify(snapshot):
     expected = {}
     for line in manifest.read_text().removesuffix("\n").split("\n"):
         hash_, sep, name = line.partition("  ")
-        require(bool(sep) and re.fullmatch("[0-9a-f]{64}", hash_) and name not in expected, "invalid SHA256SUMS")
+        require(
+            bool(sep) and re.fullmatch("[0-9a-f]{64}", hash_) and name not in expected,
+            "invalid SHA256SUMS",
+        )
         expected[name] = hash_
     actual = {str(path): digest(snapshot / path) for path in members(snapshot)}
     require(actual == expected, "SHA256SUMS mismatch")
     meta = json.loads((snapshot / "snapshot.json").read_bytes())
     declared = set(meta["trees"])
-    require(meta["format"] == 1 and declared in (BASE_TREES, ALLOWED_TREES) and
-            all(type(present) is bool for present in meta["trees"].values()), "unknown snapshot format")
-    require(all((snapshot / key).is_dir() for key in declared)
-            and (not (snapshot / "research").exists() or "research" in declared), "snapshot tree mismatch")
-    require(type(meta["has_database"]) is bool and meta["has_database"] == (snapshot / "postgres.dump").is_file(),
-            "snapshot database dump does not match manifest")
+    require(
+        meta["format"] == 1
+        and declared in (BASE_TREES, ALLOWED_TREES)
+        and all(type(present) is bool for present in meta["trees"].values()),
+        "unknown snapshot format",
+    )
+    require(
+        all((snapshot / key).is_dir() for key in declared)
+        and (not (snapshot / "research").exists() or "research" in declared),
+        "snapshot tree mismatch",
+    )
+    require(
+        type(meta["has_database"]) is bool
+        and meta["has_database"] == (snapshot / "postgres.dump").is_file(),
+        "snapshot database dump does not match manifest",
+    )
     wal = snapshot / "wal"
     require(("wal" in meta) == wal.is_dir(), "snapshot WAL tree mismatch")
     if "wal" in meta:
         from backup_wal import validate_wal
+
         require(validate_wal(wal) == meta["wal"], "snapshot WAL watermarks do not match manifest")
-        require(not any((snapshot / key / name).exists() for key, names in F3_TREES.items() for name in names),
-                "snapshot mixes sealed WAL and raw F3 trees")
+        require(
+            not any(
+                (snapshot / key / name).exists()
+                for key, names in F3_TREES.items()
+                for name in names
+            ),
+            "snapshot mixes sealed WAL and raw F3 trees",
+        )
     check_provenance(snapshot)
+    archived_historical_generations(snapshot / "catalog")
     return meta
 
 
 def snapshots(root):
     for path in sorted(root.iterdir(), reverse=True):
-        if (not path.is_symlink() and path.is_dir() and re.fullmatch(r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z", path.name)
-                and (path / "snapshot.json").is_file() and (path / "SHA256SUMS").is_file()):
+        if (
+            not path.is_symlink()
+            and path.is_dir()
+            and re.fullmatch(r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z", path.name)
+            and (path / "snapshot.json").is_file()
+            and (path / "SHA256SUMS").is_file()
+        ):
             yield path
 
 
@@ -371,14 +624,19 @@ def deployed_revision(root):
     if not current.exists():
         return None
     path = release / "manifest.json"
-    require(release.parent == root / "releases" and path.is_file() and not path.is_symlink(),
-            "invalid installed release manifest")
+    require(
+        release.parent == root / "releases" and path.is_file() and not path.is_symlink(),
+        "invalid installed release manifest",
+    )
     manifest = json.loads(path.read_bytes())
     names = ("finance", "web", "frontend")
     components = {name: manifest["components"][name] for name in names}
-    require(manifest["format"] == 1 and manifest["fertile"] == release.name
-            and all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (release.name, *components.values())),
-            "invalid installed release revisions")
+    require(
+        manifest["format"] == 1
+        and manifest["fertile"] == release.name
+        and all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (release.name, *components.values())),
+        "invalid installed release revisions",
+    )
     return {"fertile": release.name, "components": components}
 
 
@@ -388,20 +646,36 @@ def capture_snapshot(box, stage, previous=None, *, recovery=False, remote=False,
         for kind, names in F3_TREES.items():
             if any((box.trees[kind] / name).exists() for name in names):
                 require(box.wal_bin, "configure FERTILE_BACKUP_WAL_BIN for F3 data")
-        require(not (seal_wal or box.wal_products is not None) or box.wal_bin,
-                "configure FERTILE_BACKUP_WAL_BIN for WAL options")
+        require(
+            not (seal_wal or box.wal_products is not None) or box.wal_bin,
+            "configure FERTILE_BACKUP_WAL_BIN for WAL options",
+        )
         meta["stamp"] = utc_stamp()
         meta["captured_at"] = {}
         if release := deployed_revision(box.root):
             meta["release"] = release
         if box.wal_bin:
             from backup_wal import capture_wal, parse_products_setting
-            meta["wal"] = capture_wal(box.wal_bin, box.data, stage / "wal", seal=seal_wal,
-                                      products=parse_products_setting(box.wal_products))
+
+            meta["wal"] = capture_wal(
+                box.wal_bin,
+                box.data,
+                stage / "wal",
+                seal=seal_wal,
+                products=parse_products_setting(box.wal_products),
+            )
     has_db = box.exists(box.db)
     require(has_db or recovery, "application DB missing")
     if has_db:
-        box.command("pg_dump", "--format=custom", "--create", "--dbname", box.db, "--file", stage / "postgres.dump")
+        box.command(
+            "pg_dump",
+            "--format=custom",
+            "--create",
+            "--dbname",
+            box.db,
+            "--file",
+            stage / "postgres.dump",
+        )
     if remote:
         meta["captured_at"]["postgres"] = utc_stamp()
     trees = {name: name in box.trees and box.trees[name].is_dir() for name in ALLOWED_TREES}
@@ -412,8 +686,15 @@ def capture_snapshot(box, stage, previous=None, *, recovery=False, remote=False,
         if remote and trees[name]:
             meta["captured_at"][name] = utc_stamp()
     check_provenance(stage)
-    meta.update(format=1, stamp=meta.get("stamp") or utc_stamp(), source=box.source, database=box.db,
-                has_database=has_db, trees=trees, purpose="before-restore" if recovery else "scheduled-or-manual")
+    meta.update(
+        format=1,
+        stamp=meta.get("stamp") or utc_stamp(),
+        source=box.source,
+        database=box.db,
+        has_database=has_db,
+        trees=trees,
+        purpose="before-restore" if recovery else "scheduled-or-manual",
+    )
     atomic_json(stage / "snapshot.json", meta)
     with (stage / "SHA256SUMS").open("x") as f:
         for rel in sorted(members(stage)):
@@ -455,12 +736,18 @@ def quiescent(box):
             pass
         else:
             raise ValueError("run fertile down, then start PostgreSQL alone for restore")
-    active = box.sql(f"SELECT count(*) FROM pg_stat_activity WHERE datname='{box.db}' AND backend_type='client backend'")
+    active = box.sql(
+        f"SELECT count(*) FROM pg_stat_activity WHERE datname='{box.db}' AND backend_type='client backend'"
+    )
     require(active == "0", "stop database clients before restore")
     # Backup supports concurrent writers; swapping the directories during restore does not.
     state = box.data / "finance-state"
-    for path in [box.catalog / ".finance-collector/writer.lock", state / "collector/writer.lock",
-                 state / "backtests/worker.lock", *state.glob("market-wal/*/*/writer.lock")]:
+    for path in [
+        box.catalog / ".finance-collector/writer.lock",
+        state / "collector/writer.lock",
+        state / "backtests/worker.lock",
+        *state.glob("market-wal/*/*/writer.lock"),
+    ]:
         if path.is_file():
             with path.open("rb") as handle:
                 try:
@@ -517,15 +804,28 @@ def verify_restore(box, snapshot, targets):
     if meta["has_database"]:
         toc = box.command("pg_restore", "--list", snapshot / "postgres.dump")
         archive_db = re.search(r"^;[ \t]+dbname:[ \t]+(\S+)[ \t]*$", toc, re.MULTILINE)
-        require(re.search(r"^;[ \t]+Format: CUSTOM[ \t]*$", toc, re.MULTILINE), "expected a custom PostgreSQL archive")
-        require(archive_db and archive_db[1] == meta["database"], "archive database differs from snapshot manifest")
+        require(
+            re.search(r"^;[ \t]+Format: CUSTOM[ \t]*$", toc, re.MULTILINE),
+            "expected a custom PostgreSQL archive",
+        )
+        require(
+            archive_db and archive_db[1] == meta["database"],
+            "archive database differs from snapshot manifest",
+        )
     if targets is not None:
         box.select_targets(*targets)
-        require(all(not overlaps(snapshot.resolve(), path) for path in (box.data, *box.trees.values())),
-                "snapshot overlaps the restore destination")
-    target = f", target_database={box.db}, target_data_root={box.data}" if targets is not None else ""
-    print(f"SHA256 verified: {snapshot.name}, database={meta['database']}, source={box.source}{target}, "
-          f"has_database={meta['has_database']}", flush=True)
+        require(
+            all(not overlaps(snapshot.resolve(), path) for path in (box.data, *box.trees.values())),
+            "snapshot overlaps the restore destination",
+        )
+    target = (
+        f", target_database={box.db}, target_data_root={box.data}" if targets is not None else ""
+    )
+    print(
+        f"SHA256 verified: {snapshot.name}, database={meta['database']}, source={box.source}{target}, "
+        f"has_database={meta['has_database']}",
+        flush=True,
+    )
     return meta
 
 
@@ -535,11 +835,23 @@ def database_empty(box):
     if box.sql("SELECT EXISTS (SELECT FROM pg_largeobject_metadata)", box.db) != "f":
         return False
     # Pass the schema archive in memory so dry-run creates no temporary files.
-    archive = box.command("pg_dump", "--schema-only", "--no-comments", "--no-privileges", "--format=custom",
-                          "--dbname", box.db, text=False)
+    archive = box.command(
+        "pg_dump",
+        "--schema-only",
+        "--no-comments",
+        "--no-privileges",
+        "--format=custom",
+        "--dbname",
+        box.db,
+        text=False,
+    )
     toc = box.command("pg_restore", "--list", input_data=archive, text=False)
-    standard = re.compile(rb"\d+; (?:2615 2200 SCHEMA - public \S+|0 0 (?:ENCODING|STDSTRINGS|SEARCHPATH) - .*)")
-    return not any(re.match(rb"^\d+;", line) and not standard.fullmatch(line) for line in toc.splitlines())
+    standard = re.compile(
+        rb"\d+; (?:2615 2200 SCHEMA - public \S+|0 0 (?:ENCODING|STDSTRINGS|SEARCHPATH) - .*)"
+    )
+    return not any(
+        re.match(rb"^\d+;", line) and not standard.fullmatch(line) for line in toc.splitlines()
+    )
 
 
 def check_occupancy(box, meta, overwrite, *, dry_run=False):
@@ -555,7 +867,9 @@ def check_occupancy(box, meta, overwrite, *, dry_run=False):
         if not path.exists() or not any(path.iterdir()):
             continue
         if key is None:
-            effect = "restore will replace or remove snapshot-managed directories and keep other entries"
+            effect = (
+                "restore will replace or remove snapshot-managed directories and keep other entries"
+            )
         elif key not in meta["trees"]:
             effect = "restore will keep this directory"
         elif meta["trees"][key]:
@@ -568,18 +882,33 @@ def check_occupancy(box, meta, overwrite, *, dry_run=False):
         had_db = box.exists(box.db)
         nonempty_db = had_db and not database_empty(box)
     except (OSError, subprocess.CalledProcessError) as error:
-        raise ValueError(f"cannot check occupancy of target database {box.db}; "
-                         f"PostgreSQL must be reachable and the database readable: {error}") from error
+        raise ValueError(
+            f"cannot check occupancy of target database {box.db}; "
+            f"PostgreSQL must be reachable and the database readable: {error}"
+        ) from error
     if nonempty_db:
-        effect = "restore will replace this database" if meta["has_database"] else "restore will keep this database"
+        effect = (
+            "restore will replace this database"
+            if meta["has_database"]
+            else "restore will keep this database"
+        )
         occupied(f"target database: {box.db}", effect)
     return had_db
 
 
+class RestoreTree(TypedDict):
+    key: str
+    path: str
+    had: bool
+    install: bool
+
+
 def restore(box, snapshot, meta, overwrite, targets):
     if meta.get("wal"):
-        require(box.wal_bin and meta["trees"].get("finance-state"),
-                "configure FERTILE_BACKUP_WAL_BIN to restore the sealed WAL")
+        require(
+            box.wal_bin and meta["trees"].get("finance-state"),
+            "configure FERTILE_BACKUP_WAL_BIN to restore the sealed WAL",
+        )
     with locked(box.run / "control.lock") as control_fd:
         box.fds.append(control_fd)
         quiescent(box)
@@ -589,30 +918,54 @@ def restore(box, snapshot, meta, overwrite, targets):
         print(f"Before-restore snapshot: {before}", flush=True)
         token = uuid.uuid4().hex
         old_db = "fertile_old_" + token
-        plan = dict(phase="preparing", db=box.db, old_db=old_db, had_db=had_db,
-                    restore_db=meta["has_database"], trees=[],
-                    targets=[str(value) if value is not None else None for value in targets],
-                    created_data=str(box.data) if not box.data.exists() else None,
-                    location=dict(PGHOST=box.pg["PGHOST"], PGPORT=box.pg["PGPORT"], PGDATABASE=box.db,
-                                  FERTILE_DATA_ROOT=str(box.data), FERTILE_MARKET_SOURCE=box.source,
-                                  FERTILE_BACKUP_CATALOG=str(box.catalog),
-                                  FERTILE_RESEARCH_ROOT=str(box.research)))
+        trees: list[RestoreTree] = []
+        plan = dict(
+            phase="preparing",
+            db=box.db,
+            old_db=old_db,
+            had_db=had_db,
+            restore_db=meta["has_database"],
+            trees=trees,
+            targets=[str(value) if value is not None else None for value in targets],
+            created_data=str(box.data) if not box.data.exists() else None,
+            location=dict(
+                PGHOST=box.pg["PGHOST"],
+                PGPORT=box.pg["PGPORT"],
+                PGDATABASE=box.db,
+                FERTILE_DATA_ROOT=str(box.data),
+                FERTILE_MARKET_SOURCE=box.source,
+                FERTILE_BACKUP_CATALOG=str(box.catalog),
+                FERTILE_RESEARCH_ROOT=str(box.research),
+            ),
+        )
         for key, path in box.trees.items():
-            if key not in meta["trees"]:  # Snapshots taken before research must leave its catalog intact.
+            if (
+                key not in meta["trees"]
+            ):  # Snapshots taken before research must leave its catalog intact.
                 continue
-            plan["trees"].append(dict(key=key, path=str(path), had=path.is_dir(), install=meta["trees"][key]))
+            trees.append(
+                {
+                    "key": key,
+                    "path": str(path),
+                    "had": path.is_dir(),
+                    "install": meta["trees"][key],
+                }
+            )
         atomic_json(journal, plan)
         try:
             if plan["created_data"]:
                 box.data.mkdir()
                 sync_dir(box.data.parent)
-            for row in plan["trees"]:
+            for row in trees:
                 if row["install"]:
                     path = Path(row["path"])
                     stage = path.parent / (".fertile-restore-" + token + "-" + path.name + ".new")
                     shutil.copytree(snapshot / row["key"], stage)
+                    if row["key"] == "catalog":
+                        activate_historical_catalog(stage)
                     if row["key"] == "finance-state" and meta.get("wal"):
                         from backup_wal import activate_wal
+
                         with tempfile.TemporaryDirectory(dir=stage) as temporary:
                             data_root = Path(temporary)
                             activate_wal(box.wal_bin, data_root, snapshot / "wal")
@@ -623,12 +976,26 @@ def restore(box, snapshot, meta, overwrite, targets):
                     box.sql(f'ALTER DATABASE "{box.db}" RENAME TO "{old_db}"')
                 if meta["database"] == box.db:
                     # Keep database-level metadata when the archive name is usable.
-                    box.command("pg_restore", "--create", "--exit-on-error", "--dbname=postgres", snapshot / "postgres.dump")
+                    box.command(
+                        "pg_restore",
+                        "--create",
+                        "--exit-on-error",
+                        "--dbname=postgres",
+                        snapshot / "postgres.dump",
+                    )
                     require(box.exists(box.db), "archive did not recreate the expected database")
                 else:
-                    box.command("createdb", "--maintenance-db=postgres", "--template=template0", box.db)
-                    box.command("pg_restore", "--exit-on-error", "--dbname", box.db, snapshot / "postgres.dump")
-            for row in plan["trees"]:
+                    box.command(
+                        "createdb", "--maintenance-db=postgres", "--template=template0", box.db
+                    )
+                    box.command(
+                        "pg_restore",
+                        "--exit-on-error",
+                        "--dbname",
+                        box.db,
+                        snapshot / "postgres.dump",
+                    )
+            for row in trees:
                 path = Path(row["path"])
                 stem = ".fertile-restore-" + token + "-" + path.name
                 if row["had"]:
@@ -648,11 +1015,16 @@ def restore_session(root, targets=None, *, quiet=False):
     journal = root / "run/restore-journal.json"
     with locked(root / "run/backup.lock") as backup_fd:
         if journal.exists():
-            require(targets is not None, "interrupted restore must be reconciled first")
+            if targets is None:
+                raise ValueError("interrupted restore must be reconciled first")
             saved = json.loads(journal.read_bytes())
-            expected = saved.get("targets", [saved["location"]["FERTILE_DATA_ROOT"], saved["db"], None])
-            require([str(path) if path is not None else None for path in targets] == expected,
-                    "interrupted restore must be reconciled using its original explicit targets")
+            expected = saved.get(
+                "targets", [saved["location"]["FERTILE_DATA_ROOT"], saved["db"], None]
+            )
+            require(
+                [str(path) if path is not None else None for path in targets] == expected,
+                "interrupted restore must be reconciled using its original explicit targets",
+            )
             interrupted = Box(saved, restoring=True, quiet=quiet)
             with locked(interrupted.run / "control.lock") as control_fd:
                 interrupted.fds = [backup_fd, control_fd]
@@ -668,21 +1040,39 @@ def main():
     actions.add_parser("backup")
     sub = actions.add_parser("restore", prog="scripts/restore.sh")
     sub.add_argument("snapshot", type=Path)
-    sub.add_argument("--target-data-root", type=Path, help="absolute destination for finance-state, catalog and research")
-    sub.add_argument("--target-database", help="destination PostgreSQL database name on the configured server")
-    sub.add_argument("--target-research-root", type=Path, help="explicit research destination under FERTILE_ROOT/data/research")
-    sub.add_argument("--overwrite", action="store_true",
-                     help="allow replacing payload in non-empty destinations; dry-run warns about occupied targets")
-    sub.add_argument("--dry-run", action="store_true",
-                     help="verify the snapshot and check explicit target occupancy without writes; "
-                          "explicit targets require PostgreSQL, and occupied targets fail unless --overwrite is set")
+    sub.add_argument(
+        "--target-data-root",
+        type=Path,
+        help="absolute destination for finance-state, catalog and research",
+    )
+    sub.add_argument(
+        "--target-database", help="destination PostgreSQL database name on the configured server"
+    )
+    sub.add_argument(
+        "--target-research-root",
+        type=Path,
+        help="explicit research destination under FERTILE_ROOT/data/research",
+    )
+    sub.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="allow replacing payload in non-empty destinations; dry-run warns about occupied targets",
+    )
+    sub.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="verify the snapshot and check explicit target occupancy without writes; "
+        "explicit targets require PostgreSQL, and occupied targets fail unless --overwrite is set",
+    )
     args = parser.parse_args()
     targets = None
     if args.action == "restore":
         if args.target_data_root is not None and args.target_database is not None:
             targets = (args.target_data_root, args.target_database, args.target_research_root)
-        elif not args.dry_run or any(value is not None for value in
-                                     (args.target_data_root, args.target_database, args.target_research_root)):
+        elif not args.dry_run or any(
+            value is not None
+            for value in (args.target_data_root, args.target_database, args.target_research_root)
+        ):
             sub.error("specify both --target-data-root and --target-database")
     os.umask(0o077)
     root = resolve_root().resolve(strict=True)
