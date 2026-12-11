@@ -53,12 +53,15 @@
 | 程序 | 配置与默认行为 |
 | --- | --- |
 | F4 `finance-binance` | `FERTILE_PROFILE` 选择 `cloudbox` 或 `stable`。`FINANCE_CONFIG_DIR` 与 `FINANCE_BINANCE_CONFIG` 选择配置，默认 `config/binance/<profile>.yaml`。两种自带配置均为 `enabled: false`，缺失配置也关闭。`FINANCE_PYTHON` 和 `PYTHONPATH` 指定 Nautilus 传输运行环境，`FERTILE_DATA_ROOT` 指定 F3 数据根。总仓独立服务模板默认关闭。 |
+| F5 `finance-hyperliquid` | 受管服务名为 `finance-collector-hyperliquid`，默认关闭。以发布内 `finance/config/collector/hyperliquid.yaml` 为示例，在 `$FERTILE_ROOT/config/hyperliquid.yaml` 填写审核后的标的和产品用途权限，并在 `config/runtime.env` 设置 `FERTILE_ENABLE_FINANCE_HYPERLIQUID=1`。服务使用所选发布的 Python 环境和当前实例的数据根。 |
 | F9b 行情线调度 | 由 Rust 调用方显式启动的 paper 只读库，默认常驻股票／热点期权／轮换期权／预留为 9／16／45／30。需要可用的专用行情 client ID。配置由调用方传入，受管 collector 入口保持原有 `ib`／`replay` 配置。 |
 | F12 历史期权 | 调用方提供已确认的未到期候选合约、只读 `PaperMarket` 会话和数据根，probe client ID 和节流状态沿用历史任务。Databento 默认关闭，调用方提供 `EstimateConfig` 可离线估算。本仓为 F12 增加的独立常驻进程及环境开关数量为零。 |
 | F13 `finance-backtest-worker` | 原 launcher 读取所选发布的 `FINANCE_BUILD_ROOT`，与 API 使用同一 `FERTILE_DATA_ROOT` 的 SQLite 队列。`FINANCE_WORKER_LEASE_SECONDS` 默认 15 秒，`FINANCE_WORKER_CONCURRENCY` 默认 1，`FINANCE_JOB_TIMEOUT_SECONDS` 默认 600，`FINANCE_JOB_MEMORY_MB` 默认 8192。配置作业通过 `FINANCE_STRATEGY_BIN` 指向同一 finance 制品。替代 worker 模板默认关闭。 |
 | F13 `finance-decision` | 总仓模板默认关闭。独立 launcher 默认 `python3`，`FINANCE_PYTHON` 可指定构建的 Python 解释器。要求 `FERTILE_DATA_ROOT`、`--plan` 和 `--replay`，可用 `--follow` 跟随追加文件。配置策略使用同构建的 `FINANCE_STRATEGY_BIN` 或从 `PATH` 查找。结果写入实例的 `finance-state/decisions/decisions.sqlite3`。 |
 
 独立 `finance-api` 也读取 `FINANCE_BINANCE_CONFIG`，默认读取发布内 `config/binance/<profile>.yaml`。该读取仅报告配置状态。IBKR 期权和场所深度由获授权的 paper 只读行情所有者接入，沿用既有数据根和端口。[Binance 公共行情](https://github.com/viramoon/finance/blob/86dcc8604b6881d648418a25e6cd13c24d4a9b01/docs/integrations/binance.md) · [期权流](https://github.com/viramoon/finance/blob/86dcc8604b6881d648418a25e6cd13c24d4a9b01/docs/option-flow.md) · [回测作业](https://github.com/viramoon/finance/blob/86dcc8604b6881d648418a25e6cd13c24d4a9b01/docs/backtest-jobs.md#worker-运行与恢复) · [实时决策](https://github.com/viramoon/finance/blob/86dcc8604b6881d648418a25e6cd13c24d4a9b01/docs/decision-process.md)
+
+Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续为核心采集器选择 IB 或 replay。启用前按产品授权设置落盘、非展示计算和异地备份权限。示例配置只允许进程内展示。启用落盘后，使用发布内 `finance-market-wal` 的 `watermarks` 和 `quality` 检查 `hyperliquid/perp-public`。 [Hyperliquid 运行手册](https://github.com/viramoon/finance/blob/5deb630/RUNBOOK.md#hyperliquid-公共行情)
 
 ## web 管理会话与集成凭据
 

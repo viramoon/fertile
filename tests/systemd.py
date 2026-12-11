@@ -185,7 +185,7 @@ class Render(unittest.TestCase):
             commit = "c" * 40
             binary = root / "releases" / commit / "bin"
             binary.mkdir(parents=True)
-            for name in ("finance-market-wal", "web-notifier"):
+            for name in ("finance-hyperliquid", "finance-market-wal", "web-notifier"):
                 (binary / name).touch()
             rendered = units.render(root, commit, "trader", "trading")
             units.validate_units(rendered)
@@ -198,6 +198,10 @@ class Render(unittest.TestCase):
             self.assertIn("TimeoutStopSec=75s\nLimitNOFILE=1024", notifier)
             self.assertIn(" condition web-notifier\n", notifier)
             self.assertNotIn("Requisite=fertile-web.service", notifier)
+            hyperliquid = "fertile-finance-collector-hyperliquid.service"
+            self.assertIn(" condition finance-collector-hyperliquid\n", rendered[hyperliquid])
+            self.assertIn(f'{root}/data/finance-state/market-wal/hyperliquid"', rendered[hyperliquid])
+            self.assertIn(hyperliquid, rendered[units.TARGET])
             self.assertNotIn("fertile-finance-live-decision.service", rendered)
             self.assertIn("fertile-web-notifier.service", rendered[units.TARGET])
 

@@ -23,17 +23,22 @@
 | --- | --- |
 | `finance-api`、`web` | 环回 HTTP 读者候选检查 live、ready 和运行时兼容性。web 候选使用本次发布的静态制品。 |
 | `finance-collector` | 从实例配置选择 `ib` 或 `replay`。IBKR 使用实例配置的 paper 或 live 只读模式，切换中维持单一订阅拥有者。 |
-| `finance-collector-binance`、`finance-collector-hyperliquid` | 独立行情源的部署模板，默认关闭。Binance 的 finance 制品为 `bin/finance-binance`，`cloudbox` 和 `stable` 配置均为 `enabled: false`。首次启用前确认产品用途许可与来源交接条件。 |
+| `finance-collector-binance` | 独立行情源的部署模板，默认关闭。finance 制品为 `bin/finance-binance`，`cloudbox` 和 `stable` 配置均为 `enabled: false`。 |
+| `finance-collector-hyperliquid` | 独立公共行情进程，默认关闭。发布含 `bin/finance-hyperliquid` 时，可用 `FERTILE_ENABLE_FINANCE_HYPERLIQUID=1` 和实例 `config/hyperliquid.yaml` 启用。开启落盘时，交接须保持每个产品只有一个 WAL 写者。首次部署带该制品的 systemd 发布时，重新安装 unit 以加入此服务。 [配置](../docs/configuration.md#finance-独立程序参数) |
 | `finance-projector` | F3 制品带 `fertile_finance.market_projector` 和 `bin/finance-market-wal` 时，可用 `FERTILE_ENABLE_FINANCE_PROJECTOR=1` 显式启用。使用 WAL 水位与投影游标判断就绪，活动投影的发布权只交给一个进程。 |
 | `finance-backtest-worker` | 现有 launcher 接入所选发布的 F13 worker 及同一发布的 `finance-strategy`。worker 启动时创建 SQLite `job_leases`，租约默认 15 秒。升级先排空并停止旧 worker，再启动新版。 |
 | `finance-backtest-worker-f13`、`finance-live-decision` | 独立模板均默认关闭。启动 `finance/scripts/finance-decision` 需要已获准计算和留存的 `--plan`、`--replay` 及绝对数据根。决策进程无端口，输出到本地 `finance-state/decisions/decisions.sqlite3`。 |
 | `web-notifier` | W3 进程，以 `FERTILE_ENABLE_WEB_NOTIFIER=1` 显式开启。制品需带 `bin/web-notifier`。依赖同一目标库完成 `web migrate`、系统 CA、Linux `/proc` 与支持 SMTP/SMTPS 的 `/usr/bin/curl`。无监听端口，投递状态留在 outbox。 |
+
+回退到尚未识别 Hyperliquid 启用开关的控制器前，从该实例的 `config/runtime.env` 移除 `FERTILE_ENABLE_FINANCE_HYPERLIQUID`。旧控制器会拒绝未知的配置项。
 
 W3 配置由部署账户将 SMTP 中继、固定发件人、自己的邮箱及可选的凭据文件引用写入属主可读写的 0600 `secrets/web-notifier.env`。启动时同时加载 web 的数据库设置。受管 PostgreSQL 的 W3 迁移状态在启动前做只读检查，外部 PostgreSQL 由数据库管理员按 web 的迁移流程准备。等待当前邮件尝试结算的时限见清单。先在隔离实例复验 outbox 和停止行为，再决定何时启用。[W3 邮件进程](https://github.com/viramoon/web/blob/4c966be/RUNBOOK.md#告警与邮件进程)
 
 `FERTILE_ENABLE_WEB_NOTIFIER=0` 时守护器不启动 `web-notifier`。核对 `status --json` 返回 `disabled` 和 PID `0`。W11 的直接启动安全空转是 web 新版二进制的行为。[邮件运行时核对](../ops/ruler-runbook.md#v1-t3a-首批运行时核对)
 
 F3 投影候选使用隔离的投影状态和 catalog。用 `finance-market-wal watermarks` 核对每个产品的 `local_durable` 与 `projected`，并验证新版候选能达到原游标。完成检查后，先确认旧投影释放产品发布锁，再让新进程接管共享状态。生产者接入 F3 时由原进程使用 `MarketIngress::seal()` 提交在线封段并交接，质量恢复结论来自源适配器。旧 bar collector 在接好这些步骤前，沿用各自的采集与就绪接口。[F3 WAL 和投影格式](https://github.com/viramoon/finance/blob/d295d6c/docs/market-wal.md)
+
+使用索引行情目录时，启用 `FERTILE_ENABLE_FINANCE_PROJECTOR=1`。新版 projector 从既有 Parquet 逐段补建索引，并随新投影提交推进索引水位。通过管理员行情目录核对 `projected_through`，再验证所选标的的近期数据和快照。缺少索引时，浏览器沿用兼容的 WAL 读取路径。
 
 ## 升级与兼容回退
 

@@ -81,9 +81,14 @@
       "limits": {"nofile": 4096}
     },
     {
-      "name": "finance-collector-hyperliquid", "systemd": true, "enabled": false, "role": "collector",
-      "source": "hyperliquid", "availability": "finance-f5-template",
-      "directory": "${release}/finance", "command": ["${release}/bin/finance-collector-hyperliquid"],
+      "name": "finance-collector-hyperliquid", "systemd": true, "role": "collector",
+      "source": "hyperliquid", "availability": "finance-f5",
+      "enable_setting": "FERTILE_ENABLE_FINANCE_HYPERLIQUID",
+      "directory": "${release}/finance",
+      "command": ["${release}/bin/finance-hyperliquid", "${root}/config/hyperliquid.yaml"],
+      "environment": {"PYTHONPATH": "${release}/finance/python"},
+      "requires_bins": ["${release}/runtime/venv/bin/python"],
+      "requires_files": ["${root}/config/hyperliquid.yaml"],
       "volumes": {"${data}/finance-state/market-wal/hyperliquid": "rw"},
       "limits": {"nofile": 4096}
     },

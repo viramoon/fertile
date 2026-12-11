@@ -200,6 +200,36 @@ class EncryptedRecovery(unittest.TestCase):
         blob.write_bytes(data)
         self.assertEqual(blob.stat().st_size, len(data))
 
+    def test_incremental_restore_selects_the_archived_historical_generation(self):
+        rel = Path("historical/fred/SYN")
+        series = self.catalog / rel
+        series.mkdir(parents=True)
+        (series / ".lock").touch()
+        points = []
+        for mode, suffix in (("full", "a"), ("hourly", "b")):
+            name = "generation-" + suffix * 32
+            generation = series / name
+            generation.mkdir()
+            (generation / "dataset.json").write_text(json.dumps({
+                "schema": 1, "source": "fred", "series_id": "SYN",
+            }))
+            (generation / "daily.parquet").write_bytes(b"synthetic " + suffix.encode())
+            pointer = series / "current"
+            pointer.unlink(missing_ok=True)
+            pointer.symlink_to(name)
+            points.append((self.success(mode)["point"], name, suffix))
+        for point, name, suffix in points:
+            with self.subTest(point=point):
+                snapshot = self.root / point
+                self.restore_snapshot(point, snapshot)
+                backup.verify(snapshot)
+                archived = snapshot / "catalog" / rel
+                self.assertEqual(set(p.name for p in archived.iterdir()), {"current.json", name})
+                backup.activate_historical_catalog(snapshot / "catalog")
+                self.assertEqual(os.readlink(archived / "current"), name)
+                self.assertEqual((archived / "current/daily.parquet").read_bytes(),
+                                 b"synthetic " + suffix.encode())
+
     def test_standalone_full_and_hourly_restore_exact_point(self):
         original = self.success("full")["point"]
         self.old.unlink()

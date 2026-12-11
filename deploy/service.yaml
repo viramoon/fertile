@@ -24,7 +24,7 @@ components:
       finance-api: {command: current/bin/finance-api, host: 127.0.0.1, port: 8081}
       finance-collector: {command: current/bin/finance-collector, host: 127.0.0.1, port: 8082, sources: [ib, replay]}
       finance-collector-binance: {command: current/bin/finance-binance, status: integration-template, profile_config: finance/config/binance, config_env: FINANCE_BINANCE_CONFIG, default_enabled: false}
-      finance-collector-hyperliquid: {status: integration-template, default_enabled: false}
+      finance-collector-hyperliquid: {command: current/bin/finance-hyperliquid config/hyperliquid.yaml, config: config/hyperliquid.yaml, status: optional, enable_env: FERTILE_ENABLE_FINANCE_HYPERLIQUID, default_enabled: false}
       finance-projector: {module: fertile_finance.market_projector, wal_command: current/bin/finance-market-wal, status: optional, enable_env: FERTILE_ENABLE_FINANCE_PROJECTOR, default_enabled: false}
       # finance API / worker 首次打开现有 SQLite 队列时建立 F14 的公开分页索引 jobs_legacy_id。
       finance-backtest-worker: {command: current/finance/scripts/finance-backtest-worker, indicator_command: current/bin/finance-strategy, lease_seconds: 15}
@@ -39,7 +39,7 @@ components:
     target: cloudbox # 当前压测部署，普通服务器使用 stable profile
     command: current/bin/web serve
     migrate: current/bin/web migrate
-    migration_head: "20261127074531" # T3c 沿用 W5 主动静默迁移；从 T3b 升级无新增 SQL 文件。
+    migration_head: "20261210001000"
     host: 127.0.0.1
     port: 8090
     health: {live: /healthz/live, ready: /healthz/ready, system: /api/v1/system/status}

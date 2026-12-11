@@ -17,16 +17,7 @@ import supervision
 
 INITIAL = "20261122000000"
 W1 = "20261126000000"
-APPLIED = ",".join((
-    INITIAL,
-    W1,
-    "20261127000000",  # W3 notifications
-    "20261127010000",  # W3 notification replacements
-    "20261127020000",  # W4 integration evidence
-    "20261127030000",  # W4 SMTP snapshots
-    "20261127040000",  # W2a market watchlists
-    "20261127074531",  # W5 notification silences
-))
+MIGRATIONS = REPO / "web/migrations"
 
 def run(*args, env, capture=False, check=True):
     return subprocess.run(args, env=env, text=True, capture_output=capture, check=check)
@@ -39,7 +30,7 @@ def applied_migrations(env, schema):
                     f"FROM {schema}._sqlx_migrations WHERE success")
 
 def seed_pre_w1(env):
-    migration = REPO / "web/migrations" / f"{INITIAL}_initial_schemas.sql"
+    migration = MIGRATIONS / f"{INITIAL}_initial_schemas.sql"
     checksum = sha384(migration.read_bytes()).hexdigest()
     # Recreate a pre-W1 database using its original migration and SQLx's ledger
     # format. The current binary applies W1 after this fixture is restored.
@@ -163,7 +154,19 @@ def audit():
             assert sql(admin, "SELECT to_regnamespace('app') IS NULL AND to_regnamespace('blog') IS NULL "
                               "AND to_regclass('public._sqlx_migrations') IS NULL") == "t"
             run(source, "migrate", env=candidate)
-            assert applied_migrations(admin, "public") == APPLIED
+            # Compare the binary ledger to the SQL files of the locked web source.
+            versions = sorted(
+                path.name.split("_", 1)[0]
+                for path in MIGRATIONS.glob("*_*.sql")
+                if not path.name.endswith(".down.sql")
+            )
+            assert versions[:2] == [INITIAL, W1], versions
+            manifest = supervision.yaml.safe_load((REPO / "deploy/service.yaml").read_text())
+            web_release = next(row for row in manifest["components"] if row["name"] == "web")
+            declared_head = web_release["migration_head"]
+            assert declared_head == versions[-1], (declared_head, versions[-1])
+            expected_applied = ",".join(versions)
+            assert applied_migrations(admin, "public") == expected_applied
             assert sql(admin, "SELECT to_regclass('app.integration_configs') IS NOT NULL") == "t"
             print("previous bundle: migrated an empty database with the original peer identity and HBA")
 
@@ -199,17 +202,17 @@ def audit():
                            "has_database_privilege(current_database(),'CREATE'), has_schema_privilege('public','CREATE') "
                            "FROM pg_roles WHERE rolname=current_user")
                 assert role == "fertile_web|f|f|f|f|f|f|f", role
-                assert applied_migrations(web, "fertile_web") == APPLIED
+                assert applied_migrations(web, "fertile_web") == expected_applied
                 assert sql(web, "SELECT to_regclass('app.integration_configs') IS NOT NULL") == "t"
                 assert sql(web, "SELECT version FROM app.schema_info WHERE component='preserve'") == "17"
                 # The current migrator using the legacy connection sees the same ledger.
                 run(source, "migrate", env=candidate)
-                assert applied_migrations(admin, "public") == APPLIED
+                assert applied_migrations(admin, "public") == expected_applied
                 assert sql(admin, "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname='unrelated'") == admin_name
                 assert sql(web, "SELECT current_schema()") == "fertile_web"
                 assert sql(web, "SELECT has_schema_privilege('app','CREATE'),has_schema_privilege('blog','CREATE')") == "t|t"
                 assert run("psql","-XAt","-c","SELECT 1",env=dict(web,PGDATABASE="postgres"),capture=True,check=False).returncode != 0
-                print(label, role, f"migrations={APPLIED} preserved=17")
+                print(label, role, f"migrations={expected_applied} preserved=17")
             server.terminate()
             server.wait(timeout=15)
             supervision.switch(root / "current", legacy)
@@ -217,7 +220,7 @@ def audit():
             server = start_pg(old_plan)
             supervision.prepare_web(old_plan)
             run(source, "migrate", env=old_plan["services"]["web"]["env"])
-            assert applied_migrations(admin, "public") == APPLIED
+            assert applied_migrations(admin, "public") == expected_applied
             assert sql(admin, "SELECT version FROM app.schema_info WHERE component='preserve'") == "17"
             print("legacy layout: current migrator used the compatibility view; existing data preserved")
             server.terminate()
@@ -226,7 +229,7 @@ def audit():
             server = start_pg(plan)
             run("dropdb", "web", env=base)
             supervision.prepare_web(plan)
-            assert applied_migrations(web, "fertile_web") == APPLIED
+            assert applied_migrations(web, "fertile_web") == expected_applied
             assert sql(web, "SELECT version FROM app.schema_info WHERE component='web'") == "1"
             assert sql(web, "SELECT has_database_privilege(current_database(),'CREATE')") == "f"
             run(source, "migrate", env=candidate)
