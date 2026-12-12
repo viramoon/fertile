@@ -42,7 +42,7 @@ curl -fsS http://127.0.0.1:8090/api/v1/backtests/sample
 
 ## 当前 Web 数据库迁移
 
-当前锁定的 Web 在博客文章迁移后增加告警变更序号和活跃周期起点。按[告警与回测组件升级](../docs/release.md#告警与回测组件升级)停写并保留迁移前快照，在新版业务进程启动前执行候选制品的 `web migrate`。核对目标库的 SQLx 台账已成功应用到候选版本部署清单的 `migration_head`。[部署清单](../deploy/service.yaml) · [迁移与受监管启动](#受监管启停与手动排空)
+当前锁定的 Web 在博客文章迁移后增加告警变更序号、活跃周期起点和已抑制通知索引。按[告警与回测组件升级](../docs/release.md#告警与回测组件升级)停写并保留迁移前快照，预留索引构建窗口，在新版业务进程启动前执行候选制品的 `web migrate`。核对目标库的 SQLx 台账已成功应用到候选版本部署清单的 `migration_head`，并确认 `app.notification_outbox_suppressed` 索引有效。[部署清单](../deploy/service.yaml) · [迁移与受监管启动](#受监管启停与手动排空)
 
 ## v1 阶段 0 重新部署
 

@@ -35,7 +35,7 @@ CI 在同一作业继续执行完整导出和生成检查。若祖先和新 gitl
 
 ### 上线前组件验收（#84）
 
-本轮锁定 finance `c1ce081`、web `97c8282`、frontend `1b85bf9`。finance 保留 HTTP 和读流契约，包含回放、模拟执行与回测租约修复。web 使用有界的事务连接回收和连续的 WebSocket 回放，frontend 使用按需加载、精确盘口增量及重连校验。固定组件不会自动启动独立执行进程或启用券商连接。
+本轮锁定 finance `5180395`、web `5c45707`、frontend `cf0cf50`。finance 保留 HTTP、读流与 WAL 文件格式，包含回放、模拟执行、回测队列和租约修复。web 使用有界的事务连接回收和连续的 WebSocket 回放，更新行情告警连续性与通知静默检查。frontend 使用按需加载，核对盘口增量、期权续传、分区分页和会话生命周期。固定组件不会自动启动独立执行进程或启用券商连接。
 
 相对 web `507e494`，新增管理员的 `GET /api/v1/system/dependencies`，以及 `ConnectionCheck`、`Dependency`、`DependencyHealth`、`DependencyProbeState`、`ProbeMethod` 五个模型。`Alert` 增加可选的 `incident_active` 与 `silenced_until`，`Rule` 增加可选的 `silenced_until`。原有路径和必填字段保持兼容。客户端来源分别为 finance `2801eec` 和 web `d706885`，按祖先提交和锁定提交独立导出核对。[升级与恢复](../docs/release.md#告警与回测组件升级)
 

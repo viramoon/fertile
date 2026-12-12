@@ -39,7 +39,7 @@ components:
     target: cloudbox # 当前压测部署，普通服务器使用 stable profile
     command: current/bin/web serve
     migrate: current/bin/web migrate
-    migration_head: "20261212001100"
+    migration_head: "20261213000000"
     host: 127.0.0.1
     port: 8090
     health: {live: /healthz/live, ready: /healthz/ready, system: /api/v1/system/status}
