@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import resource
+import select
 from pwd import getpwuid
 import shlex
 import shutil
@@ -22,15 +23,14 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
-from xmlrpc.client import Fault, ServerProxy
+from xmlrpc.client import Fault
 
 try:
     import yaml
-    from supervisor.xmlrpc import SupervisorTransport
+    import supervisor
 except ModuleNotFoundError as error:
     advice = "Use scripts/fertile with the control Python from scripts/setup-supervisor.sh"
     if error.name == "yaml":
@@ -49,6 +49,7 @@ if IS_CHILD_LAUNCHER:
     ROOT = Path(os.environ["FERTILE_ROOT"]).resolve()
 else:
     from runtime_root import resolve_root
+    from supervisor_rpc import MAX_STOP_SECONDS, SupervisorRPC
 
     ROOT = resolve_root().resolve()
 RUN = ROOT / "run"
@@ -170,15 +171,32 @@ def read_env(path, secret=False):
         return result
 
 
+RPC_TIMEOUT = 3.0
+
+
 def connection():
-    transport = SupervisorTransport(None, None, f"unix://{RUN}/supervisor.sock")
-    return ServerProxy("http://localhost/RPC2", transport=transport).supervisor
+    return SupervisorRPC(RUN / "supervisor.sock", RPC_TIMEOUT)
+
+
+class ManagerUnavailable(RuntimeError):
+    """The configured daemon still exists, but its socket is not listening."""
 
 
 def daemon_pid():
     try:
         return connection().getPID()
-    except (OSError, Fault):
+    except (FileNotFoundError, ConnectionRefusedError):
+        # A removed socket alone does not establish that it is safe to start a
+        # second manager. Ignore pidfiles left behind by a crash or a reused PID.
+        try:
+            recorded = int((RUN / "supervisord.pid").read_text().strip())
+            args = Path(f"/proc/{recorded}/cmdline").read_bytes().split(b"\0")
+        except (FileNotFoundError, ProcessLookupError):
+            return 0
+        if os.fsencode(CONF) in args and any(
+            os.path.basename(arg) == b"supervisord" for arg in args
+        ):
+            raise ManagerUnavailable("supervisord is present but its control socket is unavailable")
         return 0
 
 
@@ -589,7 +607,7 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             type(nofile) is not int
             or not 256 <= nofile <= 65536
             or type(stop_seconds) is not int
-            or not 1 <= stop_seconds <= 120
+            or not 1 <= stop_seconds <= MAX_STOP_SECONDS
         ):
             raise ValueError(f"{name}: invalid service limits")
         volumes = {expand(path): mode for path, mode in metadata.get("volumes", {}).items()}
@@ -759,9 +777,13 @@ def daemon_environment():
 
 
 def wait_daemon(process=None):
-    for _ in range(100):
-        if daemon_pid():
-            return
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            if daemon_pid():
+                return
+        except ManagerUnavailable:
+            pass  # The child may create its pidfile before accepting requests.
         if process is not None and process.poll() is not None:
             break
         time.sleep(0.1)
@@ -892,7 +914,8 @@ def stop_group(api, name):
 
 
 def down():
-    if not daemon_pid():
+    pid = daemon_pid()
+    if not pid:
         return
     api = connection()
     infos = active_programs(api)
@@ -901,12 +924,21 @@ def down():
     for name in reversed(list(dict.fromkeys([*order, *sorted(names - set(order))]))):
         if name in names:
             stop_group(api, name)
-    api.shutdown()
-    for _ in range(350):
-        if not daemon_pid():
-            return
-        time.sleep(0.1)
-    raise RuntimeError("supervisord shutdown timed out")
+    # Supervisor rejects RPCs while shutting down. Wait for the original process,
+    # not an arbitrary RPC failure or a recycled PID.
+    fd = os.pidfd_open(pid)
+    try:
+        if api.getPID() != pid:
+            raise RuntimeError("supervisord identity changed before shutdown")
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        api.shutdown()
+        if not poller.poll(35_000):
+            raise RuntimeError("supervisord shutdown timed out")
+    finally:
+        os.close(fd)
+    if daemon_pid():
+        raise RuntimeError("another supervisord is running after shutdown")
 
 
 def prepare_web(plan):
@@ -1217,7 +1249,7 @@ def report():
     else:
         plan = build_plan()
     pid = daemon_pid()
-    rows = cast(list[dict[str, Any]], connection().getAllProcessInfo()) if pid else []
+    rows = connection().getAllProcessInfo() if pid else []
     infos = {row["name"]: row for row in rows}
     services = {}
     with ThreadPoolExecutor(max_workers=12) as pool:
