@@ -4,6 +4,10 @@
 
 `scripts/fertile status --json` 从控制端脚本所在的检出或发布目录读取 `VERSION`，仅请求清单中配置的探针 URL，发送 `fertile-supervision/<VERSION>` User-Agent，在报告中保留首跳 HTTP 状态码。运行目录中的服务启动器副本直接执行 `_exec`，版本读取留在控制端状态检查阶段。`tests/chaos-restart.sh` 的独立存活探针发送 `fertile-supervisor-drill/<VERSION>`，同样以配置的 URL 的首跳结果为准，遇到 3xx 会报告失败。
 
+supervisord 模式下，本机控制套接字的每次查询限时 3 秒，重读配置限时 10 秒，同步启动限时 30 秒，同步停止为最长 120 秒清单宽限加 5 秒。以上是单次调用的上限。整栈停止还会等待原守护进程实际退出，最多 35 秒，并确认没有替代实例。管理请求在响应丢失后不会自动重发。
+
+若控制套接字失联但 PID 文件仍对应本实例，或查询遭拒、超时、返回异常，状态命令会失败。此时不能据此判断服务已停。先核对 `run/supervisord.pid`、守护进程命令行中的配置路径、`logs/supervisord.log` 与服务状态。管理请求超时也可能已执行，应先核对实际结果和换版日志，再按[运行手册](ruler-runbook.md)处理。不要在状态未明时重复启动、切版或恢复数据。
+
 systemd 模式的 PostgreSQL unit 启动时等待 Unix socket 通过 `pg_isready`。状态命令读取 systemd 的服务 PID，并请求与 supervisord 相同的 HTTP live 和 ready 端点。核心五项的 systemd 安装未配置 healthwatch unit，连续采样由需要该功能的环境另行安排。
 
 | 服务 | 存活检查 | 就绪或业务检查 |
