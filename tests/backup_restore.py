@@ -166,6 +166,72 @@ class Snapshots(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid historical generation pointer"):
             backup.verify(snapshot)
 
+    def test_published_historical_trade_days_and_bars_round_trip(self):
+        root = self.root / "box"
+        data = root / "data"
+        trades = Path("catalog/historical/binance-spot-trades/BTCUSDT.BINANCE")
+        bars = Path("catalog/historical/yahoo-daily/1-DAY-LAST")
+        state = Path("finance-state/historical/yahoo-daily/1-DAY-LAST")
+        for folder in (trades / ".staging", bars / ".finance-collector/active", bars / "data/bar/SYN", state):
+            (data / folder).mkdir(parents=True)
+        locks = [data / trades / ".writer.lock", data / bars / ".finance-collector/writer.lock"]
+        for lock in locks:
+            lock.touch()
+        for private in (trades / ".staging", bars / ".finance-collector/active"):
+            (data / private / "unpublished.parquet").write_bytes(b"unpublished")
+        metadata = json.dumps({"source": "yahoo-daily", "spec": "1-DAY-LAST", "id": "synthetic"})
+        (data / bars / ".finance-collector/source.json").write_text(metadata)
+        (data / state / "catalog.json").write_text(metadata)
+        (data / state / "watermarks.json").write_text("{}")
+        partitions = [trades / "2026-11-01.parquet", trades / "2026-11-02.parquet",
+                      bars / "data/bar/SYN/published.parquet"]
+        for i, part in enumerate(partitions):
+            if parquet is not None:
+                parquet.write_table(pa.table({"ts_ns": list(range(i+1))}), data / part)
+            else:
+                (data / part).write_bytes(b"synthetic")
+        copy = backup.copy_payload_file
+
+        def checked_copy(*args):
+            if args[-1].suffix == ".parquet":
+                lock = locks[0] if "binance-spot-trades" in args[-1].parts else locks[1]
+                lock = args[0] / lock.relative_to(data / "catalog")
+                with lock.open("rb") as handle, self.assertRaises(BlockingIOError):
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            copy(*args)
+
+        with (patch.dict(os.environ, {"FERTILE_ROOT": str(root)}, clear=True),
+              patch.object(backup.Box, "exists", return_value=False),
+              patch.object(backup.Box, "sql", return_value="0"),
+              patch.object(backup, "copy_payload_file", side_effect=checked_copy)):
+            box = backup.Box()
+            with self.assertRaisesRegex(ValueError, "FERTILE_BACKUP_HISTORICAL_SOURCES"):
+                backup.copy_tree_payload(data / "catalog", self.root / "rejected", "catalog", None, remote=True)
+            box.historical_sources = {"binance-spot-trades", "yahoo-daily"}
+            for remote in (False, True):
+                archive = self.root / f"snapshot-{remote}"
+                archive.mkdir()
+                backup.capture_snapshot(box, archive, remote=remote, recovery=True)
+                target = self.root / f"restored-{remote}"
+                targets = target, "isolated_web", None
+                restoring = backup.Box()
+                meta = backup.verify_restore(restoring, archive, targets)
+                backup.restore(restoring, archive, meta, False, targets)
+                self.assertEqual(len(list(target.rglob("*.parquet"))), len(partitions))
+                for i, part in enumerate(partitions):
+                    self.assertEqual((target / part).read_bytes(), (data / part).read_bytes())
+                    if parquet is not None:
+                        self.assertEqual(parquet.read_table(target / part).num_rows, i+1)
+                for lock in locks:
+                    self.assertTrue((target / lock.relative_to(data)).is_file())
+                self.assertEqual((target / state / "catalog.json").read_text(), metadata)
+                backup.copy_tree_payload(target / "catalog", self.root / f"rebackup-{remote}", "catalog", None)
+        unknown = data / "catalog/historical/unknown/SYN"
+        unknown.mkdir(parents=True)
+        (unknown / "daily.parquet").touch()
+        with self.assertRaisesRegex(ValueError, "unrecognized historical layout"):
+            backup.copy_tree_payload(data / "catalog", self.root / "unsupported", "catalog", None)
+
     def test_historical_backup_refuses_non_local_current_pointer(self):
         catalog = self.root / "catalog"
         series = catalog / "historical/yahoo/SYN.XNYS"
@@ -329,6 +395,56 @@ class Snapshots(unittest.TestCase):
         self.assertEqual(keep, expected)
         self.assertTrue(unrelated.exists())
         print(f"Retention: {len(snapshots)} snapshots -> {len(keep)}, 7 days + 4 ISO weeks; unrelated dir intact")
+
+    @unittest.skipIf(MISSING_PG, "PostgreSQL tools missing: " + ", ".join(MISSING_PG))
+    def test_supervised_external_backup_uses_only_the_matching_database(self):
+        from backup_postgres import endpoint_id
+        root = self.root / "instance"
+        socket = self.root / "socket"
+        secrets = root / "secrets"
+        for directory in (socket, secrets, root / "data"):
+            directory.mkdir(parents=True, mode=0o700)
+        pgdata = self.root / "pgdata"
+        env = {"PATH": os.environ["PATH"], "PGUSER": "drill", "PGHOST": str(socket), "PGPORT": "55464"}
+
+        def run(*args):
+            return subprocess.run(args, env=env, text=True, capture_output=True, timeout=40, check=True)
+
+        run("initdb", "--auth-local=trust", "--auth-host=reject", "--no-locale", "--encoding=UTF8",
+            "--no-sync", "--username=drill", "-D", pgdata)
+        run("pg_ctl", "-D", pgdata, "-l", self.root / "pg.log", "-w", "start",
+            "-o", f"-h '' -k '{socket}' -p 55464")
+        self.addCleanup(run, "pg_ctl", "-D", pgdata, "-m", "immediate", "-w", "stop")
+        for database, marker in (("web", "local_marker"), ("external_web", "external_marker")):
+            run("createdb", database)
+            run("psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", database, "-c",
+                f"CREATE TABLE {marker} (id int); INSERT INTO {marker} VALUES (1)")
+        uri = f"postgresql://drill@localhost/external_web?host={socket}&port=55464"
+        web = secrets / "web-database.env"
+        web.write_text("DATABASE_URL=" + uri)
+        web.chmod(0o600)
+        settings = secrets / "backup-postgres.env"
+        values = f"PGHOST={socket}\nPGPORT=55464\nPGDATABASE=external_web\nPGUSER=drill\n"
+        auto = dict(env, FERTILE_ROOT=str(root), FERTILE_BACKUP_WEB_ENV=web.name,
+                    FERTILE_BACKUP_DATABASE_ID=endpoint_id(uri), PGDATABASE="web", PGSERVICE="stale")
+        with patch.dict(os.environ, auto, clear=True):
+            with self.assertRaises(FileNotFoundError):
+                backup.Box()
+            settings.write_text(values.replace("external_web", "web"))
+            settings.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "differs from web"):
+                backup.Box()
+            settings.write_text(values)
+            box = backup.Box()
+            self.assertNotIn("PGSERVICE", box.pg)
+            snapshot = backup.backup(box)
+            self.assertEqual(backup.verify(snapshot)["database"], "external_web")
+            toc = run("pg_restore", "--list", snapshot / "postgres.dump").stdout
+            self.assertIn("external_marker", toc)
+            self.assertNotIn("local_marker", toc)
+            web.write_text("DATABASE_URL=" + uri.replace("external_web", "web"))
+            with self.assertRaisesRegex(ValueError, "target changed"):
+                backup.Box()
 
     @unittest.skipIf(MISSING_PG, "PostgreSQL tools missing: " + ", ".join(MISSING_PG))
     def test_restore_to_independent_targets(self):

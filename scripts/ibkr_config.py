@@ -46,16 +46,10 @@ def gateway_settings(root):
             with os.fdopen(fd) as stream:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise GatewayError("invalid_runtime_configuration")
-                for line in stream:
-                    key, sep, value = line.strip().partition("=")
-                    if key not in keys:
-                        continue
-                    if not sep:
-                        raise GatewayError("invalid_runtime_configuration")
-                    if value.startswith(('"', "'")) and value.endswith(value[0]):
-                        value = value[1:-1]
-                    settings[key] = value
-        except (OSError, UnicodeError):
+                from runtime_root import parse_settings
+
+                settings = parse_settings(stream, keys=keys)
+        except (OSError, ValueError):
             raise GatewayError("invalid_runtime_configuration") from None
     settings.update({key: os.environ[key] for key in keys if key in os.environ})
     return settings
@@ -88,7 +82,11 @@ def _open_secret(root):
         os.close(directory)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid():
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_uid != os.getuid()
+        ):
             raise GatewayError("invalid_credentials_permissions")
         yield stream, name, (info.st_dev, info.st_ino, info.st_mtime_ns)
 
@@ -107,7 +105,9 @@ def _read_secret(stream, name):
         lines = data.decode().splitlines()
     except (OSError, UnicodeError):
         raise GatewayError("invalid_credentials_file") from None
-    allowed = LOGIN_KEYS | ({"IB_ACCOUNT_MODE", "IB_ALLOWED_ACCOUNT"} if name == UNIFIED_SECRET else set())
+    allowed = LOGIN_KEYS | (
+        {"IB_ACCOUNT_MODE", "IB_ALLOWED_ACCOUNT"} if name == UNIFIED_SECRET else set()
+    )
     values = {}
     for line in lines:
         if not line or line.startswith("#"):
@@ -141,7 +141,9 @@ def load_ibkr(root, *, address=None, restart_time=None, read=True, required=True
         raise GatewayError("invalid_allowed_account")
     port = PORTS[mode]
     if address is not None:
-        match = re.fullmatch(r"(?:127\.0\.0\.1|localhost):([0-9]{1,5})", address, re.IGNORECASE | re.ASCII)
+        match = re.fullmatch(
+            r"(?:127\.0\.0\.1|localhost):([0-9]{1,5})", address, re.IGNORECASE | re.ASCII
+        )
         if not match or not 1 <= int(match[1]) <= 65535:
             raise GatewayError("invalid_gateway_address")
         if int(match[1]) != port:

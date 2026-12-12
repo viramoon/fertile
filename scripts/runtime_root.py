@@ -1,5 +1,8 @@
 """Resolve the deployment root before reading its runtime configuration."""
+
 import os
+import re
+import stat
 from pathlib import Path
 
 
@@ -12,3 +15,61 @@ def resolve_root():
     if os.environ.get("FERTILE_PROFILE") == "stable":
         return Path("/var/lib/fertile")
     return Path("/home/box/fertile")
+
+
+def parse_settings(lines, *, keys=None):
+    """Apply the same public assignment syntax after each caller opens its own file."""
+    result = {}
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        if keys is not None and key not in keys:
+            continue
+        if not sep or not re.fullmatch(r"[A-Z_][A-Z_0-9]*", key):
+            raise ValueError("invalid runtime.env assignment")
+        if value.startswith(('"', "'")) and value.endswith(value[0]):
+            value = value[1:-1]
+        result[key] = value
+    return result
+
+
+def read_settings(path, *, private=False):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        if private:
+            raise
+        return {}
+    with os.fdopen(fd) as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or (
+            private and (stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid())
+        ):
+            raise ValueError(f"invalid runtime configuration file: {path.name}")
+        return parse_settings(stream)
+
+
+def market_data(root, settings):
+    source = settings.get("FERTILE_MARKET_SOURCE", "ib")
+    if source not in {"ib", "replay"}:
+        raise ValueError("unsupported market source")
+    default = root / ("data/replay" if source == "replay" else "data")
+    data = Path(settings.get("FERTILE_DATA_ROOT", default))
+    if not data.is_absolute():
+        raise ValueError("FERTILE_DATA_ROOT must be absolute")
+    return source, data
+
+
+def research_root(root, data, settings):
+    base = root / "data/research"
+    research = Path(settings.get("FERTILE_RESEARCH_ROOT", base))
+    if (
+        not (research.is_relative_to(base) or research == data.resolve() / "research")
+        or research.resolve() != research
+    ):
+        raise ValueError(
+            "FERTILE_RESEARCH_ROOT must be a concrete path within fertile data/research or at FERTILE_DATA_ROOT/research"
+        )
+    return research

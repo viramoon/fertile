@@ -17,7 +17,7 @@ healthwatch 的 HTTP 探针和 webhook 投递均发送 `fertile-healthwatch/<VER
 - finance-api、finance-collector、web 的本地 live 和 ready 各有单独探针。服务清单来自 `scripts/fertile status --json`，启用项另查 supervisor 进程状态；postgres、worker、IB Gateway 等没有 HTTP 端点的服务使用进程探针。手动禁用与 replay 隐含禁用写 skipped；已启用服务缺程序或缺登录凭据记录 failed。
 - `public:ready` 默认记录 `skipped`，本机压力测试期间保持此设置。此时没有公网探测请求或公网探针告警。未来生产服务器显式配置 HTTPS origin 后，巡检从该服务器独立请求对应的 `/healthz/ready`，要求 HTTP 200 和有效的 web 就绪 JSON。必需依赖均健康时，web 对可选依赖的降级状态仍视为入口可达。跳转、非预期 HTML、TLS 错误及 Tunnel 502/530 使该探针失败。不同运营商与地域的可达性需从相应地点测量。
 - `market:fresh` 从 finance `/api/v1/market/status` 读取业务状态、每个标的的年龄和陈旧标志。统计标的数、陈旧数、观测到的最大年龄及数据源；缺少行情或数据心跳过期标记失败。未启用采集或旧版接口返回 404 会记录 skipped。
-- 磁盘检查默认为部署根的父目录，对应 `/home/box`。可用空间低于 2 GiB 时告警。最近完成的备份需同时具备合法 UTC 时间戳目录、`snapshot.json` 和 `SHA256SUMS`；超过 36 小时、时间在未来或从未完成均告警。清单内容完整性由备份及恢复流程校验。
+- 磁盘检查默认为部署根的父目录，对应 `/home/box`。可用空间低于 2 GiB 时告警。只统计当前实例有数据库的常规备份，要求合法 UTC 时间戳目录、`snapshot.json` 和 `SHA256SUMS`。恢复前快照、其他数据根或数据库、缺失实例标识的旧快照以及未来时间戳均不抵扣当日任务。最近有效快照超过 36 小时或没有有效快照时告警。外部 web 库的自动备份另需[专用连接配置](backup.md#配置)，目标不符时检查 `backup:schedule`。清单内容完整性由备份及恢复流程校验。
 - `backup:remote_age` 报告依赖本机发布记录的远端恢复点。`backup:disaster_age` 报告独立可信副本已覆盖的整盘恢复点。点龄超过 3600 秒或没有可验证的恢复点时告警，远端观测降级也会触发本机记录水位告警。`backup:remote_full` 和 `backup:remote_hourly` 分别报告调度状态。小时任务确认最近全量丢失且无可用全量时会清除该时间，日全量可按原计划补跑，即使小时任务最终失败。复制发布记录后运行 `python3 scripts/backup_remote.py status` 实时验证，或加 `--cached` 查询最近观测。 [异地备份状态](backup.md#调度状态与轮转) · [发布记录副本](backup.md#发布记录副本和整盘恢复水位)
 - 未就绪、已断开的服务与行情陈旧分别计时。业务健康不等同于 PID 存在；交易的订单核对、未决写请求和真实券商认证应结合 [健康检查](health-checks.md) 与 [Ruler 手册](ruler-runbook.md) 验证。采样不能发现两次轮询之间始末皆已结束的短暂故障，系统与守护日志可补充事件级时间线。
 

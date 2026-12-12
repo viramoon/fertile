@@ -307,6 +307,11 @@ class HealthwatchTest(unittest.TestCase):
         (dated/"snapshot.json").write_text("{}")
         self.assertIsNone(watch.latest_backup(root))
         (dated/"SHA256SUMS").write_text("fixture")
+        self.assertIsNone(watch.latest_backup(root))
+        box = watch.Box(monitor_root=root)
+        (dated/"snapshot.json").write_text(json.dumps(dict(
+            stamp=dated.name, purpose="scheduled-or-manual", has_database=True,
+            database=box.db, source=box.source, instance_id=box.snapshot_id())))
         self.assertEqual(watch.latest_backup(root), due)
         b = watch.Backup(root)
         with patch("healthwatch.subprocess.Popen") as launch:

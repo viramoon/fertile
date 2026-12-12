@@ -21,6 +21,7 @@
 | FERTILE_ENABLE_FINANCE_PROJECTOR、FERTILE_ENABLE_WEB_NOTIFIER | 值为 `1` 时启用对应进程。projector 需要 F3 模块和 WAL 命令，notifier 需要 W3 制品、已迁移的数据库及专用环境文件。默认关闭。[进程条件与交接](../deploy/hot-upgrade.md#宿主与持久目录) |
 | FERTILE_HEALTH_CONFIG | 站点巡检覆盖文件的路径。可在未来生产服务器的文件里显式填写 `public_origin`。 |
 | FERTILE_PUBLIC_ORIGIN | 运维显式启用公网巡检的 HTTPS origin，如 `https://<your-origin>`。非空环境变量优先于覆盖文件。 |
+| FERTILE_BACKUP_HISTORICAL_SOURCES | 新增历史 K 线、逐笔日归档在私人 Drive 上的许可来源列表，默认空。仅在全部序列获准后配置。 [备份配置](../ops/backup.md#配置) |
 | FERTILE_BACKUP_DAYS、FERTILE_BACKUP_WEEKS | 本机与异地备份的日、周保留点数。可写入 `config/backup.conf`。 [备份配置](../ops/backup.md#配置) |
 | FERTILE_BACKUP_REMOTE、FERTILE_BACKUP_AGE、FERTILE_BACKUP_RCLONE、FERTILE_BACKUP_WAL_BIN | 在 `config/backup.conf` 配置命名 Drive 目标及 age、rclone 和 F3 CLI 的绝对路径。远端默认关闭。 [异地备份](../ops/backup.md#私人-google-drive-加密备份) |
 | FERTILE_BACKUP_JOURNAL_COPY | 可选，在 `config/backup.conf` 配置独立可信存储上发布记录副本的绝对目录。留空时整盘丢失恢复水位未验证。 [发布记录副本和整盘恢复水位](../ops/backup.md#发布记录副本和整盘恢复水位) |
@@ -93,6 +94,7 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 | secrets/ibkr.env | 相对于 `$FERTILE_ROOT`。用于 paper 或 live 的 Gateway 登录、账户模式与白名单，详见 [IBKR 账户模式](#ibkr-账户模式)。 |
 | secrets/ibkr-paper.env | 兼容的 paper 登录文件，在没有 `secrets/ibkr.env` 时使用。仅包含用户名和密码。 |
 | secrets/alerts.env | 可选 ALERT_WEBHOOK_URL。默认告警写本机 JSONL。 |
+| secrets/backup-postgres.env | supervisord 选用外部 web 库时，自动备份专用的 libpq 参数。核对主机、端口、库名和显式 SSL 模式。切换目标后需同步配置并重新生成服务计划。 [配置与认证](../ops/backup.md#配置) |
 | secrets/backup.env | 启用异地备份时设置 `AGE_RECIPIENT` 和 `DRIVE_ACCOUNT`。 [空值模板](../deploy/backup.env.example) |
 | secrets/backup-rclone.conf | 启用异地备份时配置命名 Drive 后端、专用根目录及 OAuth 令牌。 [空值模板](../deploy/backup-rclone.conf.example) |
 | 共享网站与隧道 | Maas · Ruler 管理现有网站、隧道、DNS 和凭据。fertile 只提供 127.0.0.1:8090 的源站。 |

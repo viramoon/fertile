@@ -10,8 +10,11 @@
 
 - PostgreSQL 17 使用 `pg_dump --format=custom --create` 导出整个 web 库，包含表、数据、自增序列和数据库级权限。集群角色、服务器扩展或自定义表空间须在目标 PG 实例先准备好。
 - 从 `$FERTILE_DATA_ROOT/finance-state/` 保存业务状态。SQLite 数据库使用在线备份接口和 `quick_check`，包含 WAL 中已提交的记录。进行中的作业临时目录、锁文件与 SQLite sidecar 会被排除。
+- 本机 F3 行情以产品的原子 `checkpoint.json` 为准，保存本机获准留存的 WAL、访问策略与质量记录。已封段按清单核验，活动段只复制该截点的已提交字节。写入端继续追加或封段时，新记录留给下一次备份。投影、写锁和 `.seek` 索引由运行程序重建。快照发布与恢复预检均核对段清单、连续范围和已提交长度。设置了 `FERTILE_BACKUP_WAL_BIN` 或部署中有 `current/bin/finance-market-wal` 时，还用原生读取器复核 `local_durable`。在独立恢复机上也应提供对应版本的读取器。
 - 先保存原子发布的 collector 水位，再枚举 catalog 的正式 Parquet 与来源标记。若采集器同时发布新文件，快照可以包含比记录水位更新的数据。collector 恢复时从磁盘重建水位并去重回放。备份和恢复会检查 `collector/catalog.json` 与 `.finance-collector/source.json` 一致。首次备份复制 Parquet；之后同路径内容与上一快照 SHA256 相同则硬链接至前一次快照。恢复的活动文件是独立副本。
 - 本机与异地快照使用各历史序列的共享锁，保存 `catalog/historical/` 下 `current` 所指版本的 Parquet 和 `dataset.json`。持有写锁的历史导入完成后，备份才读取该序列。快照用纳入校验和的普通文件 `current.json` 记录版本名。正式恢复前停止历史导入，由支持该记录的恢复工具在暂存目录重建相对 `current` 链接和序列锁。
+- 历史 K 线读取 `.finance-collector/writer.lock` 保护的正式 Parquet 与来源标记，并核对对应 `finance-state/historical/<来源>/<规格>/catalog.json`。Binance 现货逐笔归档使用 `.writer.lock`，仅保存已发布的 `YYYY-MM-DD.parquet`。恢复为两种布局重建锁文件。非空未知布局、缺少写锁或来源冲突会中止备份。若已有这两类数据，覆盖恢复前先核对快照里的标的、日期和行数，旧版快照可能漏掉这些文件。
+- 新增两类历史布局只有在明确核准对应来源的全部序列后才能备份到私人 Drive。将获准的来源写入 `FERTILE_BACKUP_HISTORICAL_SOURCES`。任一在用来源未获准时整次异地发布停止。本机备份不需此设置。
 - 保存持久目录 `$FERTILE_ROOT/config/` 中的非机密配置。部署代码、锁定依赖和默认配置由 release/gitlink 提供。密钥须放在 `$FERTILE_ROOT/secrets/` 或对应的密钥目录。这些目录、Cloudflare 凭据和 Gateway 登录状态均在备份范围之外。paper 的 `data/ibgateway` 和 live 的 `data/ibgateway-live` 均禁止作为备份源和恢复目标。配置中的私有密钥文件名和额外的 `.env` 被排除，唯一公开环境配置是 `config/runtime.env`。该文件及普通 YAML 不应包含密钥。
 - PG 的逻辑快照与 finance 的快照各自一致，对账时应保留原作业 ID 和幂等键。快照没有跨两个存储的共同事务时点。仅保留本机备份时，整机或整块持久盘丢失就无法恢复。
 
@@ -131,7 +134,11 @@ legacy_backup=$(
 
 ## 配置
 
-手工操作先加载本实例的 `env.sh`，使用与服务相同的 `config/runtime.env`。备份要求活动数据根已挂载，路径遵循 `FERTILE_DATA_ROOT` 及 `FERTILE_MARKET_SOURCE`。IB 默认为 `data/`，回放默认为 `data/replay/`。PG 默认连接 `$FERTILE_ROOT/run/postgres`，端口来自 `FERTILE_POSTGRES_PORT`。备份库名依序取 `PGDATABASE`、`FERTILE_WEB_DATABASE`、`web`。恢复库名由 `--target-database` 指定。若 web 使用外部 PG，备份和恢复需提供对应的 libpq `PGHOST`、`PGPORT` 与角色认证，备份另传 `PGDATABASE`。
+手工操作先加载本实例的 `env.sh`，使用与服务相同的 `config/runtime.env`。备份要求活动数据根已挂载，路径遵循 `FERTILE_DATA_ROOT` 及 `FERTILE_MARKET_SOURCE`。IB 默认为 `data/`，回放默认为 `data/replay/`。PG 默认连接 `$FERTILE_ROOT/run/postgres`，端口来自 `FERTILE_POSTGRES_PORT`。备份库名依序取 `PGDATABASE`、`FERTILE_WEB_DATABASE`、`web`。恢复库名由 `--target-database` 指定。若 web 使用外部 PG，手工备份和恢复需提供对应的 libpq `PGHOST`、`PGPORT` 与角色认证，备份另传 `PGDATABASE`。
+
+supervisord 管理的 web 使用外部 PG 时，运行账户需将自动备份连接参数写入 `$FERTILE_ROOT/secrets/backup-postgres.env`，文件权限为 0600。每行一个 `KEY=VALUE`。必填 `PGHOST`、`PGPORT`、`PGDATABASE`、`PGUSER`。角色需有连接维护库和导出 web 库的权限。TCP 连接需提供 `PGPASSWORD`、绝对路径 `PGPASSFILE` 或客户端 `PGSSLKEY` 之一。支持 `PGSSLMODE`、`PGSSLROOTCERT`、`PGSSLCERT`。凭据不要写进运行配置或备份目录。
+
+控制器为 healthwatch 提供 web 使用的配置文件名与目标摘要。每次自动备份核对正常运行的 `web-database.env` 或回退时的 `web-rollback-database.env` 中的单一目标，与专用备份配置的主机、端口、库名及显式指定的 SSL 模式保持一致。端口依次取 URL 的查询参数、URL 的主机端口、web 密钥文件的 `PGPORT`、服务计划的 `FERTILE_POSTGRES_PORT`。配置缺失、目标不一致或 URL 无法唯一解析时，调度报告失败并停止自动备份。切换目标后，先同步专用配置，再按[重启检查](ruler-runbook.md#重启与外部入口)重新生成服务计划并核对 web 与 healthwatch。手工备份和独立定时器仍由调用方提供 libpq 参数。
 
 可在 `$FERTILE_ROOT/config/backup.conf` 设置以下非机密值。进程环境中的同名变量优先。
 
@@ -144,8 +151,11 @@ legacy_backup=$(
 | `FERTILE_BACKUP_JOURNAL_COPY` | 空 | 独立可信存储上发布记录副本的绝对目录，用于确认整盘丢失后的可恢复点。 |
 | `FERTILE_BACKUP_AGE` | `/usr/bin/age` | age 可执行文件的绝对路径。 |
 | `FERTILE_BACKUP_RCLONE` | `/usr/bin/rclone` | rclone v1.76.0 可执行文件的绝对路径。 |
-| `FERTILE_BACKUP_WAL_BIN` | 空 | F3 实例填写 `finance-market-wal` 可执行文件的绝对路径。检测到 F3 数据时需要该配置。 |
+| `FERTILE_BACKUP_WAL_BIN` | 空 | F3 实例填写 `finance-market-wal` 可执行文件的绝对路径。异地备份检测到 F3 数据时需要该配置。 |
 | `FERTILE_BACKUP_WAL_PRODUCTS` | 未设置 | 可选，逗号分隔的 `source/product` 精确列表。省略时要求 F3 枚举的所有产品均获准备份。 |
+| `FERTILE_BACKUP_HISTORICAL_SOURCES` | 空 | 逗号分隔的异地许可来源，可选 `yahoo-daily`、`ibkr-minute`、`binance`、`hyperliquid`、`binance-spot-trades`。 |
+
+本机快照在 `snapshot.json` 中用 `instance_id` 记录来源、数据与 catalog 路径、研究根、数据库端点及库名的摘要。日调度与新鲜度只认当前实例有数据库的常规快照。恢复前的 `before-restore` 快照与不同实例分别轮转。旧快照没有实例摘要，独立保留，升级后首次到期会补一份。未来时间戳不计入完成时间或轮转名额。
 
 本机保留集合取日备份与周备份的并集。按周或按日重复命中的同一快照只占一份。本机 `scripts/backup.sh` 发布和轮转本机快照，远端发布由 `scripts/backup_remote.py` 执行。迁移或更换存储目标时先暂停发布，按[首次启用](#首次启用)准备新的命名目标，再验证新全量和隔离恢复后恢复调度。
 

@@ -237,7 +237,9 @@ def active_programs(api):
 
 def runtime_settings():
     runtime = ROOT / "config/runtime.env"
-    settings = read_env(runtime) if runtime.exists() else {}
+    from runtime_root import read_settings
+
+    settings = read_settings(runtime)
     if settings.keys() - SUPPORTED:
         raise ValueError(
             "unknown key in config/runtime.env: " + ", ".join(sorted(settings.keys() - SUPPORTED))
@@ -247,14 +249,9 @@ def runtime_settings():
 
 
 def market_data(settings):
-    source = settings.get("FERTILE_MARKET_SOURCE", "ib")
-    if source not in ("ib", "replay"):
-        raise ValueError("unsupported market source")
-    default_data = ROOT / ("data/replay" if source == "replay" else "data")
-    data = Path(settings.get("FERTILE_DATA_ROOT", default_data))
-    if not data.is_absolute():
-        raise ValueError("FERTILE_DATA_ROOT must be absolute")
-    return source, data
+    from runtime_root import market_data as resolve_market
+
+    return resolve_market(ROOT, settings)
 
 
 def manifest_rows(path):
@@ -376,14 +373,9 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         except GatewayError as error:
             ib_error = str(error)
     research_base = ROOT / "data/research"
-    research = Path(settings.get("FERTILE_RESEARCH_ROOT", research_base))
-    if (
-        not (research.is_relative_to(research_base) or research == data / "research")
-        or research.resolve() != research
-    ):
-        raise ValueError(
-            "FERTILE_RESEARCH_ROOT must be a concrete path within fertile data/research or at FERTILE_DATA_ROOT/research"
-        )
+    from runtime_root import research_root
+
+    research = research_root(ROOT, data, settings)
     web_db = settings.get("FERTILE_WEB_DATABASE", "web")
     validate_web_database(web_db)
     rollback_mode = os.environ.get("FERTILE_ROLLBACK_EXTERNAL_DB", "")
@@ -634,13 +626,15 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         if rollback_web_process:
             services[name]["rollback_external_database"] = web_db
     web = services.get("web")
+    external_web = {}
     if external_rollback and web:
-        local_environment(web)
+        external_web = local_environment(web)
         database = "external"
     elif not custom and web and not web["skip"] and "postgres" in services:
         file = web["env_file"]
-        external = file and "DATABASE_URL" in read_env(ROOT / "secrets" / file, secret=True)
-        if external:
+        if file:
+            external_web = read_env(ROOT / "secrets" / file, secret=True)
+        if "DATABASE_URL" in external_web:
             if web_db != "web":
                 raise ValueError(
                     "FERTILE_WEB_DATABASE cannot be combined with an external DATABASE_URL"
@@ -648,6 +642,27 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             database = "external"
         elif database == "managed":
             services["postgres"]["env"]["FERTILE_WEB_PEER"] = "1"
+    if (
+        not custom
+        and web
+        and (watch := services.get("healthwatch"))
+        and ("DATABASE_URL" in external_web or web["skip"] and web["env_file"])
+    ):
+        from backup_postgres import endpoint_id
+
+        # Old watchdogs would silently back up the managed cluster. Use this controller's
+        # scheduler and hand it only the reference and a fingerprint of the selected endpoint.
+        watch["command"][0] = str(SCRIPTS / "healthwatch")
+        for key in ("PGHOST", "PGPORT", "PGDATABASE"):
+            watch["env"].pop(key, None)
+        watch["env"].update(
+            FERTILE_BACKUP_WEB_ENV=web["env_file"],
+            FERTILE_BACKUP_DATABASE_ID=endpoint_id(
+                external_web.get("DATABASE_URL", ""),
+                external_web.get("PGPORT", web["env"]["PGPORT"]),
+                external_web.get("PGSSLMODE", ""),
+            ),
+        )
     return dict(
         release=str(release),
         data=str(data),

@@ -14,6 +14,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import backup
+import backup_wal as wal
 from backup import capture_snapshot, verify
 from backup_wal import WAL_ROOT, activate_wal, capture_wal, parse_products_setting, validate_wal
 
@@ -96,6 +98,75 @@ class BackupWal(unittest.TestCase):
 
     def write_manifest(self, manifest):
         self.fixture_manifest.write_text(json.dumps(manifest))
+
+    def test_local_backup_freezes_checkpoint_during_flush_and_rollover(self):
+        product = self.segment.parent
+        policy = synthetic_manifest(self.payload)["access"]
+        policy["backup_personal_drive"] = False
+        (product / "access.json").write_text(json.dumps(policy))
+        (product / "quality.json").write_text("[]")
+        (product / "irrelevant.seek").touch()
+        checkpoint = product / "checkpoint.json"
+        empty = dict(version=1, source=SOURCE, product=PRODUCT, sealed_through="0", segments=[])
+        backup.atomic_json(checkpoint, dict(generation="1", durable_position="1",
+                                          active_bytes=str(len(self.payload)), manifest=empty))
+        binary = os.environ.get("FERTILE_BACKUP_TEST_WAL")
+        env = {"FERTILE_ROOT": str(self.base)}
+        if binary:
+            env["FERTILE_BACKUP_WAL_BIN"] = binary
+        with patch.dict(os.environ, env, clear=True):
+            box = backup.Box()
+            copy = wal.shutil.copyfile
+
+            def rotate(src, dst, *args, **kwargs):
+                result = copy(src, dst, *args, **kwargs)
+                if src == checkpoint:
+                    body = struct.pack("<QQ", 2, 1) + self.payload[8+4+32+16:]
+                    length = struct.pack("<I", len(body))
+                    with self.segment.open("ab") as stream:
+                        stream.write(length + hashlib.sha256(length + body).digest() + body)
+                    sealed = synthetic_manifest(self.segment.read_bytes())["wal"]
+                    sealed.update(sealed_through="2")
+                    sealed["segments"][0]["last"] = "2"
+                    backup.atomic_json(checkpoint, dict(generation="1", durable_position="2",
+                                                       active_bytes="0", manifest=sealed))
+                    (product / "00000000000000000003.wal").write_bytes(b"unconfirmed")
+                return result
+
+            with (patch.object(backup.Box, "exists", return_value=False),
+                  patch.object(backup.Box, "sql", return_value="0")):
+                with patch.object(wal.shutil, "copyfile", side_effect=rotate):
+                    snapshot = backup.backup(box, recovery=True)
+                archived = snapshot / WAL_ROOT / SEGMENT
+                self.assertEqual(archived.read_bytes(), self.payload)
+                self.assertEqual({p.name for p in archived.parent.iterdir()},
+                                 {SEGMENT.name, "checkpoint.json", "quality.json", "access.json"})
+                self.assertEqual(json.loads(checkpoint.read_text())["durable_position"], "2")
+                target = self.base / "restored"
+                targets = target, "restored_web", None
+                meta = backup.verify_restore(box, snapshot, targets)
+                backup.restore(box, snapshot, meta, False, targets)
+                self.assertEqual((target / WAL_ROOT / SEGMENT).read_bytes(), self.payload)
+                if binary:
+                    for directory, count in ((self.data, 2), (snapshot, 1), (target, 1)):
+                        records = wal.cli(binary, directory, "read", "--source", SOURCE, "--product", PRODUCT)
+                        self.assertEqual(len(records.splitlines()), count)
+                    # A same-length, re-hashed damaged frame must still fail the native readback.
+                    sums = snapshot / "SHA256SUMS"
+                    original = sums.read_text()
+                    archived.write_bytes(self.payload[:-1] + b"x")
+                    sums.write_text(original.replace(hashlib.sha256(self.payload).hexdigest(),
+                                                     backup.digest(archived)))
+                    with self.assertRaisesRegex(ValueError, "finance-market-wal watermarks failed"):
+                        backup.verify_restore(box, snapshot, targets)
+                    sums.write_text(original)
+                # Matching file digests must not mask a later checkpoint or a short committed prefix.
+                archived.write_bytes(self.payload[:-1])
+                sums = snapshot / "SHA256SUMS"
+                sums.write_text(sums.read_text().replace(hashlib.sha256(self.payload).hexdigest(),
+                                                        backup.digest(archived)))
+                with self.assertRaisesRegex(ValueError, "committed WAL segment length mismatch"):
+                    verify(snapshot)
 
     def test_capture_and_activate_sealed_prefix(self):
         self.assertEqual(capture_wal(self.binary, self.data, self.archive), WATERMARK)

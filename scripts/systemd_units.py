@@ -1,4 +1,5 @@
 """Render and manage the system-wide Fertile units using only the standard library."""
+
 import argparse
 from contextlib import contextmanager
 import fcntl
@@ -32,8 +33,11 @@ MOUNTINFO = Path("/proc/self/mountinfo")
 
 # JSON is a YAML 1.2 subset. The root-owned installer reads only the trusted
 # inventory and templates beside this script, using the system interpreter.
-SYSTEMD_ROWS = {row["name"]: row for row in json.loads((REPO / "deploy/services.yaml").read_text())["services"]
-                if row.get("systemd")}
+SYSTEMD_ROWS = {
+    row["name"]: row
+    for row in json.loads((REPO / "deploy/services.yaml").read_text())["services"]
+    if row.get("systemd")
+}
 SERVICES = tuple(name for name, row in SYSTEMD_ROWS.items() if "availability" not in row)
 
 
@@ -69,11 +73,17 @@ def release_path(root, commit):
 def selected_release(root):
     current = root / "current"
     release = current.resolve(strict=True)
-    if not current.is_symlink() or release != release_path(root, release.name) or not release.is_dir():
+    if (
+        not current.is_symlink()
+        or release != release_path(root, release.name)
+        or not release.is_dir()
+    ):
         raise ValueError("current must link to a built directory under releases/")
     for path in ("env.sh", "tools/supervisor/bin/python"):
         if not (root / path).is_file():
-            raise ValueError(f"missing {path}; run bootstrap and scripts/setup-supervisor.sh as the service user")
+            raise ValueError(
+                f"missing {path}; run bootstrap and scripts/setup-supervisor.sh as the service user"
+            )
     if not (release / "fertile/scripts/systemd-service.sh").is_file():
         raise ValueError("the current release needs systemd support; build the updated commit")
     return release.name
@@ -84,7 +94,11 @@ def host_rows(release, *, include_optional=False):
         if not row.get("enabled", True):
             continue
         if "availability" in row and not include_optional:
-            artifact = Path(Template(row.get("availability_artifact", row["command"][0])).substitute(release=str(release)))
+            artifact = Path(
+                Template(row.get("availability_artifact", row["command"][0])).substitute(
+                    release=str(release)
+                )
+            )
             if not artifact.is_file():
                 continue
         yield row
@@ -92,6 +106,8 @@ def host_rows(release, *, include_optional=False):
 
 def storage_settings(root):
     """Read only storage assignments from the public instance configuration."""
+    from runtime_root import parse_settings
+
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
         root_fd = os.open(root, flags)
@@ -105,48 +121,41 @@ def storage_settings(root):
         os.close(root_fd)
     try:
         try:
-            fd = os.open("runtime.env", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            fd = os.open(
+                "runtime.env", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+            )
         except FileNotFoundError:
             return {}
         with os.fdopen(fd) as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ValueError("config/runtime.env must be a regular file")
-            result = {}
-            for line in stream:
-                key, sep, value = line.strip().partition("=")
-                if sep and key in STORAGE_KEYS:
-                    if value.startswith(('"', "'")) and value.endswith(value[0]):
-                        value = value[1:-1]
-                    result[key] = value
-            return result
+            return parse_settings(stream, keys=STORAGE_KEYS)
     finally:
         os.close(directory)
 
 
 def storage_roots(root, settings):
-    source = settings.get("FERTILE_MARKET_SOURCE", "ib")
-    if source not in {"ib", "replay"}:
-        raise ValueError("unsupported market source")
-    data = Path(settings.get("FERTILE_DATA_ROOT", root / ("data/replay" if source == "replay" else "data")))
-    if not data.is_absolute():
-        raise ValueError("FERTILE_DATA_ROOT must be absolute")
-    research_base = root / "data/research"
-    research = Path(settings.get("FERTILE_RESEARCH_ROOT", research_base))
-    if (not (research.is_relative_to(research_base) or research == data / "research")
-            or research.resolve() != research):
-        raise ValueError("FERTILE_RESEARCH_ROOT must be a concrete path within fertile data/research or at FERTILE_DATA_ROOT/research")
-    return data.resolve(), research
+    from runtime_root import market_data, research_root
+
+    _, data = market_data(root, settings)
+    return data.resolve(), research_root(root, data, settings)
 
 
 def mounted_paths():
     # mountinfo identifies bind mounts even when their device number matches the parent.
-    return {Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), line.split()[4]))
-            for line in MOUNTINFO.read_text().splitlines()}
+    return {
+        Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), line.split()[4]))
+        for line in MOUNTINFO.read_text().splitlines()
+    }
 
 
 def declared_mounts():
-    result = subprocess.run([FINDMNT, "--fstab", "--list", "--json", "--output", "TARGET"],
-                            env=SYSTEM_ENV, text=True, capture_output=True)
+    result = subprocess.run(
+        [FINDMNT, "--fstab", "--list", "--json", "--output", "TARGET"],
+        env=SYSTEM_ENV,
+        text=True,
+        capture_output=True,
+    )
     if result.returncode == 1 and not result.stdout and not result.stderr:
         return set()
     result.check_returncode()
@@ -155,11 +164,17 @@ def declared_mounts():
 
 
 def expected_mounts(paths, data, root, mounts):
-    expected = {mount for mount in mounts if mount != mount.parent
-                and any(path.is_relative_to(mount) for path in paths)}
-    if (data != data.parent and not data.is_relative_to(root)
-            and any(path.is_relative_to(data) for path in paths)
-            and not any(data.is_relative_to(mount) for mount in expected)):
+    expected = {
+        mount
+        for mount in mounts
+        if mount != mount.parent and any(path.is_relative_to(mount) for path in paths)
+    }
+    if (
+        data != data.parent
+        and not data.is_relative_to(root)
+        and any(path.is_relative_to(data) for path in paths)
+        and not any(data.is_relative_to(mount) for mount in expected)
+    ):
         expected.add(data)
     return sorted(expected)
 
@@ -170,8 +185,13 @@ def validate_configured_roots(plan, name):
     expected_research = os.environ.get("FERTILE_SYSTEMD_RESEARCH_ROOT")
     if expected_data is not None or expected_research is not None:
         research = plan["services"][name]["env"]["FERTILE_RESEARCH_ROOT"]
-        if (str(Path(plan["data"]).resolve()), str(Path(research).resolve())) != (expected_data, expected_research):
-            raise ValueError("storage roots changed; stop fertile.target and reinstall systemd units")
+        if (str(Path(plan["data"]).resolve()), str(Path(research).resolve())) != (
+            expected_data,
+            expected_research,
+        ):
+            raise ValueError(
+                "storage roots changed; stop fertile.target and reinstall systemd units"
+            )
     expected = json.loads(os.environ.get("FERTILE_SYSTEMD_MOUNTS", "[]"))
     if expected:
         missing = set(map(Path, expected)) - mounted_paths()
@@ -193,21 +213,33 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
     data, research = storage_roots(root, settings)
     if mounts is None:
         mounts = mounted_paths() | declared_mounts()
-    fields = dict(root=root, release=release, data=data, research=research, run=root / "run", logs=root / "logs")
+    fields = dict(
+        root=root,
+        release=release,
+        data=data,
+        research=research,
+        run=root / "run",
+        logs=root / "logs",
+    )
     for row in host_rows(release, include_optional=include_optional):
         name = row["name"]
         dependencies = []
         for key in ("after", "wants"):
             if names := row.get(key):
                 dependencies.append(f"{key.capitalize()}=" + " ".join(map(service_unit, names)))
-        paths = dict.fromkeys([root, *(Path(Template(path).substitute(fields)) for path in row.get("volumes", {}))])
+        paths = dict.fromkeys(
+            [root, *(Path(Template(path).substitute(fields)) for path in row.get("volumes", {}))]
+        )
         dependencies.append("RequiresMountsFor=" + " ".join(map(quote, paths)))
         expected = json.dumps([str(path) for path in expected_mounts(paths, data, root, mounts)])
-        storage = "\n".join(f"Environment={quote(f'{key}={value}')}" for key, value in (
-            ("FERTILE_SYSTEMD_DATA_ROOT", data),
-            ("FERTILE_SYSTEMD_RESEARCH_ROOT", research),
-            ("FERTILE_SYSTEMD_MOUNTS", expected),
-        ))
+        storage = "\n".join(
+            f"Environment={quote(f'{key}={value}')}"
+            for key, value in (
+                ("FERTILE_SYSTEMD_DATA_ROOT", data),
+                ("FERTILE_SYSTEMD_RESEARCH_ROOT", research),
+                ("FERTILE_SYSTEMD_MOUNTS", expected),
+            )
+        )
         # The ':' prefix disables systemd's environment expansion in command arguments.
         command = f":/bin/bash {launcher}"
         prepare = f"ExecStartPre={command} prepare {name}"
@@ -215,10 +247,20 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
         condition = f"ExecCondition={command} condition {name}"
         limits = row.get("limits", {})
         units[service_unit(name)] = service.substitute(
-            owner=marker, name=name, dependencies="\n".join(dependencies), user=user, group=group,
-            environment=quote(f"FERTILE_ROOT={root}"), storage=storage, prepare=prepare, start=f"{command} run {name}",
-            condition=condition, ready=ready, stop_seconds=limits.get("stop_seconds", 30),
-            nofile=limits.get("nofile", 1024), kill_mode="mixed" if name == "postgres" else "control-group",
+            owner=marker,
+            name=name,
+            dependencies="\n".join(dependencies),
+            user=user,
+            group=group,
+            environment=quote(f"FERTILE_ROOT={root}"),
+            storage=storage,
+            prepare=prepare,
+            start=f"{command} run {name}",
+            condition=condition,
+            ready=ready,
+            stop_seconds=limits.get("stop_seconds", 30),
+            nofile=limits.get("nofile", 1024),
+            kill_mode="mixed" if name == "postgres" else "control-group",
             kill_signal="SIGINT" if name == "postgres" else "SIGTERM",
         )
     units[TARGET] = target.substitute(owner=marker, units=" ".join(units))
@@ -242,7 +284,12 @@ def validate_units(units):
                 section = sections.setdefault(line[1:-1], {})
                 continue
             key, separator, value = line.partition("=")
-            if section is None or not separator or not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", key) or not value:
+            if (
+                section is None
+                or not separator
+                or not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", key)
+                or not value
+            ):
                 raise ValueError(f"{unit}: invalid directive: {line}")
             section.setdefault(key, []).append(value)
         metadata = sections["Unit"]
@@ -256,21 +303,41 @@ def validate_units(units):
                 raise ValueError(f"{unit}: Wants must include every generated service")
             # PartOf queues the member stop jobs. Reverse ordering makes
             # them finish before the target's own stop job completes.
-            if (metadata.get("DefaultDependencies") != ["no"] or metadata.get("After")
-                    or set(" ".join(metadata.get("Before", [])).split()) != members | {"shutdown.target"}
-                    or metadata.get("Conflicts") != ["shutdown.target"]):
+            if (
+                metadata.get("DefaultDependencies") != ["no"]
+                or metadata.get("After")
+                or set(" ".join(metadata.get("Before", [])).split())
+                != members | {"shutdown.target"}
+                or metadata.get("Conflicts") != ["shutdown.target"]
+            ):
                 raise ValueError(f"{unit}: invalid shutdown ordering for member services")
         else:
             fields = sections["Service"]
-            if (fields.get("Type") != ["exec"] or fields.get("Restart") != ["always"] or
-                any(not fields.get(key) for key in
-                    ("User", "Group", "Environment", "ExecCondition", "ExecStart", "ExecStartPre",
-                     "TimeoutStopSec", "LimitNOFILE"))):
+            if (
+                fields.get("Type") != ["exec"]
+                or fields.get("Restart") != ["always"]
+                or any(
+                    not fields.get(key)
+                    for key in (
+                        "User",
+                        "Group",
+                        "Environment",
+                        "ExecCondition",
+                        "ExecStart",
+                        "ExecStartPre",
+                        "TimeoutStopSec",
+                        "LimitNOFILE",
+                    )
+                )
+            ):
                 raise ValueError(f"{unit}: incomplete service directives")
             if metadata.get("PartOf") != [TARGET]:
                 raise ValueError(f"{unit}: missing reference to {TARGET}")
-            if any(not entry.startswith(":/bin/bash ") for key in ("ExecStart", "ExecStartPre", "ExecStartPost", "ExecCondition")
-                   for entry in fields.get(key, [])):
+            if any(
+                not entry.startswith(":/bin/bash ")
+                for key in ("ExecStart", "ExecStartPre", "ExecStartPost", "ExecCondition")
+                for entry in fields.get(key, [])
+            ):
                 raise ValueError(f"{unit}: malformed service command")
         if required - metadata.keys():
             raise ValueError(f"{unit}: incomplete unit directives")
@@ -283,7 +350,9 @@ def verify(units):
     validate_units(units)
     analyzer = shutil.which("systemd-analyze")
     if not analyzer:
-        print("systemd units verified with static syntax and required-field checks (systemd-analyze unavailable)")
+        print(
+            "systemd units verified with static syntax and required-field checks (systemd-analyze unavailable)"
+        )
         return
     with tempfile.TemporaryDirectory(prefix="fertile-systemd-") as directory:
         paths = []
@@ -293,12 +362,26 @@ def verify(units):
             paths.append(path)
         # Use an isolated manager scratch directory. Verification never needs
         # the host manager, its unit generators or its /run/systemd directory.
-        env = {**os.environ, "LC_ALL": "C", "XDG_RUNTIME_DIR": directory, "SYSTEMD_UNIT_PATH": directory + ":"}
-        result = subprocess.run([analyzer, "--user", "--generators=no", "verify", *paths],
-                                env=env, text=True, capture_output=True)
-        if result.returncode and result.stderr.strip() == "SO_PASSCRED failed: Operation not permitted":
-            print("systemd units verified with static syntax and required-field checks "
-                  "(systemd-analyze manager socket blocked by sandbox)")
+        env = {
+            **os.environ,
+            "LC_ALL": "C",
+            "XDG_RUNTIME_DIR": directory,
+            "SYSTEMD_UNIT_PATH": directory + ":",
+        }
+        result = subprocess.run(
+            [analyzer, "--user", "--generators=no", "verify", *paths],
+            env=env,
+            text=True,
+            capture_output=True,
+        )
+        if (
+            result.returncode
+            and result.stderr.strip() == "SO_PASSCRED failed: Operation not permitted"
+        ):
+            print(
+                "systemd units verified with static syntax and required-field checks "
+                "(systemd-analyze manager socket blocked by sandbox)"
+            )
             return
         if result.stdout:
             print(result.stdout, end="")
@@ -309,13 +392,22 @@ def verify(units):
 
 
 def systemctl(*args, **kwargs):
-    return subprocess.run([SYSTEMCTL, "--system", "--no-pager", "--no-ask-password", *args],
-                          env=SYSTEM_ENV, text=True, **kwargs)
+    return subprocess.run(
+        [SYSTEMCTL, "--system", "--no-pager", "--no-ask-password", *args],
+        env=SYSTEM_ENV,
+        text=True,
+        **kwargs,
+    )
 
 
 def unit_state(*names):
-    result = systemctl("show", "--all", "--property=Id,LoadState,FragmentPath,ActiveState,MainPID", *names,
-                       capture_output=True)
+    result = systemctl(
+        "show",
+        "--all",
+        "--property=Id,LoadState,FragmentPath,ActiveState,MainPID",
+        *names,
+        capture_output=True,
+    )
     rows = {}
     for block in result.stdout.strip().split("\n\n"):
         fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
@@ -340,7 +432,7 @@ def owner(path):
         first_line = stream.readline(8192)
     if not first_line.startswith(PREFIX):
         raise ValueError(f"unit belongs to another deployment: {path}")
-    marker = json.loads(first_line[len(PREFIX):])
+    marker = json.loads(first_line[len(PREFIX) :])
     if not isinstance(marker, dict) or set(marker) != {"root", "release"}:
         raise ValueError(f"invalid Fertile unit marker: {path}")
     return marker
@@ -377,7 +469,9 @@ def lock_unit_directory():
     try:
         info = os.fstat(fd)
         if info.st_uid != 0 or info.st_mode & 0o022:
-            raise ValueError("the systemd unit directory must be root-owned and not writable by other users")
+            raise ValueError(
+                "the systemd unit directory must be root-owned and not writable by other users"
+            )
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
@@ -385,8 +479,11 @@ def lock_unit_directory():
 
 
 def check_ownership(root, units):
-    present = {name: marker for name in units
-               if (marker := matching_unit(UNIT_DIR / name, root)) is not None}
+    present = {
+        name: marker
+        for name in units
+        if (marker := matching_unit(UNIT_DIR / name, root)) is not None
+    }
     states = unit_state(*units)
     for name, state in states.items():
         fragment = state["FragmentPath"]
@@ -398,7 +495,9 @@ def check_ownership(root, units):
 
 
 def write_unit(path, content):
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".fertile-", delete=False) as stream:
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir=path.parent, prefix=".fertile-", delete=False
+    ) as stream:
         temp = Path(stream.name)
         try:
             stream.write(content)
@@ -415,12 +514,20 @@ def install(root, user, group):
         raise ValueError("systemd services must use a non-root user and group")
     with lock_unit_directory():
         units = render(root, selected_release(root), user, group)
-        obsolete = [service_unit(name) for name in SYSTEMD_ROWS
-                    if service_unit(name) not in units and os.path.lexists(UNIT_DIR / service_unit(name))]
+        obsolete = [
+            service_unit(name)
+            for name in SYSTEMD_ROWS
+            if service_unit(name) not in units and os.path.lexists(UNIT_DIR / service_unit(name))
+        ]
         present, states = check_ownership(root, [*units, *obsolete])
-        changed = [name for name, content in units.items()
-                   if name not in present or (UNIT_DIR / name).read_text() != content]
-        if (changed or obsolete) and any(row["ActiveState"] not in {"inactive", "failed"} for row in states.values()):
+        changed = [
+            name
+            for name, content in units.items()
+            if name not in present or (UNIT_DIR / name).read_text() != content
+        ]
+        if (changed or obsolete) and any(
+            row["ActiveState"] not in {"inactive", "failed"} for row in states.values()
+        ):
             raise RuntimeError(f"stop {TARGET} before replacing its unit files")
         for name in changed:
             write_unit(UNIT_DIR / name, units[name])
@@ -453,16 +560,22 @@ def service_command(root, action, name):
         raise RuntimeError("no Fertile systemd installation for this root")
     unit = service_unit(name)
     matching = matching_unit(UNIT_DIR / unit, root)
-    if (matching is None or matching["release"] != release.name or
-        unit_state(unit)[unit]["FragmentPath"] != str(UNIT_DIR / unit)):
+    if (
+        matching is None
+        or matching["release"] != release.name
+        or unit_state(unit)[unit]["FragmentPath"] != str(UNIT_DIR / unit)
+    ):
         raise ValueError(f"service unavailable in systemd mode: {name}")
     if action == "restart":
         if os.path.lexists(root / "run/restore-journal.json"):
-            raise RuntimeError("unfinished restore; run scripts/restore.sh before restarting services")
+            raise RuntimeError(
+                "unfinished restore; run scripts/restore.sh before restarting services"
+            )
         systemctl("restart", unit, check=True)
     else:
-        subprocess.run([JOURNALCTL, "--no-pager", "-n", "100", "-u", unit],
-                       env=SYSTEM_ENV, check=True)
+        subprocess.run(
+            [JOURNALCTL, "--no-pager", "-n", "100", "-u", unit], env=SYSTEM_ENV, check=True
+        )
 
 
 def main():
@@ -479,8 +592,17 @@ def main():
     commands.add_parser("verify-systemd")
     args = parser.parse_args()
     if args.action == "verify-systemd":
-        verify(render(Path("/var/lib/fertile"), "a" * 40, "fertile", "fertile", include_optional=True,
-                      settings={}, mounts=set()))
+        verify(
+            render(
+                Path("/var/lib/fertile"),
+                "a" * 40,
+                "fertile",
+                "fertile",
+                include_optional=True,
+                settings={},
+                mounts=set(),
+            )
+        )
     elif args.action == "install-systemd":
         install(args.root, args.user, args.group)
     elif args.action == "uninstall-systemd":
@@ -493,9 +615,6 @@ def main():
     elif args.action == "_restart":
         if os.geteuid() == 0:
             raise PermissionError("run fertile restart as the non-root service account")
-        # The CLI uses Python isolated mode. Import only the controller
-        # shipped alongside this trusted systemd entry point.
-        sys.path.insert(0, str(REPO / "scripts"))
         from hot_upgrade import lock, require_clear
 
         with lock(args.root):
@@ -507,6 +626,8 @@ def main():
 
 
 if __name__ == "__main__":
+    # The installed CLI runs in isolated mode. Trust only the shipped helpers.
+    sys.path.insert(0, str(REPO / "scripts"))
     try:
         sys.exit(main())
     except (OSError, ValueError, RuntimeError, KeyError, subprocess.CalledProcessError) as error:

@@ -14,6 +14,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+import backup
 import backup_remote
 import healthwatch
 
@@ -37,6 +38,46 @@ class BackupManifest(unittest.TestCase):
         self.assertEqual(args.target_data_root, Path(values["<empty-data-root>"]))
         self.assertEqual(args.target_database, values["<empty-database>"])
         self.assertIsNone(args.snapshot_to)
+
+
+class LocalSchedule(unittest.TestCase):
+    def test_recovery_other_instance_and_future_points_do_not_displace_the_daily_backup(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"FERTILE_ROOT": tmp}, clear=True):
+            root = Path(tmp)
+            for name in ("run", "logs/healthwatch", "data"):
+                (root / name).mkdir(parents=True)
+            now = datetime(2026, 1, 2, 5, tzinfo=timezone.utc)
+            box = backup.Box()
+            due = now - timedelta(hours=1)
+
+            def take(box, instant, recovery=False):
+                def dump(*args):
+                    args[-1].write_bytes(b"mock dump")
+                with (patch.object(backup, "utc_stamp", return_value=instant.strftime(backup.STAMP)),
+                      patch.object(box, "exists", return_value=not recovery),
+                      patch.object(box, "command", side_effect=dump)):
+                    return backup.backup(box, recovery=recovery)
+
+            precise = take(box, due - timedelta(days=1))
+            target = backup.Box(restoring=True)
+            target.select_targets(root / "rollback", "empty_web", None)
+            empty = take(target, due, recovery=True)
+            self.assertFalse(backup.verify(empty)["has_database"])
+            with patch.dict(os.environ, {"PGDATABASE": "other_db"}):
+                other = take(backup.Box(), due + timedelta(minutes=1))
+            future = take(box, datetime(2999, 1, 1, tzinfo=timezone.utc))
+            latest = healthwatch.latest_backup(root, now)
+            self.assertEqual(latest, due - timedelta(days=1))
+            with patch.object(healthwatch.subprocess, "Popen") as launch:
+                healthwatch.Backup(root).schedule({"backup_at_utc": "03:00"}, now, latest, False)
+                launch.assert_called_once()
+            today = take(box, due + timedelta(minutes=5))
+            second = take(target, due + timedelta(minutes=6), recovery=True)
+            backup.prune(box, set())
+            self.assertFalse(empty.exists())
+            self.assertTrue(all(path.exists() for path in (precise, today, other, future, second)))
+            self.assertEqual(healthwatch.latest_backup(root, now), due + timedelta(minutes=5))
+            self.assertEqual(healthwatch.latest_backup(root, now - timedelta(days=2)), None)
 
 
 class RemoteSchedule(unittest.TestCase):
@@ -77,6 +118,17 @@ class RemoteSchedule(unittest.TestCase):
 
     def commands(self):
         return [call.args[0][-1] for call in self.launch.call_args_list]
+
+    def test_missing_external_target_fails_both_schedulers_before_starting_a_child(self):
+        conf = dict(self.settings, disk_path=self.root, timeout_seconds=1, public_origin=None,
+                    disk_min_free_bytes=1, backup_max_age_seconds=3600)
+        with (patch.dict(os.environ, {"FERTILE_BACKUP_WEB_ENV": "web-database.env"}),
+              patch.object(healthwatch, "services", side_effect=OSError)):
+            checks = healthwatch.observe(self.root, conf, healthwatch.Backup(self.root), Mock(), False)
+        self.launch.assert_not_called()
+        for key in ("backup:age", "backup:schedule", "backup:remote_full", "backup:remote_hourly"):
+            self.assertEqual(checks[key]["state"], "failed")
+            self.assertIn("PostgreSQL", checks[key]["detail"])
 
     def test_hourly_does_not_wait_for_running_full(self):
         before_full = self.instant - timedelta(hours=1)

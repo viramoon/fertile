@@ -33,9 +33,11 @@ def timestamp():
 
 
 def require_parent(expected_parent):
-    if (os.getppid() != expected_parent
-            or ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0)
-            or os.getppid() != expected_parent):
+    if (
+        os.getppid() != expected_parent
+        or ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0)
+        or os.getppid() != expected_parent
+    ):
         raise RuntimeError("handoff child lost its controller")
 
 
@@ -66,19 +68,31 @@ def records(root):
     directory = Path(root) / JOURNAL
     if directory.is_symlink() or directory.parent.is_symlink():
         raise ValueError("hot-upgrade journal directory cannot be a symbolic link")
-    if directory.exists() and not directory.is_dir():
+    try:
+        directory.lstat()
+    except FileNotFoundError:
+        return []
+    if not directory.is_dir():
         raise ValueError("hot-upgrade journal path is not a directory")
-    for path in directory.glob("*.json"):
+    # glob() can suppress I/O errors. Never treat an unreadable journal as empty.
+    for path in directory.iterdir():
+        if not path.name.endswith(".json"):
+            continue
         if path.is_symlink() or not path.is_file() or not TRANSACTION_ID.fullmatch(path.stem):
             raise ValueError("invalid hot-upgrade journal entry")
         try:
             item = json.loads(path.read_bytes())
         except (UnicodeError, ValueError) as error:
             raise ValueError("malformed hot-upgrade journal") from error
-        if (not isinstance(item, dict) or type(item.get("version")) is not int or item["version"] != VERSION
-                or item.get("id") != path.stem or not isinstance(item.get("status"), str)
-                or item["status"] not in STATUSES
-                or not isinstance(item.get("started_at"), str)):
+        if (
+            not isinstance(item, dict)
+            or type(item.get("version")) is not int
+            or item["version"] != VERSION
+            or item.get("id") != path.stem
+            or not isinstance(item.get("status"), str)
+            or item["status"] not in STATUSES
+            or not isinstance(item.get("started_at"), str)
+        ):
             raise ValueError("invalid hot-upgrade journal version or state")
         result.append(item)
     return sorted(result, key=lambda item: (item["started_at"], item["id"]))
@@ -107,7 +121,11 @@ def _validate_stream(stream, source):
     if not isinstance(stream, str):
         raise ValueError("invalid watermark or gap stream")
     stream_source, _, product = stream.partition("/")
-    if not identifier(stream_source) or not identifier(product) or (source and stream_source != source):
+    if (
+        not identifier(stream_source)
+        or not identifier(product)
+        or (source and stream_source != source)
+    ):
         raise ValueError("invalid watermark or gap stream")
 
 
@@ -122,7 +140,10 @@ def _watermark(result, *, source=None, required=False):
 
 
 def _at_least(observed, required):
-    if any(key not in observed or position(observed[key]) < position(value) for key, value in required.items()):
+    if any(
+        key not in observed or position(observed[key]) < position(value)
+        for key, value in required.items()
+    ):
         raise ValueError("candidate watermarks lag behind the handoff checkpoint")
 
 
@@ -148,8 +169,12 @@ def _gap_classifications(result, source, tracked):
         return {**outcome, "products": {stream: outcome.copy() for stream in tracked}}
 
     outcomes = result["products"]
-    if ("continuity" in result or "missing_count" in result or not isinstance(outcomes, dict)
-            or not tracked.keys() <= outcomes.keys()):
+    if (
+        "continuity" in result
+        or "missing_count" in result
+        or not isinstance(outcomes, dict)
+        or not tracked.keys() <= outcomes.keys()
+    ):
         raise ValueError("collector gap needs an outcome for each product")
     products = {}
     for stream, outcome in outcomes.items():
@@ -172,7 +197,9 @@ class Transaction:
                 parent.mkdir(mode=0o700)
                 _sync_directory(parent.parent)
         self.record["updated_at"] = timestamp()
-        with tempfile.NamedTemporaryFile(dir=directory, mode="w", encoding="utf-8", delete=False) as stream:
+        with tempfile.NamedTemporaryFile(
+            dir=directory, mode="w", encoding="utf-8", delete=False
+        ) as stream:
             path = Path(stream.name)
             try:
                 json.dump(self.record, stream, ensure_ascii=True, sort_keys=True)
@@ -198,9 +225,12 @@ class Transaction:
 
     def reader(self):
         required = self.record["role"] == "projector"
-        checkpoint = self.call("reader-checkpoint", lambda result: {
-            "watermark": _watermark(result, required=required),
-        })["watermark"]
+        checkpoint = self.call(
+            "reader-checkpoint",
+            lambda result: {
+                "watermark": _watermark(result, required=required),
+            },
+        )["watermark"]
 
         def ready(result):
             _ack(result, "ready")
@@ -243,7 +273,9 @@ class Transaction:
             return {flag: True, "watermark": watermark}
 
         sealed = self.call("collector-seal", seal)["watermark"]
-        final = self.call("collector-release", lambda result: checkpoint(result, "released", sealed))["watermark"]
+        final = self.call(
+            "collector-release", lambda result: checkpoint(result, "released", sealed)
+        )["watermark"]
         self.call("collector-start")
         self.call("collector-ready", lambda result: checkpoint(result, "ready", final))
         gap["ready_at"] = timestamp()
@@ -296,22 +328,60 @@ class Transaction:
         return self.record
 
 
-def perform(root, invoke, *, service, role, previous, target, source=None, direction="upgrade", migrate=False,
-            lock_held=False):
+def perform(
+    root,
+    invoke,
+    *,
+    service,
+    role,
+    previous,
+    target,
+    source=None,
+    direction="upgrade",
+    migrate=False,
+    lock_held=False,
+):
     """Run a handoff; the hook must enforce its manager/application contracts."""
-    if (not identifier(service) or role not in ROLES or (role == "collector") != (source is not None)
-            or source is not None and not identifier(source)):
+    if (
+        not identifier(service)
+        or role not in ROLES
+        or (role == "collector") != (source is not None)
+        or source is not None
+        and not identifier(source)
+    ):
         raise ValueError("invalid hot-upgrade service, role, or source")
-    if (not isinstance(previous, str) or not isinstance(target, str) or not RELEASE.fullmatch(previous)
-            or not RELEASE.fullmatch(target) or previous == target):
+    if (
+        not isinstance(previous, str)
+        or not isinstance(target, str)
+        or not RELEASE.fullmatch(previous)
+        or not RELEASE.fullmatch(target)
+        or previous == target
+    ):
         raise ValueError("hot-upgrade requires distinct full release commits")
-    if direction not in {"upgrade", "rollback"} or type(migrate) is not bool or (migrate and direction == "rollback"):
+    if (
+        direction not in {"upgrade", "rollback"}
+        or type(migrate) is not bool
+        or (migrate and direction == "rollback")
+    ):
         raise ValueError("invalid hot-upgrade direction or migration")
     with nullcontext() if lock_held else lock(root):
         require_clear(root)
-        record = dict(version=VERSION, id=uuid.uuid4().hex, service=service, role=role, source=source,
-                      previous=previous, target=target, direction=direction, migrate=migrate, step=None,
-                      status="running", started_at=timestamp(), evidence={}, gap=None)
+        record = dict(
+            version=VERSION,
+            id=uuid.uuid4().hex,
+            service=service,
+            role=role,
+            source=source,
+            previous=previous,
+            target=target,
+            direction=direction,
+            migrate=migrate,
+            step=None,
+            status="running",
+            started_at=timestamp(),
+            evidence={},
+            gap=None,
+        )
         return Transaction(root, record, invoke).run()
 
 
@@ -340,7 +410,9 @@ def reconcile(root, transaction_id, invoke, *, lock_held=False):
         except Exception:
             record["status"] = "needs-reconcile"
             transaction.save()
-            raise RuntimeError(f"hot-upgrade transaction {transaction_id} could not be reconciled") from None
+            raise RuntimeError(
+                f"hot-upgrade transaction {transaction_id} could not be reconciled"
+            ) from None
         record["status"] = "reconciled"
         transaction.save()
         return record

@@ -677,6 +677,68 @@ class RuntimePlan(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 ctl.local_environment(web)
 
+    def test_automatic_backup_selects_web_target_without_rendering_credentials(self):
+        self.releases()
+        url = "postgresql://fixture:synthetic@example.invalid:55444/external_web?sslmode=verify-full"
+        secrets = self.root / "secrets"
+        secrets.mkdir(exist_ok=True)
+        secret = secrets / "web-database.env"
+        secret.write_text("DATABASE_URL=" + url)
+        secret.chmod(0o600)
+        env = {"PATH": os.defpath, "FERTILE_MARKET_SOURCE": "replay"}
+        with patch.dict(os.environ, env, clear=True), patch.object(ctl.shutil, "which", return_value="/bin/true"):
+            plan = ctl.build_plan()
+            self.assertEqual(plan["web_database"], "external")
+            watch = plan["services"]["healthwatch"]
+            self.assertEqual(watch["env"]["FERTILE_BACKUP_WEB_ENV"], secret.name)
+            self.assertFalse({"PGHOST", "PGPORT", "PGDATABASE"} & watch["env"].keys())
+            self.assertNotIn(url, json.dumps(plan))
+            self.assertNotIn("synthetic", json.dumps(watch))
+            self.assertNotIn("FERTILE_BACKUP_WEB_ENV", plan["services"]["finance-api"]["env"])
+            from backup_postgres import external_settings
+            settings = secrets / "backup-postgres.env"
+            settings.write_text("PGHOST=example.invalid\nPGPORT=55444\nPGDATABASE=external_web\n"
+                                "PGUSER=backup\nPGSSLMODE=verify-full\n")
+            settings.chmod(0o600)
+            expected = watch["env"]["FERTILE_BACKUP_DATABASE_ID"]
+            with self.assertRaisesRegex(ValueError, "credentials missing"):
+                external_settings(self.root, secret.name, expected)
+            settings.write_text(settings.read_text() + "PGPASSWORD=synthetic\n")
+            self.assertEqual(external_settings(self.root, secret.name, expected)["PGDATABASE"], "external_web")
+
+    def test_external_backup_preserves_sqlx_port_precedence_and_rejects_ambiguous_sockets(self):
+        from backup import Box
+        from backup_postgres import endpoint_id
+        self.releases()
+        secrets = self.root / "secrets"
+        secrets.mkdir(exist_ok=True)
+        (self.root / "data").mkdir(exist_ok=True)
+        web = secrets / "web-database.env"
+        config = secrets / "backup-postgres.env"
+        for path in (web, config):
+            path.touch(mode=0o600)
+        uri = "postgresql://example.invalid/external_web"
+        env = {"PATH": os.defpath, "FERTILE_POSTGRES_PORT": "55464"}
+        with patch.dict(os.environ, env, clear=True), patch.object(ctl.shutil, "which", return_value="/bin/true"):
+            for extra, target in (("", "55464"), ("PGPORT=55465", "55465")):
+                with self.subTest(extra=extra):
+                    web.write_text(f"DATABASE_URL={uri}\n{extra}\n")
+                    plan = ctl.build_plan()
+                    watch = plan["services"]["healthwatch"]["env"]
+                    values = "PGHOST=example.invalid\nPGDATABASE=external_web\nPGUSER=backup\nPGPASSWORD=synthetic\n"
+                    with patch.dict(os.environ, watch, clear=True):
+                        config.write_text(values + "PGPORT=5432\n")
+                        with self.assertRaisesRegex(ValueError, "differs from web"):
+                            Box()
+                        config.write_text(values + f"PGPORT={target}\n")
+                        self.assertEqual(Box().pg["PGPORT"], target)
+                        web.write_text(f"DATABASE_URL={uri}\nPGPORT=55466\n")
+                        with self.assertRaisesRegex(ValueError, "target changed"):
+                            Box()
+        self.assertEqual(endpoint_id("postgresql://example.invalid:0/web"), "invalid")
+        self.assertEqual(endpoint_id("postgresql://%2Ftmp%2Fsock/web?host=other.invalid"), "invalid")
+        self.assertNotEqual(endpoint_id("postgresql://localhost/web?host=%2Ftmp%2Fsock"), "invalid")
+
     def test_ordinary_external_database_keeps_existing_configuration_and_rules(self):
         self.releases()
         env = {"PATH": os.defpath, "FERTILE_MARKET_SOURCE": "replay"}
