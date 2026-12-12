@@ -7,9 +7,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from weakref import WeakValueDictionary
 
 
 REPORT = Path(__file__).resolve().parents[1] / "scripts" / "soak_report.py"
+sys.path.insert(0, str(REPORT.parent))
+from soak_report import Sample, summarize
+
 EPOCH = datetime(2025, 11, 1, tzinfo=timezone.utc)
 
 
@@ -109,6 +113,69 @@ class SoakReportTest(unittest.TestCase):
         self.samples.write_text("\n".join(rows) + "\n")
         self.assertEqual(self.run_report("--require-hours", "24").returncode, 1)
         self.assertIn("缺口 1 段，共 60 秒", self.output.read_text())
+
+    def test_single_source_requires_identified_deployment_only_on_request(self):
+        fields = {"profile": "paper", "market_source": "ib", "release": "r1"}
+        for offset in (0, 30, 60):
+            self.sample(offset, **fields)
+        gate = ["--require-hours", "0.01"]
+        self.assertEqual(self.run_report(*gate).returncode, 0)
+        self.assertNotIn("单一部署来源门禁", self.output.read_text())
+        self.assertEqual(self.run_report(*gate, "--require-single-source").returncode, 0)
+        self.assertIn("单一部署来源门禁：通过", self.output.read_text())
+        self.assertEqual(self.run_report("--require-single-source").returncode, 1)  # default 24h
+        for key in fields:
+            with self.subTest(key=key):
+                self.samples.write_text("")
+                for offset in (0, 30, 60):
+                    self.sample(offset, **{**fields, key: " "})
+                self.assertEqual(self.run_report(*gate).returncode, 0)
+                self.assertEqual(self.run_report(*gate, "--require-single-source").returncode, 1)
+                self.assertIn("未记录 " + key, self.output.read_text())
+
+    def test_strict_gate_checks_both_evidence_edges_and_ignores_unrelated_samples(self):
+        for offset, version in ((0, "r0"), (30, "r1"), (60, "r1"), (90, "r2")):
+            self.sample(offset, profile="paper", market_source="ib", release=version)
+        for start, end, expected in ((30, 60, 0), (29, 60, 1), (30, 61, 1), (0, 90, 1)):
+            with self.subTest(start=start, end=end):
+                gate = ("--start", at(start), "--end", at(end), "--require-hours", "0.001")
+                self.assertEqual(self.run_report(*gate).returncode, 0)
+                self.assertEqual(self.run_report(*gate, "--require-single-source").returncode, expected)
+                report = self.output.read_text()
+                self.assertIn("0.001 小时采样门禁：通过", report)
+                if expected:
+                    self.assertIn("覆盖证据来自", report)
+                if start == 29:
+                    self.assertIn(f"窗外样本：{at(0)}，profile=paper，行情源=ib，release=r0", report)
+                if end == 61:
+                    self.assertIn(f"窗外样本：{at(90)}，profile=paper，行情源=ib，release=r2", report)
+        self.assertEqual(self.run_report("--start", at(1), "--end", at(29), "--require-hours",
+                                         "0.001", "--require-single-source").returncode, 1)
+        self.assertIn("窗口内没有样本", self.output.read_text())
+
+    def test_out_of_window_sample_across_a_gap_cannot_supply_source_or_coverage(self):
+        self.sample(0, profile="paper", market_source="ib", release="r0")
+        for offset in (120, 150):
+            self.sample(offset, profile="paper", market_source="ib", release="r1")
+        args = ("--start", at(60), "--end", at(150), "--require-hours", "0.001",
+                "--require-single-source")
+        self.assertEqual(self.run_report(*args).returncode, 1)
+        report = self.output.read_text()
+        self.assertIn("缺口 1 段，共 60 秒", report)
+        self.assertIn("单一部署来源门禁：通过", report)
+
+    def test_stable_history_keeps_only_adjacent_samples(self):
+        live = WeakValueDictionary()
+        def history():
+            for index in range(500):
+                sample = Sample(EPOCH + timedelta(seconds=index * 30), 30,
+                                {"ready": {"state": "ok"}}, ("paper", "ib", "release"))
+                live[index] = sample
+                self.assertLessEqual(len(live), 2)
+                yield sample
+        summary, _, _ = summarize(history(), None, None)
+        self.assertEqual(summary.samples, 500)
+        self.assertEqual(len(summary.sources), 1)
 
     def test_previous_check_absent_for_entire_selected_window_counts_as_missing(self):
         self.sample(0, market_age=3)
