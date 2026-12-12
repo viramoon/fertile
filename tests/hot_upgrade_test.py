@@ -15,6 +15,8 @@ from contextlib import closing
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import hot_upgrade as upgrade
+import handoff_start
+from unittest.mock import patch
 
 
 OLD = "1" * 40
@@ -128,6 +130,21 @@ class UpgradeTest(unittest.TestCase):
         self.root = Path(temporary.name)
         self.base = self.root / "fixture"
         self.base.mkdir()
+
+    def test_unreadable_journal_blocks_handoff_and_manager_start(self):
+        upgrade.require_clear(self.root)
+        directory = self.root / upgrade.JOURNAL
+        directory.mkdir(parents=True)
+        record = dict(version=1, id="a"*32, service="finance-collector", status="needs-reconcile",
+                      started_at="2026-11-01T03:00:00+00:00")
+        (directory / (record["id"] + ".json")).write_text(json.dumps(record))
+        self.assertEqual(upgrade.records(self.root), [record])
+        with patch.object(Path, "iterdir", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                upgrade.require_clear(self.root)
+            for manager in ("systemd", "supervisord"):
+                with self.subTest(manager=manager), self.assertRaises(PermissionError):
+                    handoff_start.require_start(self.root, record["service"], OLD, manager)
 
     def launch(self, action, argument):
         process = subprocess.Popen([sys.executable, "-B", __file__, "fixture", action,

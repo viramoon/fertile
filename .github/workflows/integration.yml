@@ -75,6 +75,7 @@ jobs:
           scripts/check-submodules.sh
           bash scripts/contract-diff.sh --check-integration-pins
           python3 -B tests/t3c_contract_test.py
+          python3 -B tests/component_guard_test.py
           source deploy/toolchain.env
           test "$(git -C finance/vendor/nautilus_trader rev-parse HEAD)" = "$NAUTILUS_COMMIT"
           git config --global --remove-section credential.https://github.com
@@ -250,6 +251,7 @@ jobs:
             cargo test --offline --locked --release --test api notifications
             cargo test --offline --locked --release --test quality_publish
           )
+          python3 -B tests/backup_wal.py
           python3 -B tests/backup_remote_test.py EncryptedRecovery.test_encrypted_wal_full_and_hourly_restore_gap_and_new_epoch
       - name: Verify F12 at the locked finance gitlink
         run: |

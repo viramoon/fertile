@@ -2,7 +2,7 @@
 
 import argparse
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -19,7 +19,9 @@ import time
 from typing import TypedDict
 import uuid
 
-from runtime_root import resolve_root
+from backup_postgres import external_settings
+from backup_wal import WAL_ROOT, check_local_wal, copy_local_wal
+from runtime_root import market_data, read_settings as runtime_settings, research_root, resolve_root
 
 STAMP = "%Y%m%dT%H%M%S.%fZ"
 BASE_TREES = {"finance-state", "config", "catalog"}
@@ -27,6 +29,7 @@ ALLOWED_TREES = {*BASE_TREES, "research"}
 SIDECARS = ("-wal", "-shm", "-journal")
 BACKUP_SETTINGS = {
     "FERTILE_BACKUP_CATALOG",
+    "FERTILE_BACKUP_HISTORICAL_SOURCES",
     "FERTILE_BACKUP_DAYS",
     "FERTILE_BACKUP_WEEKS",
     "FERTILE_BACKUP_REMOTE",
@@ -39,6 +42,8 @@ BACKUP_SETTINGS = {
 F3_TREES = {"finance-state": {"market-wal", "market-projection"}, "catalog": {"market-events"}}
 HISTORICAL_GENERATION = re.compile(r"generation-[0-9a-f]{32}")
 HISTORICAL_POINTER = "current.json"
+TRADE_ARCHIVE = "binance-spot-trades"
+BAR_ARCHIVES = {"yahoo-daily", "ibkr-minute", "binance", "hyperliquid"}
 RESEARCH_METADATA = {"dataset.json", "yahoo-lineage.json"}
 IB_GATEWAY_STATE_DIRS = ("data/ibgateway", "data/ibgateway-live")
 
@@ -91,22 +96,6 @@ def atomic_json(path, content):
     sync_dir(path.parent)
 
 
-def runtime_settings(path):
-    if not path.exists():
-        return {}
-    require(not path.is_symlink() and path.is_file(), "runtime.env must be a regular file")
-    settings = {}
-    for raw in path.read_text().splitlines():
-        line = raw.strip()
-        if line and not line.startswith("#"):
-            key, sep, value = line.partition("=")
-            require(bool(sep), "invalid runtime.env entry")
-            if value.startswith(('"', "'")) and value.endswith(value[0]):
-                value = value[1:-1]
-            settings[key] = value
-    return settings
-
-
 def backup_settings(root):
     settings = runtime_settings(root / "config/backup.conf")
     require(settings.keys() <= BACKUP_SETTINGS, "unknown config/backup.conf key")
@@ -118,19 +107,11 @@ def backup_runtime_settings(root, overrides):
 
 
 def backup_locations(root, settings, *, restoring=False):
-    source = settings.get("FERTILE_MARKET_SOURCE", "ib")
-    require(source in {"ib", "replay"}, "invalid FERTILE_MARKET_SOURCE")
-    default = root / ("data/replay" if source == "replay" else "data")
-    data = Path(settings.get("FERTILE_DATA_ROOT", default))
-    require(data.is_absolute() and (restoring or data.is_dir()), "active data root is missing")
+    source, data = market_data(root, settings)
+    require(restoring or data.is_dir(), "active data root is missing")
+    research = research_root(root, data, settings)
     data = data.resolve()
     catalog = Path(settings.get("FERTILE_BACKUP_CATALOG", data / "catalog"))
-    research_base = root / "data/research"
-    research = Path(settings.get("FERTILE_RESEARCH_ROOT", research_base))
-    require(
-        research.is_relative_to(research_base) or research == data / "research",
-        "research catalog must be within fertile data/research or at FERTILE_DATA_ROOT/research",
-    )
     gateway_state = [(root / name).resolve() for name in IB_GATEWAY_STATE_DIRS]
     require(
         all(
@@ -144,8 +125,8 @@ def backup_locations(root, settings, *, restoring=False):
 
 
 class Box:
-    def __init__(self, interrupted=None, *, restoring=False, quiet=False):
-        self.root = resolve_root().resolve(strict=True)
+    def __init__(self, interrupted=None, *, restoring=False, quiet=False, monitor_root=None):
+        self.root = (monitor_root or resolve_root()).resolve(strict=True)
         self.config = self.root / "config"
         overrides = backup_settings(self.root)
         settings = backup_runtime_settings(self.root, overrides)
@@ -154,7 +135,7 @@ class Box:
         self.fds = []
         self.quiet = quiet
         self.source, self.data, self.catalog, self.research = backup_locations(
-            self.root, settings, restoring=restoring
+            self.root, settings, restoring=restoring or monitor_root is not None
         )
         self.backups = self.root / "backups"
         self.run = self.root / "run"
@@ -172,16 +153,30 @@ class Box:
                 and roots.count(path) == 1,
                 "overlapping application and backup directories",
             )
+        external = {}
+        if not restoring and (web_file := os.environ.get("FERTILE_BACKUP_WEB_ENV")):
+            external = external_settings(
+                self.root,
+                web_file,
+                os.environ.get("FERTILE_BACKUP_DATABASE_ID"),
+                settings.get("FERTILE_POSTGRES_PORT", "5432"),
+            )
+            settings.update(external)
         self.db = settings.get("PGDATABASE", settings.get("FERTILE_WEB_DATABASE", "web"))
         if not restoring or interrupted is not None:
             require(valid_database(self.db), "invalid application database")
         self.pg = dict(
-            os.environ,
+            {
+                key: value
+                for key, value in os.environ.items()
+                if not external or not key.startswith("PG")
+            },
             LC_ALL="C",
             PGHOST=settings.get("PGHOST", str(self.run / "postgres")),
             PGPORT=settings.get("PGPORT", settings.get("FERTILE_POSTGRES_PORT", "5432")),
             PGCONNECT_TIMEOUT=settings.get("PGCONNECT_TIMEOUT", "5"),
         )
+        self.pg.update(external)
         self.days = int(settings.get("FERTILE_BACKUP_DAYS", 7))
         self.weeks = int(settings.get("FERTILE_BACKUP_WEEKS", 4))
         require(self.days >= 1 and self.weeks >= 0, "retention requires days>=1 and weeks>=0")
@@ -191,6 +186,27 @@ class Box:
             "FERTILE_BACKUP_WAL_BIN must be absolute",
         )
         self.wal_products = overrides.get("FERTILE_BACKUP_WAL_PRODUCTS")
+        self.historical_sources = {
+            name.strip()
+            for name in overrides.get("FERTILE_BACKUP_HISTORICAL_SOURCES", "").split(",")
+            if name.strip()
+        }
+        require(
+            self.historical_sources <= BAR_ARCHIVES | {TRADE_ARCHIVE},
+            "unknown FERTILE_BACKUP_HISTORICAL_SOURCES entry",
+        )
+
+    def snapshot_id(self):
+        identity = [
+            self.source,
+            str(self.data),
+            str(self.catalog),
+            str(self.research),
+            self.pg["PGHOST"],
+            self.pg["PGPORT"],
+            self.db,
+        ]
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
     def command(self, *args, input_data=None, text=True):
         output = subprocess.run(
@@ -327,8 +343,7 @@ def payload_files(tree, kind, *, remote=False):
                 # Capture versioned series separately, under their publication locks.
                 dirs.remove(name)
             elif (
-                remote
-                and base == tree
+                base == tree
                 and name in F3_TREES.get(kind, ())
                 or secret_name(name)
                 or name.startswith(("run-", "."))
@@ -345,8 +360,7 @@ def payload_files(tree, kind, *, remote=False):
             path = base / name
             rel = path.relative_to(tree)
             if (
-                remote
-                and base == tree
+                base == tree
                 and name in F3_TREES.get(kind, ())
                 or name.endswith(".lock")
                 or secret_name(name)
@@ -428,7 +442,31 @@ def historical_generation(series, name):
     return generation
 
 
-def copy_historical_catalog(src, dst, previous):
+def history_lock(series):
+    source = series.parent.name
+    if source == TRADE_ARCHIVE:
+        return series / ".writer.lock"
+    if source in BAR_ARCHIVES:
+        private = series / ".finance-collector"
+        require(not private.is_symlink(), "unsafe historical bar directory")
+        return private / "writer.lock"
+    return series / ".lock"
+
+
+def copy_trade_days(src, dst, previous, series):
+    for item in sorted(series.iterdir()):
+        if item.name in {".writer.lock", ".staging"}:
+            continue
+        require(
+            item.suffix == ".parquet"
+            and date.fromisoformat(item.stem).isoformat() == item.stem
+            and stat.S_ISREG(item.lstat().st_mode),
+            "invalid historical trade archive member",
+        )
+        copy_payload_file(src, dst, "catalog", previous, item.relative_to(src))
+
+
+def copy_historical_catalog(src, dst, previous, *, remote=False, historical_sources=()):
     historical = src / "historical"
     require(not historical.is_symlink(), "symlink found in catalog historical root")
     if not historical.exists():
@@ -440,22 +478,45 @@ def copy_historical_catalog(src, dst, previous):
             require(
                 series.is_dir() and not series.is_symlink(), "invalid historical series directory"
             )
-            pointer = series / "current"
-            published = os.path.lexists(pointer)
+            lock_path = history_lock(series)
             try:
-                fd = os.open(series / ".lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             except FileNotFoundError:
-                # Newly created series may be present before their first publication.
-                require(not published, "published historical series is missing its lock")
+                # An empty, not yet published directory is the only safe exception.
+                require(
+                    not any(series.iterdir()),
+                    "unrecognized historical layout or missing writer lock",
+                )
                 continue
             with os.fdopen(fd, "rb") as lock:
                 require(
                     stat.S_ISREG(os.fstat(lock.fileno()).st_mode), "invalid historical series lock"
                 )
                 fcntl.flock(lock, fcntl.LOCK_SH)
+                if source.name in BAR_ARCHIVES or source.name == TRADE_ARCHIVE:
+                    require(
+                        not remote or source.name in historical_sources,
+                        "historical archive needs explicit FERTILE_BACKUP_HISTORICAL_SOURCES permission",
+                    )
+                    if source.name == TRADE_ARCHIVE:
+                        copy_trade_days(src, dst, previous, series)
+                    else:
+                        for rel in payload_files(series, "catalog"):
+                            copy_payload_file(
+                                src, dst, "catalog", previous, series.relative_to(src) / rel
+                            )
+                    continue
                 try:
-                    name = str(pointer.readlink())
+                    name = str((series / "current").readlink())
                 except FileNotFoundError:
+                    require(
+                        all(
+                            p.name in {".lock", ".staging", ".pending-current"}
+                            or HISTORICAL_GENERATION.fullmatch(p.name)
+                            for p in series.iterdir()
+                        ),
+                        "unrecognized historical series without current",
+                    )
                     continue
                 generation = historical_generation(series, name)
                 cut = generation.relative_to(src)
@@ -490,6 +551,11 @@ def archived_historical_generations(catalog):
 
 
 def activate_historical_catalog(catalog):
+    for source in BAR_ARCHIVES | {TRADE_ARCHIVE}:
+        directory = catalog / "historical" / source
+        if directory.is_dir():
+            for series in directory.iterdir():
+                history_lock(series).touch(mode=0o600, exist_ok=False)
     for pointer, generation in archived_historical_generations(catalog):
         series = pointer.parent
         (series / ".lock").touch(mode=0o600, exist_ok=False)
@@ -497,7 +563,7 @@ def activate_historical_catalog(catalog):
         pointer.unlink()
 
 
-def copy_tree_payload(src, dst, kind, previous, *, remote=False):
+def copy_tree_payload(src, dst, kind, previous, *, remote=False, historical_sources=()):
     dst.mkdir()
     if src is None:
         return False
@@ -507,12 +573,39 @@ def copy_tree_payload(src, dst, kind, previous, *, remote=False):
         return False
     for rel in payload_files(src, kind, remote=remote):
         copy_payload_file(src, dst, kind, previous, rel)
+    if kind == "finance-state" and not remote:
+        copy_local_wal(src / WAL_ROOT.name, dst / WAL_ROOT.name)
     if kind == "catalog":
-        copy_historical_catalog(src, dst, previous)
+        copy_historical_catalog(
+            src, dst, previous, remote=remote, historical_sources=historical_sources
+        )
     return True
 
 
 def check_provenance(snapshot):
+    for source in BAR_ARCHIVES:
+        catalog = snapshot / "catalog/historical" / source
+        state = snapshot / "finance-state/historical" / source
+        series = {
+            path.name
+            for directory in (catalog, state)
+            if directory.is_dir()
+            for path in directory.iterdir()
+        }
+        for spec in series:
+            marker = catalog / spec / ".finance-collector/source.json"
+            binding = state / spec / "catalog.json"
+            require(
+                marker.is_file() and binding.is_file(),
+                "missing historical bar catalog or scan state",
+            )
+            metadata = json.loads(marker.read_bytes())
+            require(
+                isinstance(metadata, dict)
+                and metadata == json.loads(binding.read_bytes())
+                and (metadata.get("source"), metadata.get("spec")) == (source, spec),
+                "historical bar catalog and scan state differ",
+            )
     collector = snapshot / "finance-state/collector"
     binding = collector / "catalog.json"
     marker = snapshot / "catalog/.finance-collector/source.json"
@@ -581,12 +674,14 @@ def verify_checksums(snapshot):
         checksum = digest(snapshot / name)
         if checksum != expected[name]:
             raise ValueError(f"SHA256SUMS mismatch: checksum differs for {member_label(name)}")
+        if name.startswith("finance-state/market-wal/"):
+            verified_segments[Path(name)] = checksum
         if name.startswith("wal/segments/"):
             verified_segments[Path(name).relative_to("wal/segments")] = checksum
     return verified_segments
 
 
-def verify(snapshot):
+def verify(snapshot, *, wal_binary=None):
     require(snapshot.is_dir() and not snapshot.is_symlink(), "snapshot directory required")
     verified_segments = verify_checksums(snapshot)
     meta = json.loads((snapshot / "snapshot.json").read_bytes())
@@ -627,31 +722,74 @@ def verify(snapshot):
             ),
             "snapshot mixes sealed WAL and raw F3 trees",
         )
+    check_local_wal(snapshot, verified_segments, wal_binary)
     check_provenance(snapshot)
     archived_historical_generations(snapshot / "catalog")
     return meta
 
 
-def snapshots(root):
+def snapshot_records(root):
+    """Enumerate completed local snapshots once for both retention and monitoring."""
     for path in sorted(root.iterdir(), reverse=True):
         if (
-            not path.is_symlink()
-            and path.is_dir()
-            and re.fullmatch(r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z", path.name)
-            and (path / "snapshot.json").is_file()
-            and (path / "SHA256SUMS").is_file()
+            not re.fullmatch(r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z", path.name)
+            or path.is_symlink()
+            or not path.is_dir()
+            or not all(
+                (path / name).is_file() and not (path / name).is_symlink()
+                for name in ("snapshot.json", "SHA256SUMS")
+            )
         ):
+            continue
+        try:
+            instant = datetime.strptime(path.name, STAMP).replace(tzinfo=timezone.utc)
+            meta = json.loads((path / "snapshot.json").read_bytes())
+        except ValueError:
+            continue
+        if not isinstance(meta, dict) or meta.get("stamp", path.name) != path.name:
+            continue
+        purpose = meta.get("purpose", "scheduled-or-manual")
+        if purpose not in ("scheduled-or-manual", "before-restore"):
+            continue
+        if purpose != "before-restore" and meta.get("has_database", True) is not True:
+            continue
+        scope = (meta.get("instance_id"), meta.get("source"), meta.get("database"))
+        if all(field is None or isinstance(field, str) for field in scope):
+            yield path, instant, purpose, scope
+
+
+def snapshots(root):
+    for path, _, purpose, _ in snapshot_records(root):
+        if purpose == "scheduled-or-manual":
             yield path
 
 
+def latest_snapshot(root, box, now):
+    if not root.is_dir():
+        return None
+    expected = (box.snapshot_id(), box.source, box.db)
+    for _, instant, purpose, scope in snapshot_records(root):
+        if purpose != "scheduled-or-manual" or instant > now:
+            continue
+        # Legacy snapshots did not identify the data root. Keep them in their own
+        # retention group and refresh once for this instance when monitoring starts.
+        if scope == expected:
+            return instant
+    return None
+
+
 def prune(box, protected):
-    days, weeks = set(), set()
-    for path in snapshots(box.backups):
-        date = datetime.strptime(path.name, STAMP).date()
-        week = date.isocalendar()[:2]
-        daily = date not in days and len(days) < box.days
+    buckets = {}
+    now = datetime.now(timezone.utc)
+    for path, instant, purpose, scope in snapshot_records(box.backups):
+        if instant > now:
+            continue
+        days, weeks = buckets.setdefault((purpose, scope), (set(), set()))
+        day = instant.date()
+        week = day.isocalendar()[:2]
+        daily = day not in days and len(days) < box.days
         weekly = week not in weeks and len(weeks) < box.weeks
-        days.add(date)
+        days.add(day)
         weeks.add(week)
         if not (daily or weekly or path in protected):
             shutil.rmtree(path)
@@ -678,6 +816,16 @@ def deployed_revision(root):
         "invalid installed release revisions",
     )
     return {"fertile": release.name, "components": components}
+
+
+def local_wal_binary(box):
+    if binary := getattr(box, "wal_bin", None):
+        return binary
+    if hasattr(box, "root"):
+        bundled = box.root / "current/bin/finance-market-wal"
+        if bundled.is_file():
+            return bundled
+    return None
 
 
 def capture_snapshot(box, stage, previous=None, *, recovery=False, remote=False, seal_wal=False):
@@ -723,7 +871,12 @@ def capture_snapshot(box, stage, previous=None, *, recovery=False, remote=False,
     # later can only be newer; the collector recomputes its watermark at open.
     for name in ("finance-state", "catalog", "config", "research"):
         trees[name] = copy_tree_payload(
-            box.trees.get(name), stage / name, name, previous, remote=remote
+            box.trees.get(name),
+            stage / name,
+            name,
+            previous,
+            remote=remote,
+            historical_sources=getattr(box, "historical_sources", ()),
         )
         if remote and trees[name]:
             meta["captured_at"][name] = utc_stamp()
@@ -737,10 +890,17 @@ def capture_snapshot(box, stage, previous=None, *, recovery=False, remote=False,
         trees=trees,
         purpose="before-restore" if recovery else "scheduled-or-manual",
     )
+    if not remote:
+        meta["instance_id"] = box.snapshot_id()
     atomic_json(stage / "snapshot.json", meta)
+    digests = {}
     with (stage / "SHA256SUMS").open("x") as f:
         for rel in sorted(members(stage)):
-            f.write(f"{digest(stage / rel)}  {rel}\n")
+            checksum = digest(stage / rel)
+            if rel.is_relative_to(WAL_ROOT):
+                digests[rel] = checksum
+            f.write(f"{checksum}  {rel}\n")
+    check_local_wal(stage, digests, local_wal_binary(box))
     return meta
 
 
@@ -840,7 +1000,7 @@ def rollback_or_finish(box, journal):
 
 
 def verify_restore(box, snapshot, targets):
-    meta = verify(snapshot)
+    meta = verify(snapshot, wal_binary=local_wal_binary(box))
     require(valid_database(meta["database"]), "invalid database in snapshot manifest")
     require(meta["source"] == box.source, "snapshot source differs from selected target")
     if meta["has_database"]:

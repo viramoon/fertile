@@ -4,7 +4,7 @@
 
 使用 `just check-scripts` 或 `python -B scripts/check_python_static.py`。安装时使用 [开发检查依赖](requirements-python-static.txt) 和 [开发环境说明](../docs/dev-environment.md#在开发机运行分仓检查)。
 
-[Ruff 配置](ruff.toml) 检查语法、未定义名称和未使用的局部变量，并定义 Python 3.12 格式。 [Pyright 配置](pyrightconfig.json) 对此目录采用 basic 诊断并检查不可到达代码。接入时的 20 个未格式化文件和 178 条存量类型诊断记录在 [静态检查基线](python-static-baseline.json)。类型诊断集中于字典、XML-RPC 和可空值的推断。没有将存量文件重排格式，也未修改运维脚本运行逻辑。
+[Ruff 配置](ruff.toml) 检查语法、未定义名称和未使用的局部变量，并定义 Python 3.12 格式。 [Pyright 配置](pyrightconfig.json) 对此目录采用 basic 诊断并检查不可到达代码。尚未处理的格式和类型诊断记录在 [静态检查基线](python-static-baseline.json)。类型诊断集中于字典、XML-RPC 和可空值的推断。
 
 格式检查先运行整个目录，只接受与基线字节完全相同的未格式化文件。Pyright 的存量匹配依据文件、诊断规则、表达式所在行、诊断文本和出现次数。新增诊断、修改后仍未格式化的文件或检查器运行错误都会使作业失败。修复存量时从基线删除已消失的条目。工具版本与分析依赖在开发检查依赖清单维护。
 

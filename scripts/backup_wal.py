@@ -1,4 +1,4 @@
-"""Copy only the immutable files named by finance-market-wal manifests."""
+"""Copy a locally committed WAL prefix or an authorized, sealed offsite manifest."""
 
 import hashlib
 import json
@@ -83,7 +83,7 @@ def product_key(entry):
     return entry["source"], entry["product"]
 
 
-def manifest_segments(manifest, expected_key):
+def manifest_segments(manifest, expected_key, *, local=False):
     require(isinstance(manifest, dict), "invalid F3 WAL manifest")
     access, wal = manifest.get("access"), manifest.get("wal")
     require(product_key(access) == product_key(wal) == expected_key, "F3 WAL product mismatch")
@@ -91,7 +91,7 @@ def manifest_segments(manifest, expected_key):
         identifier(access.get("license"))
         and all(type(access.get(flag)) is bool for flag in POLICY_FLAGS)
         and access["record_local"]
-        and access["backup_personal_drive"],
+        and (local or access["backup_personal_drive"]),
         "F3 WAL product lacks backup permission",
     )
     segments = wal.get("segments")
@@ -258,3 +258,110 @@ def activate_wal(binary, data_root, directory):
     for path in sorted(inventory["manifests"]):
         cli(binary, data_root, "restore", "--manifest", directory / "manifests" / path)
     return watermarks
+
+
+def local_products(root):
+    """Enumerate actual product directories, propagating traversal errors."""
+    try:
+        mode = root.lstat().st_mode
+    except FileNotFoundError:
+        return
+    require(stat.S_ISDIR(mode), "invalid local WAL root")
+    for source in sorted(root.iterdir()):
+        require(
+            identifier(source.name) and stat.S_ISDIR(source.lstat().st_mode), "invalid WAL source"
+        )
+        for product in sorted(source.iterdir()):
+            require(
+                identifier(product.name) and stat.S_ISDIR(product.lstat().st_mode),
+                "invalid WAL product",
+            )
+            yield product
+
+
+def local_file(path):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "invalid local WAL file")
+    return path
+
+
+def local_ranges(product):
+    checkpoint = parse_json(local_file(product / "checkpoint.json").read_bytes())
+    access = parse_json(local_file(product / "access.json").read_bytes())
+    require(isinstance(checkpoint, dict), "invalid local WAL checkpoint")
+    key = product.parent.name, product.name
+    manifest = checkpoint.get("manifest")
+    files = manifest_segments({"access": access, "wal": manifest}, key, local=True)
+    sealed = position(manifest["sealed_through"])
+    generation = position(checkpoint.get("generation"))
+    durable = position(checkpoint.get("durable_position"))
+    active = position(checkpoint.get("active_bytes"))
+    require(
+        (not durable or generation)
+        and (
+            (durable == sealed and not active)
+            or (durable > sealed and 8 < active <= 64 * 1024 * 1024)
+        ),
+        "invalid local WAL checkpoint range",
+    )
+    if active:
+        files[Path(*key, f"{sealed + 1:020d}.wal")] = (active, None)
+    return files, durable
+
+
+def copy_local_wal(source, destination):
+    """Freeze the writer's atomic checkpoint before touching any segment, including at rollover."""
+    for product in local_products(source):
+        target = destination / product.relative_to(source)
+        target.mkdir(parents=True)
+        for name in ("checkpoint.json", "access.json", "quality.json"):
+            path = product / name
+            if name == "quality.json" and not path.exists():
+                continue
+            shutil.copyfile(local_file(path), target / name)
+        files, _ = local_ranges(target)
+        for relative, (size, sha) in files.items():
+            path = local_file(source / relative)
+            if sha is not None:
+                shutil.copyfile(path, destination / relative)
+            else:
+                # A later flush can append to this file or seal it. Never take its unconfirmed tail.
+                remaining = size
+                with path.open("rb") as stream, (destination / relative).open("xb") as output:
+                    while remaining:
+                        chunk = stream.read(min(remaining, 1024 * 1024))
+                        require(chunk, "committed WAL segment is truncated")
+                        output.write(chunk)
+                        remaining -= len(chunk)
+
+
+def check_local_wal(snapshot, digests, binary=None):
+    """Check the sealed inventory and committed prefix before publication and before restore."""
+    root = snapshot / WAL_ROOT
+    for product in local_products(root):
+        files, durable = local_ranges(product)
+        for relative, (size, sha) in files.items():
+            path = local_file(root / relative)
+            require(
+                path.stat().st_size == size if sha else path.stat().st_size >= size,
+                "committed WAL segment length mismatch",
+            )
+            if sha:
+                require(digests.get(WAL_ROOT / relative) == sha, "sealed WAL digest mismatch")
+        if binary:
+            # The native reader replays the active prefix to the last committed frame.
+            report = parse_json(
+                cli(
+                    binary,
+                    snapshot.resolve(),
+                    "watermarks",
+                    "--source",
+                    product.parent.name,
+                    "--product",
+                    product.name,
+                )
+            )
+            require(
+                isinstance(report, dict) and position(report.get("local_durable")) == durable,
+                "local WAL readback differs from checkpoint",
+            )

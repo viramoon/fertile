@@ -1,4 +1,5 @@
 """Service probes, transition alerts and the daily backup scheduler."""
+
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time as clock, timezone
@@ -23,16 +24,20 @@ try:
 except ModuleNotFoundError as error:
     if error.name != "yaml":
         raise
-    sys.exit("healthwatch: PyYAML is missing. Use scripts/healthwatch with the control Python "
-             "from scripts/setup-supervisor.sh, or ask an administrator to install python3-yaml on Debian/Ubuntu.")
+    sys.exit(
+        "healthwatch: PyYAML is missing. Use scripts/healthwatch with the control Python "
+        "from scripts/setup-supervisor.sh, or ask an administrator to install python3-yaml on Debian/Ubuntu."
+    )
 
-from backup import backup_settings
+from backup import Box, backup_settings, latest_snapshot
 from backup_remote import disaster_status_fields, point_time, read_state, status_fields
 from http_origin import parse_https_origin
 from runtime_root import resolve_root
 
 SCRIPTS = Path(__file__).resolve().parent
-USER_AGENT = "fertile-healthwatch/" + (SCRIPTS.parent / "VERSION").read_text(encoding="utf-8").strip()
+USER_AGENT = (
+    "fertile-healthwatch/" + (SCRIPTS.parent / "VERSION").read_text(encoding="utf-8").strip()
+)
 UTC = timezone.utc
 COOLDOWN = 15 * 60
 
@@ -83,7 +88,12 @@ def settings(root):
         conf.update(extra)
     if os.environ.get("FERTILE_PUBLIC_ORIGIN"):
         conf["public_origin"] = os.environ["FERTILE_PUBLIC_ORIGIN"]
-    for key in ("interval_seconds", "timeout_seconds", "disk_min_free_bytes", "backup_max_age_seconds"):
+    for key in (
+        "interval_seconds",
+        "timeout_seconds",
+        "disk_min_free_bytes",
+        "backup_max_age_seconds",
+    ):
         if type(conf[key]) is not int or conf[key] <= 0:
             raise ValueError("invalid positive integer: " + key)
     if conf["backup_at_utc"] is not None:
@@ -122,33 +132,58 @@ def public_ready(origin, timeout):
     if not origin:
         return result("skipped", "public origin not configured")
     code, body = http_json(origin.rstrip("/") + "/healthz/ready", timeout)
-    ok = (code == 200 and isinstance(body, dict) and body.get("status") in ("ready", "degraded")
-          and isinstance(body.get("checks"), list) and bool(body["checks"])
-          and all(isinstance(c, dict) and isinstance(c.get("ok"), bool)
-                  and isinstance(c.get("required"), bool) and (not c["required"] or c["ok"]) for c in body["checks"]))
+    ok = (
+        code == 200
+        and isinstance(body, dict)
+        and body.get("status") in ("ready", "degraded")
+        and isinstance(body.get("checks"), list)
+        and bool(body["checks"])
+        and all(
+            isinstance(c, dict)
+            and isinstance(c.get("ok"), bool)
+            and isinstance(c.get("required"), bool)
+            and (not c["required"] or c["ok"])
+            for c in body["checks"]
+        )
+    )
     if code != 200:
         return result("failed", "HTTP " + str(code) if code else "HTTPS/JSON unavailable")
-    return measured(ok, "HTTP 200 " + (str(body["status"]) if ok else "invalid web readiness response"))
+    return measured(
+        ok,
+        "HTTP 200 "
+        + (
+            str(body["status"])
+            if ok and isinstance(body, dict)
+            else "invalid web readiness response"
+        ),
+    )
 
 
 def services():
     # The supervisor command probes configured live/ready URLs concurrently and
     # reports skipped services, process state and PID without exposing secrets.
-    data = subprocess.run([SCRIPTS / "fertile", "status", "--json"], capture_output=True,
-                          check=True, timeout=12)
+    data = subprocess.run(
+        [SCRIPTS / "fertile", "status", "--json"], capture_output=True, check=True, timeout=12
+    )
     return json.loads(data.stdout)
 
 
 def service_checks(report):
-    checks = {"supervisor:process": measured(report["supervisor"] == "RUNNING", report["supervisor"])}
+    checks = {
+        "supervisor:process": measured(report["supervisor"] == "RUNNING", report["supervisor"])
+    }
     for name, item in report["services"].items():
         disabled = not item["enabled"] or item["state"] == "disabled"
         base = "service:" + name + ":"
         # supervisord's startsecs grace includes the first round of this very sampler.
         running = item["state"] == "RUNNING" or (
-            name == "healthwatch" and item["state"] == "STARTING" and item["pid"] == os.getpid())
-        checks[base + "process"] = (result("skipped", "disabled") if disabled else
-                                   measured(running, item["state"], pid=item["pid"]))
+            name == "healthwatch" and item["state"] == "STARTING" and item["pid"] == os.getpid()
+        )
+        checks[base + "process"] = (
+            result("skipped", "disabled")
+            if disabled
+            else measured(running, item["state"], pid=item["pid"])
+        )
         if name == "ib-gateway":
             application = item.get("application_state") if running and not disabled else None
             if application == "waiting_for_2fa":
@@ -157,28 +192,37 @@ def service_checks(report):
             elif application == "ready":
                 check = result("ok", "ready")
             else:
-                check = result("skipped", "disabled" if disabled else "Gateway authentication status unavailable")
+                check = result(
+                    "skipped",
+                    "disabled" if disabled else "Gateway authentication status unavailable",
+                )
             checks[base + "ib-key"] = check
         for kind in ("live", "ready"):
             if item.get(kind + "_url"):
                 code = item[kind]
-                checks[base + kind] = (result("skipped", "disabled") if disabled else
-                                       measured(code == 200, "HTTP " + str(code) if code else "unreachable"))
+                checks[base + kind] = (
+                    result("skipped", "disabled")
+                    if disabled
+                    else measured(code == 200, "HTTP " + str(code) if code else "unreachable")
+                )
     return checks
 
 
 def market(rows, timeout):
     finance = rows.get("finance-api")
     collector = rows.get("finance-collector")
-    if any(row is not None and (not row["enabled"] or row["state"] == "disabled")
-           for row in (finance, collector)):
+    if any(
+        row is not None and (not row["enabled"] or row["state"] == "disabled")
+        for row in (finance, collector)
+    ):
         return result("skipped", "finance API or collector disabled")
     url = (finance or {}).get("ready_url")
     if not url:
         return result("failed", "finance endpoint unavailable")
     host = urlsplit(url)
-    code, body = http_json(urlunsplit((host.scheme, host.netloc, "/api/v1/market/status", "", "")),
-                           timeout, local=True)
+    code, body = http_json(
+        urlunsplit((host.scheme, host.netloc, "/api/v1/market/status", "", "")), timeout, local=True
+    )
     if code == 404:
         return result("skipped", "market endpoint returned 404")
     if code != 200 or not isinstance(body, dict):
@@ -186,24 +230,24 @@ def market(rows, timeout):
     items = body.get("instruments")
     if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
         return result("failed", "invalid market response")
-    ages = [i["age_seconds"] for i in items if type(i.get("age_seconds")) is int and i["age_seconds"] >= 0]
+    ages = [
+        i["age_seconds"]
+        for i in items
+        if type(i.get("age_seconds")) is int and i["age_seconds"] >= 0
+    ]
     stale = sum(i.get("stale") is not False for i in items)
-    return measured(body.get("state") == "ready" and bool(items) and len(ages) == len(items) and stale == 0,
-                    str(body.get("state", "unknown")), instrument_count=len(items), stale_count=stale,
-                    max_age_seconds=max(ages, default=None), source=body.get("source"))
+    return measured(
+        body.get("state") == "ready" and bool(items) and len(ages) == len(items) and stale == 0,
+        str(body.get("state", "unknown")),
+        instrument_count=len(items),
+        stale_count=stale,
+        max_age_seconds=max(ages, default=None),
+        source=body.get("source"),
+    )
 
 
-def latest_backup(root):
-    backup_root = root / "backups"
-    if backup_root.exists():
-        for entry in sorted(backup_root.iterdir(), reverse=True):
-            try:
-                instant = datetime.strptime(entry.name, "%Y%m%dT%H%M%S.%fZ").replace(tzinfo=UTC)
-            except ValueError:
-                continue
-            if not entry.is_symlink() and entry.is_dir() and (entry/"snapshot.json").is_file() and (entry/"SHA256SUMS").is_file():
-                return instant
-    return None
+def latest_backup(root, instant=None):
+    return latest_snapshot(root / "backups", Box(monitor_root=root), instant or now())
 
 
 class Backup:
@@ -224,17 +268,25 @@ class Backup:
                 return result("ok", "backup running")
             self.child = None
         due = datetime.combine(instant.date(), clock.fromisoformat(at), UTC)
-        if instant < due or (latest and latest >= due):
+        if instant < due or (latest and due <= latest <= instant):
             return result("ok", "scheduled " + at + " UTC")
         previous = float(self.last_attempt.read_text()) if self.last_attempt.exists() else 0
-        if instant.timestamp() - previous >= COOLDOWN:
+        if not 0 <= instant.timestamp() - previous < COOLDOWN:
             atomic_text(self.last_attempt, str(instant.timestamp()))
             with (self.root / "logs/healthwatch/backup.log").open("ab") as log:
-                self.child = subprocess.Popen([SCRIPTS / "backup.sh"], stdin=subprocess.DEVNULL,
-                                              stdout=log, stderr=subprocess.STDOUT)
+                self.child = subprocess.Popen(
+                    [SCRIPTS / "backup.sh"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                )
             return result("ok", "backup started")
-        return result("failed", "backup produced no completed snapshot; awaiting retry" if self.exit_status in (None, 0)
-                      else "backup exited " + str(self.exit_status))
+        return result(
+            "failed",
+            "backup produced no completed snapshot; awaiting retry"
+            if self.exit_status in (None, 0)
+            else "backup exited " + str(self.exit_status),
+        )
 
 
 class RemoteBackup:
@@ -255,18 +307,27 @@ class RemoteBackup:
             return result("ok", "encrypted backup scheduled")
         path = self.root / f"run/healthwatch-remote-{kind}-attempt"
         previous = float(path.read_text()) if path.exists() else 0
-        if instant.timestamp() - previous < COOLDOWN and (completed is None or completed.timestamp() < previous):
-            detail = "encrypted backup awaiting retry" if exit_status in (None, 0) else f"encrypted backup exited {exit_status}"
+        if instant.timestamp() - previous < COOLDOWN and (
+            completed is None or completed.timestamp() < previous
+        ):
+            detail = (
+                "encrypted backup awaiting retry"
+                if exit_status in (None, 0)
+                else f"encrypted backup exited {exit_status}"
+            )
             return result("failed", detail)
         atomic_text(path, str(instant.timestamp()))
         with (self.root / "logs/healthwatch/backup.log").open("ab") as log:
             self.children[kind] = subprocess.Popen(
-                [sys.executable, SCRIPTS / "backup_remote.py", kind], stdin=subprocess.DEVNULL,
-                stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "FERTILE_ROOT": str(self.root)},
+                [sys.executable, SCRIPTS / "backup_remote.py", kind],
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env={**os.environ, "FERTILE_ROOT": str(self.root)},
             )
         return result("ok", "encrypted backup started")
 
-    def observe(self, conf, instant, once):
+    def observe(self, conf, instant, once, *, target_unavailable=False):
         kinds = ("full", "hourly")
         checks = {}
         try:
@@ -276,30 +337,47 @@ class RemoteBackup:
                 state = read_state(self.root, name)
                 fields = status_fields(state, instant)
                 checks["backup:remote_age"] = measured(
-                    not fields["alert"], "encrypted recovery point with local publication records", **fields,
+                    not fields["alert"],
+                    "encrypted recovery point with local publication records",
+                    **fields,
                 )
             else:
                 checks["backup:remote_age"] = result("skipped", "encrypted backup disabled")
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             checks["backup:remote_age"] = result("failed", "encrypted backup status unavailable")
-            checks["backup:disaster_age"] = result("failed", "whole-disk recovery status unavailable")
+            checks["backup:disaster_age"] = result(
+                "failed", "whole-disk recovery status unavailable"
+            )
             return checks
         if name:
             try:
                 fields = disaster_status_fields(self.root, name, settings, instant)
-                checks["backup:disaster_age"] = measured(not fields["disaster_alert"], "whole-disk recovery point", **fields)
+                checks["backup:disaster_age"] = measured(
+                    not fields["disaster_alert"], "whole-disk recovery point", **fields
+                )
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                checks["backup:disaster_age"] = result("failed", "whole-disk recovery status unavailable")
+                checks["backup:disaster_age"] = result(
+                    "failed", "whole-disk recovery status unavailable"
+                )
         else:
             checks["backup:disaster_age"] = result("skipped", "encrypted backup disabled")
         at = conf["backup_at_utc"]
         for kind in kinds:
             key = f"backup:remote_{kind}"
             if not name or once or at is None:
-                checks[key] = result("skipped", "one-shot sampler" if once else "encrypted backup scheduling disabled")
+                checks[key] = result(
+                    "skipped",
+                    "one-shot sampler" if once else "encrypted backup scheduling disabled",
+                )
                 continue
-            due = (datetime.combine(instant.date(), clock.fromisoformat(at), UTC) if kind == "full"
-                   else instant.replace(minute=0, second=0, microsecond=0))
+            if target_unavailable:
+                checks[key] = result("failed", "external PostgreSQL backup target unavailable")
+                continue
+            due = (
+                datetime.combine(instant.date(), clock.fromisoformat(at), UTC)
+                if kind == "full"
+                else instant.replace(minute=0, second=0, microsecond=0)
+            )
             try:
                 checks[key] = self.schedule(kind, instant, due, state.get(kind))
             except (OSError, ValueError, TypeError, subprocess.SubprocessError):
@@ -334,7 +412,13 @@ class Alerts:
                 continue
             timestamp = iso(instant)
             eid = hashlib.sha256(f"{timestamp}/{key}/{event}".encode()).hexdigest()[:24]
-            record = {"timestamp": timestamp, "id": eid, "check": key, "event": event, "detail": check["detail"]}
+            record = {
+                "timestamp": timestamp,
+                "id": eid,
+                "check": key,
+                "event": event,
+                "detail": check["detail"],
+            }
             append(self.path, record)
             self.remember(record)
 
@@ -345,9 +429,17 @@ def webhook_url(root):
         info = path.lstat()
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid():
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or stat.S_IMODE(info.st_mode) != 0o600
+        or info.st_uid != os.getuid()
+    ):
         raise ValueError("alerts.env must be an owner-only 0600 regular file")
-    values = [s.strip() for s in path.read_text().splitlines() if s.strip() and not s.lstrip().startswith("#")]
+    values = [
+        s.strip()
+        for s in path.read_text().splitlines()
+        if s.strip() and not s.lstrip().startswith("#")
+    ]
     if not values:
         return None
     if len(values) != 1 or not values[0].startswith("ALERT_WEBHOOK_URL="):
@@ -362,7 +454,9 @@ class Delivery:
     def __init__(self, root, alerts):
         self.cursor = root / "run/healthwatch-webhook.cursor"
         self.path = alerts
-        self.offset = int(self.cursor.read_text()) if self.cursor.exists() else alerts.stat().st_size
+        self.offset = (
+            int(self.cursor.read_text()) if self.cursor.exists() else alerts.stat().st_size
+        )
         self.result = result("skipped", "webhook disabled")
         # Persist the first offset before any new alerts can appear or be interrupted.
         atomic_text(self.cursor, str(self.offset))
@@ -388,8 +482,11 @@ class Delivery:
                         break
                     record = json.loads(line)
                     if record["check"] != "webhook:delivery":
-                        headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT,
-                                   "Idempotency-Key": record["id"]}
+                        headers = {
+                            "Content-Type": "application/json",
+                            "User-Agent": USER_AGENT,
+                            "Idempotency-Key": record["id"],
+                        }
                         req = Request(url, data=line, headers=headers, method="POST")
                         with build_opener(NoRedirect()).open(req, timeout=timeout):
                             pass
@@ -413,25 +510,39 @@ def observe(root, conf, backup, delivery, once):
             checks.update(service_checks(report))
             checks["market:fresh"] = market(report["services"], conf["timeout_seconds"])
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-            checks["supervisor:process"] = result("failed", "status unavailable: " + type(exc).__name__)
+            checks["supervisor:process"] = result(
+                "failed", "status unavailable: " + type(exc).__name__
+            )
             checks["market:fresh"] = result("failed", "status unavailable")
         checks["public:ready"] = public.result()
     try:
         disk = os.statvfs(conf["disk_path"])
         free = disk.f_bavail * disk.f_frsize
-        checks["disk:free"] = measured(free >= conf["disk_min_free_bytes"], f"{free} bytes free", free_bytes=free)
+        checks["disk:free"] = measured(
+            free >= conf["disk_min_free_bytes"], f"{free} bytes free", free_bytes=free
+        )
     except OSError as exc:
         checks["disk:free"] = result("failed", "filesystem unavailable: " + type(exc).__name__)
+    target_unavailable = False
     try:
-        latest = latest_backup(root)
+        latest = latest_backup(root, instant)
         age = int((instant - latest).total_seconds()) if latest else None
-        checks["backup:age"] = measured(age is not None and 0 <= age <= conf["backup_max_age_seconds"],
-                                        "no complete backup" if age is None else f"{age}s", age_seconds=age)
+        checks["backup:age"] = measured(
+            age is not None and 0 <= age <= conf["backup_max_age_seconds"],
+            "no complete backup" if age is None else f"{age}s",
+            age_seconds=age,
+        )
         checks["backup:schedule"] = backup.schedule(conf, instant, latest, once)
     except (OSError, ValueError) as exc:
-        checks.setdefault("backup:age", result("failed", "snapshot directory unavailable"))
-        checks["backup:schedule"] = result("failed", "backup scheduler error: " + type(exc).__name__)
-    checks.update(backup.remote.observe(conf, instant, once))
+        target_unavailable = bool(os.environ.get("FERTILE_BACKUP_WEB_ENV"))
+        message = (
+            "external PostgreSQL backup target unavailable"
+            if target_unavailable
+            else "snapshot directory unavailable"
+        )
+        checks.setdefault("backup:age", result("failed", message))
+        checks["backup:schedule"] = result("failed", message + ": " + type(exc).__name__)
+    checks.update(backup.remote.observe(conf, instant, once, target_unavailable=target_unavailable))
     checks["webhook:delivery"] = delivery.result
     checks["healthwatch:runtime"] = result("ok", "sample recorded")
     return checks
@@ -442,10 +553,10 @@ def run(root, conf, once=False):
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: stop.set())
     for directory in ("run", "logs/alerts", "logs/healthwatch"):
-        (root/directory).mkdir(parents=True, exist_ok=True)
-    with (root/"run/healthwatch.lock").open("a") as lock:
+        (root / directory).mkdir(parents=True, exist_ok=True)
+    with (root / "run/healthwatch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        alerts = Alerts(root/"logs/alerts/alerts.jsonl")
+        alerts = Alerts(root / "logs/alerts/alerts.jsonl")
         delivery = Delivery(root, alerts.path)
         backup = Backup(root)
         delivery.drain(root, conf["timeout_seconds"])
@@ -454,14 +565,24 @@ def run(root, conf, once=False):
             try:
                 checks = observe(root, conf, backup, delivery, once)
             except Exception as exc:
-                checks = {"healthwatch:runtime": result("failed", "sampling exception: " + type(exc).__name__)}
+                checks = {
+                    "healthwatch:runtime": result(
+                        "failed", "sampling exception: " + type(exc).__name__
+                    )
+                }
                 print(checks["healthwatch:runtime"]["detail"], file=sys.stderr, flush=True)
             instant = now()
-            record = {"timestamp": iso(instant), "interval_seconds": conf["interval_seconds"], "checks": checks,
-                      "profile": os.environ.get("FERTILE_PROFILE", "cloudbox"),
-                      "market_source": os.environ.get("FERTILE_MARKET_SOURCE", "ib"),
-                      "release": (root/"current").resolve().name if (root/"current").is_symlink() else None}
-            append(root/"logs/healthwatch/samples.jsonl", record)
+            record = {
+                "timestamp": iso(instant),
+                "interval_seconds": conf["interval_seconds"],
+                "checks": checks,
+                "profile": os.environ.get("FERTILE_PROFILE", "cloudbox"),
+                "market_source": os.environ.get("FERTILE_MARKET_SOURCE", "ib"),
+                "release": (root / "current").resolve().name
+                if (root / "current").is_symlink()
+                else None,
+            }
+            append(root / "logs/healthwatch/samples.jsonl", record)
             alerts.notify(instant, checks)
             delivery.drain(root, conf["timeout_seconds"])
             if once:
@@ -472,7 +593,9 @@ def run(root, conf, once=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--once", action="store_true", help="sample and record once; skip scheduled backup")
+    parser.add_argument(
+        "--once", action="store_true", help="sample and record once; skip scheduled backup"
+    )
     args = parser.parse_args()
     root = resolve_root()
     if not root.is_absolute() or not root.is_dir():
