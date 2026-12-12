@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time as clock, timezone
 import fcntl
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -29,7 +30,7 @@ except ModuleNotFoundError as error:
         "from scripts/setup-supervisor.sh, or ask an administrator to install python3-yaml on Debian/Ubuntu."
     )
 
-from backup import Box, backup_settings, latest_snapshot
+from backup import Box, backup_settings, latest_snapshot, sync_dir
 from backup_remote import disaster_status_fields, point_time, read_state, status_fields
 from http_origin import parse_https_origin
 from runtime_root import resolve_root
@@ -65,15 +66,83 @@ def atomic_text(path, content):
             f.flush()
             os.fsync(f.fileno())
             os.replace(f.name, path)
+            sync_dir(path.parent)
         finally:
             Path(f.name).unlink(missing_ok=True)
 
 
-def append(path, record):
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+def journal_opener(path, flags):
+    # Recovery may truncate a torn suffix. Validate the actual descriptor,
+    # including when a path changed between inspection and open.
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("journal must be a regular file with one link")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def prepare_journal(path):
+    """Repair an interrupted last append while holding the sampler lock."""
+    created = not path.exists()
+    with open(path, "a+b", opener=journal_opener) as handle:
+        if created:
+            sync_dir(path.parent)
+        end = handle.seek(0, os.SEEK_END)
+        if not end:
+            return
+        handle.seek(end - 1)
+        if handle.read(1) == b"\n":
+            return
+        # Read backwards to the last committed delimiter, not across an entire
+        # long-running sampler log. Never discard a newline-terminated record.
+        offset = end
+        while offset:
+            start = max(0, offset - 8192)
+            handle.seek(start)
+            boundary = handle.read(offset - start).rfind(b"\n")
+            if boundary >= 0:
+                offset = start + boundary + 1
+                break
+            offset = start
+        handle.seek(offset)
+        fragment = handle.read()
+        try:
+            json.loads(fragment)
+        except ValueError:
+            # Make the original evidence durable before shortening the journal.
+            with tempfile.NamedTemporaryFile(
+                prefix=path.name + ".partial-", dir=path.parent, delete=False
+            ) as saved:
+                saved.write(fragment)
+                saved.flush()
+                os.fsync(saved.fileno())
+            sync_dir(path.parent)
+            handle.truncate(offset)
+            print(f"healthwatch: archived incomplete final record in {saved.name}", file=sys.stderr)
+        else:
+            handle.write(b"\n")
         handle.flush()
         os.fsync(handle.fileno())
+
+
+def append_records(path, records):
+    payload = "".join(
+        json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n" for record in records
+    )
+    if payload:
+        with open(path, "a", encoding="utf-8", opener=journal_opener) as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+
+def cooling_down(instant, previous):
+    # Persisted wall clocks can be ahead after a correction or a restore.
+    return previous is not None and 0 <= instant.timestamp() - previous < COOLDOWN
 
 
 def settings(root):
@@ -96,8 +165,14 @@ def settings(root):
     ):
         if type(conf[key]) is not int or conf[key] <= 0:
             raise ValueError("invalid positive integer: " + key)
-    if conf["backup_at_utc"] is not None:
-        datetime.strptime(conf["backup_at_utc"], "%H:%M")
+    at = conf["backup_at_utc"]
+    if at is not None:
+        try:
+            if not isinstance(at, str) or len(at) != 5 or at[2] != ":":
+                raise ValueError
+            clock.fromisoformat(at)
+        except ValueError:
+            raise ValueError("backup_at_utc must be HH:MM or null") from None
     if not Path(conf["disk_path"]).is_absolute():
         raise ValueError("disk_path must be absolute")
     if conf["public_origin"] not in (None, ""):
@@ -123,8 +198,9 @@ def http_json(url, timeout, local=False):
                 raise ValueError("oversized JSON")
             return resp.status, json.loads(payload)
     except HTTPError as error:
-        return error.code, None
-    except (OSError, URLError, ValueError):
+        with error:
+            return error.code, None
+    except (OSError, URLError, ValueError, HTTPException, RecursionError):
         return 0, None
 
 
@@ -270,8 +346,8 @@ class Backup:
         due = datetime.combine(instant.date(), clock.fromisoformat(at), UTC)
         if instant < due or (latest and due <= latest <= instant):
             return result("ok", "scheduled " + at + " UTC")
-        previous = float(self.last_attempt.read_text()) if self.last_attempt.exists() else 0
-        if not 0 <= instant.timestamp() - previous < COOLDOWN:
+        previous = float(self.last_attempt.read_text()) if self.last_attempt.exists() else None
+        if not cooling_down(instant, previous):
             atomic_text(self.last_attempt, str(instant.timestamp()))
             with (self.root / "logs/healthwatch/backup.log").open("ab") as log:
                 self.child = subprocess.Popen(
@@ -306,9 +382,11 @@ class RemoteBackup:
         if instant < due or completed and due <= completed <= instant:
             return result("ok", "encrypted backup scheduled")
         path = self.root / f"run/healthwatch-remote-{kind}-attempt"
-        previous = float(path.read_text()) if path.exists() else 0
-        if instant.timestamp() - previous < COOLDOWN and (
-            completed is None or completed.timestamp() < previous
+        previous = float(path.read_text()) if path.exists() else None
+        if (
+            previous is not None
+            and cooling_down(instant, previous)
+            and (completed is None or completed.timestamp() < previous)
         ):
             detail = (
                 "encrypted backup awaiting retry"
@@ -390,8 +468,8 @@ class Alerts:
         self.path = path
         self.published = {}
         self.sent = {}
-        path.touch(exist_ok=True)
-        with path.open() as handle:
+        prepare_journal(path)
+        with open(path, encoding="utf-8", opener=journal_opener) as handle:
             for line in handle:
                 record = json.loads(line)
                 self.remember(record)
@@ -403,12 +481,13 @@ class Alerts:
             self.sent[key, event] = datetime.fromisoformat(record["timestamp"]).timestamp()
 
     def notify(self, instant, checks):
+        changes = []
         for key, check in checks.items():
             state = check["state"]
             if state == "skipped" or state == self.published.get(key, "ok"):
                 continue
             event = "failure" if state == "failed" else "recovery"
-            if instant.timestamp() - self.sent.get((key, event), 0) < COOLDOWN:
+            if cooling_down(instant, self.sent.get((key, event))):
                 continue
             timestamp = iso(instant)
             eid = hashlib.sha256(f"{timestamp}/{key}/{event}".encode()).hexdigest()[:24]
@@ -419,7 +498,13 @@ class Alerts:
                 "event": event,
                 "detail": check["detail"],
             }
-            append(self.path, record)
+            changes.append(record)
+        # Each check appears at most once per sample. Advance deduplication
+        # state only after all transitions have reached durable storage.
+        if not changes:
+            return
+        append_records(self.path, changes)
+        for record in changes:
             self.remember(record)
 
 
@@ -454,27 +539,48 @@ class Delivery:
     def __init__(self, root, alerts):
         self.cursor = root / "run/healthwatch-webhook.cursor"
         self.path = alerts
-        self.offset = (
-            int(self.cursor.read_text()) if self.cursor.exists() else alerts.stat().st_size
-        )
         self.result = result("skipped", "webhook disabled")
-        # Persist the first offset before any new alerts can appear or be interrupted.
-        atomic_text(self.cursor, str(self.offset))
+        self.offset = None
+        if not self.cursor.exists():
+            # The first offset must exist before recording any new alerts.
+            self.advance(alerts.stat().st_size)
+        else:
+            try:
+                self.offset = self.read_cursor()
+            except (ValueError, OSError):
+                # Continue sampling. Do not replay or skip unconfirmed records.
+                self.result = result("failed", "delivery cursor unavailable")
+
+    def read_cursor(self):
+        offset = int(self.cursor.read_text())
+        if offset < 0:
+            raise ValueError("negative webhook cursor")
+        with open(self.path, "rb", opener=journal_opener) as journal:
+            if offset and offset <= os.fstat(journal.fileno()).st_size:
+                journal.seek(offset - 1)
+                if journal.read(1) != b"\n":
+                    raise ValueError("webhook cursor is not at a record boundary")
+        return offset
+
+    def advance(self, offset):
+        atomic_text(self.cursor, str(offset))
+        self.offset = offset
 
     def drain(self, root, timeout):
         try:
             url = webhook_url(root)
+            if self.offset is None:
+                self.offset = self.read_cursor()
             size = self.path.stat().st_size
             if self.offset > size:
-                self.offset = 0
+                self.advance(0)
             if not url:
                 if self.offset != size:
-                    self.offset = size
-                    atomic_text(self.cursor, str(size))
+                    self.advance(size)
                 self.result = result("skipped", "webhook disabled")
                 return
             start = time.monotonic()
-            with self.path.open("rb") as handle:
+            with open(self.path, "rb", opener=journal_opener) as handle:
                 handle.seek(self.offset)
                 for _ in range(8):
                     line = handle.readline()
@@ -490,12 +596,21 @@ class Delivery:
                         req = Request(url, data=line, headers=headers, method="POST")
                         with build_opener(NoRedirect()).open(req, timeout=timeout):
                             pass
-                    self.offset = handle.tell()
-                    atomic_text(self.cursor, str(self.offset))
+                    self.advance(handle.tell())
                     if time.monotonic() - start >= timeout:
                         break
             self.result = result("ok", "delivery available")
-        except (ValueError, OSError, URLError) as exc:
+        except (
+            ValueError,
+            OSError,
+            URLError,
+            HTTPException,
+            KeyError,
+            TypeError,
+            RecursionError,
+        ) as exc:
+            if isinstance(exc, HTTPError):
+                exc.close()
             # URLs may contain credentials. Never record the URL or exception text.
             self.result = result("failed", "delivery failed: " + type(exc).__name__)
 
@@ -509,7 +624,14 @@ def observe(root, conf, backup, delivery, once):
             report = services()
             checks.update(service_checks(report))
             checks["market:fresh"] = market(report["services"], conf["timeout_seconds"])
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+            subprocess.SubprocessError,
+        ) as exc:
             checks["supervisor:process"] = result(
                 "failed", "status unavailable: " + type(exc).__name__
             )
@@ -556,6 +678,8 @@ def run(root, conf, once=False):
         (root / directory).mkdir(parents=True, exist_ok=True)
     with (root / "run/healthwatch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        samples = root / "logs/healthwatch/samples.jsonl"
+        prepare_journal(samples)
         alerts = Alerts(root / "logs/alerts/alerts.jsonl")
         delivery = Delivery(root, alerts.path)
         backup = Backup(root)
@@ -582,7 +706,7 @@ def run(root, conf, once=False):
                 if (root / "current").is_symlink()
                 else None,
             }
-            append(root / "logs/healthwatch/samples.jsonl", record)
+            append_records(samples, [record])
             alerts.notify(instant, checks)
             delivery.drain(root, conf["timeout_seconds"])
             if once:

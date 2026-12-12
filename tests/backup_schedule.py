@@ -146,6 +146,16 @@ class RemoteSchedule(unittest.TestCase):
         self.assertEqual(checks["backup:remote_hourly"]["detail"], "encrypted backup running")
         self.assertEqual(self.commands(), ["full", "hourly"])
 
+    def test_remote_retry_recovers_after_clock_is_corrected_backwards(self):
+        self.observe(self.instant + timedelta(days=2))
+        self.assertEqual(self.commands(), ["full", "hourly"])
+        self.scheduler = healthwatch.RemoteBackup(self.root)
+        self.observe()
+        self.assertEqual(self.commands(), ["full", "hourly", "full", "hourly"])
+        self.scheduler = healthwatch.RemoteBackup(self.root)
+        self.observe(self.instant + timedelta(seconds=1))
+        self.assertEqual(self.commands(), ["full", "hourly", "full", "hourly"])
+
     def test_retry_cooldown_is_durable_and_per_job(self):
         self.observe()
         self.set_state(hourly=self.instant, last_point=self.instant)
