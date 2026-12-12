@@ -28,3 +28,5 @@ jobs:
         run: python -m pip install --disable-pip-version-check -r scripts/requirements-python-static.txt
       - name: Check scripts with Ruff and Pyright
         run: python -B scripts/check_python_static.py
+      - name: Verify release preview pagination and failure handling offline
+        run: python -B tests/release_preview_test.py -v
