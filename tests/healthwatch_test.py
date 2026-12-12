@@ -9,6 +9,8 @@ import threading
 import unittest
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from http.client import BadStatusLine
+from urllib.error import HTTPError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from unittest.mock import patch
@@ -130,6 +132,194 @@ class HealthwatchTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         return context
+
+    def test_torn_utf8_tail_is_preserved_outside_the_journal_and_unblocks_replay(self):
+        sender = watch.Delivery(self.root, self.alerts.path)
+        self.alerts.notify(self.dt, {"api": watch.measured(False, "失败")})
+        original = self.alerts.path.read_bytes()
+        fragment = '{"detail":"中'.encode()[:-1]
+        with self.alerts.path.open("ab") as output:
+            output.write(fragment)
+        restarted = watch.Alerts(self.alerts.path)
+        self.assertEqual(restarted.published, {"api": "failed"})
+        self.assertEqual(self.alerts.path.read_bytes(), original)
+        archived, = self.root.glob("alerts.jsonl.partial-*")
+        self.assertEqual(archived.read_bytes(), fragment)
+        self.assertEqual(archived.stat().st_mode & 0o777, 0o600)
+        restarted.notify(self.dt + timedelta(seconds=1), {"api": watch.measured(True, "就绪")})
+        with (patch.object(watch, "webhook_url", return_value="https://example.invalid/events"),
+              patch.object(watch, "build_opener") as opener):
+            sender.drain(self.root, 1)
+            self.assertEqual(sender.result["state"], "ok")
+            posted = [json.loads(c.args[0].data)["event"] for c in opener.return_value.open.call_args_list]
+            self.assertEqual(posted, ["failure", "recovery"])
+        self.assertEqual(sender.offset, self.alerts.path.stat().st_size)
+
+    def test_tail_repair_does_not_modify_linked_files(self):
+        for link in ("hardlink_to", "symlink_to"):
+            with self.subTest(link=link):
+                target = self.root / (link + ".original")
+                target.write_bytes(b'{"detail":"unfinished')
+                journal = self.root / (link + ".jsonl")
+                getattr(journal, link)(target)
+                with self.assertRaises((OSError, ValueError)):
+                    watch.prepare_journal(journal)
+                self.assertEqual(target.read_bytes(), b'{"detail":"unfinished')
+
+    def test_journal_keeps_original_bytes_when_archiving_fails(self):
+        path = self.alerts.path
+        self.alerts.notify(self.dt, {"test": watch.measured(False, "outage")})
+        committed = path.read_bytes()
+        tail = b'{"checks": "' + b'a' * 18000
+        path.write_bytes(committed + tail)
+        with patch.object(watch, "sync_dir", side_effect=OSError("storage unavailable")):
+            with self.assertRaises(OSError):
+                watch.prepare_journal(path)
+        self.assertEqual(path.read_bytes(), committed + tail)
+        watch.prepare_journal(path)
+        self.assertEqual(path.read_bytes(), committed)
+        self.assertTrue(all(p.read_bytes() == tail for p in self.root.glob("*.partial-*")))
+
+    def test_invalid_cursor_cannot_silently_skip_records_or_disable_sampling(self):
+        self.alerts.notify(self.dt, {"a": watch.measured(False, "outage")})
+        cursor = self.root / "run/healthwatch-webhook.cursor"
+        with (patch.object(watch, "webhook_url", return_value="https://example.invalid/events"),
+              patch.object(watch, "build_opener") as opener):
+            for text in ["invalid", "-1", "3"]:
+                with self.subTest(cursor=text):
+                    cursor.write_text(text)
+                    sender = watch.Delivery(self.root, self.alerts.path)
+                    sender.drain(self.root, 1)
+                    self.assertEqual(sender.result["state"], "failed")
+                    self.assertEqual(cursor.read_text(), text)
+            opener.assert_not_called()
+            self.alerts.notify(self.dt + timedelta(seconds=5), {"a": watch.measured(True, "ok")})
+            cursor.write_text("0")
+            sender.drain(self.root, 1)
+            self.assertEqual(sender.result["state"], "ok")
+            self.assertEqual(opener.return_value.open.call_count, 2)
+
+    def test_cursor_reset_after_rotation_is_durable_even_with_no_new_entries(self):
+        self.alerts.notify(self.dt, {"a": watch.measured(False, "outage")})
+        sender = watch.Delivery(self.root, self.alerts.path)
+        self.assertGreater(sender.offset, 0)
+        self.alerts.path.rename(self.root / "previous.jsonl")
+        self.alerts.path.touch()
+        sender.drain(self.root, 1)
+        self.assertEqual(int(sender.cursor.read_text()), 0)
+
+    def test_valid_cursor_reopens_without_replacing_the_checkpoint(self):
+        sender = watch.Delivery(self.root, self.alerts.path)
+        with patch.object(watch, "atomic_text", wraps=watch.atomic_text) as replace:
+            reopened = watch.Delivery(self.root, self.alerts.path)
+            self.assertEqual(sender.offset, reopened.offset)
+            replace.assert_not_called()
+
+    def test_invalid_supervisor_reply_does_not_cancel_backup_or_disk_probes(self):
+        conf = watch.settings(self.root)
+        with patch.object(watch, "services", return_value={"supervisor": "RUNNING", "services": []}):
+            checks = watch.observe(self.root, conf, watch.Backup(self.root),
+                                   watch.Delivery(self.root, self.alerts.path), True)
+        self.assertEqual(checks["supervisor:process"]["state"], "failed")
+        self.assertIn("disk:free", checks)
+        self.assertEqual(checks["backup:schedule"]["state"], "skipped")
+
+    def test_complete_json_without_newline_keeps_the_record_separate(self):
+        self.alerts.notify(self.dt, {"api": watch.measured(False, "outage")})
+        path = self.alerts.path
+        initial = path.read_bytes()
+        path.write_bytes(initial[:-1])
+        restarted = watch.Alerts(path)
+        self.assertEqual(path.read_bytes(), initial)
+        restarted.notify(self.dt + timedelta(seconds=1), {"api": watch.measured(True, "restored")})
+        self.assertEqual([r["event"] for r in flow(path)], ["failure", "recovery"])
+        self.assertEqual(list(self.root.glob("*.partial-*")), [])
+
+    def test_complete_corrupt_lines_are_not_silently_dropped(self):
+        path = self.alerts.path
+        path.write_bytes(b'{"event":\n')
+        with self.assertRaises(ValueError):
+            watch.Alerts(path)
+        self.assertEqual(path.read_bytes(), b'{"event":\n')
+
+    def test_transitions_share_one_flush_and_do_not_publish_on_write_error(self):
+        failures = {str(i): watch.measured(False, "down") for i in range(25)}
+        with patch.object(watch.os, "fsync", wraps=os.fsync) as sync:
+            self.alerts.notify(self.dt, failures)
+            self.assertEqual(sync.call_count, 1)
+            self.alerts.notify(self.dt, failures)
+            self.assertEqual(sync.call_count, 1)
+        self.assertEqual([r["check"] for r in flow(self.alerts.path)], list(failures))
+        self.assertEqual(watch.Alerts(self.alerts.path).sent, self.alerts.sent)
+        with patch.object(watch.os, "fsync", side_effect=OSError("disk unavailable")):
+            with self.assertRaises(OSError):
+                self.alerts.notify(self.dt, {"api": watch.measured(False, "unavailable")})
+        self.assertNotIn("api", self.alerts.published)
+
+    def test_wall_clock_correction_does_not_hide_a_new_outage(self):
+        ahead = self.dt + timedelta(days=2)
+        self.alerts.notify(ahead, {"a": watch.measured(False, "outage")})
+        self.alerts.notify(ahead + timedelta(seconds=1), {"a": watch.measured(True, "restored")})
+        restarted = watch.Alerts(self.alerts.path)
+        restarted.notify(self.dt, {"a": watch.measured(False, "second outage")})
+        restarted.notify(self.dt + timedelta(seconds=1), {"a": watch.measured(True, "ok")})
+        self.assertEqual([r["event"] for r in flow(self.alerts.path)],
+                         ["failure", "recovery", "failure", "recovery"])
+
+    def test_http_protocol_failure_is_local_and_retries_the_same_alert(self):
+        sender = watch.Delivery(self.root, self.alerts.path)
+        self.alerts.notify(self.dt, {"test": watch.measured(False, "unreachable")})
+        with (patch.object(watch, "webhook_url", return_value="https://example.invalid/events"),
+              patch.object(watch, "build_opener") as opener):
+            send = opener.return_value.open
+            send.side_effect = BadStatusLine("private-endpoint")
+            sender.drain(self.root, 1)
+            self.assertEqual(sender.result["state"], "failed")
+            self.assertNotIn("private-endpoint", str(sender.result))
+            self.assertEqual(sender.offset, 0)
+            self.assertEqual(watch.public_ready("https://example.invalid", 1)["state"], "failed")
+            send.side_effect = None
+            sender.drain(self.root, 1)
+            self.assertEqual(sender.result["state"], "ok")
+            self.assertEqual(send.call_args_list[0].args[0].data, send.call_args.args[0].data)
+
+    def test_failed_cursor_commit_is_retried_before_advancing(self):
+        sender = watch.Delivery(self.root, self.alerts.path)
+        self.alerts.notify(self.dt, {"a": watch.measured(False, "outage")})
+        with (patch.object(watch, "webhook_url", return_value="https://example.invalid/events"),
+              patch.object(watch, "build_opener") as opener):
+            with patch.object(watch, "atomic_text", side_effect=OSError("storage unavailable")):
+                sender.drain(self.root, 1)
+            self.assertEqual(sender.result["state"], "failed")
+            self.assertEqual(sender.offset, 0)
+            self.assertEqual(int(sender.cursor.read_text()), 0)
+            sender.drain(self.root, 1)
+            first, second = opener.return_value.open.call_args_list
+            self.assertEqual(first.args[0].headers, second.args[0].headers)
+            self.assertEqual(sender.offset, self.alerts.path.stat().st_size)
+            self.assertEqual(int(sender.cursor.read_text()), sender.offset)
+
+    def test_failed_http_responses_are_closed(self):
+        sender = watch.Delivery(self.root, self.alerts.path)
+        self.alerts.notify(self.dt, {"api": watch.measured(False, "outage")})
+        with (patch.object(watch, "webhook_url", return_value="https://example.invalid/events"),
+              patch.object(watch, "build_opener") as opener):
+            for action in (lambda: watch.public_ready("https://example.invalid", 1),
+                           lambda: sender.drain(self.root, 1)):
+                body = BytesIO(b"unavailable")
+                opener.return_value.open.side_effect = HTTPError(
+                    "https://example.invalid", 503, "unavailable", {}, body)
+                action()
+                self.assertTrue(body.closed)
+            self.assertEqual(sender.offset, 0)
+
+    def test_invalid_backup_time_fails_before_scheduling(self):
+        config = self.root / "health.yaml"
+        for value in ('"3:00"', '"24:00"', 'false'):
+            with self.subTest(value=value), patch.dict(os.environ, {"FERTILE_HEALTH_CONFIG": str(config)}):
+                config.write_text(f"backup_at_utc: {value}\n")
+                with self.assertRaisesRegex(ValueError, "backup_at_utc"):
+                    watch.settings(self.root)
 
     def test_durable_transition_dedup_and_recovery(self):
         key = "service:finance-api:ready"
