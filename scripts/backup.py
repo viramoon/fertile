@@ -1,8 +1,9 @@
 """Snapshot and restore the cloud-box database, published catalog and application state."""
 
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import date, datetime, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -406,17 +407,69 @@ def copy_sqlite(src, dst):
         copy.execute("PRAGMA journal_mode=DELETE").fetchone()
 
 
-def copy_payload_file(src, dst, kind, previous, rel):
+class ParquetReuse:
+    """Remember only links whose bytes matched a published source in this capture."""
+
+    def __init__(self, previous: Path):
+        self.previous = previous
+        self.linked: dict[Path, tuple[os.stat_result, str]] = {}
+
+    def link(self, source: Path, target: Path, relative: Path) -> bool:
+        old = self.previous / relative
+        try:
+            prior = old.lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(prior.st_mode) or prior.st_size != source.stat().st_size:
+            return False
+        try:
+            os.link(old, target, follow_symlinks=False)
+        except OSError as error:
+            # Sharing an inode is optional. Never write through an existing link.
+            if error.errno in (errno.EXDEV, errno.EMLINK):
+                return False
+            raise
+
+        # Hash the staged inode itself. Neither names nor a previous manifest
+        # establish equality, even when file sizes and timestamps match.
+        linked = target.lstat()
+        require(os.path.samestat(prior, linked), "previous Parquet changed during capture")
+        checksum = digest(source)
+        if digest(target) != checksum:
+            target.unlink()
+            return False
+        self.linked[target] = linked, checksum
+        return True
+
+    def checksum(self, path: Path) -> str:
+        match = self.linked.pop(path, None)
+        if match is None:
+            return digest(path)
+        before, expected = match
+        after = path.lstat()
+        if not (
+            os.path.samestat(before, after)
+            and before.st_size == after.st_size
+            and before.st_mtime_ns == after.st_mtime_ns
+            and before.st_ctime_ns == after.st_ctime_ns
+        ):
+            require(digest(path) == expected, "linked Parquet changed during capture")
+        return expected
+
+
+def copy_payload_file(src, dst, kind, reuse, rel):
     source, target = src / rel, dst / rel
     target.parent.mkdir(parents=True, exist_ok=True)
     if kind == "finance-state" and source.suffix in (".db", ".sqlite", ".sqlite3"):
         copy_sqlite(source, target)
         return
-    if kind in {"catalog", "research"} and previous and rel.suffix == ".parquet":
-        old = previous / kind / rel
-        if old.is_file() and not old.is_symlink() and digest(source) == digest(old):
-            os.link(old, target)
-            return
+    if (
+        kind in {"catalog", "research"}
+        and reuse
+        and rel.suffix == ".parquet"
+        and reuse.link(source, target, Path(kind) / rel)
+    ):
+        return
     shutil.copyfile(source, target)
 
 
@@ -453,7 +506,7 @@ def history_lock(series):
     return series / ".lock"
 
 
-def copy_trade_days(src, dst, previous, series):
+def copy_trade_days(src, dst, reuse, series):
     for item in sorted(series.iterdir()):
         if item.name in {".writer.lock", ".staging"}:
             continue
@@ -463,10 +516,10 @@ def copy_trade_days(src, dst, previous, series):
             and stat.S_ISREG(item.lstat().st_mode),
             "invalid historical trade archive member",
         )
-        copy_payload_file(src, dst, "catalog", previous, item.relative_to(src))
+        copy_payload_file(src, dst, "catalog", reuse, item.relative_to(src))
 
 
-def copy_historical_catalog(src, dst, previous, *, remote=False, historical_sources=()):
+def copy_historical_catalog(src, dst, reuse, *, remote=False, historical_sources=()):
     historical = src / "historical"
     require(not historical.is_symlink(), "symlink found in catalog historical root")
     if not historical.exists():
@@ -499,11 +552,11 @@ def copy_historical_catalog(src, dst, previous, *, remote=False, historical_sour
                         "historical archive needs explicit FERTILE_BACKUP_HISTORICAL_SOURCES permission",
                     )
                     if source.name == TRADE_ARCHIVE:
-                        copy_trade_days(src, dst, previous, series)
+                        copy_trade_days(src, dst, reuse, series)
                     else:
                         for rel in payload_files(series, "catalog"):
                             copy_payload_file(
-                                src, dst, "catalog", previous, series.relative_to(src) / rel
+                                src, dst, "catalog", reuse, series.relative_to(src) / rel
                             )
                     continue
                 try:
@@ -520,9 +573,9 @@ def copy_historical_catalog(src, dst, previous, *, remote=False, historical_sour
                     continue
                 generation = historical_generation(series, name)
                 cut = generation.relative_to(src)
-                copy_payload_file(src, dst, "catalog", previous, cut / "dataset.json")
+                copy_payload_file(src, dst, "catalog", reuse, cut / "dataset.json")
                 for rel in payload_files(generation, "catalog"):
-                    copy_payload_file(src, dst, "catalog", previous, cut / rel)
+                    copy_payload_file(src, dst, "catalog", reuse, cut / rel)
                 atomic_json(
                     dst / series.relative_to(src) / HISTORICAL_POINTER, {"generation": name}
                 )
@@ -563,7 +616,7 @@ def activate_historical_catalog(catalog):
         pointer.unlink()
 
 
-def copy_tree_payload(src, dst, kind, previous, *, remote=False, historical_sources=()):
+def copy_tree_payload(src, dst, kind, reuse, *, remote=False, historical_sources=()):
     dst.mkdir()
     if src is None:
         return False
@@ -572,12 +625,12 @@ def copy_tree_payload(src, dst, kind, previous, *, remote=False, historical_sour
     except FileNotFoundError:
         return False
     for rel in payload_files(src, kind, remote=remote):
-        copy_payload_file(src, dst, kind, previous, rel)
+        copy_payload_file(src, dst, kind, reuse, rel)
     if kind == "finance-state" and not remote:
         copy_local_wal(src / WAL_ROOT.name, dst / WAL_ROOT.name)
     if kind == "catalog":
         copy_historical_catalog(
-            src, dst, previous, remote=remote, historical_sources=historical_sources
+            src, dst, reuse, remote=remote, historical_sources=historical_sources
         )
     return True
 
@@ -867,6 +920,7 @@ def capture_snapshot(box, stage, previous=None, *, recovery=False, remote=False,
     if remote:
         meta["captured_at"]["postgres"] = utc_stamp()
     trees = {}
+    reuse = ParquetReuse(previous) if previous is not None else None
     # Copy the atomic checkpoint first. Immutable catalog files enumerated
     # later can only be newer; the collector recomputes its watermark at open.
     for name in ("finance-state", "catalog", "config", "research"):
@@ -874,7 +928,7 @@ def capture_snapshot(box, stage, previous=None, *, recovery=False, remote=False,
             box.trees.get(name),
             stage / name,
             name,
-            previous,
+            reuse,
             remote=remote,
             historical_sources=getattr(box, "historical_sources", ()),
         )
@@ -896,10 +950,11 @@ def capture_snapshot(box, stage, previous=None, *, recovery=False, remote=False,
     digests = {}
     with (stage / "SHA256SUMS").open("x") as f:
         for rel in sorted(members(stage)):
-            checksum = digest(stage / rel)
+            checksum = reuse.checksum(stage / rel) if reuse else digest(stage / rel)
             if rel.is_relative_to(WAL_ROOT):
                 digests[rel] = checksum
             f.write(f"{checksum}  {rel}\n")
+    require(not reuse or not reuse.linked, "linked Parquet disappeared during capture")
     check_local_wal(stage, digests, local_wal_binary(box))
     return meta
 
@@ -929,7 +984,47 @@ def remove_tree(path):
         sync_dir(path.parent)
 
 
-def quiescent(box):
+def existing_entries(root):
+    """A missing tree is normal for a new target. An unreadable one is not empty."""
+    try:
+        mode = root.lstat().st_mode
+    except FileNotFoundError:
+        return
+    require(stat.S_ISDIR(mode), "invalid writer state directory")
+    with os.scandir(root) as entries:
+        for entry in entries:
+            yield root / entry.name
+
+
+def writer_locks(box):
+    state = box.data / "finance-state"
+    yield box.catalog / ".finance-collector/writer.lock", fcntl.LOCK_EX
+    yield state / "collector/writer.lock", fcntl.LOCK_EX
+    yield state / "backtests/worker.lock", fcntl.LOCK_EX
+    # A child can outlive its worker with an inherited lease descriptor.
+    for entry in existing_entries(state / "backtests"):
+        if entry.match("lease-*.lock"):
+            yield entry, fcntl.LOCK_EX
+    # Execution holds flock on the SQLite ledger itself, not on a sidecar.
+    for entry in existing_entries(state / "decisions"):
+        if entry.suffix == ".sqlite3":
+            yield entry, fcntl.LOCK_EX
+    yield state / "historical/ibkr-pacing.lock", fcntl.LOCK_EX
+    for name in ("market-wal", "market-projection", "historical"):
+        for source in existing_entries(state / name):
+            # The history pacer stores its state beside the source directories.
+            if name == "historical" and stat.S_ISREG(source.lstat().st_mode):
+                continue
+            for series in existing_entries(source):
+                yield series / "writer.lock", fcntl.LOCK_EX
+    for source in existing_entries(box.catalog / "historical"):
+        for series in existing_entries(source):
+            # Exclude publishers but allow the pre-restore snapshot to acquire
+            # its own shared lock on the same historical series.
+            yield history_lock(series), fcntl.LOCK_SH
+
+
+def quiescent(box, guards: ExitStack):
     pid = box.run / "supervisord.pid"
     if pid.is_file():
         try:
@@ -942,20 +1037,29 @@ def quiescent(box):
         f"SELECT count(*) FROM pg_stat_activity WHERE datname='{box.db}' AND backend_type='client backend'"
     )
     require(active == "0", "stop database clients before restore")
-    # Backup supports concurrent writers; swapping the directories during restore does not.
-    state = box.data / "finance-state"
-    for path in [
-        box.catalog / ".finance-collector/writer.lock",
-        state / "collector/writer.lock",
-        state / "backtests/worker.lock",
-        *state.glob("market-wal/*/*/writer.lock"),
-    ]:
-        if path.is_file():
-            with path.open("rb") as handle:
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as e:
-                    raise ValueError("stop the collector and backtest worker before restore") from e
+    # Keep each existing guard until the directory swap or reconciliation ends.
+    # Never create a state tree or a new lock file during admission.
+    for path, mode in writer_locks(box):
+        require(path.parent == path.parent.resolve(), "unsafe writer state directory")
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue
+        guards.callback(os.close, fd)
+        require(stat.S_ISREG(os.fstat(fd).st_mode), "invalid writer lock")
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("stop active finance writers before restore") from error
+
+
+@contextmanager
+def restore_locks(box):
+    with locked(box.run / "control.lock") as control_fd, ExitStack() as guards:
+        box.fds.append(control_fd)
+        guards.callback(box.fds.pop)
+        quiescent(box, guards)
+        yield
 
 
 def rollback_or_finish(box, journal):
@@ -1111,9 +1215,7 @@ def restore(box, snapshot, meta, overwrite, targets):
             box.wal_bin and meta["trees"].get("finance-state"),
             "configure FERTILE_BACKUP_WAL_BIN to restore the sealed WAL",
         )
-    with locked(box.run / "control.lock") as control_fd:
-        box.fds.append(control_fd)
-        quiescent(box)
+    with restore_locks(box):
         had_db = check_occupancy(box, meta, overwrite)
         journal = box.run / "restore-journal.json"
         before = backup(box, recovery=True)
@@ -1228,9 +1330,8 @@ def restore_session(root, targets=None, *, quiet=False):
                 "interrupted restore must be reconciled using its original explicit targets",
             )
             interrupted = Box(saved, restoring=True, quiet=quiet)
-            with locked(interrupted.run / "control.lock") as control_fd:
-                interrupted.fds = [backup_fd, control_fd]
-                quiescent(interrupted)
+            interrupted.fds = [backup_fd]
+            with restore_locks(interrupted):
                 rollback_or_finish(interrupted, journal)
                 print("Interrupted restore reconciled.", flush=True)
         yield backup_fd
