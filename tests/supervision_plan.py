@@ -2,6 +2,7 @@
 import configparser
 from contextlib import redirect_stdout
 from email.message import Message
+from http.client import BadStatusLine, LineTooLong
 import importlib.util
 from io import BytesIO, StringIO
 import json
@@ -326,6 +327,20 @@ class RuntimePlan(unittest.TestCase):
         code, transport = self.status_probe(PUBLIC_PROBE, [probe_response(PUBLIC_PROBE)])
         self.assertEqual(code, 200)
         self.assert_probe(transport, PUBLIC_PROBE, "fertile-supervision")
+
+    def test_invalid_http_response_is_scoped_to_one_probe(self):
+        ready = "http://127.0.0.1:8081/healthz/ready"
+        self.write(live=LOCAL_PROBE, ready=ready)
+        for failure in (BadStatusLine("not ready"), LineTooLong("header line")):
+            def reply(_connection, request):
+                if request.full_url == ready:
+                    raise failure
+                return probe_response(request.full_url)
+
+            with (self.subTest(failure=failure), patch.object(ctl, "daemon_pid", return_value=0),
+                  patch.object(AbstractHTTPHandler, "do_open", side_effect=reply)):
+                result = ctl.report()["services"]["test"]
+                self.assertEqual((result["live"], result["ready"]), (200, 0))
 
     def test_status_reports_redirect_without_contacting_public_target(self):
         responses = [probe_response(LOCAL_PROBE, PUBLIC_PROBE), probe_response(PUBLIC_PROBE)]

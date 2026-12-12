@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager
 import ctypes
 import fcntl
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -1190,7 +1191,7 @@ def http_status(url, user_agent):
     except HTTPError as error:
         with error:
             return error.code
-    except (OSError, URLError):
+    except (OSError, URLError, HTTPException, ValueError):
         return 0
 
 

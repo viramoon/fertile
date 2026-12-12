@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,67 @@ import hot_upgrade_cli as cli
 import service_releases as selection
 
 
+class Readiness(unittest.TestCase):
+    def setUp(self):
+        listener = self.listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        self.port = listener.getsockname()[1]
+        base = f"http://127.0.0.1:{self.port}/healthz"
+        self.service = {"live_url": base + "/live", "ready_url": base + "/ready"}
+
+    def test_unrelated_descriptor_can_close_during_listener_lookup(self):
+        readlink = os.readlink
+        owned = str(self.listener.fileno())
+
+        def closing(path, *args, **kwargs):
+            if Path(path).name != owned:
+                raise FileNotFoundError
+            return readlink(path, *args, **kwargs)
+
+        with patch.object(os, "readlink", side_effect=closing):
+            self.assertTrue(cli.owns_listener(os.getpid(), self.port))
+        with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                              stdin=subprocess.PIPE) as other:
+            self.assertFalse(cli.owns_listener(other.pid, self.port))
+        self.listener.close()
+        self.assertFalse(cli.owns_listener(os.getpid(), self.port))
+
+    def test_shared_listener_is_checked_once_per_poll_but_each_url_is_probed(self):
+        with (patch.object(cli, "owns_listener", wraps=cli.owns_listener) as owner,
+              patch.object(cli.ctl, "http_status", return_value=200) as http):
+            self.assertEqual(cli.wait_ready(os.getpid, self.service), os.getpid())
+        owner.assert_called_once_with(os.getpid(), self.port)
+        self.assertEqual(http.call_args_list, [
+            call(self.service["live_url"], "fertile-hot-upgrade"),
+            call(self.service["ready_url"], "fertile-hot-upgrade"),
+        ])
+
+    def test_listener_loss_during_evidence_invalidates_the_handoff(self):
+        def hook(_step, _record):
+            self.listener.close()
+            return {"ready": True}
+
+        with (patch.object(cli.ctl, "http_status", return_value=200),
+              self.assertRaisesRegex(RuntimeError, "listener")):
+            cli.ready_evidence(hook, "reader-ready", {}, os.getpid, self.service)
+
+    def test_distinct_ports_and_process_changes_are_checked(self):
+        with socket.socket() as extra:
+            extra.bind(("127.0.0.1", 0))
+            extra.listen()
+            port = extra.getsockname()[1]
+            self.service["ready_url"] = f"http://127.0.0.1:{port}/ready"
+            with (patch.object(cli, "owns_listener", wraps=cli.owns_listener) as owner,
+                  patch.object(cli.ctl, "http_status", return_value=200)):
+                self.assertEqual(cli.wait_ready(os.getpid, self.service), os.getpid())
+                owner.assert_has_calls([call(os.getpid(), self.port), call(os.getpid(), port)])
+                get_pid = Mock(side_effect=[os.getpid(), os.getpid(), 0])
+                with self.assertRaisesRegex(RuntimeError, "process changed"):
+                    cli.ready_evidence(lambda *_: {}, "reader-ready", {}, get_pid, self.service)
+
+
 class HostHandoff(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -32,6 +94,23 @@ class HostHandoff(unittest.TestCase):
         self.target = self.root / "releases" / ("2" * 40)
         for release in (self.base, self.target):
             release.mkdir(parents=True)
+
+    def test_missing_or_exited_candidate_cannot_become_ready_by_polling(self):
+        service = {"live_url": None, "ready_url": None}
+        hook = Mock()
+        manager = Mock()
+        handoff = cli.Handoff("web", self.base, self.target, service, manager, hook)
+        with self.assertRaisesRegex(RuntimeError, "not started"):
+            handoff("candidate-ready", {})
+        handoff.candidate_plan = service
+        with subprocess.Popen([sys.executable, "-c", "raise SystemExit(15)"]) as process:
+            self.assertEqual(process.wait(timeout=5), 15)
+            handoff.candidate = process
+            with (patch.object(cli.time, "sleep", side_effect=AssertionError("dead candidate retry")),
+                  self.assertRaisesRegex(RuntimeError, "candidate exited")):
+                handoff("candidate-ready", {})
+        hook.assert_not_called()
+        self.assertEqual(manager.mock_calls, [])
 
     def test_reader_candidate_ready_precedes_selected_group_replacement(self):
         manager = Mock()

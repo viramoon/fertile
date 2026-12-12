@@ -10,6 +10,8 @@ finance API 和采集器分别在本机环回的 8081、8082 端口提供健康�
 
 ## 核心服务的目录与启动边界
 
+用 `scripts/fertile status --json` 分别核对每项服务的 `live` 和 `ready`。未配置或未执行的探测为 `null`。连接失败、超时、状态行或响应头无法解析时，该项为 `0`，其他探测仍独立返回。对合法 HTTP 响应保留原状态码，不跟随重定向。就绪核验另见[单进程热升级](hot-upgrade.md)。
+
 | 进程 | 在 `${data}` 内声明为可写 | 只读数据目录 |
 | --- | --- | --- |
 | `finance-api` | `finance-state/backtests` | `catalog`、`finance-state/{bars,collector,decisions,factor-research,market-projection,market-wal}` 以及 `${research}` |
