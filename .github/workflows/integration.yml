@@ -98,6 +98,11 @@ jobs:
           du -sh "$FERTILE_ROOT/cache/downloads" "$FERTILE_ROOT/cache/sources"
           rm -rf -- "$FERTILE_ROOT/cache/downloads" "$FERTILE_ROOT/cache/sources"
           df -h "$RUNNER_TEMP"
+      - name: Verify the deployment manifest against locked Web migrations
+        run: |
+          source "$FERTILE_ROOT/env.sh"
+          scripts/setup-supervisor.sh
+          "$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/web-database.py --check-migrations
       - name: Compute the Nautilus wheel cache key
         id: wheel-key
         shell: bash
@@ -205,7 +210,6 @@ jobs:
             sudo apt-get install -y --no-install-recommends tini
           fi
           source "$FERTILE_ROOT/env.sh"
-          scripts/setup-supervisor.sh
           "$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/t3a_contract_test.py
           "$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/f12_gitlink_test.py
           "$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/published_queue_readback_test.py

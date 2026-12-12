@@ -19,6 +19,19 @@ INITIAL = "20261122000000"
 W1 = "20261126000000"
 MIGRATIONS = REPO / "web/migrations"
 
+def check_migration_contract():
+    versions = sorted(
+        path.name.split("_", 1)[0]
+        for path in MIGRATIONS.glob("*_*.sql")
+        if not path.name.endswith(".down.sql")
+    )
+    assert versions[:2] == [INITIAL, W1], versions
+    manifest = supervision.yaml.safe_load((REPO / "deploy/service.yaml").read_text())
+    web_release, = (row for row in manifest["components"] if row["name"] == "web")
+    declared_head = web_release["migration_head"]
+    assert declared_head == versions[-1], (declared_head, versions[-1])
+    return versions
+
 def run(*args, env, capture=False, check=True):
     return subprocess.run(args, env=env, text=True, capture_output=capture, check=check)
 
@@ -155,16 +168,7 @@ def audit():
                               "AND to_regclass('public._sqlx_migrations') IS NULL") == "t"
             run(source, "migrate", env=candidate)
             # Compare the binary ledger to the SQL files of the locked web source.
-            versions = sorted(
-                path.name.split("_", 1)[0]
-                for path in MIGRATIONS.glob("*_*.sql")
-                if not path.name.endswith(".down.sql")
-            )
-            assert versions[:2] == [INITIAL, W1], versions
-            manifest = supervision.yaml.safe_load((REPO / "deploy/service.yaml").read_text())
-            web_release = next(row for row in manifest["components"] if row["name"] == "web")
-            declared_head = web_release["migration_head"]
-            assert declared_head == versions[-1], (declared_head, versions[-1])
+            versions = check_migration_contract()
             expected_applied = ",".join(versions)
             assert applied_migrations(admin, "public") == expected_applied
             assert sql(admin, "SELECT to_regclass('app.integration_configs') IS NOT NULL") == "t"
@@ -278,4 +282,9 @@ def audit():
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(line_buffering=True)
-    audit()
+    if sys.argv[1:] == ["--check-migrations"]:
+        print("Web migration head:", check_migration_contract()[-1])
+    elif len(sys.argv) == 1:
+        audit()
+    else:
+        sys.exit("usage: web-database.py [--check-migrations]")
