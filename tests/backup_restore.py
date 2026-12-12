@@ -56,6 +56,53 @@ class Snapshots(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
+    def test_checksum_mismatch_reports_first_file_and_bounds_reads(self):
+        box = self.root / "box"
+        box.mkdir()
+        snapshot = self.root / "snapshot"
+        for tree in backup.BASE_TREES:
+            (snapshot / tree).mkdir(parents=True)
+        (snapshot / "snapshot.json").write_text(json.dumps({
+            "format": 1, "source": "ib", "database": "web", "has_database": False,
+            "trees": dict.fromkeys(backup.BASE_TREES, True),
+        }))
+        first = snapshot / "catalog/a file"
+        last = snapshot / "catalog/z file"
+        last.write_bytes(b"last")
+        first.write_bytes(b"first")
+        write_checksums(snapshot)
+
+        def assert_failure(reason, hashed):
+            expected = f"SHA256SUMS mismatch: {reason}"
+            before = filesystem_state(self.root)
+            with patch.object(backup, "digest", wraps=backup.digest) as digest:
+                with self.assertRaises(ValueError) as error:
+                    backup.verify(snapshot)
+                self.assertEqual(str(error.exception), expected)
+                self.assertEqual([call.args[0] for call in digest.call_args_list], hashed)
+            result = subprocess.run(
+                [RESTORE, snapshot, "--dry-run"],
+                env={"PATH": os.environ["PATH"], "FERTILE_ROOT": str(box)},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(expected, result.stderr)
+            self.assertEqual(filesystem_state(self.root), before)
+
+        last.unlink()
+        assert_failure("missing catalog/z file", [])
+        last.write_bytes(b"last")
+        extra = snapshot / "config/extra"
+        extra.touch()
+        assert_failure("unexpected config/extra", [])
+        extra.unlink()
+        last.write_bytes(b"bad last")
+        first.write_bytes(b"bad first")
+        assert_failure("checksum differs for catalog/a file", [first])
+        extra = snapshot / "config/extra\u2028line"
+        extra.touch()
+        assert_failure("unexpected " + repr("config/extra\u2028line"), [])
+
     def test_versioned_history_round_trip_without_postgres(self):
         root = self.root / "box"
         data = root / "data"
@@ -586,6 +633,92 @@ class Snapshots(unittest.TestCase):
         print("Checksum mismatch refused before writes; restore twice, secrets unchanged; "
               "SQLite WAL, market and research Parquet, source manifest and watermarks match. "
               "Restoring a legacy snapshot preserved the research catalog.")
+
+
+class UnreadableDirectories(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / "data").mkdir()
+        with patch.dict(os.environ, {"FERTILE_ROOT": str(self.root)}, clear=True):
+            self.box = backup.Box()
+
+    def deny_scan(self, directory):
+        scandir = os.scandir
+
+        def scan(path):
+            if path == directory or path == str(directory):
+                raise PermissionError(13, "Permission denied", str(directory))
+            return scandir(path)
+
+        return patch.object(os, "scandir", side_effect=scan)
+
+    def take_backup(self):
+        def dump(*args):
+            self.assertEqual(args[0], "pg_dump")
+            args[-1].write_bytes(b"synthetic dump")
+
+        with patch.object(self.box, "exists", return_value=True), patch.object(self.box, "command", side_effect=dump):
+            return backup.backup(self.box)
+
+    def test_unreadable_partition_aborts_backup_before_publication(self):
+        previous = self.take_backup()
+        original = filesystem_state(previous)
+        partition = self.box.catalog / "data/bar"
+        partition.mkdir(parents=True)
+        (partition / "daily.parquet").write_bytes(b"synthetic data")
+        with self.deny_scan(partition), self.assertRaises(PermissionError) as failure:
+            self.take_backup()
+        self.assertEqual(failure.exception.filename, str(partition))
+        self.assertEqual(list(self.box.backups.iterdir()), [previous])
+        self.assertEqual(filesystem_state(previous), original)
+
+    def test_catalog_created_before_its_copy_is_marked_for_restore(self):
+        copy_tree_payload = backup.copy_tree_payload
+
+        def create_then_copy(src, dst, kind, previous, **options):
+            if kind == "catalog":
+                src.mkdir()
+                (src / "first.parquet").write_bytes(b"synthetic first partition")
+            return copy_tree_payload(src, dst, kind, previous, **options)
+
+        with patch.object(backup, "copy_tree_payload", side_effect=create_then_copy):
+            snapshot = self.take_backup()
+        self.assertTrue(backup.verify(snapshot)["trees"]["catalog"])
+        self.assertEqual((snapshot / "catalog/first.parquet").read_bytes(), b"synthetic first partition")
+
+        metadata = snapshot / "snapshot.json"
+        inconsistent = json.loads(metadata.read_bytes())
+        inconsistent["trees"]["catalog"] = False
+        metadata.write_text(json.dumps(inconsistent))
+        write_checksums(snapshot)
+        with self.assertRaisesRegex(ValueError, "tree marked absent contains entries: catalog"):
+            backup.verify(snapshot)
+
+    def test_unreadable_historical_generation_aborts_backup(self):
+        series = self.box.catalog / "historical/fred/DGS10"
+        generation = series / ("generation-" + "a" * 32)
+        partition = generation / "data"
+        partition.mkdir(parents=True)
+        (partition / "prices.parquet").write_bytes(b"synthetic data")
+        (generation / "dataset.json").write_text(json.dumps({"schema": 1, "source": "fred", "series_id": "DGS10"}))
+        (series / ".lock").touch()
+        (series / "current").symlink_to(generation.name)
+        with self.deny_scan(partition), self.assertRaises(PermissionError) as failure:
+            self.take_backup()
+        self.assertEqual(failure.exception.filename, str(partition))
+        self.assertEqual(list(self.box.backups.iterdir()), [])
+
+    def test_absent_inputs_allowed_but_unreadable_snapshot_rejected(self):
+        snapshot = self.take_backup()
+        self.assertEqual(backup.verify(snapshot)["trees"], dict.fromkeys(backup.ALLOWED_TREES, False))
+        directory = snapshot / "catalog"
+        for operation in (backup.verify, backup.sync_tree):
+            with self.subTest(operation=operation.__name__), self.deny_scan(directory):
+                with self.assertRaises(PermissionError) as failure:
+                    operation(snapshot)
+                self.assertEqual(failure.exception.filename, str(directory))
 
 
 if __name__ == "__main__":

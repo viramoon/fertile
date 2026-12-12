@@ -68,8 +68,12 @@ def sync_dir(path):
         os.close(fd)
 
 
+def raise_walk_error(error: OSError):
+    raise error
+
+
 def sync_tree(root):
-    for parent, _, names in os.walk(root, topdown=False):
+    for parent, _, names in os.walk(root, topdown=False, onerror=raise_walk_error):
         for name in names:
             with (Path(parent) / name).open("rb") as handle:
                 os.fsync(handle.fileno())
@@ -313,10 +317,8 @@ def secret_name(name):
 
 
 def payload_files(tree, kind, *, remote=False):
-    if tree is None or not tree.exists():
-        return
-    require(tree.is_dir() and not tree.is_symlink(), f"invalid {kind} root")
-    for folder, dirs, names in os.walk(tree):
+    require(stat.S_ISDIR(tree.lstat().st_mode), f"invalid {kind} root: {tree}")
+    for folder, dirs, names in os.walk(tree, onerror=raise_walk_error):
         base = Path(folder)
         dirs.sort()
         for name in dirs.copy():
@@ -497,10 +499,17 @@ def activate_historical_catalog(catalog):
 
 def copy_tree_payload(src, dst, kind, previous, *, remote=False):
     dst.mkdir()
+    if src is None:
+        return False
+    try:
+        src.lstat()
+    except FileNotFoundError:
+        return False
     for rel in payload_files(src, kind, remote=remote):
         copy_payload_file(src, dst, kind, previous, rel)
-    if kind == "catalog" and src is not None:
+    if kind == "catalog":
         copy_historical_catalog(src, dst, previous)
+    return True
 
 
 def check_provenance(snapshot):
@@ -520,8 +529,13 @@ def check_provenance(snapshot):
         )
 
 
+def member_label(path):
+    name = str(path)
+    return name if name.isprintable() else repr(name)
+
+
 def members(snapshot):
-    for parent, dirs, names in os.walk(snapshot):
+    for parent, dirs, names in os.walk(snapshot, onerror=raise_walk_error):
         base = Path(parent)
         for name in dirs + names:
             require(not (base / name).is_symlink(), "snapshot contains symlink")
@@ -533,28 +547,48 @@ def members(snapshot):
                 "unsupported snapshot member",
             )
             if rel.as_posix() != "SHA256SUMS":
-                require(
-                    rel.parts[0] in ALLOWED_TREES | {"wal"}
-                    or str(rel) in {"postgres.dump", "snapshot.json"},
-                    "unexpected snapshot member",
-                )
+                if rel.parts[0] not in ALLOWED_TREES | {"wal"} and str(rel) not in {
+                    "postgres.dump",
+                    "snapshot.json",
+                }:
+                    raise ValueError(f"unexpected snapshot member: {member_label(rel)}")
                 yield rel
+
+
+def verify_checksums(snapshot):
+    manifest = snapshot / "SHA256SUMS"
+    require(manifest.is_file() and not manifest.is_symlink(), "missing regular SHA256SUMS")
+    expected = {}
+    with manifest.open() as lines:
+        for line in lines:
+            hash_, sep, name = line.removesuffix("\n").partition("  ")
+            require(
+                sep and re.fullmatch("[0-9a-f]{64}", hash_) and name not in expected,
+                "invalid SHA256SUMS",
+            )
+            expected[name] = hash_
+    require(expected, "invalid SHA256SUMS")
+    actual = {str(path) for path in members(snapshot)}
+    if actual != expected.keys():
+        missing = expected.keys() - actual
+        if missing:
+            raise ValueError(f"SHA256SUMS mismatch: missing {member_label(min(missing))}")
+        extra = min(actual - expected.keys())
+        raise ValueError(f"SHA256SUMS mismatch: unexpected {member_label(extra)}")
+
+    verified_segments = {}
+    for name in sorted(expected):
+        checksum = digest(snapshot / name)
+        if checksum != expected[name]:
+            raise ValueError(f"SHA256SUMS mismatch: checksum differs for {member_label(name)}")
+        if name.startswith("wal/segments/"):
+            verified_segments[Path(name).relative_to("wal/segments")] = checksum
+    return verified_segments
 
 
 def verify(snapshot):
     require(snapshot.is_dir() and not snapshot.is_symlink(), "snapshot directory required")
-    manifest = snapshot / "SHA256SUMS"
-    require(manifest.is_file() and not manifest.is_symlink(), "missing regular SHA256SUMS")
-    expected = {}
-    for line in manifest.read_text().removesuffix("\n").split("\n"):
-        hash_, sep, name = line.partition("  ")
-        require(
-            bool(sep) and re.fullmatch("[0-9a-f]{64}", hash_) and name not in expected,
-            "invalid SHA256SUMS",
-        )
-        expected[name] = hash_
-    actual = {str(path): digest(snapshot / path) for path in members(snapshot)}
-    require(actual == expected, "SHA256SUMS mismatch")
+    verified_segments = verify_checksums(snapshot)
     meta = json.loads((snapshot / "snapshot.json").read_bytes())
     declared = set(meta["trees"])
     require(
@@ -568,6 +602,9 @@ def verify(snapshot):
         and (not (snapshot / "research").exists() or "research" in declared),
         "snapshot tree mismatch",
     )
+    for key, present in meta["trees"].items():
+        if not present and any((snapshot / key).iterdir()):
+            raise ValueError(f"snapshot tree marked absent contains entries: {key}")
     require(
         type(meta["has_database"]) is bool
         and meta["has_database"] == (snapshot / "postgres.dump").is_file(),
@@ -578,7 +615,10 @@ def verify(snapshot):
     if "wal" in meta:
         from backup_wal import validate_wal
 
-        require(validate_wal(wal) == meta["wal"], "snapshot WAL watermarks do not match manifest")
+        require(
+            validate_wal(wal, verified_segments=verified_segments) == meta["wal"],
+            "snapshot WAL watermarks do not match manifest",
+        )
         require(
             not any(
                 (snapshot / key / name).exists()
@@ -678,11 +718,13 @@ def capture_snapshot(box, stage, previous=None, *, recovery=False, remote=False,
         )
     if remote:
         meta["captured_at"]["postgres"] = utc_stamp()
-    trees = {name: name in box.trees and box.trees[name].is_dir() for name in ALLOWED_TREES}
+    trees = {}
     # Copy the atomic checkpoint first. Immutable catalog files enumerated
     # later can only be newer; the collector recomputes its watermark at open.
     for name in ("finance-state", "catalog", "config", "research"):
-        copy_tree_payload(box.trees.get(name), stage / name, name, previous, remote=remote)
+        trees[name] = copy_tree_payload(
+            box.trees.get(name), stage / name, name, previous, remote=remote
+        )
         if remote and trees[name]:
             meta["captured_at"][name] = utc_stamp()
     check_provenance(stage)
