@@ -1,4 +1,5 @@
 """True PG17 drop/restore with a live WAL writer and precision-sensitive Parquet."""
+import errno
 import fcntl
 import importlib.util
 import json
@@ -751,6 +752,106 @@ class Snapshots(unittest.TestCase):
               "Restoring a legacy snapshot preserved the research catalog.")
 
 
+class RestoreWriterGuards(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        data = self.root / "data"
+        data.mkdir()
+        with patch.dict(os.environ, {"FERTILE_ROOT": str(self.root)}, clear=True):
+            self.box = backup.Box()
+        self.targets = data, "restore_example", None
+        self.box.select_targets(*self.targets)
+        self.box.sql = lambda *_: "0"
+        self.box.exists = lambda _: False
+
+    def run_restore(self):
+        backup.restore(self.box, self.root / "snapshot", {"trees": {}, "has_database": False},
+                       True, self.targets)
+
+    def test_active_writer_prevents_pre_restore_snapshot_and_swap(self):
+        for name in (
+            "finance-state/backtests/worker.lock",
+            "finance-state/backtests/lease-1.lock",
+            "finance-state/market-wal/demo/stock/writer.lock",
+            "finance-state/market-projection/demo/stock/writer.lock",
+            "finance-state/decisions/simulate.sqlite3",
+            "finance-state/decisions/paper-synthetic.sqlite3",
+            "finance-state/historical/ibkr-pacing.lock",
+            "finance-state/historical/demo/synthetic/writer.lock",
+            "catalog/historical/demo/synthetic/.lock",
+            "catalog/historical/binance-spot-trades/synthetic/.writer.lock",
+        ):
+            with self.subTest(name=name), patch.object(backup, "backup") as capture:
+                lock = self.box.data / name
+                lock.parent.mkdir(parents=True, exist_ok=True)
+                with lock.open("ab") as held:
+                    fcntl.flock(held, fcntl.LOCK_SH if name.endswith("/worker.lock") else fcntl.LOCK_EX)
+                    with self.assertRaisesRegex(ValueError, "stop .*before restore"):
+                        self.run_restore()
+                capture.assert_not_called()
+                self.assertEqual(self.box.fds, [])
+                self.assertFalse((self.box.run / "restore-journal.json").exists())
+                self.assertTrue(lock.is_file())
+
+    def test_historical_pacing_metadata_is_not_a_series(self):
+        directory = self.box.data / "finance-state/historical"
+        directory.mkdir(parents=True)
+        (directory / "ibkr-pacing.json").write_text("{}")
+        (directory / "ibkr-pacing.lock").touch()
+        with patch.object(backup, "backup", side_effect=OSError("reached snapshot")):
+            with self.assertRaisesRegex(OSError, "reached snapshot"):
+                self.run_restore()
+        self.assertEqual(self.box.fds, [])
+
+    def test_existing_history_can_be_backed_up_without_releasing_the_publisher_guard(self):
+        series = self.box.catalog / "historical/example/series"
+        series.mkdir(parents=True)
+        lock = series / ".lock"
+        lock.touch()
+        with lock.open("rb") as writer:
+            with backup.restore_locks(self.box):
+                snapshot = backup.backup(self.box, recovery=True)
+                self.assertTrue(backup.verify(snapshot)["trees"]["catalog"])
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_restore_keeps_guards_during_capture_and_releases_after_failure(self):
+        path = self.box.data / "finance-state/collector/writer.lock"
+        path.parent.mkdir(parents=True)
+        path.touch()
+
+        def assert_busy(*args, **kwargs):
+            with path.open("rb") as writer, self.assertRaises(BlockingIOError):
+                fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            raise OSError("synthetic interruption")
+
+        with patch.object(backup, "backup", side_effect=assert_busy):
+            with self.assertRaisesRegex(OSError, "synthetic interruption"):
+                self.run_restore()
+        with path.open("rb") as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_interrupted_restore_does_not_rollback_under_an_active_projector(self):
+        path = self.box.data / "finance-state/market-projection/demo/stock/writer.lock"
+        path.parent.mkdir(parents=True)
+        self.box.run.mkdir()
+        journal = self.box.run / "restore-journal.json"
+        journal.write_text(json.dumps({
+            "location": {"FERTILE_DATA_ROOT": str(self.box.data)}, "db": self.box.db,
+        }))
+        with (path.open("ab") as held, patch.object(backup, "Box", return_value=self.box),
+              patch.object(backup, "rollback_or_finish") as rollback):
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(ValueError, "stop .*before restore"):
+                with backup.restore_session(self.root, self.targets):
+                    self.fail("unexpected admission")
+            rollback.assert_not_called()
+            self.assertTrue(journal.exists())
+
+
 class UnreadableDirectories(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -777,6 +878,81 @@ class UnreadableDirectories(unittest.TestCase):
 
         with patch.object(self.box, "exists", return_value=True), patch.object(self.box, "command", side_effect=dump):
             return backup.backup(self.box)
+
+    def test_unchanged_parquet_requires_two_content_reads_and_changed_size_skips_comparison(self):
+        self.box.catalog.mkdir()
+        stable = self.box.catalog / "same.parquet"
+        changed = self.box.catalog / "changed.parquet"
+        stable.write_bytes(b"stable")
+        changed.write_bytes(b"old")
+        previous = self.take_backup()
+        inode = (previous / "catalog/same.parquet").stat().st_ino
+        changed.write_bytes(b"new version")
+        with patch.object(backup, "digest", wraps=backup.digest) as measured:
+            snapshot = self.take_backup()
+        reads = [call.args[0].name for call in measured.call_args_list]
+        self.assertEqual(reads.count(stable.name), 2)
+        self.assertEqual(reads.count(changed.name), 1)
+        self.assertEqual((snapshot / "catalog/same.parquet").stat().st_ino, inode)
+        self.assertEqual((snapshot / "catalog/changed.parquet").read_bytes(), b"new version")
+        backup.verify(snapshot)
+
+    def test_equal_size_different_content_never_overwrites_the_previous_snapshot(self):
+        self.box.catalog.mkdir()
+        source = self.box.catalog / "daily.parquet"
+        source.write_bytes(b"first")
+        previous = self.take_backup()
+        source.write_bytes(b"other")
+        with patch.object(backup, "prune"):
+            current = self.take_backup()
+        for snapshot, expected in ((previous, b"first"), (current, b"other")):
+            self.assertEqual((snapshot / "catalog/daily.parquet").read_bytes(), expected)
+            backup.verify(snapshot)
+
+    def test_restore_refuses_unreadable_writer_directory_before_creating_backup(self):
+        directory = self.box.data / "finance-state/market-projection"
+        directory.mkdir(parents=True)
+        with (patch.object(self.box, "sql", return_value="0"), self.deny_scan(directory),
+              patch.object(backup, "backup") as capture, self.assertRaises(PermissionError)):
+            backup.restore(self.box, self.root / "snapshot", {"trees": {}}, True, ())
+        capture.assert_not_called()
+        self.assertFalse((self.box.run / "restore-journal.json").exists())
+        self.assertEqual(self.box.fds, [])
+
+    def test_link_capacity_or_filesystem_boundary_keeps_independent_verified_copies(self):
+        self.box.catalog.mkdir()
+        source = self.box.catalog / "daily.parquet"
+        source.write_bytes(b"published")
+        previous = self.take_backup()
+        for code in (errno.EXDEV, errno.EMLINK):
+            with self.subTest(code=code), patch.object(os, "link", side_effect=OSError(code, "link unavailable")):
+                with patch.object(backup, "prune"):
+                    snapshot = self.take_backup()
+                result = snapshot / "catalog/daily.parquet"
+                self.assertFalse(result.samefile(previous / "catalog/daily.parquet"))
+                self.assertEqual(result.read_bytes(), source.read_bytes())
+                backup.verify(snapshot)
+        with patch.object(os, "link", side_effect=PermissionError("denied")), self.assertRaises(PermissionError):
+            self.take_backup()
+
+    def test_changed_linked_payload_cannot_be_resealed_as_a_valid_snapshot(self):
+        self.box.catalog.mkdir()
+        source = self.box.catalog / "daily.parquet"
+        source.write_bytes(b"published")
+        previous = self.take_backup()
+        check = backup.check_provenance
+
+        def damage(stage):
+            check(stage)
+            (stage / "catalog/daily.parquet").write_bytes(b"corrupted")
+
+        with patch.object(backup, "check_provenance", side_effect=damage):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                self.take_backup()
+        self.assertEqual(list(self.box.backups.iterdir()), [previous])
+        recovered = self.take_backup()
+        self.assertEqual((recovered / "catalog/daily.parquet").read_bytes(), source.read_bytes())
+        backup.verify(recovered)
 
     def test_unreadable_partition_aborts_backup_before_publication(self):
         previous = self.take_backup()
