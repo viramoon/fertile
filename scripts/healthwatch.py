@@ -33,7 +33,7 @@ except ModuleNotFoundError as error:
 from backup import Box, backup_settings, latest_snapshot, sync_dir
 from backup_remote import disaster_status_fields, point_time, read_state, status_fields
 from http_origin import parse_https_origin
-from runtime_root import resolve_root
+from runtime_root import deployment_identity, resolve_root
 
 SCRIPTS = Path(__file__).resolve().parent
 USER_AGENT = (
@@ -624,6 +624,7 @@ def observe(root, conf, backup, delivery, once):
             report = services()
             checks.update(service_checks(report))
             checks["market:fresh"] = market(report["services"], conf["timeout_seconds"])
+            deployment = report.get("deployment")
         except (
             OSError,
             ValueError,
@@ -635,6 +636,7 @@ def observe(root, conf, backup, delivery, once):
             checks["supervisor:process"] = result(
                 "failed", "status unavailable: " + type(exc).__name__
             )
+            deployment = None
             checks["market:fresh"] = result("failed", "status unavailable")
         checks["public:ready"] = public.result()
     try:
@@ -667,7 +669,7 @@ def observe(root, conf, backup, delivery, once):
     checks.update(backup.remote.observe(conf, instant, once, target_unavailable=target_unavailable))
     checks["webhook:delivery"] = delivery.result
     checks["healthwatch:runtime"] = result("ok", "sample recorded")
-    return checks
+    return checks, deployment
 
 
 def run(root, conf, once=False):
@@ -687,8 +689,9 @@ def run(root, conf, once=False):
         while not stop.is_set():
             start = time.monotonic()
             try:
-                checks = observe(root, conf, backup, delivery, once)
+                checks, deployment = observe(root, conf, backup, delivery, once)
             except Exception as exc:
+                deployment = None
                 checks = {
                     "healthwatch:runtime": result(
                         "failed", "sampling exception: " + type(exc).__name__
@@ -700,11 +703,7 @@ def run(root, conf, once=False):
                 "timestamp": iso(instant),
                 "interval_seconds": conf["interval_seconds"],
                 "checks": checks,
-                "profile": os.environ.get("FERTILE_PROFILE", "cloudbox"),
-                "market_source": os.environ.get("FERTILE_MARKET_SOURCE", "ib"),
-                "release": (root / "current").resolve().name
-                if (root / "current").is_symlink()
-                else None,
+                **deployment_identity(deployment),
             }
             append_records(samples, [record])
             alerts.notify(instant, checks)

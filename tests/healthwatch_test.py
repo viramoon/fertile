@@ -121,6 +121,54 @@ class HealthwatchTest(unittest.TestCase):
         self.alerts = watch.Alerts(self.root/"alerts.jsonl")
         self.dt = datetime(2026, 1, 5, 6, tzinfo=timezone.utc)
 
+    def sample_sources(self, reports):
+        (self.root / "current").symlink_to("releases/" + "a" * 40)
+        env = {"FERTILE_PROFILE": "cloudbox", "FERTILE_MARKET_SOURCE": "ib"}
+        with (patch.dict(os.environ, env, clear=True), patch.object(watch.signal, "signal"),
+              patch.object(watch, "market", return_value=watch.result("ok", "fixture")),
+              patch.object(watch, "services", side_effect=reports) as status,
+              patch("builtins.print")):
+            conf = watch.settings(self.root)
+            for index in range(len(reports)):
+                at = self.dt + timedelta(seconds=conf["interval_seconds"] * index)
+                with patch.object(watch, "now", return_value=at):
+                    watch.run(self.root, conf, once=True)
+            self.assertEqual(status.call_count, len(reports))
+        return self.root / "logs/healthwatch/samples.jsonl"
+
+    def test_sample_source_does_not_fall_back_to_local_env_or_link(self):
+        report = {"supervisor": "RUNNING", "services": {"web": {"enabled": True, "pid": 1,
+                                                               "state": "RUNNING"}}}
+        identity = {"profile": "stable", "market_source": "replay", "release": "b" * 40}
+        samples = self.sample_sources([
+            dict(report, deployment=dict(identity, extra="unrelated-value")), report,
+            dict(report, deployment=["not-an-object"]),
+            dict(report, deployment=dict(profile={}, market_source=2, release="unrelated-value")),
+            OSError("status error"), RuntimeError("observer error"),
+        ])
+        lines = samples.read_text()
+        self.assertNotIn("unrelated-value", lines)
+        rows = [json.loads(line) for line in lines.splitlines()]
+        self.assertEqual([{key: row[key] for key in identity} for row in rows],
+                         [identity] + [dict.fromkeys(identity)] * 5)
+        self.assertEqual(rows[1]["checks"]["supervisor:process"]["state"], "ok")
+        self.assertEqual(rows[-2]["checks"]["supervisor:process"]["state"], "failed")
+        self.assertEqual(rows[-1]["checks"]["healthwatch:runtime"]["state"], "failed")
+
+    def test_mixed_sample_breaks_only_strict_source_gate(self):
+        identity = {"profile": "stable", "market_source": "replay", "release": "b" * 40}
+        report = {"supervisor": "RUNNING", "deployment": identity, "services": {
+            "web": {"enabled": True, "pid": 1, "state": "RUNNING"}}}
+        samples = self.sample_sources([report, report, dict(report, deployment=dict(identity, release=None))])
+        end = json.loads(samples.read_text().splitlines()[1])["timestamp"]
+        command = [sys.executable, "-B", str(watch.SCRIPTS / "soak_report.py"),
+                   "--samples", str(samples), "--alerts", str(self.root / "logs/alerts/alerts.jsonl"),
+                   "--output", str(self.root / "report.md"), "--require-hours", "0.001"]
+        for flags, code in [(["--require-single-source", "--end", end], 0),
+                            (["--require-single-source"], 1), ([], 0)]:
+            result = subprocess.run(command + flags, text=True, capture_output=True)
+            self.assertEqual(result.returncode, code, result.stderr)
+
     def tls(self):
         cert, key = (self.root / s for s in ("cert.pem", "key.pem"))
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-days", "1", "-nodes",
@@ -218,7 +266,7 @@ class HealthwatchTest(unittest.TestCase):
     def test_invalid_supervisor_reply_does_not_cancel_backup_or_disk_probes(self):
         conf = watch.settings(self.root)
         with patch.object(watch, "services", return_value={"supervisor": "RUNNING", "services": []}):
-            checks = watch.observe(self.root, conf, watch.Backup(self.root),
+            checks, _ = watch.observe(self.root, conf, watch.Backup(self.root),
                                    watch.Delivery(self.root, self.alerts.path), True)
         self.assertEqual(checks["supervisor:process"]["state"], "failed")
         self.assertIn("disk:free", checks)
@@ -403,7 +451,7 @@ class HealthwatchTest(unittest.TestCase):
                 "pid": 100, "live_url": "http://localhost/healthz/live", "live": 200,
                 "ready_url": "http://localhost/healthz/ready", "ready": 200}}}
         with patch("healthwatch.services", return_value=rows):
-            checks = watch.observe(self.root, conf, watch.Backup(self.root), observer, once=True)
+            checks, _ = watch.observe(self.root, conf, watch.Backup(self.root), observer, once=True)
         self.assertEqual(checks["disk:free"]["state"], "failed")
         self.assertEqual(checks["service:web:ready"]["state"], "ok")
         self.assertEqual(checks["public:ready"]["state"], "skipped")
@@ -418,7 +466,7 @@ class HealthwatchTest(unittest.TestCase):
         delivery = watch.Delivery(self.root, self.alerts.path)
         with patch.object(watch, "services", return_value=services), \
              patch.object(watch, "build_opener") as build_opener:
-            checks = watch.observe(self.root, conf, watch.Backup(self.root), delivery, once=True)
+            checks, _ = watch.observe(self.root, conf, watch.Backup(self.root), delivery, once=True)
         build_opener.assert_not_called()
         self.assertEqual(checks["public:ready"], {"state": "skipped", "detail": "public origin not configured"})
         self.alerts.notify(self.dt, {"public:ready": checks["public:ready"]})
@@ -439,7 +487,7 @@ class HealthwatchTest(unittest.TestCase):
                      patch.object(watch, "http_json", return_value=(200, {
                          "status": "ready", "checks": [{"ok": True, "required": True}],
                      })) as http_json:
-                    checks = watch.observe(self.root, conf, watch.Backup(self.root), delivery, once=True)
+                    checks, _ = watch.observe(self.root, conf, watch.Backup(self.root), delivery, once=True)
                 http_json.assert_called_once_with(origin.rstrip("/") + "/healthz/ready", conf["timeout_seconds"])
                 self.assertEqual(checks["public:ready"]["state"], "ok")
 

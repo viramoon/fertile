@@ -306,6 +306,45 @@ class RuntimePlan(unittest.TestCase):
         self.assertEqual(result.stdout, "(640, 640)\n")
         self.assertEqual(programs["program:test"]["stopwaitsecs"], "42")
 
+    def test_deployment_evidence_uses_effective_services_only(self):
+        def service(commit, **env):
+            return dict(enabled=True, skip="", live_url=None, ready_url=None,
+                        release=str(self.root / "releases" / (commit * 40)),
+                        env={"FERTILE_PROFILE": "stable", "FERTILE_MARKET_SOURCE": "replay",
+                             "PRIVATE": "unrelated-value", **env})
+
+        def evidence(**rows):
+            # The top-level release can stay behind after an individual upgrade.
+            ctl.SNAPSHOT.write_text(json.dumps({"release": service("a")["release"], "services": rows}))
+            with patch.object(ctl, "daemon_pid", return_value=0):
+                report = ctl.report()
+            self.assertNotIn("unrelated-value", json.dumps(report))
+            return report["deployment"]
+
+        actual = {"profile": "stable", "market_source": "replay", "release": "b" * 40}
+        self.assertEqual(evidence(web=service("b"), worker=service("b"),
+                                  projector=dict(service("a"), skip="disabled"),
+                                  other=dict(service("a"), enabled=False)), actual)
+        self.assertEqual(evidence(web=service("b"), worker=service("a")),
+                         dict(actual, release=None))
+        self.assertEqual(evidence(web=service("b"), worker=service("b", FERTILE_MARKET_SOURCE="ib")),
+                         dict(actual, market_source=None))
+        self.assertEqual(evidence(web=service("b"), worker=service("b", FERTILE_PROFILE="cloudbox")),
+                         dict(actual, profile=None))
+        self.assertEqual(evidence(web=service("b"), worker=dict(service("b"), env={})),
+                         dict(actual, profile=None, market_source=None))
+        self.assertEqual(evidence(web=dict(service("b"), env=None)), dict(actual, profile=None, market_source=None))
+        unpinned = service("b")
+        del unpinned["release"]
+        self.assertEqual(evidence(web=unpinned), dict(actual, release=None))
+        for invalid in ("b", "/other/releases/" + "b" * 40, str(self.root / "releases" / ("z" * 40))):
+            self.assertEqual(evidence(web=dict(service("b"), release=invalid)), dict(actual, release=None))
+        unknown = dict.fromkeys(actual)
+        self.assertEqual(evidence(), unknown)
+        self.assertEqual(evidence(web=dict(service("b"), skip="disabled")), unknown)
+        self.assertEqual(evidence(web=service("z", FERTILE_PROFILE=["stable"],
+                                              FERTILE_MARKET_SOURCE="unrelated-value")), unknown)
+
     def assert_probe(self, transport, url, agent):
         self.assertEqual(transport.call_count, 1, "the probe must contact only the configured URL")
         request = transport.call_args.args[1]

@@ -124,7 +124,7 @@ class RemoteSchedule(unittest.TestCase):
                     disk_min_free_bytes=1, backup_max_age_seconds=3600)
         with (patch.dict(os.environ, {"FERTILE_BACKUP_WEB_ENV": "web-database.env"}),
               patch.object(healthwatch, "services", side_effect=OSError)):
-            checks = healthwatch.observe(self.root, conf, healthwatch.Backup(self.root), Mock(), False)
+            checks, _ = healthwatch.observe(self.root, conf, healthwatch.Backup(self.root), Mock(), False)
         self.launch.assert_not_called()
         for key in ("backup:age", "backup:schedule", "backup:remote_full", "backup:remote_hourly"):
             self.assertEqual(checks[key]["state"], "failed")

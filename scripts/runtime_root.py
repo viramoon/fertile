@@ -17,6 +17,22 @@ def resolve_root():
     return Path("/home/box/fertile")
 
 
+def deployment_identity(data):
+    """Keep only verifiable, public deployment fields, including across status versions."""
+    if not isinstance(data, dict):
+        data = {}
+    profile = data.get("profile")
+    source = data.get("market_source")
+    release = data.get("release")
+    return {
+        "profile": profile if profile in ("cloudbox", "stable") else None,
+        "market_source": source if source in ("ib", "replay") else None,
+        "release": release
+        if isinstance(release, str) and re.fullmatch(r"[0-9a-f]{40}", release)
+        else None,
+    }
+
+
 def parse_settings(lines, *, keys=None):
     """Apply the same public assignment syntax after each caller opens its own file."""
     result = {}
