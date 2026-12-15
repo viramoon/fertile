@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, time as clock, timezone
 import fcntl
 import hashlib
@@ -31,6 +32,7 @@ except ModuleNotFoundError as error:
     )
 
 from backup import Box, backup_settings, latest_snapshot, sync_dir
+from backup_job import INTERRUPTED, JOB_ENV, TERM_GRACE, TIMEOUT
 from backup_remote import (
     coverage_fields,
     disaster_status_fields,
@@ -48,6 +50,11 @@ USER_AGENT = (
 )
 UTC = timezone.utc
 COOLDOWN = 15 * 60
+JOB_TIMEOUTS = {
+    "backup": ("backup_timeout_seconds", 6 * 3600),
+    "full": ("backup_remote_full_timeout_seconds", 18 * 3600),
+    "hourly": ("backup_remote_hourly_timeout_seconds", 45 * 60),
+}
 
 
 def now():
@@ -169,6 +176,7 @@ def settings(root):
         "timeout_seconds",
         "disk_min_free_bytes",
         "backup_max_age_seconds",
+        *(name for name, _ in JOB_TIMEOUTS.values()),
     ):
         if type(conf[key]) is not int or conf[key] <= 0:
             raise ValueError("invalid positive integer: " + key)
@@ -325,88 +333,137 @@ def latest_backup(root, instant=None):
     return latest_snapshot(root / "backups", Box(monitor_root=root), instant or now())
 
 
+class BackupJob:
+    """Track one independent guardian until its whole backup process tree has exited."""
+
+    def __init__(self, root, kind):
+        self.root = root
+        self.kind = kind
+        self.local = kind == "backup"
+        self.label = "backup" if self.local else "encrypted backup"
+        job = "backup" if self.local else f"remote-{kind}"
+        self.attempt = root / f"run/healthwatch-{job}-attempt"
+        self.child = None
+        self.deadline = 0.0
+        self.expired = False
+        self.exit_status = None
+
+    def poll(self, instant):
+        if self.child is None:
+            return None
+        status = self.child.poll()
+        if status is None:
+            if time.monotonic() >= self.deadline:
+                self.expired = True
+                # Also wake a stopped guardian. Its own deadline is independent
+                # of network checks, the sampling interval and wall-clock jumps.
+                self.child.send_signal(signal.SIGCONT)
+                self.child.terminate()
+                return result("failed", self.label + " timed out, awaiting cleanup")
+            return result("ok", self.label + " running")
+        self.child = None
+        self.exit_status = TIMEOUT if self.expired else status
+        if self.exit_status in (TIMEOUT, INTERRUPTED) or self.exit_status < 0:
+            atomic_text(self.attempt, str(instant.timestamp()))
+            detail = " timed out" if self.exit_status == TIMEOUT else " interrupted"
+            return result("failed", self.label + detail)
+        if self.exit_status:
+            return result("failed", self.label + " exited " + str(self.exit_status))
+        return None
+
+    def schedule(self, conf, instant, due, completed):
+        if instant < due or completed and due <= completed <= instant:
+            return result(
+                "ok",
+                "scheduled " + conf["backup_at_utc"] + " UTC"
+                if self.local
+                else "encrypted backup scheduled",
+            )
+        previous = float(self.attempt.read_text()) if self.attempt.exists() else None
+        if (
+            previous is not None
+            and cooling_down(instant, previous)
+            and (self.local or completed is None or completed.timestamp() < previous)
+        ):
+            if self.exit_status not in (None, 0):
+                return result("failed", self.label + " exited " + str(self.exit_status))
+            return result(
+                "failed",
+                "backup produced no completed snapshot; awaiting retry"
+                if self.local
+                else "encrypted backup awaiting retry",
+            )
+        atomic_text(self.attempt, str(instant.timestamp()))
+        command = (
+            [SCRIPTS / "backup.sh"]
+            if self.local
+            else [sys.executable, SCRIPTS / "backup_remote.py", self.kind]
+        )
+        key, default = JOB_TIMEOUTS[self.kind]
+        self.deadline = time.monotonic() + conf.get(key, default)
+        self.expired = False
+        marker = f"{os.getpid()}/{int(self.deadline * 1_000_000_000)}"
+        with (self.root / "logs/healthwatch/backup.log").open("ab") as log:
+            self.child = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                env={**os.environ, "FERTILE_ROOT": str(self.root), JOB_ENV: marker},
+                start_new_session=True,
+            )
+        return result("ok", self.label + " started")
+
+
 class Backup:
     def __init__(self, root):
-        self.root = root
-        self.last_attempt = root / "run/healthwatch-backup-attempt"
-        self.child = None
-        self.exit_status = None
+        self.local = BackupJob(root, "backup")
         self.remote = RemoteBackup(root)
 
     def schedule(self, conf, instant, latest, once):
         at = conf["backup_at_utc"]
-        if at is None or once:
-            return result("skipped", "disabled" if at is None else "one-shot sampler")
-        if self.child:
-            self.exit_status = self.child.poll()
-            if self.exit_status is None:
-                return result("ok", "backup running")
-            self.child = None
+        if once:
+            return result("skipped", "one-shot sampler")
+        if progress := self.local.poll(instant):
+            return progress
+        if at is None:
+            return result("skipped", "disabled")
         due = datetime.combine(instant.date(), clock.fromisoformat(at), UTC)
-        if instant < due or (latest and due <= latest <= instant):
-            return result("ok", "scheduled " + at + " UTC")
-        previous = float(self.last_attempt.read_text()) if self.last_attempt.exists() else None
-        if not cooling_down(instant, previous):
-            atomic_text(self.last_attempt, str(instant.timestamp()))
-            with (self.root / "logs/healthwatch/backup.log").open("ab") as log:
-                self.child = subprocess.Popen(
-                    [SCRIPTS / "backup.sh"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                )
-            return result("ok", "backup started")
-        return result(
-            "failed",
-            "backup produced no completed snapshot; awaiting retry"
-            if self.exit_status in (None, 0)
-            else "backup exited " + str(self.exit_status),
-        )
+        return self.local.schedule(conf, instant, due, latest)
+
+    def close(self):
+        # Cancel in parallel, retaining the sampler lock until cleanup finishes.
+        jobs = [self.local, *self.remote.jobs.values()]
+        active = [job.child for job in jobs if job.child is not None]
+        for guardian in active:
+            guardian.send_signal(signal.SIGCONT)
+            guardian.terminate()
+        deadline = time.monotonic() + TERM_GRACE + 2
+        for guardian in active:
+            try:
+                guardian.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                # The guardian keeps its per-job lock until every writer exits.
+                # Killing it here could leave an untracked writer behind.
+                print("healthwatch: backup cleanup still pending", file=sys.stderr)
 
 
 class RemoteBackup:
     def __init__(self, root):
         self.root = root
-        self.children = {}
-
-    def schedule(self, kind, instant, due, latest):
-        child = self.children.get(kind)
-        exit_status = None
-        if child is not None:
-            exit_status = child.poll()
-            if exit_status is None:
-                return result("ok", "encrypted backup running")
-            del self.children[kind]
-        completed = point_time(latest) if latest else None
-        if instant < due or completed and due <= completed <= instant:
-            return result("ok", "encrypted backup scheduled")
-        path = self.root / f"run/healthwatch-remote-{kind}-attempt"
-        previous = float(path.read_text()) if path.exists() else None
-        if (
-            previous is not None
-            and cooling_down(instant, previous)
-            and (completed is None or completed.timestamp() < previous)
-        ):
-            detail = (
-                "encrypted backup awaiting retry"
-                if exit_status in (None, 0)
-                else f"encrypted backup exited {exit_status}"
-            )
-            return result("failed", detail)
-        atomic_text(path, str(instant.timestamp()))
-        with (self.root / "logs/healthwatch/backup.log").open("ab") as log:
-            self.children[kind] = subprocess.Popen(
-                [sys.executable, SCRIPTS / "backup_remote.py", kind],
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                env={**os.environ, "FERTILE_ROOT": str(self.root)},
-            )
-        return result("ok", "encrypted backup started")
+        self.jobs = {kind: BackupJob(root, kind) for kind in ("full", "hourly")}
 
     def observe(self, conf, instant, once, *, target_unavailable=False):
-        kinds = ("full", "hourly")
         checks = {}
+        for kind, job in self.jobs.items():
+            if once:
+                continue
+            key = "backup:remote_" + kind
+            try:
+                if progress := job.poll(instant):
+                    checks[key] = progress
+            except OSError:
+                checks[key] = result("failed", "encrypted backup scheduler error")
         scheduled = {}
         try:
             settings = backup_settings(self.root)
@@ -453,8 +510,10 @@ class RemoteBackup:
         else:
             checks["backup:disaster_age"] = result("skipped", "encrypted backup disabled")
         at = conf["backup_at_utc"]
-        for kind in kinds:
+        for kind, job in self.jobs.items():
             key = f"backup:remote_{kind}"
+            if key in checks:
+                continue
             if not name or once or at is None:
                 checks[key] = result(
                     "skipped",
@@ -470,7 +529,8 @@ class RemoteBackup:
                 else instant.replace(minute=0, second=0, microsecond=0)
             )
             try:
-                checks[key] = self.schedule(kind, instant, due, scheduled.get(kind))
+                completed = point_time(scheduled[kind]) if scheduled.get(kind) else None
+                checks[key] = job.schedule(conf, instant, due, completed)
             except (OSError, ValueError, TypeError, subprocess.SubprocessError):
                 checks[key] = result("failed", "encrypted backup scheduler error")
         return checks
@@ -680,6 +740,8 @@ def observe(root, conf, backup, delivery, once):
         )
         checks.setdefault("backup:age", result("failed", message))
         checks["backup:schedule"] = result("failed", message + ": " + type(exc).__name__)
+        if not once:
+            backup.local.poll(instant)
     checks.update(backup.remote.observe(conf, instant, once, target_unavailable=target_unavailable))
     checks["webhook:delivery"] = delivery.result
     checks["healthwatch:runtime"] = result("ok", "sample recorded")
@@ -692,13 +754,12 @@ def run(root, conf, once=False):
         signal.signal(signum, lambda *_: stop.set())
     for directory in ("run", "logs/alerts", "logs/healthwatch"):
         (root / directory).mkdir(parents=True, exist_ok=True)
-    with (root / "run/healthwatch.lock").open("a") as lock:
+    with (root / "run/healthwatch.lock").open("a") as lock, closing(Backup(root)) as backup:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         samples = root / "logs/healthwatch/samples.jsonl"
         prepare_journal(samples)
         alerts = Alerts(root / "logs/alerts/alerts.jsonl")
         delivery = Delivery(root, alerts.path)
-        backup = Backup(root)
         delivery.drain(root, conf["timeout_seconds"])
         while not stop.is_set():
             start = time.monotonic()

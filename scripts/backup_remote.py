@@ -1551,4 +1551,7 @@ def main():
 
 
 if __name__ == "__main__":
+    from backup_job import guard_if_scheduled
+
+    guard_if_scheduled()
     main()
