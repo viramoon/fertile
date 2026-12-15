@@ -1,4 +1,5 @@
 """Connect the journaled handoff to the installed process manager."""
+
 import argparse
 import json
 import os
@@ -27,8 +28,17 @@ READER_ENV = {
 }
 TOPOLOGY = ("role", "source", "systemd", "after", "limits", "startup", "live_url", "ready_url")
 INSTANCE_ENV = {
-    "FERTILE_DATA_ROOT", "FERTILE_RESEARCH_ROOT", "FERTILE_PROFILE", "FERTILE_MARKET_SOURCE",
-    "PGDATABASE", "PGHOST", "PGPORT", "FINANCE_BASE_URL", "FINANCE_API_PORT", "FINANCE_COLLECTOR_BIND", "WEB_PORT",
+    "FERTILE_DATA_ROOT",
+    "FERTILE_RESEARCH_ROOT",
+    "FERTILE_PROFILE",
+    "FERTILE_MARKET_SOURCE",
+    "PGDATABASE",
+    "PGHOST",
+    "PGPORT",
+    "FINANCE_BASE_URL",
+    "FINANCE_API_PORT",
+    "FINANCE_COLLECTOR_BIND",
+    "WEB_PORT",
 }
 HOOK_RESPONSE_LIMIT = 64 * 1024
 HOOK_TIMEOUT = 120
@@ -37,16 +47,33 @@ HOOK_TIMEOUT = 120
 def verify_release(release):
     recorded = json.loads((release / "manifest.json").read_text())
     components = recorded["components"]
-    subprocess.run([sys.executable, str(ctl.SCRIPTS / "release-manifest.py"), "verify",
-                    str(release), release.name, *(components[key] for key in ("finance", "web", "frontend"))],
-                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(
+        [
+            sys.executable,
+            str(ctl.SCRIPTS / "release-manifest.py"),
+            "verify",
+            str(release),
+            release.name,
+            *(components[key] for key in ("finance", "web", "frontend")),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
 
 def hook_command(value):
     hook = Path(value)
-    if (not hook.is_absolute() or hook.resolve() != hook or not hook.is_file()
-            or not os.access(hook, os.X_OK) or hook.stat().st_mode & 0o022):
-        raise ValueError("hook must be an absolute executable file without symbolic links or shared write permission")
+    if (
+        not hook.is_absolute()
+        or hook.resolve() != hook
+        or not hook.is_file()
+        or not os.access(hook, os.X_OK)
+        or hook.stat().st_mode & 0o022
+    ):
+        raise ValueError(
+            "hook must be an absolute executable file without symbolic links or shared write permission"
+        )
 
     def invoke(step, record):
         env = {key: os.environ[key] for key in ctl.INHERIT if key in os.environ}
@@ -57,8 +84,14 @@ def hook_command(value):
         with tempfile.TemporaryFile() as request:
             request.write(json.dumps({**record, "step": step}).encode("utf-8"))
             request.seek(0)
-            with subprocess.Popen(command, stdin=request, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                  env=env, start_new_session=True) as process:
+            with subprocess.Popen(
+                command,
+                stdin=request,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+            ) as process:
                 output = read_hook_output(process, command)
         reply = json.loads(output.decode("utf-8"))
         if not isinstance(reply, dict):
@@ -110,7 +143,9 @@ class Supervisor:
         ctl.active_programs(self.api)
         self.plan = json.loads(ctl.SNAPSHOT.read_text())
         if self.plan["release"] != str(self.base) or not self.plan["default"]:
-            raise ValueError("reconcile the installed supervisor baseline before a per-service handoff")
+            raise ValueError(
+                "reconcile the installed supervisor baseline before a per-service handoff"
+            )
 
     def pid(self, name):
         if self.api is None:
@@ -191,8 +226,11 @@ class Systemd:
         unit = units.service_unit(name)
         marker = units.matching_unit(units.UNIT_DIR / unit, ctl.ROOT)
         state = units.unit_state(unit)[unit]
-        if (not marker or marker["release"] != self.base.name
-                or state["FragmentPath"] != str(units.UNIT_DIR / unit)):
+        if (
+            not marker
+            or marker["release"] != self.base.name
+            or state["FragmentPath"] != str(units.UNIT_DIR / unit)
+        ):
             raise ValueError(f"service outside the installed systemd baseline: {name}")
         return unit, state
 
@@ -224,8 +262,15 @@ def start_handoff(manager, name, service, record):
 
 def local_probe(url):
     parsed = urlsplit(url)
-    if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or not parsed.port
-            or parsed.username or parsed.password or parsed.query or parsed.fragment):
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname != "127.0.0.1"
+        or not parsed.port
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
         raise ValueError("hot-upgrade probes require an explicit loopback HTTP port")
     return parsed.port
 
@@ -233,28 +278,52 @@ def local_probe(url):
 def owns_listener(pid, port):
     """A healthy response must come from this release's own loopback listener."""
     process = Path("/proc") / str(pid)
+    address = f"0100007F:{port:04X}"
     try:
-        sockets = {os.readlink(fd) for fd in (process / "fd").iterdir() if fd.is_symlink()}
-        address = f"0100007F:{port:04X}"
-        for line in (process / "net/tcp").read_text().splitlines()[1:]:
-            fields = line.split()
-            if fields[1] == address and fields[3] == "0A" and f"socket:[{fields[9]}]" in sockets:
-                return True
+        # The TCP table covers the whole network namespace. A matching port
+        # alone does not prove this PID owns the listener.
+        with (process / "net/tcp").open(encoding="ascii") as table:
+            next(table, None)
+            for line in table:
+                fields = line.split()
+                if len(fields) < 10 or fields[1] != address or fields[3] != "0A":
+                    continue
+                expected = f"socket:[{fields[9]}]"
+                with os.scandir(process / "fd") as descriptors:
+                    for entry in descriptors:
+                        try:
+                            if os.readlink(entry.path) == expected:
+                                return True
+                        except FileNotFoundError:
+                            # An unrelated connection can close during enumeration.
+                            continue
     except (FileNotFoundError, ProcessLookupError):
-        return False  # Process exited or closed a socket during inspection.
+        return False
     return False
+
+
+def probe_ports(service):
+    return tuple(
+        dict.fromkeys(
+            local_probe(service[key]) for key in ("live_url", "ready_url") if service[key]
+        )
+    )
 
 
 def wait_ready(pid, service, *, timeout=35):
     probes = [service[key] for key in ("live_url", "ready_url") if service[key]]
-    endpoints = [(url, local_probe(url)) for url in probes]
+    ports = probe_ports(service)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         observed = pid()
-        if observed and all(owns_listener(observed, port) and ctl.http_status(url, "fertile-hot-upgrade") == 200
-                            for url, port in endpoints) and pid() == observed:
+        if (
+            observed
+            and all(owns_listener(observed, port) for port in ports)
+            and all(ctl.http_status(url, "fertile-hot-upgrade") == 200 for url in probes)
+            and pid() == observed
+        ):
             return observed
-        time.sleep(.1)
+        time.sleep(0.1)
     raise RuntimeError("service did not become ready")
 
 
@@ -264,6 +333,8 @@ def ready_evidence(hook, step, record, pid, service):
     response = hook(step, {**record, "runtime": {**runtime, "pid": observed}})
     if pid() != observed:
         raise RuntimeError("the process changed while verifying application readiness")
+    if not all(owns_listener(observed, port) for port in probe_ports(service)):
+        raise RuntimeError("the process lost a listener while verifying application readiness")
     return response
 
 
@@ -299,15 +370,20 @@ class Handoff:
         with socket.socket() as reserved:
             reserved.bind(("127.0.0.1", 0))
             port = str(reserved.getsockname()[1])
-        self.candidate_plan = ctl.build_plan(release=self.target, names={self.name},
-                                             settings_overrides={port_env: port})["services"][self.name]
+        self.candidate_plan = ctl.build_plan(
+            release=self.target, names={self.name}, settings_overrides={port_env: port}
+        )["services"][self.name]
         self.candidate_plan["handoff_name"] = self.name
         self.candidate_plan["pinned"] = True
         if self.name == "web":
             self.candidate_plan["env"]["WEB_AUTO_MIGRATE"] = "false"
-        self.candidate = subprocess.Popen([sys.executable, __file__, "_candidate", str(os.getpid())],
-                                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                          stderr=subprocess.DEVNULL, start_new_session=True)
+        self.candidate = subprocess.Popen(
+            [sys.executable, __file__, "_candidate", str(os.getpid())],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
         with self.candidate.stdin as stream:
             stream.write(json.dumps(self.candidate_plan).encode())
 
@@ -326,9 +402,13 @@ class Handoff:
     def start_target(self, record):
         if self.name == "finance-api":
             # The incumbent may have accepted another job after preflight.
-            ctl.check_queue_compatibility({
-                "default": True, "release": str(self.target), "data": self.service["env"]["FERTILE_DATA_ROOT"],
-            })
+            ctl.check_queue_compatibility(
+                {
+                    "default": True,
+                    "release": str(self.target),
+                    "data": self.service["env"]["FERTILE_DATA_ROOT"],
+                }
+            )
         service_releases.select(ctl.ROOT, self.base, self.name, self.target)
         start_handoff(self.manager, self.name, self.service, record)
 
@@ -339,8 +419,16 @@ class Handoff:
                 return {}
             if step == "candidate-ready":
                 proc = self.candidate
-                return ready_evidence(self.hook, step, record,
-                                      lambda: proc.pid if proc.poll() is None else 0, self.candidate_plan)
+                if proc is None or self.candidate_plan is None:
+                    raise RuntimeError("the candidate has not started")
+
+                def candidate_pid():
+                    # This private child has no process manager to restart it.
+                    if proc.poll() is not None:
+                        raise RuntimeError("the candidate exited before readiness was confirmed")
+                    return proc.pid
+
+                return ready_evidence(self.hook, step, record, candidate_pid, self.candidate_plan)
             if step == "candidate-abort":
                 self.close_candidate()
                 return {}
@@ -349,7 +437,9 @@ class Handoff:
                 # Close the separate, non-publishing projector before the
                 # named manager starts the selected production projector.
                 if self.hook(step, record) != {}:
-                    raise ValueError("projector cutover hook must acknowledge with an empty JSON object")
+                    raise ValueError(
+                        "projector cutover hook must acknowledge with an empty JSON object"
+                    )
             self.close_candidate()
             self.manager.stop(self.name)
             self.start_target(record)
@@ -362,10 +452,14 @@ class Handoff:
             self.start_target(record)
             return {}
         if step == "worker-drain" and self.name == "web-notifier":
-            notifier_plan = ctl.build_plan(release=self.target, names={"postgres", "web", self.name})
+            notifier_plan = ctl.build_plan(
+                release=self.target, names={"postgres", "web", self.name}
+            )
             ctl.prepare_notifier(notifier_plan)
         if step in {"reader-ready", "collector-ready", "worker-ready"}:
-            return ready_evidence(self.hook, step, record, lambda: self.manager.pid(self.name), self.service)
+            return ready_evidence(
+                self.hook, step, record, lambda: self.manager.pid(self.name), self.service
+            )
         return self.hook(step, record)
 
 
@@ -398,8 +492,12 @@ def effective_service(release, name):
 
 def volume_layout(service):
     release = Path(service["release"])
-    return {str(Path("$release") / Path(path).relative_to(release)) if Path(path).is_relative_to(release)
-            else path: mode for path, mode in service["volumes"].items()}
+    return {
+        str(Path("$release") / Path(path).relative_to(release))
+        if Path(path).is_relative_to(release)
+        else path: mode
+        for path, mode in service["volumes"].items()
+    }
 
 
 def upgrade(args, hook):
@@ -414,9 +512,12 @@ def upgrade(args, hook):
         verify_release(target)
         _, current = effective_service(previous, name)
         next_plan, candidate = effective_service(target, name)
-        if (any(current.get(key) != candidate.get(key) for key in TOPOLOGY)
-                or volume_layout(current) != volume_layout(candidate)):
-            raise ValueError("service topology or health endpoints changed; install in a maintenance window")
+        if any(current.get(key) != candidate.get(key) for key in TOPOLOGY) or volume_layout(
+            current
+        ) != volume_layout(candidate):
+            raise ValueError(
+                "service topology or health endpoints changed; install in a maintenance window"
+            )
         if not manager.pid(name):
             raise RuntimeError("incumbent service is not running")
         if isinstance(manager, Supervisor):
@@ -444,11 +545,18 @@ def upgrade(args, hook):
             candidate["env"]["WEB_AUTO_MIGRATE"] = "false"
         handoff = Handoff(name, base, target, candidate, manager, hook)
         try:
-            return hot_upgrade.perform(ctl.ROOT, handoff, service=name, role=role,
-                                       previous=previous.name, target=target.name,
-                                       source=current["source"] if role == "collector" else None,
-                                       direction="rollback" if args.rollback else "upgrade",
-                                       migrate=args.migrate, lock_held=True)
+            return hot_upgrade.perform(
+                ctl.ROOT,
+                handoff,
+                service=name,
+                role=role,
+                previous=previous.name,
+                target=target.name,
+                source=current["source"] if role == "collector" else None,
+                direction="rollback" if args.rollback else "upgrade",
+                migrate=args.migrate,
+                lock_held=True,
+            )
         finally:
             handoff.close_candidate()
 
@@ -461,9 +569,12 @@ def reconcile(args, hook):
             result = hook(step, record)
             service = record["service"]
             active = service_releases.selected(ctl.ROOT, base, service)
-            if (not isinstance(result, dict) or result.get("reconciled") is not True
-                    or active.name != result.get("active_release")
-                    or active.name not in {record["previous"], record["target"]}):
+            if (
+                not isinstance(result, dict)
+                or result.get("reconciled") is not True
+                or active.name != result.get("active_release")
+                or active.name not in {record["previous"], record["target"]}
+            ):
                 raise ValueError("selected release and manager disagree with reconciliation")
             plan = ctl.build_plan(release=base, names={service}, use_pins=True)
             row = plan["services"][service]
@@ -471,11 +582,15 @@ def reconcile(args, hook):
                 raise ValueError("selected service is unavailable")
             if not manager.pid(service):
                 if result.get("safe_to_start") is not True:
-                    raise ValueError("hook must explicitly authorize recovery of the stopped service")
+                    raise ValueError(
+                        "hook must explicitly authorize recovery of the stopped service"
+                    )
                 if service == "web" and not row["pinned"]:
                     # A previous attempt may already have applied expansion SQL.
                     service_releases.select(ctl.ROOT, base, service, active)
-                    row = ctl.build_plan(release=base, names={service}, use_pins=True)["services"][service]
+                    row = ctl.build_plan(release=base, names={service}, use_pins=True)["services"][
+                        service
+                    ]
                 if service == "finance-api":
                     ctl.check_queue_compatibility(plan)
                 start_handoff(manager, service, row, record)
@@ -485,7 +600,9 @@ def reconcile(args, hook):
                 running = manager.plan["services"][service]
                 if running.get("release", manager.plan["release"]) != str(active):
                     raise ValueError("rendered supervisor plan disagrees with reconciliation")
-            readiness = ready_evidence(hook, "reconcile-ready", record, lambda: manager.pid(service), row)
+            readiness = ready_evidence(
+                hook, "reconcile-ready", record, lambda: manager.pid(service), row
+            )
             if not isinstance(readiness, dict) or readiness.get("ready") is not True:
                 raise ValueError("hook must confirm application readiness after recovery")
             return result
@@ -529,5 +646,12 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, RuntimeError, KeyError, Fault, subprocess.SubprocessError) as error:
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        KeyError,
+        Fault,
+        subprocess.SubprocessError,
+    ) as error:
         sys.exit(f"fertile: {error}")
