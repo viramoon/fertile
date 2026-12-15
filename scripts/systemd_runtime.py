@@ -1,4 +1,5 @@
 """Run the active manifest's core services inside their systemd units."""
+
 from concurrent.futures import ThreadPoolExecutor
 import argparse
 import json
@@ -9,11 +10,25 @@ import sys
 
 from handoff_start import require_start
 import supervision as ctl
-from systemd_units import SYSTEMD_ROWS, TARGET, UNIT_DIR, host_rows, service_unit, unit_state, validate_configured_roots
+from systemd_units import (
+    SYSTEMD_ROWS,
+    TARGET,
+    UNIT_DIR,
+    host_rows,
+    service_unit,
+    unit_state,
+    validate_configured_roots,
+)
 
 
-STATES = {"active": "RUNNING", "activating": "STARTING", "deactivating": "STOPPING",
-          "reloading": "RUNNING", "inactive": "STOPPED", "failed": "FATAL"}
+STATES = {
+    "active": "RUNNING",
+    "activating": "STARTING",
+    "deactivating": "STOPPING",
+    "reloading": "RUNNING",
+    "inactive": "STOPPED",
+    "failed": "FATAL",
+}
 
 
 def plan_for_release():
@@ -29,7 +44,9 @@ def plan_for_release():
 
 def start(plan, action, name):
     if (ctl.RUN / "restore-journal.json").exists():
-        raise RuntimeError("unfinished restore; run scripts/restore.sh to recover before starting services")
+        raise RuntimeError(
+            "unfinished restore; run scripts/restore.sh to recover before starting services"
+        )
     if ctl.daemon_pid():
         raise RuntimeError("stop the existing supervisord stack before starting systemd units")
     service = plan["services"][name]
@@ -77,18 +94,29 @@ def report(plan):
             item = services[name] = {
                 "enabled": service["enabled"],
                 "state": service["skip"] or STATES.get(state["ActiveState"], state["ActiveState"]),
-                "pid": int(state["MainPID"]), "live": None, "ready": None,
-                "live_url": service["live_url"], "ready_url": service["ready_url"],
+                "pid": int(state["MainPID"]),
+                "live": None,
+                "ready": None,
+                "live_url": service["live_url"],
+                "ready_url": service["ready_url"],
                 "release": service["release"],
             }
             if item["state"] == "RUNNING":
                 for check in ("live", "ready"):
-                    pending[name, check] = pool.submit(ctl.http_status, item[check + "_url"], user_agent)
+                    pending[name, check] = pool.submit(
+                        ctl.http_status, item[check + "_url"], user_agent
+                    )
         for (name, check), result in pending.items():
             services[name][check] = result.result()
     target = states[TARGET]["ActiveState"]
-    return {"manager": "systemd", "systemd": target, "supervisor": STATES.get(target, target),
-            "supervisor_pid": 0, "services": services}
+    return {
+        "manager": "systemd",
+        "systemd": target,
+        "supervisor": STATES.get(target, target),
+        "supervisor_pid": 0,
+        "services": services,
+        "deployment": ctl.observation_source(plan, services),
+    }
 
 
 def main():
@@ -110,7 +138,9 @@ def main():
         else:
             print(f"systemd {TARGET} {data['systemd']}")
             for name, item in data["services"].items():
-                print(f"{name:24} {item['state']:24} pid={item['pid']} live={item['live']} ready={item['ready']}")
+                print(
+                    f"{name:24} {item['state']:24} pid={item['pid']} live={item['live']} ready={item['ready']}"
+                )
     else:
         return start(plan, args.action, args.name)
 

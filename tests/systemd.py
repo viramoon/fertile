@@ -396,6 +396,8 @@ class Runtime(unittest.TestCase):
                 plan = runtime.plan_for_release()
                 report = runtime.report(plan)
             check.assert_called_once_with(root / "secrets/web-database.env")
+        self.assertEqual(report["deployment"], {"profile": "stable", "market_source": "replay",
+                                                "release": "a" * 40})
         self.assertEqual(report["manager"], "systemd")
         self.assertEqual(tuple(report["services"]), units.SERVICES)
         self.assertEqual(report["services"]["finance-api"]["ready_url"], "http://127.0.0.1:19081/healthz/ready")

@@ -1294,7 +1294,44 @@ def report():
                     pending[name, check] = pool.submit(http_status, svc[check + "_url"], user_agent)
         for (name, check), result in pending.items():
             services[name][check] = result.result()
-    return dict(supervisor="RUNNING" if pid else "STOPPED", supervisor_pid=pid, services=services)
+    return dict(
+        supervisor="RUNNING" if pid else "STOPPED",
+        supervisor_pid=pid,
+        services=services,
+        deployment=observation_source(plan, services),
+    )
+
+
+def observation_source(plan, services):
+    """Use the same effective plan as the probes, including individual release pins."""
+    from runtime_root import deployment_identity
+
+    agreed = None
+    for name, item in services.items():
+        if not item["enabled"] or item["state"] == "disabled":
+            continue
+        service = plan["services"][name]
+        env = service.get("env")
+        if not isinstance(env, dict):
+            env = {}
+        path = service.get("release")
+        release = Path(path) if isinstance(path, str) else None
+        identity = deployment_identity(
+            {
+                "profile": env.get("FERTILE_PROFILE"),
+                "market_source": env.get("FERTILE_MARKET_SOURCE"),
+                "release": release.name
+                if release and release.parent == ROOT / "releases"
+                else None,
+            }
+        )
+        if agreed is None:
+            agreed = identity
+        else:
+            for key, value in identity.items():
+                if agreed[key] != value:
+                    agreed[key] = None
+    return agreed if agreed is not None else deployment_identity(None)
 
 
 def switch(link, target):
