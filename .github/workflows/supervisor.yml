@@ -51,6 +51,7 @@ jobs:
           umask 077
           {
             "$RUNNER_TEMP/fertile-supervisor/bin/python" tests/supervisor_rpc_test.py
+            "$RUNNER_TEMP/fertile-supervisor/bin/python" tests/supervisor_reload_test.py
             "$RUNNER_TEMP/fertile-supervisor/bin/python" tests/supervision_plan.py
             "$RUNNER_TEMP/fertile-supervisor/bin/python" tests/supervisor_process_test.py
             "$RUNNER_TEMP/fertile-supervisor/bin/python" -u tests/supervisor_ci.py

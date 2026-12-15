@@ -146,6 +146,11 @@ def atomic(path, content):
             f.flush()
             os.fsync(f.fileno())
             os.replace(temp, path)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
         finally:
             temp.unlink(missing_ok=True)
 
@@ -242,6 +247,7 @@ def validate_web_database(name):
 
 
 def active_programs(api):
+    api.manager_identity()
     rows = api.getAllProcessInfo()
     if any(
         {row["name"], row["group"]} & EXTERNAL_PROGRAMS
@@ -701,7 +707,10 @@ def run_child(path, name, controller=None):
         or os.getppid() != parent
     ):
         raise RuntimeError("lost supervisor during startup")
-    svc = json.loads(Path(path).read_text())
+    settings = Path(path).read_bytes()
+    if Path(path).name != f"{name}-{hashlib.sha256(settings).hexdigest()}.json":
+        raise ValueError("supervisor launch settings changed after rendering")
+    svc = json.loads(settings)
     if controller:
         sys.path.insert(0, controller)
         from handoff_start import require_start
@@ -725,11 +734,17 @@ def esc(value):
     return value.replace("%", "%%")
 
 
-def render(plan):
+def plan_digest(plan):
+    payload = {key: value for key, value in plan.items() if key != "supervisor_config"}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def render(plan, *, reuse=False):
     runtime = Path(plan["release"]) / "fertile" if plan["default"] else SCRIPTS.parent
     templates = runtime / "deploy/supervisor"
     program = Template((templates / "program.conf.tmpl").read_text())
     launchers = {}
+    commands = {}
     chunks = []
     for idx, (name, svc) in enumerate(plan["services"].items(), 1):
         if svc["skip"]:
@@ -753,6 +768,7 @@ def render(plan):
         if (runtime / "scripts/handoff_start.py").is_file():
             argv.append(str(runtime / "scripts"))
         command = shlex.join(argv)
+        commands[name] = command
         stop_seconds = svc.get("limits", {}).get("stop_seconds", 30)
         chunks.append(
             program.substitute(
@@ -765,10 +781,140 @@ def render(plan):
             )
         )
     programs = RUN / "programs.conf"
-    atomic(programs, "\n".join(chunks))
     template = Template((templates / "supervisord.conf.tmpl").read_text())
-    atomic(CONF, template.substitute(run=esc(RUN), logs=esc(LOGS), programs=esc(programs)))
+    config = template.substitute(run=esc(RUN), logs=esc(LOGS), programs=esc(programs))
+    definitions = "\n".join(chunks)
+    plan["supervisor_config"] = {"commands": commands, "sha256": plan_digest(plan)}
+    # An idempotent ensure must not create a spurious observation gap. The
+    # manager still needs to confirm the active groups before any starts.
+    if (
+        reuse
+        and programs.is_file()
+        and programs.read_text() == definitions
+        and CONF.is_file()
+        and CONF.read_text() == config
+    ):
+        try:
+            previous = json.loads(SNAPSHOT.read_bytes())
+        except (FileNotFoundError, ValueError):
+            previous = None
+        if isinstance(previous, dict) and isinstance(previous.get("supervisor_config"), dict):
+            manager = previous["supervisor_config"].pop("manager", None)
+            if manager and previous == plan:
+                plan["supervisor_config"]["manager"] = manager
+                return
+    # The content-addressed launch files above do not switch any active group.
+    # Fence consumers *before* replacing either mutable configuration file.
+    # Even a previous controller cannot mistake a candidate for a flat active plan.
+    stage_configuration(plan)
+    atomic(programs, definitions)
+    atomic(CONF, config)
+
+
+def stage_configuration(plan):
+    plan["supervisor_config"].pop("manager", None)
+    atomic(SNAPSHOT, json.dumps({"candidate": plan}, indent=2))
+
+
+def snapshot_plan():
+    """Read the selected plan for inspection or recovery, never for unverified starts."""
+    snapshot = json.loads(SNAPSHOT.read_bytes())
+    if not isinstance(snapshot, dict):
+        raise ValueError("invalid supervisor snapshot")
+    plan = snapshot.get("candidate", snapshot)
+    if not isinstance(plan, dict) or not isinstance(plan.get("services"), dict):
+        raise ValueError("invalid supervisor service plan")
+    binding = plan.get("supervisor_config", {})
+    if not isinstance(binding, dict) or not isinstance(binding.get("manager", {}), dict):
+        raise ValueError("invalid supervisor configuration binding")
+    return plan
+
+
+def launch_commands(plan):
+    """Check each immutable launcher and its release-specific arguments once."""
+    binding = plan["supervisor_config"]
+    if binding.get("sha256") != plan_digest(plan):
+        raise RuntimeError("supervisor service plan changed after rendering")
+    commands = binding["commands"]
+    programs = {}
+    checked = set()
+    for name, service in plan["services"].items():
+        if service["skip"]:
+            continue
+        command = commands[name]
+        argv = shlex.split(command)
+        settings = json.dumps(service, sort_keys=True).encode()
+        path = RUN / "programs" / f"{name}-{hashlib.sha256(settings).hexdigest()}.json"
+        if (
+            len(argv) not in (5, 6)
+            or argv[2:5] != ["_exec", str(path), name]
+            or path.is_symlink()
+            or not path.is_file()
+            or path.read_bytes() != settings
+        ):
+            raise RuntimeError(f"{name}: launch settings differ from the service plan")
+        launcher = Path(argv[1])
+        if launcher not in checked:
+            if (
+                launcher.parent != RUN / "programs"
+                or launcher.is_symlink()
+                or not launcher.is_file()
+                or launcher.name
+                != f"launcher-{hashlib.sha256(launcher.read_bytes()).hexdigest()}.py"
+            ):
+                raise RuntimeError(f"{name}: invalid supervisor launcher")
+            checked.add(launcher)
+        if plan["default"]:
+            release = Path(service["release"])
+            if (
+                release.parent != ROOT / "releases"
+                or not re.fullmatch("[0-9a-f]{40}", release.name)
+                or release.resolve(strict=True) != release
+            ):
+                raise RuntimeError(f"{name}: invalid supervisor release")
+        programs[name] = (command, service["directory"])
+    return programs
+
+
+def verify_configuration(api, plan, *, reload):
+    # getAllConfigInfo reports the last *read* options. Even inuse=true can
+    # describe an old active group. Only an empty diff after replacement
+    # proves the options and the active group definitions still agree.
+    if reload and any(api.reloadConfig()[0]):
+        raise RuntimeError("supervisord has unapplied group changes")
+    if api.getAllConfigInfo() != launch_commands(plan):
+        raise RuntimeError("supervisord launch commands differ from the service plan")
+
+
+def publish_configuration(api, plan):
+    """Publish a rendered plan after all groups match and before any migrations."""
+    if "supervisor_config" not in plan:
+        return  # No staged snapshot to commit for an unrendered plan.
+    verify_configuration(api, plan, reload=True)
+    manager = api.manager_identity()
+    expected = plan if "manager" in plan["supervisor_config"] else {"candidate": plan}
+    if json.loads(SNAPSHOT.read_bytes()) != expected:
+        raise RuntimeError("supervisord candidate changed during reload")
+    plan["supervisor_config"]["manager"] = manager
     atomic(SNAPSHOT, json.dumps(plan, indent=2))
+
+
+def require_current_snapshot(api, plan):
+    if (
+        api.manager_identity() != plan["supervisor_config"]["manager"]
+        or json.loads(SNAPSHOT.read_bytes()) != plan
+    ):
+        raise RuntimeError("supervisord plan or manager changed during verification")
+
+
+def require_configuration(api, plan):
+    manager = plan.get("supervisor_config", {}).get("manager")
+    if not manager or manager != api.manager_identity():
+        raise RuntimeError(
+            "unconfirmed supervisor configuration; check the deployment and run ensure-up"
+        )
+    verify_configuration(api, plan, reload=True)
+    require_current_snapshot(api, plan)
 
 
 def daemon_environment():
@@ -920,7 +1066,7 @@ def down():
         return
     api = connection()
     infos = active_programs(api)
-    order = list(json.loads(SNAPSHOT.read_text())["services"]) if SNAPSHOT.exists() else []
+    order = list(snapshot_plan()["services"]) if SNAPSHOT.exists() else []
     names = {info["name"] for info in infos} - EXTERNAL_PROGRAMS
     for name in reversed(list(dict.fromkeys([*order, *sorted(names - set(order))]))):
         if name in names:
@@ -1149,7 +1295,7 @@ def prepare_supervisor_plan():
                 env=svc["postgres"]["env"],
                 check=True,
             )
-    render(plan)
+    render(plan, reuse=True)
     return plan
 
 
@@ -1171,7 +1317,10 @@ def ensure():
 def reconcile(plan):
     svc = plan["services"]
     api = connection()
+    api.manager_identity()
     added, changed, removed = api.reloadConfig()[0]
+    if added or changed or removed:
+        stage_configuration(plan)
     for name in reversed(list(dict.fromkeys([*svc, *removed]))):
         if name in changed or name in removed:
             if name not in EXTERNAL_PROGRAMS:
@@ -1180,13 +1329,15 @@ def reconcile(plan):
     # Recheck once the replaced API can no longer accept jobs. A concurrent
     # submission must not get stranded in a queue served by an older parser.
     check_queue_compatibility(plan)
+    for name, service in svc.items():
+        if not service["skip"] and (name in added or name in changed):
+            api.addProcessGroup(name)
+    publish_configuration(api, plan)
     failures = []
     for name, service in svc.items():
         if service["skip"]:
             print(f"{name}: {service['skip']}")
             continue
-        if name in added or name in changed:
-            api.addProcessGroup(name)
         state = api.getProcessInfo(name)["statename"]
         if state in ("RUNNING", "STARTING", "BACKOFF"):
             continue
@@ -1233,7 +1384,7 @@ def report():
         "fertile-supervision/" + (SCRIPTS.parent / "VERSION").read_text(encoding="utf-8").strip()
     )
     if SNAPSHOT.exists():
-        plan = json.loads(SNAPSHOT.read_text())
+        plan = snapshot_plan()
     elif not (ROOT / "current").exists() and not os.environ.get("FERTILE_SERVICE_MANIFEST"):
         rows = yaml.safe_load((SCRIPTS.parent / "deploy/services.yaml").read_text())["services"]
         plan = {
@@ -1250,8 +1401,32 @@ def report():
     else:
         plan = build_plan()
     pid = daemon_pid()
-    rows = connection().getAllProcessInfo() if pid else []
+    api = connection()
+    rows = api.getAllProcessInfo() if pid else []
     infos = {row["name"]: row for row in rows}
+    binding = plan.get("supervisor_config", {})
+    confirmed = not pid and not binding
+    if pid and binding.get("manager", {}).get("pid") == pid:
+        try:
+            if api.manager_identity(pid) == binding["manager"]:
+                verify_configuration(api, plan, reload=False)
+                confirmed = set(infos) == set(binding["commands"])
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, Fault):
+            confirmed = False
+    if not confirmed:
+        # Keep names stable while groups are being replaced. Only the manager
+        # can supply a PID or process state during this window.
+        plan = {
+            "services": {
+                name: dict(
+                    enabled=True,
+                    skip="" if name in infos or not pid else "UNCONFIRMED",
+                    live_url=None,
+                    ready_url=None,
+                )
+                for name in dict.fromkeys([*plan["services"], *infos])
+            }
+        }
     services = {}
     with ThreadPoolExecutor(max_workers=12) as pool:
         pending = {}
@@ -1294,11 +1469,21 @@ def report():
                     pending[name, check] = pool.submit(http_status, svc[check + "_url"], user_agent)
         for (name, check), result in pending.items():
             services[name][check] = result.result()
+    if pid and confirmed:
+        try:
+            require_current_snapshot(api, plan)
+        except (OSError, RuntimeError, ValueError, Fault):
+            # A replacement during HTTP probes invalidates the sample's origin.
+            confirmed = False
+            for service in services.values():
+                service.update(release=None, live=None, ready=None, live_url=None, ready_url=None)
+    from runtime_root import deployment_identity
+
     return dict(
-        supervisor="RUNNING" if pid else "STOPPED",
+        supervisor=("RUNNING" if confirmed else "UNCONFIRMED") if pid else "STOPPED",
         supervisor_pid=pid,
         services=services,
-        deployment=observation_source(plan, services),
+        deployment=observation_source(plan, services) if confirmed else deployment_identity(None),
     )
 
 
@@ -1473,14 +1658,16 @@ def main():
                 if args.action == "stop":
                     return
                 raise ValueError("supervisord is stopped; follow the Ruler runbook restart checks")
-            plan = json.loads(SNAPSHOT.read_text())
+            plan = snapshot_plan()
+            api = connection()
+            require_configuration(api, plan)
             svc = plan["services"].get(args.name)
             if not svc or svc["skip"]:
                 raise ValueError(f"service unavailable: {args.name}")
-            api = connection()
             stop_group(api, args.name)
             if args.action == "stop":
                 return
+            require_current_snapshot(api, plan)
             if args.name == "web":
                 prepare_web(plan)
             elif svc.get("role") == "notifier":

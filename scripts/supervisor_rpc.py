@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from http.client import HTTPConnection, HTTPException
+import os
 from pathlib import Path
 import socket
 import time
@@ -82,12 +83,29 @@ class SupervisorRPC:
     def __init__(self, path: Path, query_timeout: float):
         self.path = path
         self.query_timeout = query_timeout
+        self._manager = None
+        self._socket_info = None
 
     def _call(self, method, *args, timeout=None):
         body = dumps(args, methodname="supervisor." + method).encode()
         limit = self.query_timeout if timeout is None else timeout
         try:
             with closing(UnixConnection(self.path, limit)) as connection:
+                if self._manager is not None:
+                    # A replacement can bind the same pathname between RPCs.
+                    # Check after connect but before sending even a single byte.
+                    # The filesystem can reuse the old socket's inode.
+                    from handoff_start import controller_identity
+
+                    connection.connect()
+                    if (
+                        self._socket_info is None
+                        or not os.path.samestat(self._socket_info, self.path.stat())
+                        or controller_identity(self._manager["pid"]) != self._manager["identity"]
+                    ):
+                        raise RuntimeError(
+                            "supervisord socket or process changed during the operation"
+                        )
                 connection.request(
                     "POST", "/RPC2", body, {"Content-Type": "text/xml", "Connection": "close"}
                 )
@@ -120,6 +138,53 @@ class SupervisorRPC:
         if type(pid) is not int or pid <= 0:
             raise RuntimeError("invalid supervisord PID")
         return pid
+
+    def manager_identity(self, pid=None):
+        """Bind the socket reply to this instance, including across PID reuse."""
+        from handoff_start import controller_identity
+
+        socket_info = self.path.stat()
+        if pid is None:
+            pid = self.getPID()
+        run = self.path.parent
+        identity = controller_identity(pid)
+        args = (Path("/proc") / str(pid) / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+        if (
+            identity is None
+            or not any(os.path.basename(arg) == b"supervisord" for arg in args)
+            or args[-2:] != [b"-c", os.fsencode(run / "supervisord.conf")]
+            or (run / "supervisord.pid").read_text().strip() != str(pid)
+            or controller_identity(pid) != identity
+        ):
+            raise RuntimeError("supervisord identity does not match this instance")
+        manager = {"pid": pid, "identity": identity}
+        if self._manager is not None and manager != self._manager:
+            raise RuntimeError("supervisord identity changed during the operation")
+        self._manager = manager
+        self._socket_info = socket_info
+        return manager
+
+    def getAllConfigInfo(self) -> dict[str, tuple[str, str]]:
+        """Return the configured commands. These can still differ from active groups."""
+        rows = self._call("getAllConfigInfo")
+        if not isinstance(rows, list):
+            raise RuntimeError("invalid supervisord configuration list")
+        programs = {}
+        for row in rows:
+            if (
+                not isinstance(row, dict)
+                or not all(
+                    isinstance(row.get(key), str) and row[key]
+                    for key in ("name", "command", "directory")
+                )
+                or row["name"] in programs
+                or row["name"] != row.get("group")
+                or row.get("inuse") is not True
+                or row.get("autostart") is not False
+            ):
+                raise RuntimeError("unexpected supervisord program configuration")
+            programs[row["name"]] = (row["command"], row["directory"])
+        return programs
 
     def getProcessInfo(self, name: str) -> ProcessInfo:
         row = process_info(self._call("getProcessInfo", name))
