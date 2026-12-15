@@ -4,3 +4,7 @@ timeout_seconds: 3
 disk_min_free_bytes: 2147483648
 backup_max_age_seconds: 129600
 backup_at_utc: "03:00"
+# 包含等待锁、采集、上传、校验和轮转的单次任务上限。
+backup_timeout_seconds: 21600
+backup_remote_full_timeout_seconds: 64800
+backup_remote_hourly_timeout_seconds: 2700

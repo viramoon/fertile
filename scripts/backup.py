@@ -1396,6 +1396,9 @@ def main():
 
 
 if __name__ == "__main__":
+    from backup_job import guard_if_scheduled
+
+    guard_if_scheduled()
     try:
         sys.exit(main())
     except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.CalledProcessError) as error:

@@ -67,4 +67,5 @@ jobs:
           python tests/backup_crypt_test.py
           python tests/backup_remote_test.py
           python tests/backup_coverage_test.py
+          python tests/backup_job_test.py
           python tests/backup_wal.py
