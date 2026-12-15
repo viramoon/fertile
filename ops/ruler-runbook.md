@@ -405,6 +405,15 @@ scripts/fertile down
 
 普通 `rollback` 只适用于无新增迁移、两版数据和配置兼容、且旧发布所连接的数据库未被新版写过的场景。若私有 supervisor 仍管理正在运行的共享服务，先由 Ruler 处理所有权。部署记录包括两版提交、三个 gitlink、数据根、库名、快照路径、迁移状态和操作时间。
 
+#### supervisord 重载中断
+
+若 `scripts/fertile status --json` 返回 `supervisor=UNCONFIRMED`，守护器仍可响应，但尚无法确认当前服务配置。保留 `run/services.json`、`run/programs.conf`、`run/programs/` 和守护日志，暂停发布审核与单服务操作。此时 `restart`、`stop` 和新热升级会被拒绝。首次用新版控制器接管旧快照时也需完成一次核对。
+
+1. 核对 `run/supervisord.pid`、实际守护器命令行中的 `-c` 路径和各服务 PID。若套接字、进程或所属实例不一致，先确认实际持有者。不要删除 PID 文件、替换套接字或手工改写服务快照。
+2. 查看 `scripts/fertile hot-upgrade-status --json`。有未结热升级时，按[热升级恢复](../deploy/hot-upgrade.md#升级与兼容回退)核对实际版本、租约与水位，用对应事务的 `hot-upgrade-reconcile` 恢复。整栈恢复不能代替单写者交接。
+3. 无未结事务时，按[重启检查](#重启与外部入口)确认批准的发布、数据根与目标库。遇到新增迁移，先按[手动排空流程](#受监管启停与手动排空)停写、备份并核实迁移台账。需要整栈停机时，`down` 会核对守护器身份并按实际组清单停机。
+4. 使用已核对的启动环境重跑 `scripts/fertile ensure-up`。控制器会根据守护器中尚待增加、替换或移除的组继续处理。核对状态已恢复 `RUNNING`、各服务发布目录、预期的 PID 变化及就绪探针。已确认配置中的 `FATAL` 仍需查看服务日志后单独处理。重新选择连续完整的巡检窗口。
+
 ### 从升级前快照回滚并切回新版
 
 含新增迁移的发布，先将迁移前备份恢复到新建的 `data-paper-rollback-<sha>` 数据根和 `web_rollback_<sha>` 数据库，再在其上运行旧发布。`<sha>` 为升级前的完整 fertile 提交号。原 `data-paper`、现网库 `web` 及其迁移台账保留给新版。即使兼容性检查通过，旧代码也不得连接新版写过的数据库。

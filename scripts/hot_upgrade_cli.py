@@ -141,7 +141,7 @@ class Supervisor:
     def connect(self):
         self.api = ctl.connection()
         ctl.active_programs(self.api)
-        self.plan = json.loads(ctl.SNAPSHOT.read_text())
+        self.plan = ctl.snapshot_plan()
         if self.plan["release"] != str(self.base) or not self.plan["default"]:
             raise ValueError(
                 "reconcile the installed supervisor baseline before a per-service handoff"
@@ -169,8 +169,6 @@ class Supervisor:
     def start(self, name, service):
         if self.api is None:
             self.bootstrap_for_recovery()
-        if self.recovery:
-            self.prepare_recovery_dependencies(name)
         self.plan["services"][name] = service
         ctl.render(self.plan)
         added, changed, removed = self.api.reloadConfig()[0]
@@ -180,7 +178,19 @@ class Supervisor:
             self.api.removeProcessGroup(name)
         if name in changed or name in added:
             self.api.addProcessGroup(name)
+        ctl.publish_configuration(self.api, self.plan)
+        if self.recovery:
+            self.prepare_recovery_dependencies(name)
         self.api.startProcess(name, True)
+
+    def confirm_running(self):
+        # Recovery may find an older snapshot or an interrupted publication.
+        # Re-read and prove agreement without stopping any running group.
+        if self.recovery and not self.plan.get("supervisor_config", {}).get("manager"):
+            ctl.render(self.plan)
+            ctl.publish_configuration(self.api, self.plan)
+        else:
+            ctl.require_configuration(self.api, self.plan)
 
     def bootstrap_for_recovery(self):
         plan = ctl.build_plan(release=self.base, use_pins=True)
@@ -477,6 +487,8 @@ def installed(*, recovery=False):
         if not recovery and not ctl.daemon_pid():
             raise RuntimeError("start the installed supervisor before a per-service handoff")
         manager = Supervisor(base, recovery=recovery)
+        if not recovery:
+            manager.confirm_running()
     if not (base / "fertile/scripts/handoff_start.py").is_file():
         raise ValueError("install a baseline release with hot-upgrade start fencing first")
     return base, manager
@@ -580,7 +592,8 @@ def reconcile(args, hook):
             row = plan["services"][service]
             if row["skip"]:
                 raise ValueError("selected service is unavailable")
-            if not manager.pid(service):
+            existing_pid = manager.pid(service)
+            if not existing_pid:
                 if result.get("safe_to_start") is not True:
                     raise ValueError(
                         "hook must explicitly authorize recovery of the stopped service"
@@ -595,11 +608,13 @@ def reconcile(args, hook):
                     ctl.check_queue_compatibility(plan)
                 start_handoff(manager, service, row, record)
             elif isinstance(manager, Supervisor):
-                manager.prepare_recovery_dependencies(service)
+                manager.confirm_running()
             if isinstance(manager, Supervisor):
                 running = manager.plan["services"][service]
                 if running.get("release", manager.plan["release"]) != str(active):
                     raise ValueError("rendered supervisor plan disagrees with reconciliation")
+                if existing_pid:
+                    manager.prepare_recovery_dependencies(service)
             readiness = ready_evidence(
                 hook, "reconcile-ready", record, lambda: manager.pid(service), row
             )
