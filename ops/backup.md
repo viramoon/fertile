@@ -50,17 +50,24 @@ python3 scripts/backup_remote.py status --cached
 
 `status --cached` 和 healthwatch 从 `run/backup-remote-status.json` 读取最近的本机记录水位，采样不请求备份 Drive。小时任务确认已有点从远端消失或无法通过完整性检查后会更新缓存，即使该次任务未能发布新点。没有有效全量时，缓存中的全量时间为空，日全量按调度规则补跑。远端访问故障导致实时检查无法确认状态时，保留最近已知观测并标记降级，供排障使用。
 
-`last_recoverable_at` 和 `last_recoverable_point` 分别报告依赖本机发布记录的最新可恢复 UTC 时间和点 ID，`last_recoverable_scope` 为 `local_journal`。`age_seconds` 是距该时间的秒数。没有合格点、时间在未来、点龄超过 3600 秒或出现降级时，`alert` 为真。`degraded` 表示远端观测或恢复链出现故障。`last_full_at`、`last_hourly_at` 分别是可用于调度判断的日全量与小时点时间。时间为 UTC，时间和年龄缺值时为 `null`。
+查看状态时分别核对历史记录、当前覆盖和发布条件。所有时间使用 UTC，缺值为 `null`。
 
-日点和周点均从独立全量中选择。保留最近 7 个有全量的 UTC 日期及其小时链、最近 4 个有全量的 ISO 周各自最新的全量，以及最新可恢复点和演练凭据所引用点的完整链。配置独立发布记录副本时，也保留副本覆盖的最新可恢复链。执行 `python3 scripts/backup_remote.py prune` 显式轮转。日全量在满足轮转条件时也尝试轮转。两种方式均要求最近 7 天内成功完成一次实际隔离恢复。每次轮转先核对远端清单、父链与对象清册，再流式核对所有保留点及其依赖对象的密文 SHA256。可信发布记录缺失、已配置的副本没有覆盖完整链，或校验失败时，均停止删除。估算轮转窗口时应计入读取这些数据的带宽和独占锁持有时间。Drive 默认删除到回收站，空间不足时先检查共享配额、回收站和备份规模。将容量调整交给运维。
+- `last_recoverable_point`、`last_recoverable_at`、`age_seconds` 和 `last_full_at`、`last_hourly_at` 保留该命名远端最近一次已知的恢复点、点龄及分类时间。`last_recoverable_scope` 为 `local_journal`。切换数据库或数据目录后，这些点可能属于其他实例。正式恢复时请核对点 ID 和恢复目标。
+- `coverage_status=verified` 表示最近核验的全量与相应小时链匹配当前行情源、数据根、catalog、研究目录、PG 主机、端口、数据库、WAL 产品选择和历史归档授权。`current_recoverable_point`、`current_recoverable_at`、`current_age_seconds` 表示这组点的最新水位。`current_full_at`、`current_hourly_at` 供定时调度判断。切换目标后先运行 `full`。小时任务只接续同一目标的完整父链。
+- `publication_status=configured` 表示本机能读取当前收件人、账户和 rclone 配置，所需的 age、rclone 和已配置的 WAL 工具也有执行权限。配置缺失、工具不可用或同名远端切换了收件人或存储配置时分别报告 `configuration_unavailable`、`tools_unavailable`、`profile_changed`。OAuth 令牌正常刷新不会改变归属。缓存检查不会运行工具、联网或核实远端权限，公钥匹配也无法证明离线私钥仍能解密旧备份。
+- `coverage_alert` 表示缺少当前覆盖、点龄超过 3600 秒、时间在未来或观测降级。`publication_alert` 表示本机发布条件异常。任一告警或历史水位异常都会令 `alert` 为真。`degraded` 表示远端观测或恢复链出现故障。整盘恢复另看 `disaster_alert`。
 
-上传故障后重试会使用新恢复点。无提交清单的对象不会成为恢复点。通过轮转检查后，工具清理超过七天且有本机发布记录的此类对象。检查发现远端清册异常、保留链对象损坏或读取故障时，本次轮转在删除前终止，保留旧恢复点和未提交对象供排查。本机通常会在命令退出时清理 `$FERTILE_ROOT/backups/.remote-*` 暂存，强制终止后可能留下残余。确认无备份或恢复进程使用对应暂存目录，再按现场空间需求处理。
+升级后遇到 `coverage_status=legacy`，说明旧缓存缺少目标或父链证据。先执行 `status` 实时检查，旧缓存仍按原计划调度。若当前无法匹配全量，执行一次 `full` 再恢复小时任务。若报告 `journal_unavailable`，请检查本机全量及小时链发布记录是否存在、归属运行账户且权限为 `0600` 或 `0400`。从可信副本补齐后执行 `status` 复核。对于本机发布记录，缓存检查只看文件位置和权限，完整内容校验由实时核验完成。切换目标或密钥前暂停发布，保留旧归档、私钥和原发布记录。迁移到独立的新远端时按[首次启用](#首次启用)操作，在新目标验证独立恢复。
+
+日点和周点均从独立全量中选择。保留最近 7 个有全量的 UTC 日期及其小时链、最近 4 个有全量的 ISO 周各自最新的全量，以及最新可恢复点和演练凭据所引用点的完整链。配置独立发布记录副本时，也保留副本覆盖的最新可恢复链。执行 `python3 scripts/backup_remote.py prune` 显式轮转。日全量在满足轮转条件时也尝试轮转。两种方式均要求最近 7 天内成功完成一次当前目标的实际隔离恢复。旧格式缺少目标标识的点、其他实例的点及其父链均保留，请为历史归档预留空间。每次轮转先核对远端清单、父链与对象清册，再流式核对所有保留点及其依赖对象的密文 SHA256。可信发布记录缺失、已配置的副本没有覆盖完整链，或校验失败时，均停止删除。每次删除清单、清理密文和移除本机记录之前，工具会再次核对当前目标、发布配置、保留周期和独立副本设置。检测到变化时停止后续删除。先暂停调度并等待正在执行的任务结束，再变更配置，已经提交的删除请求无法撤回。估算轮转窗口时应计入读取这些数据的带宽和独占锁持有时间。Drive 默认删除到回收站，空间不足时先检查共享配额、回收站和备份规模。将容量调整交给运维。
+
+上传故障后重试会使用新恢复点。无提交清单的对象不会成为恢复点。通过轮转检查后，工具清理属于当前目标、超过七天且有本机发布记录的此类对象。检查发现远端清册异常、保留链对象损坏或读取故障时，本次轮转在删除前终止，保留旧恢复点和未提交对象供排查。本机通常会在命令退出时清理 `$FERTILE_ROOT/backups/.remote-*` 暂存，强制终止后可能留下残余。确认无备份或恢复进程使用对应暂存目录，再按现场空间需求处理。
 
 ### 发布记录副本和整盘恢复水位
 
 将 `FERTILE_BACKUP_JOURNAL_COPY` 设为独立可信存储上的绝对目录。选择与部署盘和备份输入不同的文件系统，并确认整机或持久盘丢失后仍可独立取回记录。同一物理盘上的另一分区也会随整盘故障丢失。目录应位于运行根、工作树和所有备份输入目录之外，并与备份 Drive 目录分开保管。
 
-通过保密且能验证来源与完整性的渠道，把本机 `run/backup-remote-points/` 的目录内容完整复制到该位置，保留子目录层级。由运行账户持有，目录权限为 `0700`，记录文件为 `0600` 或 `0400`。每次复制后运行 `python3 scripts/backup_remote.py status`。工具从最新点向前查找，要求点和全部父链的副本记录匹配本机记录，并验证该链的远端密文。应按整盘丢失恢复目标安排复制和复核频率。
+通过保密且能验证来源与完整性的渠道，把本机 `run/backup-remote-points/` 的目录内容完整复制到该位置，保留子目录层级。由运行账户持有，目录权限为 `0700`，记录文件为 `0600` 或 `0400`。每次复制后运行 `python3 scripts/backup_remote.py status`。工具从最新点向前查找，要求点和全部父链属于当前实例且副本记录匹配本机记录，并验证该链的远端密文。应按整盘丢失恢复目标安排复制和复核频率。
 
 `last_disaster_recoverable_at` 和 `last_disaster_recoverable_point` 报告已验证可用独立副本恢复的最新 UTC 时间和点 ID。`disaster_age_seconds` 报告点龄，`disaster_verified_at` 记录最近的有效远端核验时间。仅上传新备份不会推进这项水位。副本缺失或无法验证整条链时，缺值为 `null`，`disaster_alert` 为真。点龄超过 3600 秒、点时间在未来或远端观测降级时也会告警。`status --cached` 和 healthwatch 的 `backup:disaster_age` 使用上次远端核验结果，复核当前备份配置和对应副本。排查整盘丢失风险时使用这组字段。
 
@@ -68,9 +75,15 @@ python3 scripts/backup_remote.py status --cached
 
 点 ID 为开始采集的 UTC 时间，格式 `YYYYMMDDTHHMMSS.ffffffZ`。远端的 `age-v1/index/<点散列>.age` 保存加密清单，`age-v1/data/<点散列>/<密文 SHA256>` 保存不可变对象。`age-v1/recipient/<recipient 指纹>/` 是绑定目标的空目录，指纹取域分隔后的原生公钥 SHA256。全量和小时发布都核对该标记。远端密文文件大小及对象数量对 Drive 可见。
 
-解密后的清单 `format` 为整数 `2`，`id` 为点 ID，`kind` 为 `full` 或 `hourly`。`parent` 为 `null` 或包含父点 `id` 和清单 `sha256` 的对象。`files` 按文件相对路径映射明文 `sha256` 与 `bytes`，`deleted` 列出删除路径。`payload` 按明文 SHA256 映射密文 `sha256` 与 `bytes`。`snapshot` 保存本机快照元数据，其 `captured_at` 按点 ID 的时间格式记录已采集的 `postgres`、`finance-state`、`catalog`、`config`、`research` 各自完成时刻。小时点继承父点的未变对象，全量的对象都可在本点取得。恢复端核对父链、密文对象、解密后文件和重建的快照。远端清单与本机状态 JSON 为 CLI/文件接口。 [命令索引](../scripts/README.md)
+新发布的加密清单 `format` 为整数 `3`，必填的 `instance_id` 把本机快照的目标摘要、WAL 模式及指定产品集合、已授权的历史归档来源合并计算为摘要。新版工具仍可恢复 `format=2` 的旧点，旧点只计入已知历史。回退前暂停定时发布和轮转，保留新版恢复工具、公私钥和可信发布记录。新版缓存单独标识，旧版工具读取时会报告缺少已知恢复点。独立发布记录副本和演练凭据的定位方式不变。旧版工具无法按目标区分保留集合，遇到格式 3 的提交时会停止轮转。恢复新版调度前先用新版工具执行 `status`，核对当前目标与完整恢复链。
+
+解密后的清单 `id` 为点 ID，`kind` 为 `full` 或 `hourly`。`parent` 为 `null` 或包含父点 `id` 和清单 `sha256` 的对象。`files` 按文件相对路径映射明文 `sha256` 与 `bytes`，`deleted` 列出删除路径。`payload` 按明文 SHA256 映射密文 `sha256` 与 `bytes`。`snapshot` 保存本机快照元数据，其 `captured_at` 按点 ID 的时间格式记录已采集的 `postgres`、`finance-state`、`catalog`、`config`、`research` 各自完成时刻。小时点继承父点的未变对象，全量的对象都可在本点取得。恢复端核对父链、密文对象、解密后文件和重建的快照。远端清单与本机状态 JSON 为 CLI/文件接口。 [命令索引](../scripts/README.md)
 
 F3 接口使用 `finance-market-wal --data-root <FERTILE_DATA_ROOT>` 的 `products` 与 `manifest`，并消费封段清单 v1 和清单枚举的文件。该接口必须返回获准用于私人 Drive 备份的已封段前缀。活动段、内部 checkpoint、锁和可重建的 market projection 不进入异地包。配置了 F3 的实例需提供 `FERTILE_BACKUP_WAL_BIN`。默认检查 CLI 枚举的全部产品，其中任一产品缺少许可即停止发布。许可混合时，用 `FERTILE_BACKUP_WAL_PRODUCTS` 以逗号分隔列出获准备份的准确 `source/product` 对。所选产品不存在或缺少 `ProductPolicy` 许可时停止发布。
+
+切换 WAL 模式（关闭、自动枚举、指定产品）、变更指定产品集合或调整 `FERTILE_BACKUP_HISTORICAL_SOURCES` 后，先发布新全量，再核实独立副本并重新演练。列表重排和可执行文件迁址不改变覆盖范围。旧范围仍能按点 ID 恢复。
+
+状态检查只读本地配置和必要的元数据。显式选择产品时，检查各产品的 checkpoint 文件属性，并读取不超过 64 KiB 的 `access.json` 核对许可。对尚未授权的已知历史来源，只检查第一层系列目录，每个系列最多读取首个目录项。空系列可以保留，发现非空系列立即告警。缓存不会遍历 WAL 段或历史文件。自动模式的全部产品、每个历史系列以及实际授权，均在采集时完整核验。新增产品或系列后请执行一次备份并核对结果。
 
 生产者活跃时先由其 `seal_for_backup()` 发布封段。备份 CLI 此时读取可见的已封段前缀。写者已停时，可向 `full` 或 `hourly` 传 `--seal-wal` 让 CLI 封段。快照内 `wal/manifests/{source}/{product}.json` 保留 F3 清单，`wal/segments/` 内依清单相对路径保存段文件。`snapshot.wal` 按源、产品记录十进制字符串 `sealed_through`。正式恢复核对这些截点，通过 F3 的 `restore --manifest PATH` 在暂存根激活 WAL。核对业务前在隔离根重放投影。 [F3 WAL 接口](https://github.com/viramoon/finance/pull/47)
 
