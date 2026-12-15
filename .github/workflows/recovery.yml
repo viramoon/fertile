@@ -63,6 +63,8 @@ jobs:
           export FERTILE_TEST_POSTGRES=1
           export PATH="$RUNNER_TEMP/backup-postgres/bin:$PATH"
           cd "$GITHUB_WORKSPACE"
+          python -m pip install --disable-pip-version-check -r deploy/supervisor-requirements.txt
           python tests/backup_crypt_test.py
           python tests/backup_remote_test.py
+          python tests/backup_coverage_test.py
           python tests/backup_wal.py

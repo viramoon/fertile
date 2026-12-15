@@ -31,7 +31,13 @@ except ModuleNotFoundError as error:
     )
 
 from backup import Box, backup_settings, latest_snapshot, sync_dir
-from backup_remote import disaster_status_fields, point_time, read_state, status_fields
+from backup_remote import (
+    coverage_fields,
+    disaster_status_fields,
+    point_time,
+    read_state,
+    status_fields,
+)
 from http_deadline import build_opener, remaining
 from http_origin import parse_https_origin
 from runtime_root import deployment_identity, resolve_root
@@ -401,6 +407,7 @@ class RemoteBackup:
     def observe(self, conf, instant, once, *, target_unavailable=False):
         kinds = ("full", "hourly")
         checks = {}
+        scheduled = {}
         try:
             settings = backup_settings(self.root)
             name = settings.get("FERTILE_BACKUP_REMOTE")
@@ -412,10 +419,23 @@ class RemoteBackup:
                     "encrypted recovery point with local publication records",
                     **fields,
                 )
+                coverage, scheduled = coverage_fields(self.root, settings, state, instant)
+                checks["backup:remote_coverage"] = measured(
+                    not coverage["coverage_alert"], coverage["coverage_status"], **coverage
+                )
+                checks["backup:remote_publication"] = measured(
+                    not coverage["publication_alert"], coverage["publication_status"]
+                )
             else:
                 checks["backup:remote_age"] = result("skipped", "encrypted backup disabled")
+                checks["backup:remote_coverage"] = result("skipped", "encrypted backup disabled")
+                checks["backup:remote_publication"] = result("skipped", "encrypted backup disabled")
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             checks["backup:remote_age"] = result("failed", "encrypted backup status unavailable")
+            checks["backup:remote_coverage"] = result("failed", "backup coverage unavailable")
+            checks["backup:remote_publication"] = result(
+                "failed", "publication settings unavailable"
+            )
             checks["backup:disaster_age"] = result(
                 "failed", "whole-disk recovery status unavailable"
             )
@@ -450,7 +470,7 @@ class RemoteBackup:
                 else instant.replace(minute=0, second=0, microsecond=0)
             )
             try:
-                checks[key] = self.schedule(kind, instant, due, state.get(kind))
+                checks[key] = self.schedule(kind, instant, due, scheduled.get(kind))
             except (OSError, ValueError, TypeError, subprocess.SubprocessError):
                 checks[key] = result("failed", "encrypted backup scheduler error")
         return checks
@@ -651,7 +671,7 @@ def observe(root, conf, backup, delivery, once):
             age_seconds=age,
         )
         checks["backup:schedule"] = backup.schedule(conf, instant, latest, once)
-    except (OSError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         target_unavailable = bool(os.environ.get("FERTILE_BACKUP_WEB_ENV"))
         message = (
             "external PostgreSQL backup target unavailable"
