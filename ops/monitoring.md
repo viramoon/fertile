@@ -14,6 +14,10 @@
 
 healthwatch 的 HTTP 探针和 webhook 投递均发送 `fertile-healthwatch/<VERSION>` User-Agent。
 
+`timeout_seconds` 默认 3 秒。公网就绪探针和本机行情探针各自计时，域名解析、连接、TLS 握手、发送请求、接收响应头和成功响应正文共用该次请求的期限。分段到达不会延长等待。成功响应正文上限为 256 KiB。超时、截断、超限或证书校验失败会记录失败。需要解析域名或使用 TLS 时，控制器启动短期 Python 子进程，超时后终止并回收。清单中的 `127.0.0.1` HTTP 探针直接访问本机端口。各次请求的时限不代表整轮采样时限。
+
+网络探测结束后重新读取 UTC 时间，检查恢复点年龄并调度到期备份。即使公网或行情探针超时，巡检仍会检查磁盘和备份。排查时核对 `backup:schedule`、`backup:remote_full` 和 `backup:remote_hourly`。可在隔离的监管 Python 环境运行 `python -B tests/http_deadline_test.py` 验证超时与恢复。
+
 - finance-api、finance-collector、web 的本地 live 和 ready 各有单独探针。服务清单来自 `scripts/fertile status --json`，启用项另查 supervisor 进程状态；postgres、worker、IB Gateway 等没有 HTTP 端点的服务使用进程探针。手动禁用与 replay 隐含禁用写 skipped；已启用服务缺程序或缺登录凭据记录 failed。
 - `public:ready` 默认记录 `skipped`，本机压力测试期间保持此设置。此时没有公网探测请求或公网探针告警。未来生产服务器显式配置 HTTPS origin 后，巡检从该服务器独立请求对应的 `/healthz/ready`，要求 HTTP 200 和有效的 web 就绪 JSON。必需依赖均健康时，web 对可选依赖的降级状态仍视为入口可达。跳转、非预期 HTML、TLS 错误及 Tunnel 502/530 使该探针失败。不同运营商与地域的可达性需从相应地点测量。
 - `market:fresh` 从 finance `/api/v1/market/status` 读取业务状态、每个标的的年龄和陈旧标志。统计标的数、陈旧数、观测到的最大年龄及数据源；缺少行情或数据心跳过期标记失败。未启用采集或旧版接口返回 404 会记录 skipped。
@@ -50,6 +54,8 @@ scripts/healthwatch --once
 默认只记本地告警。经运维确认后可在根目录的 `secrets/alerts.env` 配置单行 `ALERT_WEBHOOK_URL`；文件必须由运行账号所有、权限为 0600 的常规文件，URL 必须使用 HTTPS。独立测试仅投递至本地 TLS 接收端。不要将地址、token、账户或密码提交到 Git。
 
 推送体为对应的 JSON 告警，事件 ID 同时置于 `Idempotency-Key` 请求头。发送失败保留游标，后续重试，并由 `webhook:delivery` 本地记录投递故障。网络中断或进程在服务端接收后、写入游标前退出时，接收端可据相同事件 ID 去重。关闭通道期间记录的事件不在日后集中重发。归档日志前保留原始样本与告警的匹配时间窗，避免报告丢失故障起点。
+
+每批最多处理 8 条日志记录，共用一次 `timeout_seconds` 预算。接收端应及时返回完整的 2xx 响应，推荐返回 204。响应超时或不完整时，游标停在第一条未经确认的记录前。已确认记录保留原有进度。排障时核对事件 ID，避免把含密钥的 URL 写入日志。
 
 仅在游标已原子替换并同步父目录后才确认本次推进。写入失败时可能再次投递相同事件 ID。负数、非整数或落在记录中间的游标会暂停该通道，巡检继续采样并报告故障。先保存游标和日志，依据接收端的事件 ID 核对最后确认的完整 JSON 行，将其末尾换行之后的字节偏移原子写回游标。下轮会重新读取，禁止通过删除游标跳过积压。轮换日志时停巡检并先确认投递进度，保留原日志和游标的匹配副本。新建空日志时把游标同步设为 0，再启动并核对新事件。
 

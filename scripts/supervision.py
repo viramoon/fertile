@@ -26,7 +26,7 @@ import tempfile
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, quote, urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import Request
 from xmlrpc.client import Fault
 
 try:
@@ -49,6 +49,7 @@ if IS_CHILD_LAUNCHER:
     # Rendered launchers are standalone copies and inherit the resolved root.
     ROOT = Path(os.environ["FERTILE_ROOT"]).resolve()
 else:
+    from http_deadline import build_opener
     from runtime_root import resolve_root
     from supervisor_rpc import MAX_STOP_SECONDS, SupervisorRPC
 
@@ -1207,18 +1208,16 @@ def reconcile(plan):
         raise RuntimeError("; ".join(failures))
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
+HTTP_TIMEOUT = 2
 
 
-def http_status(url, user_agent):
+def http_status(url, user_agent, timeout: float = HTTP_TIMEOUT):
     if not url:
         return None
     try:
         # Probe exactly the configured endpoint and bypass ambient HTTP proxies.
         request = Request(url, headers={"User-Agent": user_agent})
-        with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=2) as response:
+        with build_opener(local=True).open(request, timeout=timeout) as response:
             return response.status
     except HTTPError as error:
         with error:
