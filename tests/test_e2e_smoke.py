@@ -22,7 +22,10 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 import e2e_smoke as check
-from replay_fixture import BAR_SPEC, CANDLE_FIELDS, INTERVAL_MS, check_persisted_bars, fixture_candles, write_replay_fixture
+from replay_fixture import (
+    BAR_SPEC, CANDLE_FIELDS, INTERVAL_MS, check_persisted_bars, check_replay_shutdown, fixture_candles,
+    write_replay_fixture,
+)
 
 
 TEST_HOST = "deployment.invalid"
@@ -258,6 +261,30 @@ class ReplayFixtureTests(unittest.TestCase):
                 getattr(bars[0], field).as_decimal = partial(Decimal, value)
                 with self.assertRaisesRegex(ValueError, f"wrong replay {field}"):
                     check_persisted_bars(bars, origin)
+
+    def test_replay_shutdown_requires_final_report_and_empty_buffer(self):
+        origin = 1_700_000_000_000_000_123
+        bars = self.persisted_bars(origin)
+        marks = dict.fromkeys(check.EQUITIES, bars[-1].ts_event)
+        status = {"source": "replay", "state": "stopped", "buffered": 0}
+        check_replay_shutdown(status, marks, reversed(bars), origin)
+        for change in ({"state": "ready"}, {"source": "ib"}, {"buffered": 1}, {"buffered": False}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "drained shutdown"):
+                check_replay_shutdown(status | change, marks, bars, origin)
+
+    def test_replay_shutdown_checks_each_instrument_through_its_exact_watermark(self):
+        origin = 1_700_000_000_000_000_123
+        bars = self.persisted_bars(origin)
+        marks = dict.fromkeys(check.EQUITIES, bars[-1].ts_event)
+        status = {"source": "replay", "state": "stopped", "buffered": 0}
+        tail = SimpleNamespace(bar_type=bars[-1].bar_type, ts_event=bars[-1].ts_event + INTERVAL_MS * 1_000_000)
+        updated = marks | {check.EQUITIES[-1]: tail.ts_event}
+        check_replay_shutdown(status, updated, bars + [tail], origin)
+        for watermarks, rows in ((marks, bars + [tail]), (updated, bars), (updated, bars[1:] + [tail]),
+                                 (marks, bars + [bars[0]]), (marks | {check.EQUITIES[0]: bars[-1].ts_event + 1}, bars),
+                                 ({}, bars)):
+            with self.subTest(watermarks=watermarks, count=len(rows)), self.assertRaises(ValueError):
+                check_replay_shutdown(status, watermarks, rows, origin)
 
 
 class PublicOriginTests(unittest.TestCase):

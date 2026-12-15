@@ -107,7 +107,29 @@ def check_persisted_bars(bars, origin):
         raise ValueError(f"missing {len(expected)} persisted replay bars")
 
 
-def verify_replay_catalog(data_root):
+def check_replay_shutdown(status, watermarks, bars, origin):
+    pending = status.get("buffered")
+    if (status.get("source") != "replay" or status.get("state") != "stopped"
+            or type(pending) is not int or pending != 0):
+        raise ValueError("replay collector did not confirm a drained shutdown")
+    if set(watermarks) != set(EQUITIES) or any(type(t) is not int for t in watermarks.values()):
+        raise ValueError("expected exact watermarks for all replay instruments")
+    # The first three candles are checked while live. After the writer exits
+    # every slot through the final acknowledged batch must exist exactly once.
+    step = INTERVAL_MS * 1_000_000
+    next_ts = {f"{instrument}-{BAR_SPEC}-EXTERNAL": origin for instrument in EQUITIES}
+    for bar in sorted(bars, key=lambda row: row.ts_event):
+        name = str(bar.bar_type)
+        if name not in next_ts or bar.ts_event != next_ts[name]:
+            raise ValueError(f"unexpected, missing or duplicate replay bar for {name}")
+        next_ts[name] += step
+    for instrument, mark in watermarks.items():
+        name = f"{instrument}-{BAR_SPEC}-EXTERNAL"
+        if mark < origin + (CANDLE_COUNT - 1) * step or next_ts[name] != mark + step:
+            raise ValueError(f"catalog and final watermark disagree for {instrument}")
+
+
+def verify_replay_catalog(data_root, *, stopped=False):
     from nautilus_trader.persistence.catalog.parquet import ParquetDataCatalog
 
     data_root = data_root.resolve(strict=True)
@@ -117,6 +139,13 @@ def verify_replay_catalog(data_root):
         raise ValueError("expected an isolated replay catalog")
     state = data_root / "finance-state/collector"
     origin = json.loads((state / "replay-origin.json").read_text(encoding="utf-8"))
+    bar_types = [f"{instrument}-{BAR_SPEC}-EXTERNAL" for instrument in EQUITIES]
+    if stopped:
+        status = json.loads((state / "status.json").read_text(encoding="utf-8"))
+        durable = json.loads((state / "watermarks.json").read_text(encoding="utf-8"))
+        bars = ParquetDataCatalog(catalog).bars(bar_types=bar_types)
+        check_replay_shutdown(status, durable, bars, origin)
+        return len(bars)
     last = origin + (CANDLE_COUNT - 1) * INTERVAL_MS * 1_000_000
     deadline = time.monotonic() + 45
     while True:
@@ -126,7 +155,6 @@ def verify_replay_catalog(data_root):
         if time.monotonic() >= deadline:
             raise ValueError("replay did not commit three bars for all nine equities before the deadline")
         time.sleep(0.2)
-    bar_types = [f"{instrument}-{BAR_SPEC}-EXTERNAL" for instrument in EQUITIES]
     bars = ParquetDataCatalog(catalog).bars(bar_types=bar_types, start=origin, end=last)
     check_persisted_bars(bars, origin)
     return len(bars)
@@ -137,11 +165,15 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path, help="existing disposable fixture directory or replay data root")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--verify-catalog", action="store_true", help="read persisted bars from the replay data root")
+    mode.add_argument("--verify-stopped", action="store_true", help="check the final supervised replay batch")
     mode.add_argument("--prepare-demo-backtest", type=Path, metavar="RUNNER_TEMP",
                       help="write the DemoStrategy fixture in the disposable integration root")
     args = parser.parse_args()
     if args.verify_catalog:
         print(f"Verified exact prices and volume for {verify_replay_catalog(args.directory)} persisted replay bars")
+    elif args.verify_stopped:
+        count = verify_replay_catalog(args.directory, stopped=True)
+        print(f"Verified drained replay shutdown and {count} contiguous bars through the final watermarks")
     elif args.prepare_demo_backtest:
         print(prepare_demo_backtest(args.directory, args.prepare_demo_backtest))
     else:
