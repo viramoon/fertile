@@ -18,7 +18,7 @@ import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import Request
 
 try:
     import yaml
@@ -32,6 +32,7 @@ except ModuleNotFoundError as error:
 
 from backup import Box, backup_settings, latest_snapshot, sync_dir
 from backup_remote import disaster_status_fields, point_time, read_state, status_fields
+from http_deadline import build_opener, remaining
 from http_origin import parse_https_origin
 from runtime_root import deployment_identity, resolve_root
 
@@ -183,20 +184,12 @@ def settings(root):
     return conf
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
-
-
 def http_json(url, timeout, local=False):
-    opener = build_opener(ProxyHandler({}), NoRedirect()) if local else build_opener(NoRedirect())
+    opener = build_opener(local=local)
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
     try:
         with opener.open(Request(url, headers=headers), timeout=timeout) as resp:
-            payload = resp.read(262145)
-            if len(payload) > 262144:
-                raise ValueError("oversized JSON")
-            return resp.status, json.loads(payload)
+            return resp.status, json.loads(resp.read())
     except HTTPError as error:
         with error:
             return error.code, None
@@ -579,7 +572,7 @@ class Delivery:
                     self.advance(size)
                 self.result = result("skipped", "webhook disabled")
                 return
-            start = time.monotonic()
+            deadline = time.monotonic() + timeout
             with open(self.path, "rb", opener=journal_opener) as handle:
                 handle.seek(self.offset)
                 for _ in range(8):
@@ -594,10 +587,10 @@ class Delivery:
                             "Idempotency-Key": record["id"],
                         }
                         req = Request(url, data=line, headers=headers, method="POST")
-                        with build_opener(NoRedirect()).open(req, timeout=timeout):
-                            pass
+                        with build_opener().open(req, timeout=remaining(deadline)):
+                            remaining(deadline)
                     self.advance(handle.tell())
-                    if time.monotonic() - start >= timeout:
+                    if time.monotonic() >= deadline:
                         break
             self.result = result("ok", "delivery available")
         except (
@@ -616,7 +609,6 @@ class Delivery:
 
 
 def observe(root, conf, backup, delivery, once):
-    instant = now()
     checks = {}
     with ThreadPoolExecutor(max_workers=2) as pool:
         public = pool.submit(public_ready, conf["public_origin"], conf["timeout_seconds"])
@@ -639,6 +631,8 @@ def observe(root, conf, backup, delivery, once):
             deployment = None
             checks["market:fresh"] = result("failed", "status unavailable")
         checks["public:ready"] = public.result()
+    # A request may cross the backup deadline or the recovery point age limit.
+    instant = now()
     try:
         disk = os.statvfs(conf["disk_path"])
         free = disk.f_bavail * disk.f_frsize

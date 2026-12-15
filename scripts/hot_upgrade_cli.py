@@ -324,16 +324,26 @@ def wait_ready(pid, service, *, timeout=35):
     probes = [service[key] for key in ("live_url", "ready_url") if service[key]]
     ports = probe_ports(service)
     deadline = time.monotonic() + timeout
+
+    def healthy(url):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        if left < ctl.HTTP_TIMEOUT:
+            return ctl.http_status(url, "fertile-hot-upgrade", timeout=left) == 200
+        return ctl.http_status(url, "fertile-hot-upgrade") == 200
+
     while time.monotonic() < deadline:
         observed = pid()
         if (
             observed
             and all(owns_listener(observed, port) for port in ports)
-            and all(ctl.http_status(url, "fertile-hot-upgrade") == 200 for url in probes)
+            and all(healthy(url) for url in probes)
             and pid() == observed
+            and time.monotonic() < deadline
         ):
             return observed
-        time.sleep(0.1)
+        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
     raise RuntimeError("service did not become ready")
 
 
