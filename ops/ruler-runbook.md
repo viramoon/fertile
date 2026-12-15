@@ -166,7 +166,11 @@ IBKR 使用 paper 只读行情。九标的回放与现网实例使用独立数�
 按实际客户端入口和路由判断。先比对 WS 请求的主机、端口和连接路径与运行中 web 的监听地址，再查入口配置或路由记录。客户端直接连接 web 的回环监听端口（本机默认 `127.0.0.1:8090`），且中途无 HTTP 反向代理，属于直连。即使上游最终也指向回环端口，只要请求先经过 nginx、Caddy 或隧道路由等反向代理，就按反代入口核对。
 
 - **前置反向代理时**，才核对代理转发的 WebSocket 升级头和 `Origin`。确认到 web 的 HTTP/1.1 上游保留 `Upgrade: websocket`、`Connection: Upgrade` 的语义，并原样传递浏览器 `Origin`。使用已配置的 `WEB_PUBLIC_ORIGIN` 管理会话从实际入口连接 `/api/v1/stream/market`，核对握手返回 `101 Switching Protocols`，收到预期市场帧并能断线重连。
-- **直连回环端口时**，跳过代理升级头和 `Origin` 转发核对。使用与该监听端口同一入口的 `/healthz/ready` 和 `/api/v1/system/status` 核对 web 与 finance，再用支持现有鉴权方式的 WebSocket 客户端直连 `/api/v1/stream/market`，确认 `101 Switching Protocols`、预期市场帧及断线重连。非浏览器客户端可用获授权的 Bearer 凭据发起省略 `Origin` 的原生握手。未配置 `WEB_PUBLIC_ORIGIN` 时，T3b 的浏览器管理会话使用同源 HTTP 回环地址，握手仍须满足 web 的应用层 `Origin` 校验。[web 行情网关说明](https://github.com/viramoon/web/blob/fcfda737d5152518d1d77cd55a5287c7185f3fb7/RUNBOOK.md#行情网关与运维事件)
+- **直连回环端口时**，跳过代理升级头和 `Origin` 转发核对。使用与该监听端口同一入口的 `/healthz/ready` 和 `/api/v1/system/status` 核对 web 与 finance，再用支持现有鉴权方式的 WebSocket 客户端直连 `/api/v1/stream/market`，确认 `101 Switching Protocols`、预期市场帧及断线重连。非浏览器客户端可用获授权的 Bearer 凭据发起省略 `Origin` 的原生握手。未配置 `WEB_PUBLIC_ORIGIN` 时，T3b 的浏览器管理会话使用同源 HTTP 回环地址，握手仍须满足 web 的应用层 `Origin` 校验。
+
+行情静止时，web 在建立连接或收到有效应答约 15 秒后发送 Ping。浏览器自动应答，原生客户端应在 30 秒内返回相同载荷的 Pong。反向代理应转发控制帧，空闲超时建议至少 60 秒。若代理代答 Ping，核对代理能在下游断线时关闭上游。
+
+在隔离回放中保留一个正常订阅，另用一个可控客户端停止回包。通过 `GET /api/v1/market/subscriptions` 核对失联订阅释放且正常订阅可用，再用有效游标重连。静止时从首次 Ping 起约 30 秒回收。慢读大页还需计入在途发送和待处理命令，队列满时会在页尾再次确认连接状态。[行情心跳与慢读处理](https://github.com/viramoon/web/blob/0b19f9d6bd00042cc1efc874131462f8839b1899/RUNBOOK.md#行情网关与运维事件)
 
 ## 部署后的隔离历史日线验收
 
