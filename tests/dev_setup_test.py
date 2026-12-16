@@ -54,7 +54,12 @@ class DeveloperSetup(unittest.TestCase):
         vendor = self.init_repo("upstream")
         finance = self.init_repo("finance")
         self.git(finance, "submodule", "add", str(vendor), "vendor/nautilus_trader")
-        write(finance / ".python-version", "3.12\n")
+        version = next(
+            row.split("=")[1] for row in (REPO / "deploy/toolchain.env").read_text().splitlines()
+            if row.startswith("PYTHON_VERSION=")
+        )
+        write(finance / ".python-version", version + "\n")
+        write(finance / "python/fertile_finance/research_runner.py", "# test controller\n")
         write(
             finance / "scripts/sync-toolchain.py",
             'import sys\nassert sys.argv[1:] == ["deploy/toolchain.env", "--check"]\n',
@@ -92,6 +97,9 @@ ln -sf "$TEST_BIN/venv-python" "$FINANCE_BUILD_ROOT/venv/bin/python"
             "deploy/supervisor-requirements.txt",
             "scripts/dev.sh",
             "scripts/dev-doctor.sh",
+            "scripts/colab-tools.sh",
+            "scripts/requirements-colab.in",
+            "scripts/requirements-colab.txt",
             "scripts/runtime-root.sh",
             "scripts/bootstrap-box.sh",
             "scripts/check-toolchain.sh",
@@ -153,6 +161,59 @@ touch node_modules/.bin/vite
 chmod +x node_modules/.bin/vite
 """,
         )
+
+    def colab_tools(self):
+        tools = self.root / "tools/colab"
+        v = self.versions
+        stub(
+            self.bin / "colab-python",
+            f'if [[ $1 == --version ]]; then echo Python {v["PYTHON_VERSION"]}; exit; fi\n'
+            + '[[ $* == "-IB - scripts/requirements-colab.txt" ]]',
+        )
+        stub(
+            self.bin / "colab",
+            f'[[ $HOME != "{self.base}" && -z ${{CALLS:-}} && $* == version ]]\n'
+            + 'echo "Version: 0.8.1"',
+        )
+        stub(
+            tools / f"uv-{v['UV_VERSION']}/uv",
+            f'if [[ $1 == --version ]]; then echo uv {v["UV_VERSION"]}; exit; fi\n'
+            + r"""
+test "$UV_PYTHON_INSTALL_DIR" = "$FERTILE_ROOT/tools/colab/python"
+case $1 in
+  python)
+    if [[ $2 == install ]]; then [[ $* == *"--no-bin"* ]]; exit; fi
+    echo "$TEST_BIN/colab-python" ;;
+  venv)
+    mkdir -p "${!#}/bin"
+    touch "${!#}/pyvenv.cfg"
+    ln -s "$TEST_BIN/colab-python" "${!#}/bin/python3" ;;
+  pip)
+    echo "uv $*" >> "$CALLS"
+    [[ $2 == sync && $* == *"--only-binary :all: --require-hashes --strict"* ]]
+    [[ ${!#} == scripts/requirements-colab.txt ]]
+    if [[ -n ${SYNC_STATUS:-} ]]; then exit "$SYNC_STATUS"; fi
+    while [[ $1 != --python ]]; do shift; done
+    [[ $2 == "$FERTILE_ROOT/tools/colab/cli-"*/bin/python3 ]]
+    cp "$TEST_BIN/colab" "$(dirname "$2")/colab" ;;
+  *) exit 91 ;;
+esac
+""",
+        )
+        rclone = tools / "rclone-1.76.0/rclone"
+        stub(
+            rclone,
+            r"""
+[[ $HOME == /dev/null && -z ${RCLONE_CONFIG:-} && $1 == --config && $2 == /dev/null ]]
+shift 2
+case "$*" in
+  version) echo 'rclone v1.76.0' ;;
+  'backend help drive') echo '### copyid' ;;
+  *) exit 95 ;;
+esac
+""",
+        )
+        return rclone
 
     def native_tools(self, research=False):
         v = self.versions
@@ -265,6 +326,91 @@ esac
         self.assertFalse(box.exists())
         self.assertIn(str(self.root), self.invoke("doctor", "frontend", rc=1, FERTILE_BOX_HOME=str(box)))
 
+    def test_colab_doctor_without_install_is_read_only_and_separate(self):
+        output = self.invoke("doctor", "colab", rc=1)
+        for message in ("finance", "google-colab-cli", "rclone", "colab-env.sh", "setup-colab"):
+            self.assertIn(message, output)
+        for message in ("40 GiB", "rustc", "pg_ctl", "pnpm", "Nautilus", "sudo"):
+            self.assertNotIn(message, output)
+        self.assertFalse(self.root.exists())
+        self.assertFalse((self.repo / "finance/.git").exists())
+        self.invoke("setup-colab", "unexpected", rc=2)
+        self.invoke("doctor", "colab", "extra", rc=2)
+        write(self.root / "dev-env.sh", "exit 98\n")
+        self.assertIn("缺少 colab-env.sh", self.invoke("doctor", "colab", rc=1))
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_colab_setup_is_isolated_and_checks_cli_and_drive_offline(self):
+        rclone = self.colab_tools()
+        self.env.update(RCLONE_CONFIG="/invalid", FINANCE_BUILD_ROOT=str(self.repo))
+        for name in ("env.sh", "finance-env.sh", "dev-env.sh"):
+            write(self.root / name, "exit 99\n")
+        self.invoke("setup-colab")
+        activation = self.root / "colab-env.sh"
+        original = activation.read_text()
+        self.invoke("setup-colab")
+        self.assertEqual(activation.read_text(), original)
+        self.assertEqual(self.log.read_text().count("uv pip sync"), 2)
+        for name in ("env.sh", "finance-env.sh", "dev-env.sh"):
+            self.assertEqual((self.root / name).read_text(), "exit 99\n")
+        for name in ("finance/vendor/nautilus_trader", "frontend", "web"):
+            self.assertFalse((self.repo / name / ".git").exists())
+        for name in ("data", "current", "cache/finance", "tools/supervisor"):
+            self.assertFalse((self.root / name).exists())
+        subprocess.run(
+            ["bash", "-euc", r"""
+source "$FERTILE_ROOT/colab-env.sh"
+for name in colab rclone python3; do
+  [[ $(command -v "$name") == "$FERTILE_ROOT/tools/colab/"* ]]
+done
+"""],
+            env=self.env,
+            check=True,
+        )
+        calls = self.log.read_text()
+        self.assertIn("copyid", self.invoke("doctor", "colab"))
+        activation.write_text("exit 97\n")
+        self.assertIn("colab-env.sh", self.invoke("doctor", "colab", rc=1))
+        self.invoke("setup-colab", rc=37, SYNC_STATUS="37")
+        self.assertEqual(activation.read_text(), "exit 97\n")
+        activation.write_text(original)
+        cli = next(self.root.glob("tools/colab/cli-*/bin/colab"))
+        stub(cli, "echo 'Version: 0.8.10'")
+        self.assertIn("google-colab-cli", self.invoke("doctor", "colab", rc=1))
+        self.invoke("setup-colab")
+        self.assertIn("--reinstall", self.log.read_text())
+        self.invoke("doctor", "colab")
+        stub(rclone, "echo 'rclone v1.76.0'")
+        self.assertIn("copyid", self.invoke("doctor", "colab", rc=1))
+        self.assertEqual(self.log.read_text().count("uv pip sync"), calls.count("uv pip sync") + 2)
+
+    def test_colab_rejects_old_checkout_and_bad_download_before_activation(self):
+        self.git(self.repo, "submodule", "update", "--init", "finance")
+        finance = self.repo / "finance"
+        self.git(finance, "switch", "-c", "local-research")
+        version = finance / ".python-version"
+        version.write_text("3.11\n")
+        self.assertIn("research_runner.py", self.invoke("setup-colab", rc=1))
+        self.assertEqual(self.git(finance, "branch", "--show-current"), "local-research")
+        self.assertEqual(version.read_text(), "3.11\n")
+        version.write_text(self.versions["PYTHON_VERSION"] + "\n")
+        stub(self.bin / "curl", 'echo corrupt > "${!#}"')
+        self.assertIn("校验失败", self.invoke("setup-colab", rc=1))
+        self.assertFalse((self.root / "colab-env.sh").exists())
+        self.assertFalse(list(self.root.glob("tools/colab/uv-*/uv")))
+
+    def test_colab_never_syncs_a_redirected_venv(self):
+        self.colab_tools()
+        self.invoke("setup-colab")
+        venv = next(self.root.glob("tools/colab/cli-*"))
+        other = self.base / "another-project"
+        venv.rename(other)
+        venv.symlink_to(other, target_is_directory=True)
+        before = self.log.read_text()
+        self.assertIn("符号链接", self.invoke("doctor", "colab", rc=1))
+        self.assertIn("符号链接", self.invoke("setup-colab", rc=1))
+        self.assertEqual(self.log.read_text(), before)
+
     def test_research_install_and_failed_sync_preserve_activation(self):
         self.native_tools(research=True)
         self.invoke("setup-finance")
@@ -294,6 +440,8 @@ esac
         self.invoke("doctor", "frontend")
         self.invoke("doctor", "finance")
         self.invoke("setup-finance")
+        self.assertFalse((self.root / "tools/colab").exists())
+        self.assertFalse((self.root / "colab-env.sh").exists())
         calls = self.log.read_text()
         self.assertNotIn("research\n", calls)
         for expected in (
@@ -325,6 +473,9 @@ test "$(command -v ruff)" = "$FERTILE_ROOT/tools/checks-all/bin/ruff"
     @unittest.skipUnless(JUST, "just is optional for the Bash entry point")
     def test_just_dispatch_and_argument_boundaries(self):
         self.assertIn("setup-frontend", self.invoke(use_just=True))
+        self.colab_tools()
+        self.invoke("setup-colab", use_just=True)
+        self.invoke("doctor", "colab", use_just=True)
         self.frontend_tools()
         self.invoke("setup-frontend", use_just=True)
         self.invoke("doctor", "frontend", use_just=True)

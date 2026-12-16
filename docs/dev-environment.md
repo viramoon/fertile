@@ -20,6 +20,7 @@ bash scripts/dev.sh doctor frontend
 | --- | --- | --- |
 | `setup-frontend` | 只检出 frontend，安装锁定的 Node.js、pnpm，执行 `pnpm install --frozen-lockfile`。不调用 apt，不安装 Rust 和 PostgreSQL。 | `$FERTILE_ROOT/frontend-env.sh` |
 | `setup-finance` | 检出 finance 和嵌套的 Nautilus 源码，使用研究工具链，预取 Cargo 依赖，构建并验证源码 wheel，在同一虚拟环境同步 `research` 组，另装静态检查工具。 | `$FERTILE_ROOT/finance-env.sh` |
+| `setup-colab` | 只检出 finance，独立准备控制端的 Python、官方 Colab CLI 和 rclone。无需 apt、sudo 或 Nautilus 源码。 | `$FERTILE_ROOT/colab-env.sh` |
 | `setup` | 检出三个子模块和 Nautilus，运行完整 bootstrap，准备前端、Finance 研究依赖、Web 的 Cargo 依赖、rustfmt、Clippy、Supervisor、PyYAML 和静态检查工具。 | `$FERTILE_ROOT/dev-env.sh` |
 
 开发机未指定实例时使用 `$HOME/fertile-dev`。已设置 `FERTILE_ROOT`、`FERTILE_BOX_HOME` 或 `FERTILE_PROFILE` 时，沿用[实例根选择顺序](../deploy/bootstrap.md)。根目录使用源码目录之外、可写且无空格的绝对路径。安装脚本不会修改登录 Shell 配置。每次打开终端后，按安装命令最后的提示加载对应文件。完整 bootstrap 的 `env.sh` 仍供部署脚本使用，单独安装前端会保留该文件。
@@ -33,6 +34,41 @@ bash scripts/dev.sh doctor frontend
 首次编译 Nautilus 建议预留至少 40 GiB 可用磁盘与 8 GiB 内存，完整构建还需要 Web 和前端的产物空间。`setup-finance` 在同一根已有 `env.sh` 时复用完整工具链。独立研究工具默认位于 `$FERTILE_ROOT/tools/research`，构建与 wheel 缓存默认位于 `$FERTILE_ROOT/cache/finance`，分别支持 `FINANCE_RESEARCH_TOOLCHAIN_ROOT` 和 `FINANCE_BUILD_ROOT` 覆盖。研究依赖通过 `uv sync --locked --only-group research --inexact` 同步，保留从源码安装的 Nautilus。
 
 `just doctor` 检查全栈开发环境。`just doctor frontend` 和 `just doctor finance` 只检查对应范围。诊断可在安装前和安装后运行，无需提前加载环境文件。它读取选定目录下的工具版本、子模块、目录权限、系统包和资源信息，不拉取代码、不执行安装、不读取实例密钥。新机器缺少依赖时退出码为 1，按提示准备后重跑。仅有提醒时退出码为 0，例如可用空间低于首次编译建议或尚未准备契约检查工具。Bash 入口的参数错误返回 2。
+
+### Colab 研究控制端
+
+在 Linux x86_64 上使用专用的普通用户和开发目录。除上述基础工具外需要 `flock`。在总仓根目录执行以下命令。首次安装需要访问 GitHub、PyPI 和 rclone 的官方发布站。
+
+```bash
+export FERTILE_ROOT="$HOME/fertile-colab"
+just setup-colab
+just doctor colab
+source "$FERTILE_ROOT/colab-env.sh"
+```
+
+没有 just 时，改用 `bash scripts/dev.sh setup-colab` 和 `bash scripts/dev.sh doctor colab`。安装只初始化缺失的 finance。若本地已有旧版、缺少 `research_runner.py`，先检查 `git -C finance status`，保存本地工作，确认可以切换检出后用 `git submodule update --init --checkout -- finance` 对齐总仓。无需递归拉取 Nautilus。
+
+默认的 `setup`、`setup-finance` 和 `doctor` 不包含 Colab。控制端使用独立的 `tools/colab` 和 `cache/colab`，沿用总仓 Python 和 uv 版本。安装校验 uv 和 rclone 的发布包摘要，按[独立锁文件](../scripts/requirements-colab.txt)校验并同步官方 CLI 的虚拟环境。重复运行可修复缺失的入口或依赖。加载环境文件只设置当前 Shell 的安装根和工具路径。切换回全栈开发时可在新终端加载原开发环境。
+
+`doctor colab` 可在加载环境前执行。它检查 finance 检出和研究入口、Python、uv、CLI 及其依赖、rclone 的 Drive `copyid` 能力和环境文件。CLI 版本检查使用临时空主目录，rclone 忽略个人配置。检查通过只说明本机工具就绪。安装与诊断均不登录、不读取用户 Drive、不创建托管会话，也不检查额度。
+
+加载后可先在本地用合成数据验证控制端。以下步骤仅用 Python 标准库，结果保存在临时目录中。
+
+```bash
+(
+  set -eu
+  cd finance
+  export PYTHONPATH=python
+  root=$(mktemp -d)
+  research() { python3 -B -S -m fertile_finance.research_runner "$@"; }
+  plan=$(research prepare --root "$root" --seed 42 --lookbacks 2 5 10)
+  research run --root "$root" --plan "$plan" --validation-only
+  research run --root "$root" --plan "$plan"
+  research verify --root "$root" --plan "$plan"
+)
+```
+
+最后一行应有 `cpu_verified` 和 `"trials": 4`。真实操作请按[锁定的 finance 研究手册](https://github.com/viramoon/finance/blob/299bdd108b970513a8c9112a29e1250363292969/docs/colab-research.md)单独配置持久控制目录，并手动完成 Google 授权、专用 Drive 目录权限和预算核对。仅发布获批的 Parquet 时需要发布端的 PyArrow，可使用现有 finance 锁定环境。GPU 研究要求临时机预装计划指定的 PyTorch 和 CUDA。控制端安装不会引入这两类可选依赖。
 
 ### 构建与启动
 

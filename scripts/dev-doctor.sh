@@ -20,7 +20,7 @@ check_storage() {
     missing "无法写入 $dest，请选择可写的安装目录"
   fi
   if free=$(df -Pk -- "$parent" | awk 'NR==2 {print int($4/1048576)}') && [[ $free =~ ^[0-9]+$ ]]; then
-    if [[ $scope != frontend && $free -lt 40 ]]; then
+    if [[ $scope != frontend && $scope != colab && $free -lt 40 ]]; then
       warn "$dest 所在磁盘剩余 $free GiB，首次编译 Nautilus 建议预留 40 GiB"
     else
       ok "$dest 所在磁盘剩余 $free GiB"
@@ -102,12 +102,37 @@ elif [[ -f /etc/os-release ]]; then
     *) warn "${PRETTY_NAME:-未知发行版} 未在项目支持列表中，推荐 Ubuntu 24.04 或 Debian 12" ;;
   esac
 fi
-for tool in git curl tar xz gzip sha256sum; do
+host_tools=(git curl tar gzip sha256sum)
+if [[ $scope == colab ]]; then host_tools+=(flock cmp); else host_tools+=(xz); fi
+for tool in "${host_tools[@]}"; do
   command -v "$tool" >/dev/null || missing "宿主缺少 $tool"
 done
 check_storage "$root"
 
-if [[ $scope != frontend ]]; then
+if [[ $scope == colab ]]; then
+  source scripts/colab-tools.sh
+  check_module . finance
+  colab_source_ready || missing "finance 缺少研究入口或未锁定 Python $PYTHON_VERSION，请核对检出版本"
+  check_version "$colab_uv" "$UV_VERSION"
+  if [[ -L $colab_venv ]]; then
+    missing "拒绝通过符号链接检查 $colab_venv"
+  else
+    check_version "$colab_venv/bin/python3" "$PYTHON_VERSION"
+    if [[ -f $colab_venv/pyvenv.cfg ]] && colab_cli_ready; then
+      ok "google-colab-cli $colab_version"
+    else
+      missing "需要可运行的 google-colab-cli $colab_version"
+    fi
+  fi
+  if colab_rclone_ready; then
+    ok "rclone $rclone_version 支持 Drive copyid"
+  else
+    missing "需要支持 Drive copyid 的 rclone $rclone_version"
+  fi
+  if [[ -f $env_file ]] && ! cmp -s "$env_file" <(colab_environment); then
+    missing 'colab-env.sh 与当前安装目录或依赖版本不符'
+  fi
+elif [[ $scope != frontend ]]; then
   if [[ $FINANCE_BUILD_ROOT != "$root"/* ]]; then check_storage "$FINANCE_BUILD_ROOT"; fi
   if [[ -r /proc/meminfo ]]; then
     memory=$(awk '/^MemTotal:/ { printf "%.0f", $2 * 1024; exit }' /proc/meminfo)
@@ -185,7 +210,7 @@ PY
   fi
 fi
 
-if [[ $scope != finance ]]; then
+if [[ $scope == all || $scope == frontend ]]; then
   check_module . frontend
   check_version "$root/tools/node-$NODE_VERSION/bin/node" "v$NODE_VERSION"
   check_version "$root/bin/pnpm" "$PNPM_VERSION"
@@ -195,11 +220,12 @@ fi
 case $scope in
   all) command=setup; activation=dev-env.sh ;;
   finance) command=setup-finance; activation=finance-env.sh ;;
+  colab) command=setup-colab; activation=colab-env.sh ;;
   frontend) command=setup-frontend; activation=frontend-env.sh ;;
 esac
-if [[ ! -f $root/$activation && -f $root/dev-env.sh ]]; then activation=dev-env.sh; fi
+if [[ $scope != colab && ! -f $root/$activation && -f $root/dev-env.sh ]]; then activation=dev-env.sh; fi
 [[ -f $root/$activation ]] || missing "缺少 $activation"
-if [[ $scope != frontend ]]; then
+if [[ $scope == all || $scope == finance ]]; then
   checks_scope=$scope
   if [[ $activation == dev-env.sh ]]; then checks_scope=all; fi
   for tool in ruff pyright; do

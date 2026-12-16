@@ -12,12 +12,15 @@
 
 在总仓根目录运行 `python3 -B tests/dev_setup_test.py -v`。测试在临时目录创建本地 Git 子模块，使用替身模拟安装和编译，检查分仓范围、重复执行、错误传播、开发分支保护与只读诊断。有 `just` 时还会运行参数转发测试。CI 会安装已校验的 just 并运行全部用例。系统包选择另用 `bash tests/bootstrap-packages.sh` 验证。
 
+已检出 finance 时，可用 `bash tests/colab-setup.sh` 在临时目录验证真实下载、重复安装和离线研究。测试不会连接 Google。Colab CLI 的直接依赖在 [requirements-colab.in](requirements-colab.in) 中指定。更新时须核对 finance 对 CLI 的精确版本要求，用总仓锁定的 uv 按 [requirements-colab.txt](requirements-colab.txt) 文件头的命令重新生成哈希，提交两份文件。更新 uv 或 rclone 发布包时同步核对 [colab-tools.sh](colab-tools.sh) 中的 SHA-256。
+
 ## 命令索引
 
 | 命令 | 输入与结果 |
 | --- | --- |
-| scripts/dev.sh doctor [all\|finance\|frontend] | 离线诊断开发依赖、检出版本、权限和可用资源。缺失项返回非零。 |
+| scripts/dev.sh doctor [all\|finance\|frontend\|colab] | 离线诊断开发依赖、检出版本、权限和可用资源。可选的 Colab 环境单独检查。缺失项返回非零。 |
 | scripts/dev.sh setup、setup-finance、setup-frontend | 按需初始化子模块和安装[全栈、回测研究或前端依赖](../docs/dev-environment.md#安装开发依赖)。安装后按输出提示加载开发环境。 |
+| scripts/dev.sh setup-colab | 单独准备 [Colab 研究控制端](../docs/dev-environment.md#colab-研究控制端)，生成 `colab-env.sh`。不登录 Google 或申请运行时。 |
 | scripts/dev.sh build | 在开发实例执行 `scripts/fertile build`，支持 `--ref` 和 `--stage-only`。 |
 | scripts/bootstrap-box.sh | 按 deploy/toolchain.env 安装持久工具和 PostgreSQL。重新执行可恢复系统包。`--system-packages` 输出当前发行版的 apt 包名。`--frontend` 只安装 Node.js 和 pnpm，生成独立的 `frontend-env.sh`。 |
 | scripts/check-toolchain.sh | 检查版本与可执行文件的安装前缀。 |
