@@ -5,6 +5,29 @@ on:
 permissions:
   contents: read
 jobs:
+  dev-setup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 准备 just 并验证发布包
+        run: |
+          bin="$RUNNER_TEMP/dev-tools"
+          mkdir -p "$bin"
+          cd "$bin"
+          curl -fsSL --retry 3 --max-time 60 -o just.tar.gz \
+            https://github.com/casey/just/releases/download/1.54.0/just-1.54.0-x86_64-unknown-linux-musl.tar.gz
+          echo '193e2b04bac8ff3568ff81cf62f8c9db08f8083e16665e28d400dd35bac47ffd  just.tar.gz' | sha256sum -c -
+          tar -xzf just.tar.gz just
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: 离线验证开发安装、诊断和构建入口
+        run: |
+          just --fmt --check
+          just --list
+          shellcheck -x scripts/dev.sh scripts/dev-doctor.sh scripts/bootstrap-box.sh
+          python3 -B tests/dev_setup_test.py -v
   bootstrap:
     runs-on: ubuntu-24.04
     container: ubuntu:24.04

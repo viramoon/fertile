@@ -1,0 +1,339 @@
+"""Offline developer setup tests. Git repositories and submodule checkouts are real."""
+
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+
+REPO = Path(__file__).resolve().parents[1]
+JUST = shutil.which("just")
+
+
+def write(path, content, executable=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    if executable:
+        path.chmod(0o755)
+
+
+def stub(path, body):
+    write(path, "#!/usr/bin/env bash\nset -eu\n" + body + "\n", True)
+
+
+class DeveloperSetup(unittest.TestCase):
+    def setUp(self):
+        sandbox = TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        self.base = Path(sandbox.name)
+        self.root = self.base / "instance"
+        self.repo = self.base / "checkout"
+        self.log = self.base / "calls"
+        self.log.touch()
+        self.bin = self.base / "bin"
+        self.env = {
+            "HOME": str(self.base),
+            "FERTILE_ROOT": str(self.root),
+            "PATH": f"{self.bin}:/usr/bin:/bin",
+            "GIT_ALLOW_PROTOCOL": "file",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            "CALLS": str(self.log),
+            "TEST_BIN": str(self.bin),
+        }
+        for command in ("sudo", "apt-get", "curl"):
+            stub(self.bin / command, 'echo "unexpected $0" >> "$CALLS"; exit 92')
+        stub(self.bin / "dpkg-query", 'echo "install ok installed"')
+        stub(self.bin / "df", 'echo "Filesystem"; echo "test 1048576 0 1048576 0% /"')
+
+        vendor = self.init_repo("upstream")
+        finance = self.init_repo("finance")
+        self.git(finance, "submodule", "add", str(vendor), "vendor/nautilus_trader")
+        write(finance / ".python-version", "3.12\n")
+        write(
+            finance / "scripts/sync-toolchain.py",
+            'import sys\nassert sys.argv[1:] == ["deploy/toolchain.env", "--check"]\n',
+        )
+        stub(
+            finance / "scripts/bootstrap-research.sh",
+            r"""
+if [[ ${1:-} == --dry-run ]]; then echo "System packages: gcc"; exit; fi
+echo research >> "$CALLS"
+mkdir -p "$FINANCE_RESEARCH_TOOLCHAIN_ROOT"
+echo 'export PATH="$FINANCE_RESEARCH_TOOLCHAIN_ROOT/cargo/bin:$TEST_BIN:$PATH"' \
+  > "$FINANCE_RESEARCH_TOOLCHAIN_ROOT/env.sh"
+""",
+        )
+        stub(
+            finance / "scripts/build.sh",
+            r"""
+test -f "$FINANCE_TOOLCHAIN_ENV"
+test -e finance/vendor/nautilus_trader/.git
+echo wheel >> "$CALLS"
+mkdir -p "$FINANCE_BUILD_ROOT/venv/bin"
+ln -sf "$TEST_BIN/venv-python" "$FINANCE_BUILD_ROOT/venv/bin/python"
+""",
+        )
+        self.commit(finance)
+        origin = self.init_repo("origin")
+        for name in ("finance", "web", "frontend"):
+            child = finance if name == "finance" else self.init_repo(name)
+            self.git(origin, "submodule", "add", str(child), name)
+        self.commit(origin)
+        self.git(self.base, "clone", str(origin), str(self.repo))
+        for file in (
+            "Justfile",
+            "deploy/toolchain.env",
+            "deploy/supervisor-requirements.txt",
+            "scripts/dev.sh",
+            "scripts/dev-doctor.sh",
+            "scripts/runtime-root.sh",
+            "scripts/bootstrap-box.sh",
+            "scripts/check-toolchain.sh",
+            "scripts/setup-supervisor.sh",
+            "scripts/fertile",
+        ):
+            dst = self.repo / file
+            dst.parent.mkdir(exist_ok=True)
+            shutil.copy2(REPO / file, dst)
+        pin = self.git(vendor, "rev-parse", "HEAD")
+        toolchain = self.repo / "deploy/toolchain.env"
+        with toolchain.open("a") as stream:
+            stream.write(f"\nNAUTILUS_COMMIT={pin}\n")
+        self.versions = dict(
+            line.split("=", 1)
+            for line in toolchain.read_text().splitlines()
+            if line and not line.startswith("#")
+        )
+        stub(self.repo / "scripts/build-release.sh", 'printf "%s\\n" "$@" >> "$CALLS"')
+
+    def git(self, cwd, *args):
+        return subprocess.run(
+            ["git", *args], cwd=cwd, env=self.env, check=True, text=True, capture_output=True
+        ).stdout.strip()
+
+    def init_repo(self, name):
+        repo = self.base / name
+        repo.mkdir()
+        self.git(repo, "init", "-q")
+        write(repo / "source", name)
+        self.commit(repo)
+        return repo
+
+    def commit(self, repo):
+        self.git(repo, "add", ".")
+        self.git(repo, "commit", "-qm", "local fixture")
+
+    def invoke(self, *args, rc=0, use_just=False, **env):
+        cmd = [JUST] if use_just else ["bash", "scripts/dev.sh"]
+        result = subprocess.run(
+            [*cmd, *args], cwd=self.repo, env=self.env | env, text=True, capture_output=True, timeout=20
+        )
+        self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+        self.assertNotIn("unexpected", self.log.read_text())
+        return result.stdout + result.stderr
+
+    def frontend_tools(self):
+        v = self.versions
+        tools = self.root / "tools"
+        stub(tools / f"node-{v['NODE_VERSION']}/bin/node", f"echo v{v['NODE_VERSION']}")
+        stub(
+            tools / f"pnpm-{v['PNPM_VERSION']}/pnpm",
+            f"""
+if [[ $1 == --version ]]; then echo {v["PNPM_VERSION"]}; exit; fi
+echo "pnpm $*" >> "$CALLS"
+test "$PWD" = "$HOME/checkout/frontend"
+mkdir -p node_modules/.bin
+touch node_modules/.bin/vite
+chmod +x node_modules/.bin/vite
+""",
+        )
+
+    def native_tools(self, research=False):
+        v = self.versions
+        tools = self.root / "tools"
+        if research:
+            tools = tools / "research"
+        llvm_root = self.root / "cache/finance/tools" if research else tools
+        llvm = llvm_root / f"llvm-{v['LLVM_VERSION']}/bin"
+        stub(llvm / "clang", f"echo clang version {v['LLVM_VERSION']}")
+        stub(llvm / "ld.lld", f"echo LLD {v['LLVM_VERSION']}")
+        stub(tools / "cargo/bin/rustc", f"echo rustc {v['RUST_VERSION']} '(test)'")
+        stub(tools / "cargo/bin/rustup", 'echo "rustup $*" >> "$CALLS"')
+        stub(
+            tools / "cargo/bin/cargo",
+            f"""
+if [[ $1 == --version ]]; then echo cargo {v["RUST_VERSION"]}; exit; fi
+echo "$PWD cargo $*" >> "$CALLS"
+""",
+        )
+        stub(self.bin / "venv-python", "exit 0")
+        stub(
+            self.bin / "python3",
+            f"""
+if [[ $1 == --version ]]; then echo Python {v["PYTHON_VERSION"]}; exit; fi
+exec "{sys.executable}" "$@"
+""",
+        )
+        uv = tools / f"uv-{v['UV_VERSION']}/uv"
+        stub(
+            uv,
+            f"if [[ $1 == --version ]]; then echo uv {v['UV_VERSION']}; exit; fi\n"
+            + r"""
+case $1 in
+  python) echo "$TEST_BIN/python3" ;;
+  venv)
+    mkdir -p "${!#}/bin"
+    ln -s "$TEST_BIN/venv-python" "${!#}/bin/python" ;;
+  pip)
+    for name in ruff pyright supervisord; do ln -sf "$TEST_BIN/venv-python" "$(dirname "$4")/$name"; done ;;
+  sync)
+    echo "uv $*" >> "$CALLS"
+    test "$PWD" = "$HOME/checkout/finance"
+    test "$UV_PROJECT_ENVIRONMENT" = "$FINANCE_BUILD_ROOT/venv"
+    exit "${SYNC_STATUS:-0}" ;;
+  *) exit 91 ;;
+esac
+""",
+        )
+        if research:
+            (self.bin / "uv").symlink_to(uv)
+            (tools / "bin").mkdir()
+            (tools / "bin/python3").symlink_to(self.bin / "python3")
+        else:
+            for exe in ("rustfmt", "cargo-clippy"):
+                stub(tools / "cargo/bin" / exe, "exit 0")
+            postgres = tools / f"postgresql-{v['POSTGRES_VERSION']}/bin"
+            for exe in ("pg_ctl", "initdb", "psql"):
+                stub(postgres / exe, f"echo '{exe} (PostgreSQL) {v['POSTGRES_VERSION']}'")
+
+    def test_doctor_is_read_only_and_reports_all_missing_tools(self):
+        output = self.invoke("doctor", rc=1)
+        for message in ("40 GiB", "rustc", "pg_ctl", "pnpm", "setup"):
+            self.assertIn(message, output)
+        self.assertFalse(self.root.exists())
+        self.assertFalse((self.repo / "frontend/.git").exists())
+        self.assertEqual(self.log.read_text(), "")
+        self.invoke("doctor", "unknown", rc=2)
+        self.invoke("setup", "unexpected", rc=2)
+        self.invoke("setup", FERTILE_ROOT="/", rc=1)
+        self.invoke("setup", FERTILE_ROOT="relative", rc=1)
+        self.invoke("setup", FERTILE_ROOT=str(self.repo / "runtime"), rc=1)
+        self.invoke("setup-finance", FINANCE_BUILD_ROOT=str(self.repo / "wheel"), rc=1)
+        self.assertFalse((self.repo / "runtime").exists())
+        self.invoke("build", rc=1)
+        self.assertFalse(self.root.exists())
+
+    def test_frontend_repeat_keeps_full_environment_and_developer_branch(self):
+        self.frontend_tools()
+        write(self.root / "env.sh", "exit 97\n")
+        self.invoke("setup-frontend")
+        frontend = self.repo / "frontend"
+        self.git(frontend, "switch", "-c", "local-change")
+        write(frontend / "source", "committed locally")
+        self.commit(frontend)
+        write(frontend / "source", "still editing")
+        self.assertIn("保留当前检出", self.invoke("setup-frontend"))
+        self.assertEqual(self.git(frontend, "branch", "--show-current"), "local-change")
+        self.assertEqual((frontend / "source").read_text(), "still editing")
+        self.assertEqual((self.root / "env.sh").read_text(), "exit 97\n")
+        self.assertFalse((self.repo / "finance/.git").exists())
+        self.assertFalse((self.repo / "web/.git").exists())
+        self.assertFalse((self.root / "data").exists())
+        self.assertEqual(self.log.read_text(), "pnpm install --frozen-lockfile\n" * 2)
+        output = self.invoke("doctor", "frontend")
+        for message in ("pg_ctl", "rustc", "40 GiB"):
+            self.assertNotIn(message, output)
+        stub(self.root / "bin/pnpm", "echo 0.1")
+        self.assertIn("0.1", self.invoke("doctor", "frontend", rc=1))
+
+    def test_doctor_handles_root_precedence_and_missing_system_packages(self):
+        stub(self.bin / "dpkg-query", '[[ $3 != bison ]] && echo "install ok installed"')
+        output = self.invoke("doctor", rc=1, FERTILE_ROOT="")
+        self.assertIn(str(self.base / "fertile-dev"), output)
+        self.assertIn("apt 补齐 bison", output)
+        self.assertFalse((self.base / "fertile-dev").exists())
+        box = self.base / "box"
+        output = self.invoke("doctor", "frontend", rc=1, FERTILE_ROOT="", FERTILE_BOX_HOME=str(box))
+        self.assertIn(str(box / "fertile"), output)
+        self.assertNotIn("bison", output)
+        self.assertFalse(box.exists())
+        self.assertIn(str(self.root), self.invoke("doctor", "frontend", rc=1, FERTILE_BOX_HOME=str(box)))
+
+    def test_research_install_and_failed_sync_preserve_activation(self):
+        self.native_tools(research=True)
+        self.invoke("setup-finance")
+        self.invoke("doctor", "finance")
+        self.assertFalse((self.repo / "frontend/.git").exists())
+        self.assertFalse((self.repo / "web/.git").exists())
+        self.assertFalse((self.root / "tools/supervisor").exists())
+        calls = self.log.read_text()
+        self.assertIn("research\n", calls)
+        self.assertIn("finance cargo fetch --locked", calls)
+        self.assertIn("wheel\nuv sync --locked --only-group research --inexact", calls)
+        activation = self.root / "finance-env.sh"
+        activation.write_text("# existing setup\n")
+        self.invoke("setup-finance", rc=37, SYNC_STATUS="37")
+        self.assertEqual(activation.read_text(), "# existing setup\n")
+        self.assertEqual(self.log.read_text().count("research\n"), 1)
+
+    def test_full_setup_reuses_toolchain_and_keeps_build_explicit(self):
+        self.frontend_tools()
+        self.native_tools()
+        self.invoke("setup")
+        stub(self.bin / "java", "echo 'openjdk version \"17.0.1\"' >&2")
+        stub(self.bin / "javac", 'echo "javac 11.0.1"')
+        output = self.invoke("doctor")
+        self.assertIn("请检查 javac", output)
+        self.assertNotIn("请检查 java\n", output)
+        self.invoke("doctor", "frontend")
+        self.invoke("doctor", "finance")
+        self.invoke("setup-finance")
+        calls = self.log.read_text()
+        self.assertNotIn("research\n", calls)
+        for expected in (
+            "rustup component add rustfmt clippy",
+            "web cargo fetch --locked",
+            "finance cargo fetch --locked",
+            "pnpm install --frozen-lockfile",
+        ):
+            self.assertIn(expected, calls)
+        self.assertFalse((self.root / "current").exists())
+        self.assertFalse((self.root / "data/postgres").exists())
+        subprocess.run(
+            [
+                "bash",
+                "-euc",
+                r"""
+source "$FERTILE_ROOT/dev-env.sh"
+test -x "$FERTILE_FINANCE_CHECK_PYTHON"
+test "$(command -v ruff)" = "$FERTILE_ROOT/tools/checks-all/bin/ruff"
+""",
+            ],
+            cwd=self.repo,
+            env=self.env,
+            check=True,
+        )
+        self.invoke("build", "--ref", "HEAD", "--stage-only")
+        self.assertTrue(self.log.read_text().endswith("--ref\nHEAD\n--stage-only\n"))
+
+    @unittest.skipUnless(JUST, "just is optional for the Bash entry point")
+    def test_just_dispatch_and_argument_boundaries(self):
+        self.assertIn("setup-frontend", self.invoke(use_just=True))
+        self.frontend_tools()
+        self.invoke("setup-frontend", use_just=True)
+        self.invoke("doctor", "frontend", use_just=True)
+        write(self.root / "env.sh", "\n")
+        ref = "a; touch should-not-run"
+        self.invoke("build", "--stage-only", "--ref", ref, use_just=True)
+        self.assertTrue(self.log.read_text().endswith(f"--stage-only\n--ref\n{ref}\n"))
+        self.assertFalse((self.repo / "should-not-run").exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

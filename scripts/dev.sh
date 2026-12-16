@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Justfile 与未安装 just 的新机器共用此入口。安装不切换发布，也不启动服务。
+set -Eeuo pipefail
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+cd "$repo"
+# shellcheck source=scripts/runtime-root.sh
+source scripts/runtime-root.sh
+
+usage() {
+  cat <<'HELP'
+用法：bash scripts/dev.sh <命令>
+  doctor [all|finance|frontend]   只读检查所选环境
+  setup                           安装全栈开发依赖
+  setup-finance                   安装回测和研究依赖
+  setup-frontend                  安装前端依赖
+  build [--ref SHA] [--stage-only] 按总仓提交构建，默认切换 current
+HELP
+}
+fail() { printf 'dev: %s\n' "$*" >&2; exit 1; }
+
+outside_checkout() {
+  local path
+  [[ $1 == /* ]] || fail "$2 必须是绝对路径"
+  path=$(realpath -m -- "$1")
+  [[ $path != / && $path != "$repo" && $path != "$repo/"* && $repo != "$path/"* ]] ||
+    fail "$2 必须指向源码工作树之外的独立目录"
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  doctor)
+    scope=${2-all}
+    [[ $# -le 2 && $scope =~ ^(all|finance|frontend)$ ]] || { usage >&2; exit 2; } ;;
+  setup|setup-finance|setup-frontend)
+    [[ $# == 1 ]] || { usage >&2; exit 2; }
+    scope=${1#setup-}
+    if [[ $scope == setup ]]; then scope=all; fi ;;
+  build) scope=all ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+# 显式实例沿用既有解析顺序。普通开发机不会误用云盒子的默认实例。
+if [[ -z ${FERTILE_ROOT:-} && -z ${FERTILE_BOX_HOME:-} && -z ${FERTILE_PROFILE:-} ]]; then
+  FERTILE_ROOT="$HOME/fertile-dev"
+fi
+[[ -n ${FERTILE_ROOT:-} || ${FERTILE_BOX_HOME:-} != / ]] || fail "FERTILE_BOX_HOME 不能为 /"
+root=$(fertile_root)
+[[ $root == /* && $root != *[!a-zA-Z0-9_./-]* ]] || fail "FERTILE_ROOT 须为无空格的绝对路径"
+root=$(realpath -m -- "$root")
+[[ $root != / && $root != *[!a-zA-Z0-9_./-]* ]] || fail "FERTILE_ROOT 解析后不能为 / 或含空格"
+outside_checkout "$root" FERTILE_ROOT
+export FERTILE_ROOT="$root"
+
+if [[ $1 == build ]]; then
+  shift
+  [[ -f $root/env.sh ]] || fail "未找到 $root/env.sh，请先执行 bash scripts/dev.sh setup 或指定已有的 FERTILE_ROOT"
+  exec scripts/fertile build "$@"
+fi
+
+export FINANCE_BUILD_ROOT="${FINANCE_BUILD_ROOT:-$root/cache/finance}"
+export FINANCE_RESEARCH_TOOLCHAIN_ROOT="${FINANCE_RESEARCH_TOOLCHAIN_ROOT:-$root/tools/research}"
+env_file="$root/env.sh"
+if [[ $scope != frontend ]]; then
+  outside_checkout "$FINANCE_BUILD_ROOT" FINANCE_BUILD_ROOT
+  outside_checkout "$FINANCE_RESEARCH_TOOLCHAIN_ROOT" FINANCE_RESEARCH_TOOLCHAIN_ROOT
+  # 同一开发根已有完整工具链时，复用它，避免再装一套 LLVM 和 Rust。
+  if [[ $scope == finance && ! -f $env_file ]]; then
+    [[ $(realpath -m -- "$FINANCE_RESEARCH_TOOLCHAIN_ROOT") != "$root" ]] ||
+      fail "FINANCE_RESEARCH_TOOLCHAIN_ROOT 请使用独立子目录，避免覆盖部署用的 env.sh"
+    env_file="$FINANCE_RESEARCH_TOOLCHAIN_ROOT/env.sh"
+  fi
+fi
+if [[ $1 == doctor ]]; then
+  exec bash scripts/dev-doctor.sh "$scope" "$env_file"
+fi
+mkdir -p -- "$root" || fail "无法创建 $root，请设置可写的 FERTILE_ROOT"
+[[ -w $root && -x $root ]] || fail "请设置可写的 FERTILE_ROOT"
+
+# 只补齐缺失的检出。切换已在开发的分支会影响未提交的改动。
+ensure_checkout() {
+  local parent=$1 name=$2 path="$1/$2" head pin
+  if [[ ! -e $path/.git ]]; then
+    git -C "$parent" submodule update --init --checkout -- "$name"
+  fi
+  [[ -e $path/.git ]] || fail "$path 未初始化，请检查子模块配置和 Git 访问权限"
+  head=$(git -C "$path" rev-parse HEAD)
+  pin=$(git -C "$parent" rev-parse ":$name")
+  printf '%s HEAD %s\n' "$path" "$head"
+  if [[ $head != "$pin" ]]; then
+    printf '注意：%s 与锁定提交 %s 不同，保留当前检出。\n' "$path" "$pin" >&2
+  fi
+}
+
+# 大型的 Nautilus 检出留到系统依赖和工具链就绪之后。
+case $scope in
+  frontend)
+    ensure_checkout . frontend
+    bash scripts/bootstrap-box.sh --frontend
+    env_file="$root/frontend-env.sh" ;;
+  finance)
+    ensure_checkout . finance
+    if [[ $env_file != "$root/env.sh" ]] &&
+       { [[ ! -f $env_file ]] || ! bash scripts/dev-doctor.sh finance "$env_file" >/dev/null; }; then
+      bash finance/scripts/bootstrap-research.sh
+    fi ;;
+  all)
+    bash scripts/bootstrap-box.sh
+    ensure_checkout . finance
+    ensure_checkout . web
+    ensure_checkout . frontend ;;
+esac
+# shellcheck source=/dev/null
+source "$env_file"
+
+if [[ $scope != frontend ]]; then
+  python3 finance/scripts/sync-toolchain.py deploy/toolchain.env --check
+  ensure_checkout finance vendor/nautilus_trader
+fi
+if [[ $scope != finance ]]; then
+  (cd frontend && pnpm install --frozen-lockfile)
+fi
+if [[ $scope == all ]]; then
+  bash scripts/setup-supervisor.sh
+  rustup component add rustfmt clippy
+  (cd web && cargo fetch --locked)
+fi
+if [[ $scope != frontend ]]; then
+  export FINANCE_TOOLCHAIN_ENV="$env_file"
+  (cd finance && cargo fetch --locked)
+  # Nautilus 只能通过 finance 的源码构建入口安装。研究组保留该本地 wheel。
+  bash finance/scripts/build.sh
+  (
+    cd finance
+    UV_PROJECT_ENVIRONMENT="$FINANCE_BUILD_ROOT/venv" UV_CACHE_DIR="$FINANCE_BUILD_ROOT/uv-cache" \
+      uv sync --locked --only-group research --inexact --python "$(cat .python-version)"
+  )
+
+  requirements=scripts/requirements-python-static.txt
+  activation="$root/dev-env.sh"
+  if [[ $scope == finance ]]; then
+    requirements=finance/scripts/requirements-python-static.txt
+    activation="$root/finance-env.sh"
+  fi
+  checks="$root/tools/checks-$scope"
+  if [[ ! -x $checks/bin/python ]]; then uv venv --python python3 "$checks"; fi
+  uv pip install --python "$checks/bin/python" -r "$requirements"
+  # 使用独立的开发环境文件，保留 bootstrap 生成的部署环境。
+  tmp=$(mktemp "$root/.dev-env.XXXXXX")
+  {
+    printf 'source %q\n' "$env_file"
+    printf 'export FERTILE_ROOT=%q\n' "$root"
+    printf 'export FINANCE_TOOLCHAIN_ENV=%q\n' "$env_file"
+    printf 'export FINANCE_BUILD_ROOT=%q\n' "$FINANCE_BUILD_ROOT"
+    printf 'export FINANCE_RESEARCH_TOOLCHAIN_ROOT=%q\n' "$FINANCE_RESEARCH_TOOLCHAIN_ROOT"
+    printf 'export FERTILE_FINANCE_CHECK_PYTHON=%q\n' "$FINANCE_BUILD_ROOT/venv/bin/python"
+    printf "export PATH=%q:\"\$PATH\"\n" "$checks/bin"
+  } > "$tmp"
+  mv -fT -- "$tmp" "$activation"
+  env_file=$activation
+fi
+printf '安装完成。请在当前终端执行\n  source %q\n' "$env_file"

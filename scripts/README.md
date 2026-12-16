@@ -8,11 +8,18 @@
 
 格式检查先运行整个目录，只接受与基线字节完全相同的未格式化文件。Pyright 的存量匹配依据文件、诊断规则、表达式所在行、诊断文本和出现次数。新增诊断、修改后仍未格式化的文件或检查器运行错误都会使作业失败。修复存量时从基线删除已消失的条目。工具版本与分析依赖在开发检查依赖清单维护。
 
+## 开发入口自测
+
+在总仓根目录运行 `python3 -B tests/dev_setup_test.py -v`。测试在临时目录创建本地 Git 子模块，使用替身模拟安装和编译，检查分仓范围、重复执行、错误传播、开发分支保护与只读诊断。有 `just` 时还会运行参数转发测试。CI 会安装已校验的 just 并运行全部用例。系统包选择另用 `bash tests/bootstrap-packages.sh` 验证。
+
 ## 命令索引
 
 | 命令 | 输入与结果 |
 | --- | --- |
-| scripts/bootstrap-box.sh | 按 deploy/toolchain.env 安装持久工具和 PostgreSQL。重新执行可恢复系统包。`--system-packages` 输出当前发行版的 apt 包名。 |
+| scripts/dev.sh doctor [all\|finance\|frontend] | 离线诊断开发依赖、检出版本、权限和可用资源。缺失项返回非零。 |
+| scripts/dev.sh setup、setup-finance、setup-frontend | 按需初始化子模块和安装[全栈、回测研究或前端依赖](../docs/dev-environment.md#安装开发依赖)。安装后按输出提示加载开发环境。 |
+| scripts/dev.sh build | 在开发实例执行 `scripts/fertile build`，支持 `--ref` 和 `--stage-only`。 |
+| scripts/bootstrap-box.sh | 按 deploy/toolchain.env 安装持久工具和 PostgreSQL。重新执行可恢复系统包。`--system-packages` 输出当前发行版的 apt 包名。`--frontend` 只安装 Node.js 和 pnpm，生成独立的 `frontend-env.sh`。 |
 | scripts/check-toolchain.sh | 检查版本与可执行文件的安装前缀。 |
 | scripts/setup-supervisor.sh | 将锁定的 PyYAML 和 Supervisor 安装到 `$FERTILE_ROOT/tools/supervisor`，供 `scripts/healthwatch` 和 `scripts/fertile` 的 Python 控制端使用。详情见 [控制端 Python 依赖](../deploy/linux-server.md#控制端-python-依赖)。 |
 | scripts/fertile build [--ref SHA] | 从指定总仓提交的 gitlink 构建 finance、web、前端，校验产物并原子切换 current。 |

@@ -2,11 +2,47 @@
 
 构建和运行工具版本的维护源为 [deploy/toolchain.env](../deploy/toolchain.env)。本批选择 NautilusTrader v1.231.0（27a8e54e7ac3c57d6cbf8891f0283dfbaee97317），这是 GitHub Latest 且 prerelease=false 的 release；项目自身仍标 Beta。其 rust-toolchain / MSRV 为 1.97.1，Python 范围 >=3.12,<3.15，uv 必须 0.11.33。上游要求 clang 与 lld，未指定最低 clang 版本；本系统锁定 LLVM 22.1.8。其他精确版本见该文件，不在本文维护第二张版本表。
 
+## 安装开发依赖
+
+在总仓根目录运行。本节的安装、诊断和构建命令都支持 `bash scripts/dev.sh <命令>` 和 `just <命令>` 两种写法。新机器可先用 Bash，已有 just 时直接运行 `just` 查看命令列表。以只做前端开发为例，按以下步骤安装并检查。
+
+```bash
+git clone https://github.com/viramoon/fertile.git
+cd fertile
+export FERTILE_ROOT="$HOME/fertile-dev"
+bash scripts/dev.sh setup-frontend
+source "$FERTILE_ROOT/frontend-env.sh"
+bash scripts/dev.sh doctor frontend
+(cd frontend && pnpm dev)
+```
+
+| 命令 | 准备内容 | 成功后加载的文件 |
+| --- | --- | --- |
+| `setup-frontend` | 只检出 frontend，安装锁定的 Node.js、pnpm，执行 `pnpm install --frozen-lockfile`。不调用 apt，不安装 Rust 和 PostgreSQL。 | `$FERTILE_ROOT/frontend-env.sh` |
+| `setup-finance` | 检出 finance 和嵌套的 Nautilus 源码，使用研究工具链，预取 Cargo 依赖，构建并验证源码 wheel，在同一虚拟环境同步 `research` 组，另装静态检查工具。 | `$FERTILE_ROOT/finance-env.sh` |
+| `setup` | 检出三个子模块和 Nautilus，运行完整 bootstrap，准备前端、Finance 研究依赖、Web 的 Cargo 依赖、rustfmt、Clippy、Supervisor、PyYAML 和静态检查工具。 | `$FERTILE_ROOT/dev-env.sh` |
+
+开发机未指定实例时使用 `$HOME/fertile-dev`。已设置 `FERTILE_ROOT`、`FERTILE_BOX_HOME` 或 `FERTILE_PROFILE` 时，沿用[实例根选择顺序](../deploy/bootstrap.md)。根目录使用源码目录之外、可写且无空格的绝对路径。安装脚本不会修改登录 Shell 配置。每次打开终端后，按安装命令最后的提示加载对应文件。完整 bootstrap 的 `env.sh` 仍供部署脚本使用，单独安装前端会保留该文件。
+
+安装只初始化所需且尚未检出的子模块。已检出的开发分支和未提交改动会保留。提交偏离 gitlink 时会提示，Nautilus 源码和工具链版本仍须符合锁定要求。已有下载和编译缓存可复用，失败后修复原因并重跑同一安装命令。安装不会初始化数据库、执行迁移、启动服务或安装 IB Gateway。
+
+### 前置条件与诊断
+
+使用 Linux x86_64。新机器先准备 Bash、Git、curl、CA 证书、tar、gzip、xz 和常用 GNU 工具。完整工具链支持 Ubuntu 24.04 和 Debian 12。缺失的系统包需要管理员安装，或允许安装脚本用非交互式 sudo 执行 apt。运行 `bash scripts/bootstrap-box.sh --system-packages` 可查看完整清单。研究精简安装按 finance 的 Ubuntu 24.04 指南运行，首次准备工具链时需要 apt 权限。
+
+首次编译 Nautilus 建议预留至少 40 GiB 可用磁盘与 8 GiB 内存，完整构建还需要 Web 和前端的产物空间。`setup-finance` 在同一根已有 `env.sh` 时复用完整工具链。独立研究工具默认位于 `$FERTILE_ROOT/tools/research`，构建与 wheel 缓存默认位于 `$FERTILE_ROOT/cache/finance`，分别支持 `FINANCE_RESEARCH_TOOLCHAIN_ROOT` 和 `FINANCE_BUILD_ROOT` 覆盖。研究依赖通过 `uv sync --locked --only-group research --inexact` 同步，保留从源码安装的 Nautilus。
+
+`just doctor` 检查全栈开发环境。`just doctor frontend` 和 `just doctor finance` 只检查对应范围。诊断可在安装前和安装后运行，无需提前加载环境文件。它读取选定目录下的工具版本、子模块、目录权限、系统包和资源信息，不拉取代码、不执行安装、不读取实例密钥。新机器缺少依赖时退出码为 1，按提示准备后重跑。仅有提醒时退出码为 0，例如可用空间低于首次编译建议或尚未准备契约检查工具。Bash 入口的参数错误返回 2。
+
+### 构建与启动
+
+全栈开发机完成 `just setup` 后，按提示加载 `dev-env.sh`。`just build` 调用 `scripts/fertile build`，按总仓提交固定的子模块版本构建，默认切换该实例的 `current`。它不会把各工作树的未提交修改打入发布包。只验证构建、保留原有 `current` 时用 `just build --stage-only`，可同时传 `--ref <提交>`。部署与启动见[普通服务器部署](../deploy/linux-server.md)和[构建流程](../deploy/build.md)。
+
 ## 在开发机运行分仓检查
 
 在独立开发检出中准备锁定工具链、子模块和各仓依赖。可从 just 的官方发布页下载适合本机的二进制，按同版本 `SHA256SUMS` 校验后解压到开发目录，并把该目录加入 `PATH`。目前用 just 1.54.0 验证。各入口由 [Justfile](../Justfile) 编排。[just 官方发布](https://github.com/casey/just/releases)
 
-为总仓静态检查准备开发虚拟环境。Finance 的 unittest 使用该仓已按锁文件和 Nautilus 源码准备好的 Python 环境，可给 `FERTILE_FINANCE_CHECK_PYTHON` 指定解释器的绝对路径。默认使用 `PATH` 中的 `python`。
+运行 `just setup` 并加载 `dev-env.sh` 后，开发检查工具与 Finance 测试解释器已配置，可直接运行相应的 `just check-…` 命令。完整契约检查另需 JDK 17 或更高版本、unzip、patch 和 flock，见[契约验证](../contracts/README.md#验证)。仅使用基础 bootstrap 时，也可手工准备静态检查虚拟环境。`FERTILE_FINANCE_CHECK_PYTHON` 指定已按锁文件和 Nautilus 源码准备好的 Finance 解释器，未设置时使用 `PATH` 中的 `python`。
 
 ```sh
 check_tools=$(mktemp -d)

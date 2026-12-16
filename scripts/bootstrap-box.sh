@@ -41,7 +41,7 @@ apt_run() {
   local apt=(apt-get)
   if (( EUID != 0 )); then
     command -v sudo >/dev/null || { echo "缺少系统依赖；请由管理员安装，或在有 sudo 的主机运行。" >&2; return 1; }
-    apt=(sudo -n --preserve-env=HTTP_PROXY,HTTPS_PROXY,NO_PROXY,http_proxy,https_proxy,no_proxy,SSL_CERT_FILE apt-get)
+    apt=(sudo -n '--preserve-env=HTTP_PROXY,HTTPS_PROXY,NO_PROXY,http_proxy,https_proxy,no_proxy,SSL_CERT_FILE' apt-get)
   fi
   "${apt[@]}" -o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 "$@"
 }
@@ -61,14 +61,13 @@ system_deps() {
   fi
 }
 
-if (( $# )); then
-  if [[ $# -ne 1 || $1 != --system-packages ]]; then
-    echo '用法：scripts/bootstrap-box.sh [--system-packages]' >&2
-    exit 2
-  fi
-  system_packages
-  exit
-fi
+frontend_only=false
+case "$#:${1:-}" in
+  0:) ;;
+  1:--system-packages) system_packages; exit ;;
+  1:--frontend) frontend_only=true ;;
+  *) echo '用法：scripts/bootstrap-box.sh [--system-packages | --frontend]' >&2; exit 2 ;;
+esac
 
 source "$repo/deploy/toolchain.env"
 # shellcheck source=/dev/null
@@ -91,8 +90,12 @@ export FERTILE_ROOT="$root"
 tools="$root/tools"
 cache="$root/cache"
 bin="$root/bin"
-mkdir -p "$tools" "$cache/downloads" "$bin" "$root/logs" "$root/run" "$root/data"
-trap 'code=$?; echo "初始化失败（退出码 $code）。保留缓存；修复日志中的问题后重新执行 scripts/bootstrap-box.sh。" >&2; exit "$code"' ERR
+mkdir -p "$tools" "$cache/downloads" "$bin"
+bootstrap_failed() {
+  printf '初始化失败（退出码 %s）。保留缓存，请修复问题后重试原命令。\n' "$1" >&2
+  exit "$1"
+}
+trap 'bootstrap_failed "$?"' ERR
 
 log() { printf '%s\n' "$*"; }
 download() {
@@ -102,6 +105,51 @@ download() {
     --connect-timeout 20 --max-time 1800 "$url" -o "$path.part"
   mv -- "$path.part" "$path"
 }
+
+node_dir="$tools/node-$NODE_VERSION"
+install_frontend_tools() {
+  local node_archive pnpm_dir
+  if [[ -x "$node_dir/bin/node" ]] && [[ "$("$node_dir/bin/node" --version)" = "v$NODE_VERSION" ]]; then
+    log "SKIP node $NODE_VERSION"
+  else
+    log "INSTALL node $NODE_VERSION"
+    node_archive="node-v$NODE_VERSION-linux-x64.tar.xz"
+    download "https://nodejs.org/dist/v$NODE_VERSION/$node_archive" "$cache/downloads/$node_archive"
+    download "https://nodejs.org/dist/v$NODE_VERSION/SHASUMS256.txt" "$cache/downloads/node-$NODE_VERSION-SHASUMS256.txt"
+    (cd "$cache/downloads"; grep " $node_archive\$" "node-$NODE_VERSION-SHASUMS256.txt" | sha256sum --check -)
+    mkdir -p "$node_dir"
+    tar -xJf "$cache/downloads/$node_archive" --strip-components=1 -C "$node_dir"
+  fi
+  pnpm_dir="$tools/pnpm-$PNPM_VERSION"
+  if [[ -x "$pnpm_dir/pnpm" ]] && [[ "$("$pnpm_dir/pnpm" --version)" = "$PNPM_VERSION" ]]; then
+    log "SKIP pnpm $PNPM_VERSION"
+  else
+    log "INSTALL pnpm $PNPM_VERSION"
+    download "https://registry.npmjs.org/@pnpm/exe.linux-x64/-/exe.linux-x64-$PNPM_VERSION.tgz" "$cache/downloads/pnpm-native-$PNPM_VERSION.tgz"
+    mkdir -p "$pnpm_dir"
+    tar -xzf "$cache/downloads/pnpm-native-$PNPM_VERSION.tgz" --strip-components=1 -C "$pnpm_dir"
+    chmod +x "$pnpm_dir/pnpm"
+  fi
+  ln -sfn "$pnpm_dir/pnpm" "$bin/pnpm"
+  [[ $("$node_dir/bin/node" --version) == "v$NODE_VERSION" ]]
+  [[ $("$bin/pnpm" --version) == "$PNPM_VERSION" ]]
+}
+
+# 前端开发只需要这两项。单独生成环境文件，保留同一根下的完整工具链。
+if $frontend_only; then
+  install_frontend_tools
+  env_tmp=$(mktemp "$root/.frontend-env.XXXXXX")
+  {
+    printf 'export FERTILE_ROOT=%q\n' "$root"
+    printf 'export PNPM_HOME=%q\nexport npm_config_cache=%q\n' "$tools/pnpm-home" "$cache/npm"
+    printf "export PATH=%q:\"\$PATH\"\n" "$bin:$node_dir/bin"
+  } > "$env_tmp"
+  mv -fT -- "$env_tmp" "$root/frontend-env.sh"
+  log "READY source $root/frontend-env.sh"
+  exit 0
+fi
+
+mkdir -p "$root/logs" "$root/run" "$root/data"
 system_deps
 
 export RUSTUP_HOME="$tools/rustup" CARGO_HOME="$tools/cargo" RUSTUP_TOOLCHAIN="$RUST_VERSION"
@@ -138,29 +186,7 @@ fi
 ln -sfn "$python_path" "$bin/python"
 ln -sfn "$python_path" "$bin/python3"
 
-node_dir="$tools/node-$NODE_VERSION"
-if [[ -x "$node_dir/bin/node" ]] && [[ "$("$node_dir/bin/node" --version)" = "v$NODE_VERSION" ]]; then
-  log "SKIP node $NODE_VERSION"
-else
-  log "INSTALL node $NODE_VERSION"
-  node_archive="node-v$NODE_VERSION-linux-x64.tar.xz"
-  download "https://nodejs.org/dist/v$NODE_VERSION/$node_archive" "$cache/downloads/$node_archive"
-  download "https://nodejs.org/dist/v$NODE_VERSION/SHASUMS256.txt" "$cache/downloads/node-$NODE_VERSION-SHASUMS256.txt"
-  (cd "$cache/downloads"; grep " $node_archive\$" "node-$NODE_VERSION-SHASUMS256.txt" | sha256sum --check -)
-  mkdir -p "$node_dir"
-  tar -xJf "$cache/downloads/$node_archive" --strip-components=1 -C "$node_dir"
-fi
-pnpm_dir="$tools/pnpm-$PNPM_VERSION"
-if [[ -x "$pnpm_dir/pnpm" ]] && [[ "$("$pnpm_dir/pnpm" --version)" = "$PNPM_VERSION" ]]; then
-  log "SKIP pnpm $PNPM_VERSION"
-else
-  log "INSTALL pnpm $PNPM_VERSION"
-  download "https://registry.npmjs.org/@pnpm/exe.linux-x64/-/exe.linux-x64-$PNPM_VERSION.tgz" "$cache/downloads/pnpm-native-$PNPM_VERSION.tgz"
-  mkdir -p "$pnpm_dir"
-  tar -xzf "$cache/downloads/pnpm-native-$PNPM_VERSION.tgz" --strip-components=1 -C "$pnpm_dir"
-  chmod +x "$pnpm_dir/pnpm"
-fi
-ln -sfn "$pnpm_dir/pnpm" "$bin/pnpm"
+install_frontend_tools
 
 llvm_dir="$tools/llvm-$LLVM_VERSION"
 if [[ -x "$llvm_dir/bin/clang" ]] &&
@@ -190,10 +216,11 @@ env_tmp=$(mktemp "$root/.env.XXXXXX")
   printf 'export CARGO_TARGET_DIR=%q\nexport LIBCLANG_PATH=%q\n' "$cache/cargo-target" "$llvm_dir/lib"
   printf 'export PNPM_HOME=%q\nexport npm_config_cache=%q\n' "$tools/pnpm-home" "$cache/npm"
   printf 'export UV_PYTHON_PREFERENCE=only-managed\n'
-  printf 'export PATH=%q:"$PATH"\n' "$bin:$CARGO_HOME/bin:$node_dir/bin:$llvm_dir/bin:$pg_dir/bin"
-  printf 'export LD_LIBRARY_PATH=%q"${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n' "$llvm_dir/lib:$(dirname "$(dirname "$python_path")")/lib"
+  printf "export PATH=%q:\"\$PATH\"\n" "$bin:$CARGO_HOME/bin:$node_dir/bin:$llvm_dir/bin:$pg_dir/bin"
+  printf "export LD_LIBRARY_PATH=%q\"\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"\n" "$llvm_dir/lib:$(dirname "$(dirname "$python_path")")/lib"
 } > "$env_tmp"
 if cmp -s "$env_tmp" "$root/env.sh"; then rm "$env_tmp"; else mv "$env_tmp" "$root/env.sh"; fi
+# shellcheck source=/dev/null
 source "$root/env.sh"
 if [[ -x "$pg_dir/bin/pg_ctl" ]] && [[ "$("$pg_dir/bin/pg_ctl" --version)" = "pg_ctl (PostgreSQL) $POSTGRES_VERSION" ]]; then
   log "SKIP postgres $POSTGRES_VERSION"
