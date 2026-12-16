@@ -9,9 +9,10 @@ source scripts/runtime-root.sh
 usage() {
   cat <<'HELP'
 用法：bash scripts/dev.sh <命令>
-  doctor [all|finance|frontend]   只读检查所选环境
+  doctor [all|finance|frontend|colab]  只读检查所选环境
   setup                           安装全栈开发依赖
   setup-finance                   安装回测和研究依赖
+  setup-colab                     只安装 Colab 研究控制端，不登录 Google
   setup-frontend                  安装前端依赖
   build [--ref SHA] [--stage-only] 按总仓提交构建，默认切换 current
 HELP
@@ -30,8 +31,8 @@ case "${1:-}" in
   -h|--help) usage; exit 0 ;;
   doctor)
     scope=${2-all}
-    [[ $# -le 2 && $scope =~ ^(all|finance|frontend)$ ]] || { usage >&2; exit 2; } ;;
-  setup|setup-finance|setup-frontend)
+    [[ $# -le 2 && $scope =~ ^(all|finance|frontend|colab)$ ]] || { usage >&2; exit 2; } ;;
+  setup|setup-finance|setup-frontend|setup-colab)
     [[ $# == 1 ]] || { usage >&2; exit 2; }
     scope=${1#setup-}
     if [[ $scope == setup ]]; then scope=all; fi ;;
@@ -60,7 +61,9 @@ fi
 export FINANCE_BUILD_ROOT="${FINANCE_BUILD_ROOT:-$root/cache/finance}"
 export FINANCE_RESEARCH_TOOLCHAIN_ROOT="${FINANCE_RESEARCH_TOOLCHAIN_ROOT:-$root/tools/research}"
 env_file="$root/env.sh"
-if [[ $scope != frontend ]]; then
+if [[ $scope == colab ]]; then
+  env_file="$root/colab-env.sh"
+elif [[ $scope != frontend ]]; then
   outside_checkout "$FINANCE_BUILD_ROOT" FINANCE_BUILD_ROOT
   outside_checkout "$FINANCE_RESEARCH_TOOLCHAIN_ROOT" FINANCE_RESEARCH_TOOLCHAIN_ROOT
   # 同一开发根已有完整工具链时，复用它，避免再装一套 LLVM 和 Rust。
@@ -93,6 +96,13 @@ ensure_checkout() {
 
 # 大型的 Nautilus 检出留到系统依赖和工具链就绪之后。
 case $scope in
+  colab)
+    ensure_checkout . finance
+    source deploy/toolchain.env
+    source scripts/colab-tools.sh
+    install_colab
+    printf '控制端安装完成。Google 授权须手动进行。请在当前终端执行\n  source %q\n' "$env_file"
+    exit 0 ;;
   frontend)
     ensure_checkout . frontend
     bash scripts/bootstrap-box.sh --frontend

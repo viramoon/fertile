@@ -79,6 +79,8 @@ jobs:
           source deploy/toolchain.env
           test "$(git -C finance/vendor/nautilus_trader rev-parse HEAD)" = "$NAUTILUS_COMMIT"
           git config --global --remove-section credential.https://github.com
+      - name: Verify isolated Colab tools and synthetic research without Google access
+        run: bash tests/colab-setup.sh
       - name: Prepare disposable runner
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc

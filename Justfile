@@ -12,11 +12,15 @@ setup:
 setup-finance:
     @bash scripts/dev.sh setup-finance
 
+# 只准备 Colab 研究控制端，不登录 Google
+setup-colab:
+    @bash scripts/dev.sh setup-colab
+
 # 只安装 Node.js、pnpm 和前端依赖
 setup-frontend:
     @bash scripts/dev.sh setup-frontend
 
-# 离线检查 all、finance 或 frontend 环境
+# 离线检查 all、finance、frontend 或单独的 colab 环境
 doctor scope="all":
     @bash scripts/dev.sh doctor {{ quote(scope) }}
 
