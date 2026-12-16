@@ -1,20 +1,45 @@
 finance_python := env_var_or_default("FERTILE_FINANCE_CHECK_PYTHON", "python")
 
-[working-directory: 'frontend']
+# 列出常用入口。无参数时不安装依赖，也不启动服务。
+default:
+    @{{ quote(just_executable()) }} --list
+
+# 准备全栈开发环境，完成后按提示加载环境文件
+setup:
+    @bash scripts/dev.sh setup
+
+# 只准备 Finance 的回测与研究环境
+setup-finance:
+    @bash scripts/dev.sh setup-finance
+
+# 只安装 Node.js、pnpm 和前端依赖
+setup-frontend:
+    @bash scripts/dev.sh setup-frontend
+
+# 离线检查 all、finance 或 frontend 环境
+doctor scope="all":
+    @bash scripts/dev.sh doctor {{ quote(scope) }}
+
+# 按总仓提交构建，支持 --ref 和 --stage-only
+[positional-arguments]
+build *args:
+    @bash scripts/dev.sh build "$@"
+
+[working-directory('frontend')]
 check-frontend: (show-checkout "frontend")
     pnpm typecheck
     pnpm lint
     pnpm test
     pnpm build
 
-[working-directory: 'web']
+[working-directory('web')]
 check-web: (show-checkout "web")
     cargo fmt --all -- --check
     SQLX_OFFLINE=true cargo clippy --workspace --locked --all-targets -- -D warnings
     SQLX_OFFLINE=true cargo test --workspace --locked --test finance_client_wire --test quality_publish
     SQLX_OFFLINE=true cargo test --workspace --locked --doc
 
-[working-directory: 'finance']
+[working-directory('finance')]
 check-finance: (show-checkout "finance")
     #!/usr/bin/env bash
     set -eu
@@ -23,7 +48,7 @@ check-finance: (show-checkout "finance")
     mkdir "$test_root/data" "$test_root/research"
     export FERTILE_DATA_ROOT="$test_root/data" FERTILE_RESEARCH_ROOT="$test_root/research"
     export FINANCE_STRATEGY_BIN=${FINANCE_STRATEGY_BIN:-$(realpath -m "${CARGO_TARGET_DIR:-target}/debug/finance-strategy")}
-    python_executable={{quote(finance_python)}}
+    python_executable={{ quote(finance_python) }}
     status=0
     cargo test --workspace --locked || status=1
     PYTHONPATH=python "$python_executable" -B -m unittest discover -s tests -v || status=1
@@ -54,11 +79,11 @@ check-all:
     #!/usr/bin/env bash
     status=0
     for recipe in check-frontend check-web check-finance check-scripts check-contracts; do
-        {{quote(just_executable())}} --justfile {{quote(justfile())}} "$recipe" || status=1
+        {{ quote(just_executable()) }} --justfile {{ quote(justfile()) }} "$recipe" || status=1
     done
     exit "$status"
 
 [private]
 show-checkout module:
-    @prefix=$(git -C {{module}} rev-parse --show-prefix) && test -z "$prefix" || { echo 'Initialize the {{module}} submodule before running this check.' >&2; exit 1; }
-    @commit=$(git -C {{module}} rev-parse --verify HEAD) && printf '%s HEAD %s\n' {{module}} "$commit"
+    @prefix=$(git -C {{ module }} rev-parse --show-prefix) && test -z "$prefix" || { echo 'Initialize the {{ module }} submodule before running this check.' >&2; exit 1; }
+    @commit=$(git -C {{ module }} rev-parse --verify HEAD) && printf '%s HEAD %s\n' {{ module }} "$commit"

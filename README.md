@@ -2,7 +2,21 @@
 
 fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部署在同一台 Linux 主机上。浏览器访问 web，web 经 HTTP 调用 finance。finance 将行情写入 Nautilus Parquet catalog，worker 从持久队列执行回测。PostgreSQL 保存 web 的 app 和 blog 数据。券商接入范围为 IBKR 只读行情，默认 paper，live 需要专用用户名和账户白名单。
 
-## 如何使用
+## 开发机快速安装
+
+在总仓根目录按任务选择一条命令。新机器没有 `just` 时可直接使用 Bash，安装会按需初始化缺失的子模块。
+
+| 场景 | just 命令 | Bash 命令 |
+| --- | --- | --- |
+| 查看缺失项，不安装 | `just doctor` | `bash scripts/dev.sh doctor` |
+| 完整开发环境 | `just setup` | `bash scripts/dev.sh setup` |
+| 本地回测和研究 | `just setup-finance` | `bash scripts/dev.sh setup-finance` |
+| 仅前端 | `just setup-frontend` | `bash scripts/dev.sh setup-frontend` |
+| 按总仓提交构建 | `just build` | `bash scripts/dev.sh build` |
+
+首次使用建议指定独立的 `FERTILE_ROOT`，例如 `export FERTILE_ROOT="$HOME/fertile-dev"`。安装成功后，复制最后一行 `source` 命令加载环境。安装不会启动服务或连接券商。构建默认切换该实例的 `current`，只暂存产物可用 `just build --stage-only`。分仓诊断、空间要求和示例见[开发环境](docs/dev-environment.md)。
+
+## 部署与启动
 
 Ubuntu 24.04 和 Debian 12（x86_64）的普通服务器按[部署指南](deploy/linux-server.md)准备运行账户、构建并安装 systemd 服务。无 systemd 的主机可使用 supervisord，容器以 tini 包装前台 supervisord。两种守护器共用一份进程清单，本地压测盒子的部署与恢复由 Ruler 管理。
 
