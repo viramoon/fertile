@@ -11,6 +11,7 @@
     {
       "name": "finance-api", "systemd": true, "role": "reader", "after": ["postgres"],
       "directory": "${release}/finance", "command": ["${release}/bin/finance-api"],
+      "market_radar_volume": "${data}/market-radar",
       "volumes": {
         "${data}/finance-state/backtests": "rw",
         "${data}/catalog": "ro",

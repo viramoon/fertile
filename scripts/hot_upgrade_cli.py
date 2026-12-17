@@ -36,6 +36,7 @@ INSTANCE_ENV = {
     "PGHOST",
     "PGPORT",
     "FINANCE_BASE_URL",
+    "FINANCE_MARKET_RADAR_FILE",
     "FINANCE_API_PORT",
     "FINANCE_COLLECTOR_BIND",
     "WEB_PORT",
@@ -243,6 +244,11 @@ class Systemd:
         ):
             raise ValueError(f"service outside the installed systemd baseline: {name}")
         return unit, state
+
+    def check_radar(self, service):
+        unit, _ = self.unit("finance-api")
+        if units.installed_radar(ctl.ROOT, unit) != ("FINANCE_MARKET_RADAR_FILE" in service["env"]):
+            raise ValueError("market radar deployment and service plan disagree")
 
     def pid(self, name):
         _, state = self.unit(name)
@@ -460,6 +466,12 @@ class Handoff:
                     raise ValueError(
                         "projector cutover hook must acknowledge with an empty JSON object"
                     )
+            if self.name == "finance-api":
+                if isinstance(self.manager, Systemd):
+                    self.manager.check_radar(self.service)
+                if self.service["env"].get("FINANCE_MARKET_RADAR_FILE"):
+                    # Check the validated file identity once more after the warmup.
+                    ctl.local_environment(self.service)
             self.close_candidate()
             self.manager.stop(self.name)
             self.start_target(record)
@@ -548,6 +560,12 @@ def upgrade(args, hook):
                 raise ValueError("active supervisor plan and selected release disagree")
             if any(running["env"].get(key) != current["env"].get(key) for key in INSTANCE_ENV):
                 raise ValueError("instance settings changed since the incumbent started")
+            if running.get("market_radar_version") != current.get("market_radar_version"):
+                raise ValueError("market radar configuration changed. Run fertile ensure first")
+        if name == "finance-api":
+            if isinstance(manager, Systemd):
+                manager.check_radar(candidate)
+            ctl.preflight_market_radar(candidate)
         role = current["role"]
         if role in {"notifier", "decision"}:
             role = "worker"

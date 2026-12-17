@@ -32,6 +32,17 @@ components:
       finance-live-decision: {command: current/finance/scripts/finance-decision, status: integration-template, required_args: [--plan, --replay], default_enabled: false}
     market_state: {wal: finance-state/market-wal, projection: finance-state/market-projection, catalog: catalog/market-events}
     option_history: {mode: in-process-paper-read-only, databento_default: disabled}
+    market_radar:
+      owner: finance-api
+      default_enabled: false
+      enable_env: FERTILE_ENABLE_MARKET_RADAR
+      private_file: secrets/market-radar.yaml
+      private_storage: "${data}/market-radar"
+      backup: false
+      preflight: current/bin/finance-api check-market-radar
+      routes: [/api/v1/market/radar, /api/v1/market/radar/alerts, /api/v1/market/radar/interest]
+      dashboard: /market/radar
+      legacy_interest: /api/v1/options/open-interest
     health: {live: /healthz/live, ready: /healthz/ready, market: /api/v1/market/status}
   - name: web
     submodule: web

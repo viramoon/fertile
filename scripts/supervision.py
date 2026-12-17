@@ -87,6 +87,7 @@ NOTIFIER_SETTINGS = {
 ENABLE_SETTINGS = {
     "FERTILE_ENABLE_FINANCE_HYPERLIQUID",
     "FERTILE_ENABLE_FINANCE_PROJECTOR",
+    "FERTILE_ENABLE_MARKET_RADAR",
     "FERTILE_ENABLE_WEB_NOTIFIER",
 }
 ROLLBACK_DB_ENV_FILE = "web-rollback-database.env"
@@ -231,6 +232,11 @@ def check_secret(path):
     return ""
 
 
+def radar_version(path):
+    info = path.lstat()
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
 def port(value):
     n = int(value)
     if not 1 <= n <= 65535:
@@ -341,7 +347,41 @@ def local_environment(service):
             env[AUTO_RESTART_TIME] = config.restart_time
     if service.get("pinned") and "WEB_STATIC_ROOT" in env:
         env["WEB_AUTO_MIGRATE"] = "false"
+    # The temporary listener overlaps the incumbent. Only the final process
+    # may own the data directory and subscribe to IBKR / Theta.
+    env.pop("FINANCE_MARKET_RADAR_FILE", None)
+    radar_file = service["env"].get("FINANCE_MARKET_RADAR_FILE")
+    if radar_file and service.get("handoff_name") != "finance-api":
+        path = ROOT / "secrets/market-radar.yaml"
+        if radar_file != str(path) or check_secret(path):
+            raise ValueError("invalid market radar configuration file")
+        if service.get("market_radar_version") != radar_version(path):
+            raise ValueError("market radar configuration changed. Rebuild the service plan")
+        env["FINANCE_MARKET_RADAR_FILE"] = radar_file
     return env
+
+
+def preflight_market_radar(service):
+    if service.get("skip", "").startswith("market_radar_"):
+        raise ValueError(f"finance-api: {service['skip']}")
+    if not service.get("env", {}).get("FINANCE_MARKET_RADAR_FILE"):
+        return
+    # Use the selected binary's parser and owner checks. It must not obtain
+    # the incumbent's writer lock or consume any market data lines.
+    try:
+        result = subprocess.run(
+            [service["command"][0], "check-market-radar"],
+            env=local_environment(service),
+            cwd=service["directory"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("market radar configuration check timed out") from error
+    if result.returncode:
+        raise ValueError("market radar preflight failed. Check the private file and data root")
 
 
 def rollback_database_url(value, database):
@@ -382,6 +422,9 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         pins = selections(ROOT, release)
     settings = runtime_settings()
     settings.update(settings_overrides or {})
+    radar = settings.get("FERTILE_ENABLE_MARKET_RADAR", "0")
+    if radar not in {"0", "1"}:
+        raise ValueError("FERTILE_ENABLE_MARKET_RADAR must be 0 or 1")
     profile = settings.get("FERTILE_PROFILE", "cloudbox")
     if profile not in ("cloudbox", "stable"):
         raise ValueError("unsupported profile")
@@ -399,7 +442,7 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         except GatewayError as error:
             ib_error = str(error)
     research_base = ROOT / "data/research"
-    from runtime_root import research_root
+    from runtime_root import research_root, service_volumes
 
     research = research_root(ROOT, data, settings)
     web_db = settings.get("FERTILE_WEB_DATABASE", "web")
@@ -618,12 +661,22 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             or not 1 <= stop_seconds <= MAX_STOP_SECONDS
         ):
             raise ValueError(f"{name}: invalid service limits")
-        volumes = {expand(path): mode for path, mode in metadata.get("volumes", {}).items()}
+        volumes = {expand(p): mode for p, mode in service_volumes(metadata, settings).items()}
         if any(
             not Path(path).is_absolute() or mode not in {"ro", "rw"}
             for path, mode in volumes.items()
         ):
             raise ValueError(f"{name}: invalid service volumes")
+        env.pop("FINANCE_MARKET_RADAR_FILE", None)
+        if name == "finance-api" and radar == "1":
+            if not row.get("market_radar_volume"):
+                skip = skip or "market_radar_release_incompatible"
+            elif not skip:
+                path = ROOT / "secrets/market-radar.yaml"
+                if problem := check_secret(path):
+                    skip = f"market_radar_{problem}"
+                else:
+                    env["FINANCE_MARKET_RADAR_FILE"] = str(path)
         startup = metadata.get("startup", "process")
         if startup not in {"postgres", "process"}:
             raise ValueError(f"{name}: invalid startup check")
@@ -647,6 +700,10 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             live_url=expand(row["live"]) if row.get("live") else None,
             ready_url=expand(row["ready"]) if row.get("ready") else None,
         )
+        if "FINANCE_MARKET_RADAR_FILE" in env:
+            services[name]["market_radar_version"] = radar_version(
+                ROOT / "secrets/market-radar.yaml"
+            )
         if ib_selected is not None:
             services[name].update(ibkr_selection=ib_selected, ibkr_client=ib_client)
         if rollback_web_process:
@@ -1290,6 +1347,7 @@ def prepare_supervisor_plan():
     svc = plan["services"]
     if plan["default"]:
         prepare_data_root(plan)
+        preflight_market_radar(svc.get("finance-api", {}))
         if "postgres" in svc and not svc["postgres"]["skip"]:
             subprocess.run(
                 [Path(plan["release"]) / "fertile/scripts/postgres.sh", "init"],
@@ -1663,6 +1721,12 @@ def main():
             svc = plan["services"].get(args.name)
             if not svc or svc["skip"]:
                 raise ValueError(f"service unavailable: {args.name}")
+            if args.name == "finance-api" and args.action == "restart":
+                requested = runtime_settings().get("FERTILE_ENABLE_MARKET_RADAR", "0")
+                active = "1" if svc["env"].get("FINANCE_MARKET_RADAR_FILE") else "0"
+                if requested != active:
+                    raise ValueError("market radar setting changed. Run fertile ensure first")
+                preflight_market_radar(svc)
             stop_group(api, args.name)
             if args.action == "stop":
                 return

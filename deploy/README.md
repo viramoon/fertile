@@ -14,7 +14,7 @@ finance API 和采集器分别在本机环回的 8081、8082 端口提供健康�
 
 | 进程 | 在 `${data}` 内声明为可写 | 只读数据目录 |
 | --- | --- | --- |
-| `finance-api` | `finance-state/backtests` | `catalog`、`finance-state/{bars,collector,decisions,factor-research,market-projection,market-wal}` 以及 `${research}` |
+| `finance-api` | `finance-state/backtests`，启用[市场雷达](../docs/configuration.md#市场雷达)后增加独占的 `market-radar` | `catalog`、`finance-state/{bars,collector,decisions,factor-research,market-projection,market-wal}` 以及 `${research}` |
 | `finance-collector` | `catalog`、`finance-state/collector` | |
 | `finance-backtest-worker` | `finance-state/backtests` | `${research}` |
 

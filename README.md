@@ -2,6 +2,8 @@
 
 fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部署在同一台 Linux 主机上。浏览器访问 web，web 经 HTTP 调用 finance。finance 将行情写入 Nautilus Parquet catalog，worker 从持久队列执行回测。PostgreSQL 保存 web 的 app 和 blog 数据。券商接入范围为 IBKR 只读行情，默认 paper，live 需要专用用户名和账户白名单。
 
+[市场雷达](docs/configuration.md#市场雷达) 可选启用。从仪表盘进入 `/market/radar` 看盘前候选、IBKR 底层覆盖、ThetaData 全期限大单与每日 OI、0DTE 和盘后漏报。无需账户可打开 `/market/radar?market=replay`。IBKR OPRA 的两日接收时间轴和 0DTE 专注面板另见 `/options/interest?market=replay`。
+
 ## 开发机快速安装
 
 在总仓根目录按任务选择一条命令。新机器没有 `just` 时可直接使用 Bash，安装会按需初始化缺失的子模块。

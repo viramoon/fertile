@@ -18,6 +18,7 @@
 | FINANCE_COLLECTOR_CONFIG | 指向当前行情源的配置。 |
 | IB_GATEWAY_ADDRESS | 本机 Gateway 地址 `host:port`。默认 paper 为 `127.0.0.1:4002`，live 为 `127.0.0.1:4001`。端口须与所属账户模式匹配。`localhost` 按 `127.0.0.1` 处理，受管 Gateway 只监听 IPv4 回环。 |
 | IB_GATEWAY_AUTO_RESTART_TIME | IBC 每日自动重启时间，24 小时制 `HH:MM`，时区为 UTC，默认 `23:45`。live 每周日 01:00 `America/New_York` 的 IB Key 验证按交易方时区执行。 |
+| FERTILE_ENABLE_MARKET_RADAR | 默认 0。设为 1 时仅为 finance-api 配置[市场雷达](#市场雷达)，增加私有目录与启动前检查。 |
 | FERTILE_ENABLE_FINANCE_PROJECTOR、FERTILE_ENABLE_WEB_NOTIFIER | 值为 `1` 时启用对应进程。projector 需要 F3 模块和 WAL 命令，notifier 需要 W3 制品、已迁移的数据库及专用环境文件。默认关闭。[进程条件与交接](../deploy/hot-upgrade.md#宿主与持久目录) |
 | FERTILE_HEALTH_CONFIG | 站点巡检覆盖文件的路径。可在未来生产服务器的文件里显式填写 `public_origin`。 |
 | FERTILE_PUBLIC_ORIGIN | 运维显式启用公网巡检的 HTTPS origin，如 `https://<your-origin>`。非空环境变量优先于覆盖文件。 |
@@ -102,3 +103,21 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 创建 secrets 目录时使用 0700，凭据文件为服务属主的 0600 普通文件。运行时 env.sh 只提供工具链路径和缓存配置。备份排除凭据，Git 忽略 secrets/ 和本地 .env 文件。轮换时在盒子本地替换对应文件并重启相应服务，保留脱敏后的就绪和业务验证结果。详情见 [Gateway](../ops/ibgateway.md)、[监控](../ops/monitoring.md) 和 [管理令牌](../ops/ruler-runbook.md)。
 
 备份私钥由 vira 离线保管。远端恢复通过 `--identity` 接收运行根、工作树和所有备份输入目录外的一次性私钥文件路径，包含单独挂载的数据根、catalog 和研究目录。正式恢复核对本机 `run/backup-remote-points/` 发布记录。换机时从可信副本装配记录。 [异地恢复](../ops/backup.md#从远端恢复到指定水位)
+
+## 市场雷达
+
+默认关闭。只打开合成看板时无需更改部署。用 `/market/radar?market=replay` 检查候选、0DTE、大单、信号、盘后复盘和两日公布值。用 `/options/interest?market=replay` 验证 IBKR OPRA 接收时间轴。两个页面的回放均在浏览器内生成。
+
+### 启用前
+
+1. 在已交付的 finance 仓库查看 `docs/integrations/market-radar.md` 中的完整样例和[来源说明](https://github.com/viramoon/finance/blob/main/docs/integrations/market-radar.md)。逐个核对展示、非展示计算和本机记录许可。省略尚未获得授权的来源。历史初始化只读本机 CSV，不发起 Databento 下载。
+2. 以运行用户在 `$FERTILE_ROOT/secrets/market-radar.yaml` 保存样例中 `market_radar` 下的字段。顶层可包含 `core`、`budget`、`local`、`theta` 和 `ib`，不包裹 `api` 或 `market_radar`。要求文件为同一用户持有的 0600 普通文件，目录 0700。不要存入 release、公共配置目录或 Git。不得写入券商登录信息或 Terminal 凭据。
+3. 运行 `scripts/fertile data-root` 核对数据根。其下的 `market-radar` 须为服务用户的 0700 目录，首次启动可由 API 创建。提前导入时放置 `daily.csv`、可选的 `minutes/YYYY-MM-DD.csv`。启用 `ib.protect_positions` 后，以 `held.txt` 每行一个大写底层代码维护保护名单。不会自动查账户持仓。私有目录包含行情和派生状态，排除在现有备份范围外。
+4. `FERTILE_MARKET_SOURCE=replay` 仅允许雷达使用本机来源。网络源要求 `ib` 运行模式。IBKR 需单独的正整数 client ID，与核心采集器和其它客户端分开。默认总额度示例为 100 条，预留 5 条。按实际账户、TWS、其他 API 的占用调整，历史分钟请求另受限。若雷达使用 IBKR，不可同时启用旧的 `api.subscription_owner`，旧 OPRA 时间轴依赖后者。ThetaData 全市场逐笔依赖本机已登录的 Terminal 和对应权限。VIX 指数、VIX 期权与 CFE 的 `VX-YYYYMMDD` 单独核对，期货合约需手动换月。
+5. 在 `$FERTILE_ROOT/config/runtime.env` 写入 `FERTILE_ENABLE_MARKET_RADAR=1`。只向所选发布的 finance-api 注入私有文件路径。supervisord 使用 `scripts/fertile ensure` 更新计划。systemd 的卷声明发生变化，需要在维护窗口按[主机安装流程](../deploy/linux-server.md)重新生成单元。关闭时改为 0 或移除该行，按同样步骤应用。回退到不支持该键的旧控制器前须移除该行。
+
+### 验收与异常恢复
+
+- 启动和热升级前，控制器在同一环境下调用目标版本的 `finance-api check-market-radar`。它只检查设置及文件权限，无需中断现有实例。配置错误时检查所选发布是否支持该功能、属主与权限、数据根、来源冲突及 client ID。修复后重新生成计划。热升级期间不要替换私有配置，详见[交接约束](../deploy/hot-upgrade.md#市场雷达交接)。
+- `/healthz/ready` 不验证行情订阅。用有受限行情权限的 web 管理员在 `/market/radar` 核对数据源、日 RSI 可筛数、入池、实际订阅、实时、分钟就绪和停查状态。期权流另核对日内首末成交、中断和迟到计数。行情缺失时保留未知。盘后补录默认关闭，启用后只将完整交易时段计入补齐，回补不会改写已发出的信号。
+- 使用当日可见的实际期权根与到期日查看 ThetaData 日更 OI。做市商对侧张数仅从成交与有效前置 NBBO 估计，不能识别交易者或推导真实净持仓。保留期、口径和盘后限制见 finance 的说明。授权中止后关闭来源，按许可处置对应本地记录。

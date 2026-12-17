@@ -89,6 +89,27 @@ class Render(unittest.TestCase):
             self.assertIn(f'RequiresMountsFor="{root}" "{data}/finance-state/backtests" "{research}"\n', worker)
             self.assertNotIn(str(data), rendered["fertile-web.service"].split("[Service]")[0])
 
+    def test_market_radar_mount_follows_explicit_opt_in_and_rejects_drift(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "config"
+            config.mkdir()
+            (config / "runtime.env").write_text("FERTILE_ENABLE_MARKET_RADAR=1\n")
+            mount = root / "data/market-radar"
+            rendered = units.render(root, "a" * 40, "trader", "trading", mounts={mount})
+            units.validate_units(rendered)
+            api = rendered["fertile-finance-api.service"]
+            self.assertIn(units.quote(mount), api)
+            self.assertIn(units.quote(f"FERTILE_SYSTEMD_MOUNTS={json.dumps([str(mount)])}"), api)
+            self.assertIn('Environment="FERTILE_SYSTEMD_MARKET_RADAR=1"', api)
+            self.assertNotIn(str(mount), rendered["fertile-finance-collector.service"])
+            plan = {"services": {"finance-api": {"env": {"FINANCE_MARKET_RADAR_FILE": "/private"}}}}
+            with patch.dict(os.environ, {"FERTILE_SYSTEMD_MARKET_RADAR": "0"}, clear=True):
+                with self.assertRaisesRegex(ValueError, "market radar storage changed"):
+                    units.validate_configured_roots(plan, "finance-api")
+                os.environ["FERTILE_SYSTEMD_MARKET_RADAR"] = "1"
+                units.validate_configured_roots(plan, "finance-api")
+
     def test_replay_uses_its_own_data_path_by_default(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -272,6 +293,28 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(set(self.directory.iterdir()), {retained})
         self.assertEqual(self.operations[-3][0], "stop")
         self.assertEqual(self.operations[-2:], [("disable", units.TARGET), ("daemon-reload",)])
+
+    def test_market_radar_restart_checks_the_installed_mode_and_preflights_before_stop(self):
+        self.install()
+        config = self.root / "config/runtime.env"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text("FERTILE_ENABLE_MARKET_RADAR=1\n")
+        with self.assertRaisesRegex(ValueError, "reinstall systemd"):
+            units.service_command(self.root, "restart", "finance-api")
+        self.install()
+        failure = subprocess.CalledProcessError(1, "prepare")
+        with patch.object(units.subprocess, "run", side_effect=failure) as prepare:
+            with self.assertRaises(subprocess.CalledProcessError):
+                units.service_command(self.root, "restart", "finance-api")
+            self.assertEqual(prepare.call_args.args[0][-2:], ["prepare", "finance-api"])
+        for assignment in ("FERTILE_MARKET_SOURCE=replay", f"FERTILE_DATA_ROOT={self.root}/other"):
+            config.write_text(f"FERTILE_ENABLE_MARKET_RADAR=1\n{assignment}\n")
+            with self.assertRaisesRegex(ValueError, "roots changed"):
+                units.service_command(self.root, "restart", "finance-api")
+        config.write_text("FERTILE_ENABLE_MARKET_RADAR=0\n")
+        with self.assertRaisesRegex(ValueError, "reinstall systemd"):
+            units.service_command(self.root, "restart", "finance-api")
+        self.assertFalse(any(action[0] == "restart" for action in self.operations))
 
     def test_conflicts_do_not_replace_units_or_follow_symlinks(self):
         unit = self.directory / "fertile-web.service"

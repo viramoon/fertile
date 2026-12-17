@@ -164,6 +164,102 @@ class RuntimePlan(unittest.TestCase):
             str(state / "collector"): "rw",
         })
 
+    def test_radar_is_private_opt_in_and_has_exactly_one_owner_during_handoff(self):
+        self.releases()
+        data = self.root / "fixture-data"
+        private = self.root / "secrets/market-radar.yaml"
+        private.parent.mkdir()
+        private.write_text("core: [OFFLINEFIXTURE]\n")
+        private.chmod(0o600)
+        runtime = self.root / "config/runtime.env"
+        runtime.write_text(f"FERTILE_MARKET_SOURCE=replay\nFERTILE_DATA_ROOT={data}\n")
+        with (patch.dict(os.environ, {"PATH": os.defpath, "FINANCE_MARKET_RADAR_FILE": "/injected"}, clear=True),
+              patch.object(ctl.shutil, "which", return_value="/bin/true")):
+            disabled = ctl.build_plan()["services"]["finance-api"]
+            self.assertNotIn("FINANCE_MARKET_RADAR_FILE", ctl.local_environment(disabled))
+            self.assertNotIn(str(data / "market-radar"), disabled["volumes"])
+            with runtime.open("a") as stream:
+                stream.write("FERTILE_ENABLE_MARKET_RADAR=1\n")
+            plan = ctl.build_plan()
+            services = plan["services"]
+            api = services["finance-api"]
+            self.assertFalse(api["skip"])
+            self.assertEqual(api["volumes"][str(data / "market-radar")], "rw")
+            self.assertNotIn("OFFLINEFIXTURE", json.dumps(plan))
+            for name, service in services.items():
+                self.assertNotIn("FERTILE_ENABLE_MARKET_RADAR", service["env"])
+                if name != "finance-api":
+                    self.assertNotIn("FINANCE_MARKET_RADAR_FILE", service["env"])
+                    self.assertNotIn(str(data / "market-radar"), service["volumes"])
+            probe = dict(api, handoff_name="finance-api", pinned=True)
+            self.assertNotIn("FINANCE_MARKET_RADAR_FILE", ctl.local_environment(probe))
+            serving = ctl.local_environment(dict(api, pinned=True))
+            self.assertEqual(serving["FINANCE_MARKET_RADAR_FILE"], str(private))
+            self.assertEqual(serving["FERTILE_MARKET_SOURCE"], "replay")
+            private.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "invalid market radar"):
+                ctl.local_environment(api)
+
+    def test_radar_preflight_checks_selected_binary_and_rejects_file_swaps_before_launch(self):
+        private = self.root / "secrets/market-radar.yaml"
+        private.parent.mkdir()
+        private.write_text("core: [OFFLINEFIXTURE]\n")
+        private.chmod(0o600)
+        self.write(name="finance-api", market_radar_volume="${data}/market-radar")
+        options = {"FERTILE_ENABLE_MARKET_RADAR": "1", "FERTILE_MARKET_SOURCE": "replay"}
+
+        def planned():
+            return ctl.build_plan(release=self.root, settings_overrides=options)["services"]["finance-api"]
+
+        api = planned()
+        with patch.object(ctl.subprocess, "run", return_value=Mock(returncode=0)) as run:
+            ctl.preflight_market_radar(api)
+            self.assertEqual(run.call_args.args[0], ["/bin/true", "check-market-radar"])
+            self.assertEqual(run.call_args.kwargs["env"]["FINANCE_MARKET_RADAR_FILE"], str(private))
+            self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+            run.return_value.returncode = 1
+            with self.assertRaisesRegex(ValueError, "market radar preflight failed"):
+                ctl.preflight_market_radar(api)
+            run.side_effect = subprocess.TimeoutExpired("check-market-radar", 15)
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                ctl.preflight_market_radar(api)
+        replacement = self.root / "replacement"
+        replacement.write_text("{}")
+        replacement.chmod(0o600)
+        replacement.replace(private)
+        with self.assertRaisesRegex(ValueError, "market radar configuration changed"):
+            ctl.local_environment(api)
+        self.assertNotEqual(planned()["market_radar_version"], api["market_radar_version"])
+        private.unlink()
+        with self.assertRaisesRegex(ValueError, "market_radar_needs_credentials"):
+            ctl.preflight_market_radar(planned())
+
+    def test_market_radar_validates_the_selected_release_and_its_private_file(self):
+        options = {"FERTILE_ENABLE_MARKET_RADAR": "1", "FERTILE_MARKET_SOURCE": "replay"}
+
+        def planned():
+            return ctl.build_plan(release=self.root, settings_overrides=options)["services"]["finance-api"]
+
+        self.write(name="finance-api")
+        self.assertEqual(planned()["skip"], "market_radar_release_incompatible")
+        self.write(name="finance-api", market_radar_volume="${data}/market-radar")
+        self.assertEqual(planned()["skip"], "market_radar_needs_credentials")
+        private = self.root / "secrets/market-radar.yaml"
+        private.parent.mkdir()
+        real = self.root / "private.yaml"
+        real.write_text("{}")
+        real.chmod(0o600)
+        private.symlink_to(real)
+        self.assertEqual(planned()["skip"], "market_radar_invalid_credentials_permissions")
+        private.unlink()
+        real.rename(private)
+        private.chmod(0o640)
+        self.assertEqual(planned()["skip"], "market_radar_invalid_credentials_permissions")
+        self.assertNotIn("FINANCE_MARKET_RADAR_FILE", planned()["env"])
+        options["FERTILE_ENABLE_MARKET_RADAR"] = "yes"
+        with self.assertRaisesRegex(ValueError, "FERTILE_ENABLE_MARKET_RADAR"):
+            planned()
+
     def test_web_is_started_even_when_the_worker_is_fatal(self):
         self.releases()
         with (patch.dict(os.environ, {"PATH": os.defpath, "FERTILE_MARKET_SOURCE": "replay"}, clear=True),

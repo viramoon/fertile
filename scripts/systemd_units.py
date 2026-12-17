@@ -28,7 +28,12 @@ SYSTEMCTL = "/usr/bin/systemctl"
 JOURNALCTL = "/usr/bin/journalctl"
 FINDMNT = "/usr/bin/findmnt"
 SYSTEM_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C"}
-STORAGE_KEYS = {"FERTILE_MARKET_SOURCE", "FERTILE_DATA_ROOT", "FERTILE_RESEARCH_ROOT"}
+STORAGE_KEYS = {
+    "FERTILE_MARKET_SOURCE",
+    "FERTILE_DATA_ROOT",
+    "FERTILE_RESEARCH_ROOT",
+    "FERTILE_ENABLE_MARKET_RADAR",
+}
 MOUNTINFO = Path("/proc/self/mountinfo")
 
 # JSON is a YAML 1.2 subset. The root-owned installer reads only the trusted
@@ -192,6 +197,11 @@ def validate_configured_roots(plan, name):
             raise ValueError(
                 "storage roots changed; stop fertile.target and reinstall systemd units"
             )
+    radar = os.environ.get("FERTILE_SYSTEMD_MARKET_RADAR")
+    if name == "finance-api" and radar is not None:
+        enabled = "FINANCE_MARKET_RADAR_FILE" in plan["services"][name]["env"]
+        if enabled != (radar == "1"):
+            raise ValueError("market radar storage changed. Please reinstall systemd units")
     expected = json.loads(os.environ.get("FERTILE_SYSTEMD_MOUNTS", "[]"))
     if expected:
         missing = set(map(Path, expected)) - mounted_paths()
@@ -200,6 +210,8 @@ def validate_configured_roots(plan, name):
 
 
 def render(root, commit, user, group, *, include_optional=False, settings=None, mounts=None):
+    from runtime_root import service_volumes
+
     if not ACCOUNT.fullmatch(user) or not ACCOUNT.fullmatch(group) or "root" in (user, group):
         raise ValueError("systemd units require a non-root user and group name")
     release = release_path(root, commit)
@@ -228,7 +240,13 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
             if names := row.get(key):
                 dependencies.append(f"{key.capitalize()}=" + " ".join(map(service_unit, names)))
         paths = dict.fromkeys(
-            [root, *(Path(Template(path).substitute(fields)) for path in row.get("volumes", {}))]
+            [
+                root,
+                *(
+                    Path(Template(path).substitute(fields))
+                    for path in service_volumes(row, settings)
+                ),
+            ]
         )
         dependencies.append("RequiresMountsFor=" + " ".join(map(quote, paths)))
         expected = json.dumps([str(path) for path in expected_mounts(paths, data, root, mounts)])
@@ -240,6 +258,11 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
                 ("FERTILE_SYSTEMD_MOUNTS", expected),
             )
         )
+        if name == "finance-api":
+            radar = settings.get("FERTILE_ENABLE_MARKET_RADAR", "0")
+            if radar not in {"0", "1"}:
+                raise ValueError("FERTILE_ENABLE_MARKET_RADAR must be 0 or 1")
+            storage += f'\nEnvironment="FERTILE_SYSTEMD_MARKET_RADAR={radar}"'
         # The ':' prefix disables systemd's environment expansion in command arguments.
         command = f":/bin/bash {launcher}"
         prepare = f"ExecStartPre={command} prepare {name}"
@@ -554,6 +577,25 @@ def uninstall(root):
         systemctl("daemon-reload", check=True)
 
 
+def installed_radar(root, unit):
+    """Check a verified finance-api unit before stopping its incumbent."""
+    settings = storage_settings(root)
+    configured = settings.get("FERTILE_ENABLE_MARKET_RADAR", "0")
+    contents = (UNIT_DIR / unit).read_text()
+    installed = re.findall(r'^Environment="FERTILE_SYSTEMD_MARKET_RADAR=([01])"$', contents, re.M)
+    if (installed or ["0"]) != [configured]:
+        raise ValueError("market radar storage changed. Please reinstall systemd units")
+    if configured == "1":
+        data, research = storage_roots(root, settings)
+        expected = {
+            "Environment=" + quote(f"FERTILE_SYSTEMD_DATA_ROOT={data}"),
+            "Environment=" + quote(f"FERTILE_SYSTEMD_RESEARCH_ROOT={research}"),
+        }
+        if not expected.issubset(contents.splitlines()):
+            raise ValueError("market radar roots changed. Please reinstall systemd units")
+    return configured == "1"
+
+
 def service_command(root, action, name):
     release = managed_release(root)
     if release is None:
@@ -570,6 +612,12 @@ def service_command(root, action, name):
         if os.path.lexists(root / "run/restore-journal.json"):
             raise RuntimeError(
                 "unfinished restore; run scripts/restore.sh before restarting services"
+            )
+        if name == "finance-api" and installed_radar(root, unit):
+            subprocess.run(
+                ["/bin/bash", release / "fertile/scripts/systemd-service.sh", "prepare", name],
+                env={**SYSTEM_ENV, "FERTILE_ROOT": str(root), "FERTILE_SYSTEMD_MARKET_RADAR": "1"},
+                check=True,
             )
         systemctl("restart", unit, check=True)
     else:
