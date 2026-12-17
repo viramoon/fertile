@@ -36,6 +36,7 @@
 | scripts/fertile restart SERVICE / logs SERVICE | 操作当前实例所属守护器，分别重启服务或读取近 100 行日志。systemd 模式日志来自 journal。 |
 | scripts/fertile hot-upgrade SERVICE SHA --hook PATH | 验证兼容性，完成指定进程的候选就绪或停写交接，记录服务发布指针。`--migrate` 供隔离演练，`--rollback` 仅用于无新增迁移且新版未写过旧版目标库的兼容回退。[热回退条件](../deploy/hot-upgrade.md#升级与兼容回退) |
 | scripts/fertile hot-upgrade-status [--json] / hot-upgrade-reconcile ID --hook PATH | 读取热升级事务或在核对实际进程、租约和发布指针后确认中断结果。详见[热升级与本机接口](../deploy/hot-upgrade.md)。 |
+| `finance-api check-market-radar` | 在选定 API 的同一运行环境内离线检查[市场雷达](../docs/configuration.md#市场雷达)配置、来源和已有目录。由托管启动与升级预检调用。 |
 | scripts/fertile data-root | 输出当前环境与 `config/runtime.env` 解析出的 finance 数据根。 |
 | scripts/healthwatch | 采样本机健康状态、记录告警并调度备份。未来生产服务器可通过 `FERTILE_PUBLIC_ORIGIN` 或巡检覆盖文件显式启用 HTTPS 就绪探测。详见 [巡检与告警](../ops/monitoring.md)。 |
 | scripts/fertile rollback SHA | 校验既有版本并切换，重新加载受影响服务。共享目标仅适用于无新增迁移、数据兼容且新版未写过目标库的回退。 |

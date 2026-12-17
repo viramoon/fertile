@@ -16,6 +16,8 @@ fertile deploy/ → 服务拓扑与环境配置；fertile tag → 部署与回�
 
 finance 以 NautilusTrader 为依赖、不 fork；Rust 内核和 Python 接口承担交易 / 回测基础，我们写策略、做市商 adapter、配置、进程入口、运维和研究。行情存 Parquet，不额外起时序数据库。collector 与 trader 分进程，api 独立，web 故障不影响交易，finance 不依赖 Tunnel。
 
+可选的[市场雷达](configuration.md#市场雷达)由 finance-api 单进程持有。输入包括已许可的本机历史 OHLCV、Theta Terminal 的期权逐笔与 OI，以及 IBKR 动态分配的底层行情。独立的私有 SQLite 保留告警和补录状态。网页通过 web 查询，浏览器不持有供应商凭据。配置、启停、预检与热升级遵循[单写入边界](adr/ADR-003-market-radar.md)。
+
 web 使用 axum + sqlx + PostgreSQL，业务与博客 schema 归 web；调用 finance 的 HTTP API。frontend 为 React + TypeScript + Vite SPA，按功能组织，只调用 web，静态产物由 web 托管。finance 的 API 和 collector 独立运行，worker 从队列执行回测；trader 留给后续交易阶段。
 
 OpenAPI 从 finance / web 代码导出（utoipa），快照在 [contracts](../contracts/README.md)，生成客户端禁止手改；实时消息另外定义。所有交易数值使用精确类型，不能用浮点传输 / 计算造成精度损失。

@@ -78,6 +78,17 @@ def market_data(root, settings):
     return source, data
 
 
+def service_volumes(row, settings):
+    """Share the opt-in volume selection between both process managers."""
+    volumes = dict(row.get("volumes", {}))
+    radar = row.get("market_radar_volume")
+    if radar and settings.get("FERTILE_ENABLE_MARKET_RADAR") == "1":
+        if row["name"] != "finance-api" or radar != "${data}/market-radar":
+            raise ValueError("invalid market radar volume")
+        volumes[radar] = "rw"
+    return volumes
+
+
 def research_root(root, data, settings):
     base = root / "data/research"
     research = Path(settings.get("FERTILE_RESEARCH_ROOT", base))

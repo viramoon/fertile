@@ -11,6 +11,10 @@
 
 接口示例、生成快照及客户端测试输入适用 [四仓数据发布政策](../docs/data-policy.md)。行情 fixture 可复现并登记合成来源，CI 报告只发布获准公开的摘要。
 
+## 市场雷达和持仓量
+
+当日候选与线路、按日翻页的大单、两日公布 OI 使用 `/api/v1/market/radar`、`/api/v1/market/radar/alerts`、`/api/v1/market/radar/interest`。独立的 IBKR OPRA 接收时间轴使用 `/api/v1/options/open-interest`。web 要求管理员行情权限，保留十进制字符串与缺测信息。按[配置说明](../docs/configuration.md#市场雷达)验收。T3c 在临时 PostgreSQL 和真实服务二进制上追加[合成日线用例](../tests/t3c_radar.py)，检查权限、错误参数、关闭的网络来源和候选可用性。
+
 ## 验证
 
 检出 fertile 对应的子模块，使用锁定的 Rust（含 rustfmt）、Node 和 pnpm，准备 JDK 17 或更高版本（含 `javac`）、`unzip`、`patch` 和 `flock`。T3a 回归使用 Python 3 和 `PyYAML==6.0.3`。Integration 通过 `scripts/setup-supervisor.sh` 安装锁定依赖，文档门禁的子进程从同一虚拟环境的解释器路径启动。在仓库根目录运行下列命令。

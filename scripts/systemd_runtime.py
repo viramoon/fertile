@@ -63,6 +63,8 @@ def start(plan, action, name):
     if action == "prepare":
         ctl.check_queue_compatibility(plan)
         ctl.prepare_data_root(plan)
+        if name == "finance-api":
+            ctl.preflight_market_radar(service)
         if name == "postgres":
             subprocess.run([service["command"][0], "init"], env=service["env"], check=True)
         if name == "web":

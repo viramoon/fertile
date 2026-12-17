@@ -134,6 +134,50 @@ class HostHandoff(unittest.TestCase):
         self.assertEqual(handoff.hook.call_args.args[1]["runtime"],
                          {"pid": 51, "live_url": None, "ready_url": None})
 
+    def test_radar_preflight_rejects_unit_drift_or_a_bad_candidate_before_handoff(self):
+        name = "finance-api"
+        args = SimpleNamespace(service=name, release=self.target.name, migrate=False, rollback=False)
+        unit = cli.units.service_unit(name)
+        manager = cli.Systemd(self.base)
+        api = {"release": str(self.base), "volumes": {}, "env": {"FINANCE_MARKET_RADAR_FILE": "/private"}}
+        with (patch.object(cli, "installed", return_value=(self.base, manager)),
+              patch.object(cli, "verify_release"), patch.object(cli, "effective_service", return_value=({}, api)),
+              patch.object(manager, "unit", return_value=(unit, {"MainPID": "41", "ActiveState": "active"})),
+              patch.object(cli.units, "installed_radar", return_value=False) as installed,
+              patch.object(cli.ctl, "preflight_market_radar", side_effect=ValueError("failed check")) as check,
+              patch.object(cli.hot_upgrade, "perform") as perform, patch.object(manager, "stop") as stop):
+            with self.assertRaisesRegex(ValueError, "deployment and service plan disagree"):
+                cli.upgrade(args, Mock())
+            installed.assert_called_once_with(self.root, unit)
+            check.assert_not_called()
+            installed.return_value = True
+            with self.assertRaisesRegex(ValueError, "failed check"):
+                cli.upgrade(args, Mock())
+            check.assert_called_once_with(api)
+            perform.assert_not_called()
+            stop.assert_not_called()
+
+    def test_market_radar_handoff_rechecks_installed_roots_after_warmup(self):
+        manager = cli.Systemd(self.base)
+        api = {"env": {"FINANCE_MARKET_RADAR_FILE": "/private"}}
+        handoff = cli.Handoff("finance-api", self.base, self.target, api, manager, Mock())
+        with (patch.object(manager, "unit", return_value=("api", {})),
+              patch.object(cli.units, "installed_radar", side_effect=ValueError("roots changed")),
+              patch.object(manager, "stop") as stop):
+            with self.assertRaisesRegex(ValueError, "roots changed"):
+                handoff("reader-cutover", {})
+            stop.assert_not_called()
+
+    def test_radar_handoff_rechecks_the_private_file_after_warmup(self):
+        manager = Mock()
+        api = {"env": {"FINANCE_MARKET_RADAR_FILE": "/private"}}
+        handoff = cli.Handoff("finance-api", self.base, self.target, api, manager, Mock())
+        with (patch.object(cli.ctl, "local_environment", side_effect=ValueError("configuration changed")),
+              self.assertRaisesRegex(ValueError, "configuration changed")):
+            handoff("reader-cutover", {})
+        manager.stop.assert_not_called()
+        self.assertEqual(selection.selected(self.root, self.base, "finance-api"), self.base)
+
     def test_upgrade_preflights_real_manifest_and_rechecks_queue_after_stop(self):
         name = "finance-api"
         for release in (self.base, self.target):

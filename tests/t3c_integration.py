@@ -15,6 +15,7 @@ from urllib.request import Request
 from e2e_smoke import HTTP, require
 from t3b_integration import ROOT, gateway, local_env, postgres, verify_release
 from t3b_market import AS_OF, LOOPBACK_ORIGIN, build_owner, running_owner
+from t3c_radar import run_radar
 
 
 FINANCE_BUDGET = "/api/v1/market/subscriptions"
@@ -220,6 +221,7 @@ def run(release, work):
         check_silence(web, auth)
         check_demand(web, finance, auth)
         check_flow(web, finance, auth)
+    run_radar(release, work / "radar")
 
 
 def main():
