@@ -48,6 +48,10 @@
 
 `IB_GATEWAY_ADDRESS` 和 `IB_GATEWAY_AUTO_RESTART_TIME` 为非机密运行配置。账户模式和白名单由服务从私有文件读取，通过探针校验。用户名和密码只用于本机 Gateway 登录。常见错误码和 `waiting_for_2fa` 的恢复步骤见 [故障与演练](../ops/ibgateway.md#故障与演练)。
 
+### 独立 Paper 下单验收
+
+受管 Gateway 保持只读。需要验证委托时，按[首月试跑与验收](../ops/paper-trial.md)使用隔离的本机 Paper Gateway，在执行进程专用环境设置 `IB_PAPER_GATEWAY_ADDRESS`、单一模拟账户及独立 client ID。禁止把可写会话并入通用服务配置。通过 `FERTILE_HEALTH_CONFIG` 指定的巡检 YAML 显式设置 `paper_trial: true` 才会增加 Paper 巡检项，默认关闭。启用巡检本身不会启动策略或发送委托。
+
 ## finance 独立程序参数
 
 以下变量属于 finance 进程环境。控制器为受管进程选择本次发布的配置目录和 Python 环境，并为受管 worker 将 `FINANCE_STRATEGY_BIN` 设为所选发布的 `bin/finance-strategy`。独立 launcher 的参数由其进程配置提供。

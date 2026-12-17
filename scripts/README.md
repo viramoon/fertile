@@ -38,6 +38,7 @@
 | scripts/fertile hot-upgrade-status [--json] / hot-upgrade-reconcile ID --hook PATH | 读取热升级事务或在核对实际进程、租约和发布指针后确认中断结果。详见[热升级与本机接口](../deploy/hot-upgrade.md)。 |
 | `finance-api check-market-radar` | 在选定 API 的同一运行环境内离线检查[市场雷达](../docs/configuration.md#市场雷达)配置、来源和已有目录。由托管启动与升级预检调用。 |
 | scripts/fertile data-root | 输出当前环境与 `config/runtime.env` 解析出的 finance 数据根。 |
+| scripts/paper-report | 在同一发布和数据根只读核对最近 1 至 60 天的巡检、雷达、决策与模拟委托，默认 30 天。支持 text、html 和 json。见 [Paper 试跑](../ops/paper-trial.md)。 |
 | scripts/healthwatch | 采样本机健康状态、记录告警并调度备份。未来生产服务器可通过 `FERTILE_PUBLIC_ORIGIN` 或巡检覆盖文件显式启用 HTTPS 就绪探测。详见 [巡检与告警](../ops/monitoring.md)。 |
 | scripts/fertile rollback SHA | 校验既有版本并切换，重新加载受影响服务。共享目标仅适用于无新增迁移、数据兼容且新版未写过目标库的回退。 |
 | scripts/fertile rollback --switch-only SHA | supervisor 已停时，校验既有版本并切换 `current`。含新增迁移的发布先恢复迁移前备份至 `data-paper-rollback-<sha>` 和 `web_rollback_<sha>`，随后用这一对目标运行旧发布。[隔离恢复流程](../ops/ruler-runbook.md#从升级前快照回滚并切回新版) |

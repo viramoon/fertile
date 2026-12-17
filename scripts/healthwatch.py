@@ -31,6 +31,7 @@ except ModuleNotFoundError as error:
         "from scripts/setup-supervisor.sh, or ask an administrator to install python3-yaml on Debian/Ubuntu."
     )
 
+import paper_trial
 from backup import Box, backup_settings, latest_snapshot, sync_dir
 from backup_job import INTERRUPTED, JOB_ENV, TERM_GRACE, TIMEOUT
 from backup_remote import (
@@ -42,7 +43,7 @@ from backup_remote import (
 )
 from http_deadline import build_opener, remaining
 from http_origin import parse_https_origin
-from runtime_root import deployment_identity, resolve_root
+from runtime_root import deployment_identity, resolve_root, read_settings
 
 SCRIPTS = Path(__file__).resolve().parent
 USER_AGENT = (
@@ -162,8 +163,10 @@ def cooling_down(instant, previous):
 def settings(root):
     deploy = SCRIPTS.parent / "deploy"
     conf = yaml.safe_load((deploy / "healthwatch.yaml").read_text())
-    conf.update(public_origin=None, disk_path=str(root.parent))
+    conf.update(public_origin=None, disk_path=str(root.parent), **paper_trial.DEFAULTS)
     overlay = os.environ.get("FERTILE_HEALTH_CONFIG")
+    if overlay is None:
+        overlay = read_settings(root / "config/runtime.env").get("FERTILE_HEALTH_CONFIG")
     if overlay:
         extra = yaml.safe_load(Path(overlay).read_text())
         if not isinstance(extra, dict) or extra.keys() - conf.keys():
@@ -180,6 +183,9 @@ def settings(root):
     ):
         if type(conf[key]) is not int or conf[key] <= 0:
             raise ValueError("invalid positive integer: " + key)
+    paper_trial.validate(conf)
+    if conf["paper_trial"]:
+        conf["_paper_restart_utc"] = paper_trial.gateway_restart(root)
     at = conf["backup_at_utc"]
     if at is not None:
         try:
@@ -613,6 +619,7 @@ class Delivery:
         self.cursor = root / "run/healthwatch-webhook.cursor"
         self.path = alerts
         self.result = result("skipped", "webhook disabled")
+        self.acknowledged = set()
         self.offset = None
         if not self.cursor.exists():
             # The first offset must exist before recording any new alerts.
@@ -640,6 +647,7 @@ class Delivery:
         self.offset = offset
 
     def drain(self, root, timeout):
+        self.acknowledged.clear()
         try:
             url = webhook_url(root)
             if self.offset is None:
@@ -667,8 +675,17 @@ class Delivery:
                             "Idempotency-Key": record["id"],
                         }
                         req = Request(url, data=line, headers=headers, method="POST")
-                        with build_opener().open(req, timeout=remaining(deadline)):
+                        with build_opener().open(req, timeout=remaining(deadline)) as response:
                             remaining(deadline)
+                            if (
+                                type(getattr(response, "status", None)) is int
+                                and 200 <= response.status < 300
+                                and isinstance(record.get("id"), str)
+                                and len(record["id"]) == 24
+                            ):
+                                self.acknowledged.add(
+                                    hashlib.sha256(record["id"].encode()).hexdigest()[:24]
+                                )
                     self.advance(handle.tell())
                     if time.monotonic() >= deadline:
                         break
@@ -690,6 +707,7 @@ class Delivery:
 
 def observe(root, conf, backup, delivery, once):
     checks = {}
+    report = None
     with ThreadPoolExecutor(max_workers=2) as pool:
         public = pool.submit(public_ready, conf["public_origin"], conf["timeout_seconds"])
         try:
@@ -710,6 +728,9 @@ def observe(root, conf, backup, delivery, once):
             )
             deployment = None
             checks["market:fresh"] = result("failed", "status unavailable")
+        if conf.get("paper_trial"):
+            checks.update(paper_trial.observe(root, conf, report, now(), http_json))
+            paper_trial.closed_market(checks, report, conf, http_json)
         checks["public:ready"] = public.result()
     # A request may cross the backup deadline or the recovery point age limit.
     instant = now()
@@ -744,6 +765,11 @@ def observe(root, conf, backup, delivery, once):
             backup.local.poll(instant)
     checks.update(backup.remote.observe(conf, instant, once, target_unavailable=target_unavailable))
     checks["webhook:delivery"] = delivery.result
+    if conf.get("paper_trial"):
+        checks["webhook:delivery"] = {
+            **delivery.result,
+            "acknowledged": sorted(delivery.acknowledged),
+        }
     checks["healthwatch:runtime"] = result("ok", "sample recorded")
     return checks, deployment
 

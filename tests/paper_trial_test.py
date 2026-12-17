@@ -1,0 +1,954 @@
+"""End-to-end synthetic Paper evidence. No SDK, broker account, sockets or licensed records."""
+
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import healthwatch as watch
+import paper_analysis as analysis
+import paper_report as report
+import paper_trial as trial
+
+END = datetime(2024, 11, 30, 2, 30, tzinfo=timezone.utc)
+PLAN = "a" * 64
+POLICY = "b" * 64
+RELEASE = "c" * 40
+SECRET = "PRIVATE_TEST_TOKEN"
+CODE = "TOP_PERC_GAIN"
+MINUTE = 60 * trial.NS
+
+
+def session(day, close):
+    n = close - trial.OPEN
+    minutes = dict.fromkeys(analysis.MINUTES, n)
+    minutes.update(
+        last=close - 1,
+        largest_gap=0,
+        ready=n - 15,
+        ready_slots=n - 15,
+        blocked=0,
+        overflow=0,
+        motion=dict(measured=n - 4, up=3, down=2),
+        boards={CODE: dict(active=n, nonempty=n, live=n)},
+    )
+    evidence = dict.fromkeys(analysis.TRIAL_FIELDS, 0)
+    evidence.update(
+        minutes=minutes,
+        trades=100,
+        eligible_trades=95,
+        fresh_books=90,
+        signed_trades=70,
+        zero_volume=2,
+        coverage=dict(interruptions=0, late=0),
+        review=dict(
+            universe=120,
+            complete=1,
+            partial=110,
+            unknown=9,
+            via_flow=1,
+            via_scanner=2,
+            via_premarket=1,
+        ),
+        rules={
+            key: dict(live_checks=200, emitted=4, replay_checks=600, detected=110, captured=3)
+            for key in analysis.RULES
+        },
+    )
+    return dict(
+        day=day,
+        close_minute=close,
+        same_config=True,
+        evidence=evidence,
+        prints=dict(block=7, cluster=2, sweep=4),
+    )
+
+
+def calendar(days, end):
+    day = (end - timedelta(days=days)).astimezone(trial.NY).date()
+    result = []
+    while day <= end.astimezone(trial.NY).date():
+        if day.weekday() < 5 and day.isoformat() != "2024-11-28":
+            result.append(session(day.isoformat(), 780 if day.isoformat() == "2024-11-29" else 960))
+        day += timedelta(days=1)
+    return dict(ib=True, theta=True, history=True, positions=False, boards=[CODE], sessions=result)
+
+
+class Fixture:
+    def __init__(self, root, days=1, end=END, mode="minute"):
+        self.root = root
+        self.days = days
+        self.end = end
+        self.start = end - timedelta(days=days)
+        self.data = self.root / "data"
+        self.folder = self.data / "finance-state/decisions"
+        self.folder.mkdir(parents=True)
+        self.decisions = self.folder / "decisions.sqlite3"
+        self.orders = self.folder / ("paper-" + "d" * 24 + ".sqlite3")
+        self.evidence = calendar(days, end)
+        self.conf = {
+            **watch.settings(root),
+            "paper_trial": True,
+            "paper_scanners": 1,
+            "interval_seconds": 60,
+            "paper_input": mode,
+        }
+        self.cal = {row["day"]: row["close_minute"] for row in self.evidence["sessions"]}
+        self.log = root / "logs/healthwatch/samples.jsonl"
+        self.log.parent.mkdir(parents=True)
+        self.seed()
+        with trial.readers(self.data) as (orders, decisions):
+            self.key = trial.identity(orders, decisions, self.conf)[0]
+
+    def seed(self):
+        with (
+            closing(sqlite3.connect(self.orders)) as o,
+            closing(sqlite3.connect(self.decisions)) as d,
+            o,
+            d,
+        ):
+            for db in (o, d):
+                db.executescript("""
+                    CREATE TABLE trial_identity(id INTEGER PRIMARY KEY,nonce TEXT,policy TEXT);
+                    CREATE TABLE trial_heartbeat(id INTEGER PRIMARY KEY,at_ns INTEGER,state TEXT,replay_offset INTEGER,
+                        plan_sha256 TEXT,verified_ns INTEGER,following INTEGER);
+                """)
+                db.execute(
+                    "INSERT INTO trial_identity VALUES(1,?,?)",
+                    ("1" * 32, POLICY if db is o else ""),
+                )
+            o.executescript("""
+                CREATE TABLE trial_attempts(at_ns INTEGER,replay_offset INTEGER,plan_sha256 TEXT,result TEXT,
+                    submitted INTEGER,targets INTEGER,policy TEXT);
+                CREATE TABLE executions(ref TEXT PRIMARY KEY,replay_offset INTEGER,plan TEXT,instrument TEXT,
+                    signal_ns TEXT,target INTEGER,previous INTEGER,delta INTEGER,price TEXT,status TEXT,
+                    filled INTEGER,con_id INTEGER,created_ns TEXT);
+            """)
+            d.executescript("""
+                CREATE TABLE decision_checkpoint(id INTEGER PRIMARY KEY,replay_offset INTEGER);
+                CREATE TABLE trial_frames(replay_offset INTEGER PRIMARY KEY,at_ns INTEGER,
+                    plan_sha256 TEXT,event_ns TEXT,input_kind TEXT,following INTEGER,targets INTEGER);
+                CREATE TABLE execution_targets(replay_offset INTEGER,plan_sha256 TEXT,instrument_id TEXT,
+                    signal_ns TEXT,shares TEXT,reference TEXT,available_ns TEXT,PRIMARY KEY(replay_offset,instrument_id));
+                CREATE TABLE trial_lifecycle(at_ns INTEGER,state TEXT,replay_offset INTEGER);
+            """)
+            offset = 0
+            held = 0
+            for day, close in self.cal.items():
+                opened, closed = analysis.window(day, close)
+                if opened < self.start or closed > self.end:
+                    continue
+                steps = (
+                    [close - 570]
+                    if self.conf["paper_input"] == "session"
+                    else range(1, close - 569)
+                )
+                for minute in steps:
+                    offset += 1
+                    stamp = analysis.epoch_ns(opened) + minute * MINUTE
+                    at = stamp + 2 * trial.NS
+                    target = (
+                        int(minute <= 10)
+                        if self.conf["paper_input"] == "minute"
+                        else int(offset % 2)
+                        if day != max(self.cal)
+                        else held
+                    )
+                    delta = target - held
+                    kind = "ib_minutes" if self.conf["paper_input"] == "minute" else "session"
+                    d.execute(
+                        "INSERT INTO trial_frames VALUES(?,?,?,?,?,1,1)",
+                        (offset, at, PLAN, str(stamp), kind),
+                    )
+                    d.execute(
+                        "INSERT INTO execution_targets VALUES(?,?,?,?,?,?,?)",
+                        (offset, PLAN, SECRET, str(stamp), str(target), "15.25", str(at)),
+                    )
+                    if kind == "session" and delta:
+                        next_day = min(date for date in self.cal if date > day)
+                        next_open, _ = analysis.window(next_day, self.cal[next_day])
+                        o.execute(
+                            "INSERT INTO trial_attempts VALUES(?,?,?,'closed',0,1,?)",
+                            (at + 1, offset, PLAN, POLICY),
+                        )
+                        at = analysis.epoch_ns(next_open) + 3 * trial.NS
+                    ref = analysis.ref_for(PLAN, SECRET, str(stamp))
+                    o.execute(
+                        "INSERT INTO executions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            ref,
+                            offset,
+                            PLAN,
+                            SECRET,
+                            str(stamp),
+                            target,
+                            held,
+                            delta,
+                            "15.25" if delta else None,
+                            "Filled" if delta else "unchanged",
+                            abs(delta),
+                            7,
+                            str(at + 1),
+                        ),
+                    )
+                    o.execute(
+                        "INSERT INTO trial_attempts VALUES(?,?,?,'checked',?,1,?)",
+                        (at + 2, offset, PLAN, int(delta != 0), POLICY),
+                    )
+                    held = target
+            now = analysis.epoch_ns(self.end)
+            d.execute("INSERT INTO decision_checkpoint VALUES(1,?)", (offset,))
+            for db in (o, d):
+                db.execute(
+                    "INSERT INTO trial_heartbeat VALUES(1,?,'following',?,?,?,1)",
+                    (now, offset, PLAN, now if db is o else None),
+                )
+
+    def sample(self, at):
+        local = at.astimezone(trial.NY)
+        minute = local.hour * 60 + local.minute
+        end = self.cal.get(local.date().isoformat(), 0)
+        regular = 570 <= minute < end
+        keys = (
+            *report.CORE,
+            "service:finance-collector:ready",
+            "paper:factors",
+            "paper:lines",
+            "paper:scanners",
+            "paper:theta",
+            "paper:input",
+        )
+        checks = {key: dict(state="ok") for key in keys}
+        checks["paper:binding"]["trial"] = self.key
+        checks["paper:radar"].update(regular=regular, close=end, asof=int(at.timestamp()))
+        checks["market:fresh"] = dict(state="ok" if regular else "skipped", source="ib-realtime")
+        checks["webhook:delivery"] = dict(state="ok", acknowledged=["f" * 24])
+        if not regular:
+            checks["service:finance-collector:ready"]["state"] = "skipped"
+            for key in ("paper:lines", "paper:scanners", "paper:theta", "paper:factors"):
+                checks[key]["state"] = "skipped"
+        return dict(
+            timestamp=watch.iso(at),
+            interval_seconds=60,
+            checks=checks,
+            profile="cloudbox",
+            market_source="ib",
+            release=RELEASE,
+        )
+
+    def samples(self, change=None):
+        with self.log.open("w") as out:
+            for index in range(self.days * 1440 + 1):
+                row = self.sample(self.start + timedelta(minutes=index))
+                if change and change(index, row) is False:
+                    continue
+                out.write(json.dumps(row, separators=(",", ":")) + "\n")
+
+    def build(self):
+        with patch.object(report, "load_radar", return_value=(self.evidence, RELEASE)):
+            return report.build(self.root, self.conf, self.days, self.end)
+
+    def change(self, path, query, args=()):
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(query, args)
+
+
+class TrialTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {}, clear=True))
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.f = Fixture(self.root)
+
+    def test_complete_half_session_no_double_counting_or_secret_output(self):
+        f = self.f
+        f.samples()
+        value = f.build()
+        self.assertEqual(value["result"], "passed", value["failed"] + value["insufficient"])
+        self.assertEqual(value["samples"]["http_acks"], 1)
+        self.assertEqual(value["radar"]["totals"]["expected"], 210)
+        self.assertEqual(value["radar"]["rules"]["rsi1m"]["missed"], 107)
+        self.assertEqual(value["radar"]["rules"]["rsi1m"]["revised"], 1)
+        self.assertEqual(value["paper"]["frames"]["repeat"], 208)
+        self.assertEqual(value["paper"]["orders"]["full"], 2)
+        self.assertEqual(value["paper"]["orders"]["unchanged"], 208)
+        for text in (
+            json.dumps(value),
+            " ".join(report.text_report(value)),
+            " ".join(report.html_report(value)),
+        ):
+            for hidden in (SECRET, PLAN, POLICY, "15.25", str(self.root), f.key):
+                self.assertNotIn(hidden, text)
+        self.assertIn("<table>", "".join(report.html_report(value)))
+
+    def test_entire_month_with_dst_weekends_and_short_session(self):
+        f = Fixture(self.root / "month", days=30)
+        f.samples()
+        value = f.build()
+        self.assertEqual(value["result"], "passed", value["failed"] + value["insufficient"])
+        self.assertEqual(value["samples"]["samples"], 43201)
+        self.assertEqual(len(value["radar"]["days"]), 21)
+        self.assertEqual(value["radar"]["totals"]["expected"], 390 * 20 + 210)
+        self.assertEqual(value["paper"]["orders"]["full"], 42)
+        self.assertEqual(value["paper"]["frames"]["timely"], 390 * 20 + 210)
+
+    def test_no_signal_is_distinct_from_no_input_and_missing_days(self):
+        f = self.f
+        f.samples()
+        row = f.evidence["sessions"][-1]
+        rule = row["evidence"]["rules"]["rsi5m"]
+        rule.update(emitted=0, captured=0)
+        value = f.build()
+        self.assertEqual(value["stability"], "passed")
+        self.assertIn("quiet_rules", value["insufficient"])
+        rule["live_checks"] = 0
+        self.assertIn("rule_input", f.build()["insufficient"])
+        row["evidence"] = None
+        value = f.build()
+        self.assertIn("missing_session", value["insufficient"])
+        self.assertEqual(value["radar"]["days"][0]["gap"], 210)
+
+    def test_incomplete_or_unverified_flow_and_tail_gaps(self):
+        f = self.f
+        f.samples()
+        data = f.evidence["sessions"][-1]["evidence"]
+        data.update(signed_trades=0, fresh_books=0)
+        data["minutes"].update(
+            observed=10,
+            live=10,
+            ready=0,
+            theta=10,
+            ib=10,
+            flow_fresh=0,
+            last=579,
+            boards={CODE: dict(active=10, nonempty=1, live=1)},
+        )
+        value = f.build()
+        self.assertEqual(value["result"], "failed")
+        self.assertIn("trade_direction", value["insufficient"])
+        self.assertEqual(value["radar"]["days"][0]["gap"], 200)
+        self.assertIn("theta_coverage", value["failed"])
+
+    def test_continuous_failed_samples_never_pass_even_with_a_current_tail(self):
+        f = self.f
+
+        def bad(i, row):
+            row["checks"]["paper:decision"].update(state="failed", detail=SECRET)
+            if i == 32:
+                row["release"] = "0" * 40
+            if i == 51:
+                row["checks"].pop("paper:account")
+
+        f.samples(bad)
+        value = f.build()
+        self.assertEqual(value["result"], "failed")
+        self.assertIn("identity", value["failed"])
+        self.assertEqual(value["samples"]["errors"]["paper:decision"], 1441)
+        self.assertIn("required_missing", value["insufficient"])
+        self.assertNotIn(SECRET, json.dumps(value))
+
+    def test_sampling_stopped_then_changed_policy_or_missing_close(self):
+        f = self.f
+        f.samples(lambda i, row: i < 1350 and i != 1111)
+        value = f.build()
+        self.assertIn("sample_gaps", value["insufficient"])
+        self.assertGreater(value["samples"]["tail_seconds"], 5000)
+        self.assertEqual(value["samples"]["gaps"], 2)
+        f.change(f.orders, "UPDATE trial_identity SET policy=?", ("5" * 64,))
+        value = f.build()
+        self.assertIn("identity", value["failed"])
+        self.assertIn("plan_mismatch", value["failed"])
+
+    def test_structural_coherence_pending_from_before_window_partial_and_cancel(self):
+        f = self.f
+        f.samples()
+        f.change(
+            f.orders, "UPDATE executions SET status='Cancelled',filled=0 WHERE replay_offset=1"
+        )
+        f.change(
+            f.orders,
+            "UPDATE executions SET status='pending',filled=NULL,created_ns='1' WHERE replay_offset=11",
+        )
+        f.change(
+            f.orders,
+            "UPDATE executions SET target=4,delta=3,status='Cancelled',filled=1 WHERE replay_offset=2",
+        )
+        f.change(f.decisions, "DELETE FROM execution_targets WHERE replay_offset=3")
+        value = f.build()
+        self.assertEqual(value["result"], "failed")
+        self.assertIn("unconfirmed", value["failed"])
+        self.assertIn("target_mismatch", value["failed"])
+        self.assertEqual(value["paper"]["orders"]["cancelled"], 1)
+        self.assertEqual(value["paper"]["orders"]["partial"], 1)
+        self.assertEqual(value["paper"]["orders"]["unresolved_all_time"], 1)
+
+    def test_no_replay_or_historical_substitute_for_live_decisions(self):
+        f = self.f
+        f.samples()
+        f.change(f.decisions, "UPDATE trial_frames SET following=0")
+        f.change(f.orders, "DELETE FROM trial_attempts WHERE replay_offset=11")
+        value = f.build()
+        self.assertEqual(value["result"], "insufficient")
+        for key in ("input_gaps", "no_live_targets", "unchecked_change"):
+            self.assertIn(key, value["insufficient"])
+        self.assertEqual(value["paper"]["frames"]["superseded"], 1)
+
+    def test_stale_or_unconfirmed_ledger_rejects_other_account_and_symlink(self):
+        f = self.f
+        at = analysis.epoch_ns(f.end)
+        f.change(f.orders, "UPDATE trial_heartbeat SET verified_ns=1,at_ns=2")
+        checks, _ = trial.ledger_checks(f.data, f.conf, at)
+        self.assertEqual(checks["account"]["state"], "failed")
+        self.assertEqual(checks["executor"]["state"], "failed")
+        extra = f.folder / ("paper-" + "e" * 24 + ".sqlite3")
+        extra.touch()
+        with self.assertRaises(ValueError):
+            trial.ledger_checks(f.data, f.conf, at)
+        extra.unlink()
+        target = f.folder / "different"
+        f.orders.rename(target)
+        f.orders.symlink_to(target)
+        with self.assertRaises(ValueError):
+            trial.ledger_checks(f.data, f.conf, at)
+
+    def test_daily_sessions_are_not_subject_to_intraday_freshness(self):
+        f = Fixture(self.root / "daily", days=5, mode="session")
+        f.samples()
+        value = f.build()
+        self.assertEqual(value["result"], "passed", value["failed"] + value["insufficient"])
+        self.assertTrue(all(day["input_expected"] == 1 for day in value["radar"]["days"]))
+
+
+class ProbeTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {}, clear=True))
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.f = Fixture(self.root)
+        self.service = {
+            "deployment": {"profile": "cloudbox", "market_source": "ib", "release": RELEASE},
+            "services": {
+                "finance-api": {
+                    "enabled": True,
+                    "state": "RUNNING",
+                    "ready_url": "http://127.0.0.1:32101/healthz/ready",
+                },
+                "finance-collector": {
+                    "enabled": True,
+                    "state": "RUNNING",
+                    "ready": 503,
+                    "ready_url": "http://127.0.0.1:32102/healthz/ready",
+                },
+            },
+        }
+        self.at = datetime(2024, 11, 29, 15, 0, tzinfo=timezone.utc)
+        self.radar = {
+            "generated_at": self.at.isoformat(),
+            "minute": 600,
+            "session": "2024-11-29",
+            "close_minute": 780,
+            "regular": True,
+            "ib": "connected",
+            "theta": "connected",
+            "totals": {
+                "selected": 10,
+                "live": 9,
+                "ready": 8,
+                "blocked": 0,
+                "protected_overflow": 0,
+            },
+            "motion": {"measured": 8},
+            "scanner": {"boards": [{"code": CODE, "state": "active"}]},
+        }
+        self.coverage = {"session": "2024-11-29", "coverage": {"last_ms": 600 * 60 * 1000 - 500}}
+        self.last = dict(
+            input_kind="ib_minutes",
+            following=1,
+            event_ns=str(analysis.epoch_ns(self.at) - MINUTE),
+            at_ns=analysis.epoch_ns(self.at) - MINUTE + trial.NS,
+        )
+        self.collector = {
+            "source": "ib-realtime",
+            "state": "degraded",
+            "instruments": [{"instrument": SECRET, "age_seconds": 500, "stale": True}],
+            "checks": [
+                {"name": k, "ok": True}
+                for k in ["source_connected", "backfill_complete", "catalog_writable"]
+            ]
+            + [
+                {"name": "fresh:" + SECRET, "ok": False},
+                {"name": "heartbeat_published", "ok": False},
+            ],
+        }
+
+    def fetch(self, url, timeout, local):
+        self.assertTrue(local)
+        self.assertEqual(timeout, self.f.conf["timeout_seconds"])
+        if url == "http://127.0.0.1:32102/status":
+            return 200, self.collector
+        if url == "http://127.0.0.1:32101/api/v1/market/radar?limit=1":
+            return 200, self.radar
+        self.assertEqual(
+            url, "http://127.0.0.1:32101/api/v1/market/radar/alerts?session_date=2024-11-29"
+        )
+        return 200, self.coverage
+
+    def read(self):
+        return trial.radar_checks(self.service, self.f.conf, self.at, self.last, self.fetch)
+
+    def test_loopback_only_fresh_independent_direction_probes(self):
+        self.assertTrue(all(v["state"] == "ok" for v in self.read().values()))
+        self.coverage["coverage"]["last_ms"] -= 91_000
+        self.radar["totals"]["ready"] = 0
+        self.last["following"] = 0
+        self.radar["scanner"]["boards"].append({"code": CODE, "state": "active"})
+        self.assertEqual(
+            {k for k, v in self.read().items() if v["state"] == "failed"},
+            {"theta", "factors", "input", "scanners"},
+        )
+        self.radar["totals"]["live"] = 7
+        del self.radar["scanner"]["boards"][0]["code"]
+        with self.assertRaises(KeyError):
+            self.read()
+        self.radar["scanner"]["boards"].pop(0)
+        self.assertEqual(self.read()["lines"]["state"], "failed")
+        self.radar["generated_at"] = (self.at - timedelta(seconds=46)).isoformat()
+        with self.assertRaises(ValueError):
+            self.read()
+        self.service["services"]["finance-api"]["ready_url"] = (
+            "http://127.0.0.1:32101@other.invalid/"
+        )
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            self.read()
+
+    def test_new_york_midnight_uses_the_probed_clock_and_rejects_stale_samples(self):
+        self.at = datetime(2024, 11, 30, 5, 0, 1, tzinfo=timezone.utc)
+        before = self.at - timedelta(seconds=2)
+        self.radar.update(minute=1439, regular=False, generated_at=before.isoformat())
+        self.assertEqual(self.read()["radar"]["asof"], int(before.timestamp()))
+
+        def change(i, row):
+            at = datetime.fromisoformat(row["timestamp"]).astimezone(trial.NY)
+            if at.hour == 0 and at.minute == 0:
+                row["checks"]["paper:radar"].update(asof=int(at.timestamp()) - 1, close=0)
+
+        self.f.samples(change)
+        self.assertNotIn("clock", self.f.build()["failed"])
+
+        def stale(i, row):
+            if i == 211:
+                row["checks"]["paper:radar"]["asof"] -= 600
+
+        self.f.samples(stale)
+        self.assertIn("clock", self.f.build()["failed"])
+
+    def test_only_stale_bars_after_close_are_suppressed(self):
+        checks = self.f.sample(END)["checks"]
+        checks["market:fresh"].update(
+            state="failed", detail="degraded", instrument_count=1, stale_count=1
+        )
+        checks["service:finance-collector:ready"].update(state="failed", detail="HTTP 503")
+
+        def probe():
+            trial.closed_market(checks, self.service, self.f.conf, self.fetch)
+            return checks["market:fresh"]["state"]
+
+        checks["paper:radar"]["regular"] = True
+        self.assertEqual(probe(), "failed")
+        checks["paper:radar"]["regular"] = False
+        for item in self.collector["checks"][:3]:
+            item["ok"] = False
+            self.assertEqual(probe(), "failed")
+            item["ok"] = True
+        checks["market:fresh"]["detail"] = "expired"
+        self.assertEqual(probe(), "failed")
+        checks["market:fresh"]["detail"] = "degraded"
+        self.assertEqual(probe(), "skipped")
+        self.assertEqual(checks["service:finance-collector:ready"]["state"], "skipped")
+        self.assertNotIn(SECRET, json.dumps(checks))
+
+    def attempt(self, instant, kind):
+        self.f.change(
+            self.f.orders,
+            "INSERT INTO trial_attempts VALUES(?,210,?,?,0,NULL,?)",
+            (analysis.epoch_ns(instant), PLAN, kind, POLICY),
+        )
+
+    def test_recovery_grace_is_bounded_idle_and_outside_rth(self):
+        f = self.f
+        f.samples()
+        self.radar.update(regular=False, minute=1290, generated_at=END.isoformat())
+        end_ns = analysis.epoch_ns(END)
+        self.attempt(END - timedelta(seconds=80), "probe_offline")
+        f.change(
+            f.orders,
+            "UPDATE trial_heartbeat SET state='reconnecting',verified_ns=?",
+            (end_ns - 370 * trial.NS,),
+        )
+        with patch.object(trial.time, "time_ns", return_value=end_ns):
+            checks = trial.observe(f.root, f.conf, self.service, END, self.fetch)
+            self.assertEqual(checks["paper:executor"]["state"], "ok")
+            self.assertEqual(checks["paper:executor"]["idle_retry_seconds"], 80)
+            self.assertEqual(trial.ledger_checks(f.data, f.conf)[0]["account"]["state"], "failed")
+        self.assertIn("probe_offline", f.build()["failed"])
+        f.change(f.orders, "UPDATE trial_heartbeat SET state='following',verified_ns=?", (end_ns,))
+        self.attempt(END - timedelta(seconds=10), "verified")
+        value = f.build()
+        self.assertEqual(value["result"], "passed", value["failed"] + value["insufficient"])
+        self.assertEqual(value["paper"]["attempts"]["overnight_recovered"], 1)
+        self.attempt(self.at, "probe_offline")
+        self.attempt(self.at + timedelta(seconds=60), "verified")
+        self.assertIn("probe_offline", f.build()["failed"])
+        f.change(
+            f.orders, "DELETE FROM trial_attempts WHERE result IN ('verified','probe_offline')"
+        )
+        self.attempt(END - timedelta(seconds=205), "probe_offline")
+        self.attempt(END, "verified")
+        self.assertIn("probe_offline", f.build()["failed"])
+
+    def test_closed_skip_never_authorizes_a_later_order(self):
+        f = self.f
+        f.samples()
+        f.change(f.orders, "DELETE FROM executions WHERE replay_offset=210")
+        f.change(f.orders, "UPDATE trial_attempts SET result='closed_skip' WHERE replay_offset=210")
+        f.change(f.decisions, "UPDATE execution_targets SET shares='1' WHERE replay_offset=210")
+        value = f.build()
+        self.assertEqual(value["result"], "passed", value["failed"] + value["insufficient"])
+        self.assertEqual(value["paper"]["frames"]["closed_skip"], 1)
+        f.change(
+            f.orders,
+            "UPDATE trial_attempts SET result='closed_skip',submitted=0 WHERE replay_offset=11",
+        )
+        self.assertIn("target_mismatch", f.build()["failed"])
+
+    def test_offline_order_and_unchecked_replays_cannot_validate_a_live_trial(self):
+        f = self.f
+        f.samples()
+        f.change(f.decisions, "UPDATE trial_frames SET following=0 WHERE replay_offset IN (1,11)")
+        value = f.build()
+        self.assertEqual(value["paper"]["orders"]["unverified_fills"], 2)
+        self.assertIn("no_fills", value["insufficient"])
+        f.change(
+            f.orders,
+            "UPDATE executions SET created_ns=? WHERE replay_offset=1",
+            (str(analysis.epoch_ns(END)),),
+        )
+        self.assertIn("order_time", f.build()["failed"])
+        data = f.evidence["sessions"][-1]["evidence"]
+        data["minutes"]["universe_slots"] *= 100
+        data["minutes"]["boards"][CODE]["live"] = 0
+        data["rules"]["rsi5m"].update(replay_checks=0, detected=0, captured=0)
+        self.assertTrue(
+            {"daily_history", "scanner_no_live", "replay_unconfirmed"}
+            <= set(f.build()["insufficient"])
+        )
+
+    def test_left_edge_and_broken_overnight_collector(self):
+        f = self.f
+
+        def gaps(i, row):
+            if i == 3:
+                row["checks"]["service:finance-collector:ready"]["state"] = "failed"
+            return i > 2
+
+        f.samples(gaps)
+        value = f.build()
+        self.assertIn("required_failures", value["failed"])
+        self.assertIn("sample_gaps", value["insufficient"])
+
+    def test_local_report_cli_overlay_and_exit_status(self):
+        config = self.root / "config"
+        config.mkdir()
+        settings = config / "health.yaml"
+        (config / "runtime.env").write_text("FERTILE_HEALTH_CONFIG=" + str(settings) + "\n")
+        settings.write_text("paper_trial: true\npaper_scanners: 1\ninterval_seconds: 60\n")
+        self.assertTrue(watch.settings(self.root)["paper_trial"])
+        self.f.samples()
+        data = self.f.build()
+        for fmt in ("text", "html", "json"):
+            output = StringIO()
+            with (
+                patch.object(sys, "argv", ["paper-report", "--format", fmt]),
+                patch.object(sys, "stdout", output),
+                patch.object(report, "resolve_root", return_value=self.root),
+                patch.object(report, "build", return_value=data),
+            ):
+                self.assertEqual(report.main(), 0)
+            self.assertNotIn(SECRET, output.getvalue())
+        settings.write_text("paper_trial: true\ninterval_seconds: 120\n")
+        with self.assertRaisesRegex(ValueError, "60"):
+            watch.settings(self.root)
+
+    def test_rule_inputs_without_review_are_counted_but_not_called_revisions(self):
+        f = self.f
+        f.samples()
+        data = f.evidence["sessions"][-1]["evidence"]
+        data["review"] = None
+        data["minutes"].update(live_slots=210 * 95, selected_slots=210 * 95, ready_slots=195)
+        value = f.build()
+        rule = value["radar"]["rules"]["rsi1m"]
+        self.assertEqual(
+            (rule["unchecked_replay"], rule["emitted"], rule["live_checks"]), (4, 4, 200)
+        )
+        self.assertEqual((rule["revised"], rule["missed"]), (0, 0))
+        self.assertIn("indicators", value["failed"])
+        self.assertIn("missing_review", value["insufficient"])
+        self.radar["totals"]["ready"] = 1
+        self.assertEqual(self.read()["factors"]["state"], "failed")
+
+    def test_unexpected_pause_during_normal_trading(self):
+        f = self.f
+        f.samples()
+        f.change(f.orders, "DELETE FROM executions WHERE replay_offset>=61")
+        f.change(
+            f.orders,
+            "UPDATE trial_attempts SET result='closed_skip',submitted=0 WHERE replay_offset>=61",
+        )
+        f.change(
+            f.decisions,
+            "UPDATE execution_targets SET shares=CAST(replay_offset%2 AS TEXT) WHERE replay_offset>=61",
+        )
+        value = f.build()
+        self.assertIn("unexpected_skip", value["failed"])
+        self.assertIn("unchecked_change", value["insufficient"])
+        self.assertEqual(value["paper"]["frames"]["unchecked_changes"], 149)
+
+    def test_prior_close_is_not_mistaken_for_unproven_fill(self):
+        f = Fixture(self.root / "custom", days=9, mode="session")
+        f.samples()
+        f.days = 4
+        # The release CLI always clips evidence to the requested window.
+        f.evidence = calendar(f.days, f.end)
+        value = f.build()
+        self.assertEqual(value["paper"]["orders"]["prior_window"], 1)
+        self.assertNotIn("unverified_fills", value["insufficient"])
+        self.assertEqual(value["result"], "passed", value["failed"] + value["insufficient"])
+
+    def test_duration_bound_on_planned_restart_and_first_bar(self):
+        moment = END.replace(day=29, hour=23, minute=45)
+
+        def probing(at):
+            checks = self.f.sample(at)["checks"]
+            checks["market:fresh"].update(
+                state="failed", detail="recovering", instrument_count=1, stale_count=1
+            )
+            checks["service:finance-collector:ready"].update(state="failed", detail="HTTP 503")
+            self.collector["state"] = "recovering"
+            self.collector["checks"][1]["ok"] = False
+            trial.closed_market(checks, self.service, self.f.conf, self.fetch)
+            return checks
+
+        self.assertEqual(probing(moment - timedelta(seconds=1))["market:fresh"]["state"], "failed")
+        self.assertEqual(probing(moment + timedelta(minutes=3))["market:fresh"]["state"], "failed")
+        self.assertTrue(probing(moment)["market:fresh"]["scheduled_restart"])
+
+        def scheduled(i, row):
+            at = datetime.fromisoformat(row["timestamp"])
+            if at == moment:
+                row["checks"] = probing(moment)
+            if at == moment + timedelta(minutes=1):
+                row["checks"]["market:fresh"].update(bar_pause=True)
+
+        self.f.samples(scheduled)
+        value = self.f.build()
+        self.assertEqual(value["samples"]["scheduled_recoveries"], 1)
+        self.assertEqual(value["result"], "passed", value["failed"] + value["insufficient"])
+        self.f.samples(
+            lambda i, row: (
+                row.update(checks=probing(moment))
+                if row["timestamp"] == watch.iso(moment)
+                else None
+            )
+        )
+        self.assertIn("collector_restart", self.f.build()["failed"])
+        self.collector["checks"][1]["ok"] = True
+        self.collector["state"] = "degraded"
+        for minutes in (0, 1, 2, 5):
+            at = self.at.replace(hour=14, minute=30 + minutes)
+            checks = self.f.sample(at)["checks"]
+            checks["market:fresh"].update(
+                state="failed", detail="degraded", instrument_count=1, stale_count=1
+            )
+            checks["service:finance-collector:ready"].update(state="failed", detail="HTTP 503")
+            trial.closed_market(checks, self.service, self.f.conf, self.fetch)
+            self.assertEqual(
+                checks["market:fresh"]["state"], "skipped" if minutes < 2 else "failed"
+            )
+
+    def test_read_contention_only_retries_alerts_within_original_timeout(self):
+        calls = []
+
+        def busy(url, timeout, local):
+            calls.append(timeout)
+            if len(calls) == 2:
+                return 503, None
+            if len(calls) > 2:
+                self.assertLess(timeout, calls[1])
+                return 200, self.coverage
+            return self.fetch(url, timeout, local)
+
+        results = trial.radar_checks(self.service, self.f.conf, self.at, self.last, busy)
+        self.assertEqual(results["theta"]["state"], "ok")
+        self.assertEqual(len(calls), 3)
+        with self.assertRaises(ValueError):
+            trial.radar_checks(
+                self.service, self.f.conf, self.at, self.last, lambda *a, **k: (503, None)
+            )
+
+    def test_readonly_snapshot_does_not_block_active_decision(self):
+        with trial.readers(self.f.data, history=True) as (_, decisions):
+            original = decisions.execute("SELECT state FROM trial_heartbeat").fetchone()[0]
+            with closing(sqlite3.connect(self.f.decisions, timeout=0)) as updater, updater:
+                updater.execute("UPDATE trial_heartbeat SET state='stopped'")
+            self.assertEqual(
+                decisions.execute("SELECT state FROM trial_heartbeat").fetchone()[0], original
+            )
+            with self.assertRaises(sqlite3.OperationalError):
+                decisions.execute("DELETE FROM trial_heartbeat")
+
+    def test_nightly_probe_grace_in_verifying_only_after_a_confirmed_disconnect(self):
+        f = self.f
+        self.radar.update(regular=False, minute=1290, generated_at=END.isoformat())
+        now = analysis.epoch_ns(END)
+        f.change(
+            f.orders,
+            "UPDATE trial_heartbeat SET state='verifying',verified_ns=?",
+            (now - 440 * trial.NS,),
+        )
+        with patch.object(trial.time, "time_ns", return_value=now):
+
+            def account():
+                return trial.observe(f.root, f.conf, self.service, END, self.fetch)[
+                    "paper:account"
+                ]["state"]
+
+            self.assertEqual(account(), "failed")
+            self.attempt(END - timedelta(seconds=130), "probe_offline")
+            self.assertEqual(account(), "ok")
+            self.attempt(END - timedelta(seconds=181), "probe_offline")
+            self.assertEqual(account(), "failed")
+
+    def test_storage_probe_reads_the_backup_file_and_both_overrides_without_exporting_a_target(
+        self,
+    ):
+        config = self.root / "config"
+        config.mkdir()
+        self.assertEqual(trial.storage_check(self.root)["state"], "ok")
+        self.f.samples()
+        for filename in ("backup.conf", "runtime.env"):
+            config_file = config / filename
+            config_file.write_text("FERTILE_BACKUP_REMOTE=" + SECRET + "\n")
+            result = trial.storage_check(self.root)
+            self.assertEqual(result["state"], "failed")
+            self.assertNotIn(SECRET, json.dumps(result))
+            self.assertIn("storage", self.f.build()["failed"])
+            self.assertEqual(config_file.read_text(), "FERTILE_BACKUP_REMOTE=" + SECRET + "\n")
+            config_file.write_text("")
+        out = StringIO()
+        with (
+            patch.dict(os.environ, FERTILE_BACKUP_REMOTE=SECRET, FERTILE_ROOT=str(self.root)),
+            patch.object(sys, "argv", ["paper-report", "--check-storage", "--format", "json"]),
+            patch.object(sys, "stdout", out),
+        ):
+            self.assertEqual(report.main(), 1)
+        self.assertEqual(json.loads(out.getvalue()), {"storage": "failed"})
+
+    def test_sunday_hourly_backfill_is_bounded_and_needs_a_connected_collector(self):
+        f = self.f
+        when = datetime(2024, 11, 24, 23, 45, tzinfo=timezone.utc)
+        self.collector["state"] = "recovering"
+        self.collector["checks"][1]["ok"] = False
+        self.collector["instruments"][0]["age_seconds"] = 47 * 3600
+
+        def step(i):
+            checks = f.sample(when + timedelta(minutes=i))["checks"]
+            checks["market:fresh"].update(
+                state="failed", detail="recovering", instrument_count=1, stale_count=1
+            )
+            checks["service:finance-collector:ready"].update(state="failed", detail="HTTP 503")
+            trial.closed_market(checks, self.service, f.conf, self.fetch)
+            return checks["market:fresh"]
+
+        self.assertEqual(step(10)["state"], "failed")
+        for i in range(14):
+            current = step(i)
+            self.assertEqual(current["state"], "skipped")
+            self.assertEqual(current["restart_budget"], trial.IDLE_GRACE + 47 * 20)
+        self.collector["checks"][0]["ok"] = False
+        self.assertEqual(step(14)["state"], "failed")
+        self.collector["checks"][0]["ok"] = True
+        self.assertEqual(step(15)["state"], "failed")
+        for i in range(19):
+            self.assertEqual(step(i)["state"], "skipped")
+        self.assertEqual(step(19)["state"], "failed")
+        self.assertLessEqual(trial._backfill_budget([{"age_seconds": 1000 * 3600}]), 5400)
+        self.assertEqual(trial._backfill_budget([{"age_seconds": 86400}] * 4), trial.IDLE_GRACE)
+
+    def test_several_minutes_of_connected_weekend_backfill_require_a_recovery_sample(self):
+        f = Fixture(self.root / "week", days=7)
+        moment = datetime(2024, 11, 24, 23, 45, tzinfo=timezone.utc)
+
+        def operation(i, row):
+            at = datetime.fromisoformat(row["timestamp"])
+            elapsed = (at - moment).total_seconds()
+            if 0 <= elapsed < 780:
+                for key in ("market:fresh", "service:finance-collector:ready"):
+                    row["checks"][key].update(
+                        state="skipped",
+                        source="ib-realtime",
+                        scheduled_restart=True,
+                        restart_budget=1120,
+                        source_connected=elapsed >= 120,
+                    )
+            elif elapsed == 780:
+                row["checks"]["market:fresh"].update(bar_pause=True)
+
+        f.samples(operation)
+        value = f.build()
+        self.assertEqual(value["result"], "passed", value["failed"] + value["insufficient"])
+        self.assertEqual(value["samples"]["longest_restart_seconds"], 780)
+
+        def fault(i, row):
+            operation(i, row)
+            if datetime.fromisoformat(row["timestamp"]) == moment + timedelta(minutes=12):
+                row["checks"]["market:fresh"]["source_connected"] = False
+
+        f.samples(fault)
+        self.assertIn("collector_restart", f.build()["failed"])
+
+    def test_halt_categories_are_safe_and_inventory_changes_fail(self):
+        f = self.f
+        f.samples()
+        for value in (
+            "order_rejected",
+            "quote_permission",
+            "price_deviation",
+            "inactive_decision",
+            "order_unconfirmed",
+            SECRET,
+        ):
+            self.attempt(END, value)
+        f.change(f.orders, "UPDATE trial_heartbeat SET state='halted'")
+        f.change(f.orders, "UPDATE executions SET con_id=77 WHERE replay_offset=2")
+        result = f.build()
+        self.assertIn("holding_changed", result["failed"])
+        self.assertIn("execution_halted", result["failed"])
+        self.assertEqual(
+            result["paper"]["halts"],
+            dict(rejected=1, permissions=1, risk=1, signal=1, uncertain=1, other=1),
+        )
+        current, _ = trial.ledger_checks(f.data, f.conf, analysis.epoch_ns(END))
+        self.assertEqual(current["executor"]["detail"], "Paper halted: other")
+        self.assertNotIn(SECRET, json.dumps([result, current]))
+        self.assertNotIn(SECRET, " ".join(report.html_report(result)))
+        self.assertIn("券商拒单", " ".join(report.text_report(result)))
+
+
+if __name__ == "__main__":
+    unittest.main()

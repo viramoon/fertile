@@ -1,0 +1,194 @@
+# IBKR Paper 首月试跑与验收
+
+[巡检](monitoring.md) · [市场雷达](../docs/configuration.md#市场雷达) · [受管 Gateway](ibgateway.md) · [决策输入](https://github.com/viramoon/finance/blob/main/docs/decision-process.md) · [委托与对账](https://github.com/viramoon/finance/blob/main/docs/target-execution.md)
+
+建议先有人值守跑完一个开盘和收盘，确认一次真实的 Paper 订单回报，再开始计算 30 天。交易日计数用纽约时区，日志和报告窗口用 UTC。系统可以无信号正常运行，报告会把稳定性和触发验证分开给出结论。
+
+## 跑之前确定边界
+
+| 路径 | 范围 | 验收方法 |
+| --- | --- | --- |
+| 只读采集 | 核心 IB 标的分钟线，雷达的实时池、日线、扫描榜、ThetaData 逐笔及到期目录 | 按来源核对新鲜度、活跃分钟及有效覆盖 |
+| 信号 | RSI、突破、VWAP、快速涨跌、扫描榜、0DTE 和异常期权流 | 区分计算机会、实际触发、盘后可复现事件和缺口 |
+| Paper 决策 | 单标的分钟 SMA，或单独配置的收盘会话策略 | 检查输入按时到达、热身、变仓、重复目标、交易时间和受理结果 |
+| Paper 订单 | 单账户、白名单、USD 股票和 ETF 整股、只做多、SMART 限价 IOC | 核对提交、未决、取消、拒绝及买卖双方完整成交 |
+| 通知 | 本地失败与恢复，按需启用 HTTPS webhook | 看日志、接收端及 HTTP 回执，独立验证人能收到 |
+
+只有审批过的目标可以进入执行器。雷达发现、期权大单、0DTE、VIX 与期货均不直接下单。成交贴近买卖盘用于估算主动方向，不能确认做市商库存。系统不自动购买数据或在试跑后切换到 Live。
+
+使用已集成此版本的独立测试实例和同一运行用户。以下命令按 supervisord 实例编写，依赖本地 PostgreSQL、`scripts/fertile status --json`、已运行的 healthwatch、当前发布及本机控制 Python。单独 systemd 的五项服务不能提供这套巡检证据。请先完成[部署与控制端准备](../deploy/linux-server.md)，不要并行启动两套管理器。
+
+在首次采集或开启巡检前，先在已安装版本的独立实例执行下面的只读检查。它只读取环境、`config/backup.conf` 和 `config/runtime.env` 中的备份目标设置，不会主动修改或关闭任何备份。
+
+```sh
+"$FERTILE_ROOT/current/fertile/scripts/paper-report" --check-storage
+```
+
+本试跑要求 `FERTILE_BACKUP_REMOTE` 为空。即使输入许可禁止私人网盘备份，独立的整机备份仍可能收录目录中的历史行情与决策库。另查 systemd timer、同步盘和其他外部任务。不要在已有远程备份的生产实例上临时关闭保护来试跑。改用隔离且符合授权的实例。巡检会以 `paper:storage` 告警，不能替代上线前检查。
+
+1. 在该实例的 `config/runtime.env` 明确使用 `FERTILE_MARKET_SOURCE=ib`、`FERTILE_ENABLE_MARKET_RADAR=1`。按[市场雷达配置](../docs/configuration.md#市场雷达)准备 0600 的 `secrets/market-radar.yaml` 和已获授权的数据源。实例采集目标需包括策略标的，如 `SPY.ARCA`。只取雷达榜单不会自动将标的加入核心采集器。
+2. **受管 Gateway 始终只读**。Paper 常用回环 4002，Live 为 4001。独立执行用另一个仅监听 `127.0.0.1:4003` 的 IB Gateway，人工确认登录的是专用 Paper，检查其 API 写权限。禁止改动采集端的 `ReadOnlyApi`。确认不同用户名的并发登录、行情共享、授权和独立 client ID，避免互踢。行情线预算要给核心采集、手工终端和临时报价留余量。延迟行情不能验收。
+3. 只使用一个 Paper 账户和一个执行器。整个窗口保持同一版本、计划、数据根、行情来源、策略授权及巡检设置。禁用同账户并行交易。先核对空仓或现有整股仓位、未结订单和撤单条件。切勿删库或改账户来绕过未决。准备空间容纳日志、行情和 SQLite 文件。独立保留本机原始账本，不将授权行情或账号上传。
+4. 按 [Gateway 运维](ibgateway.md)预留每日重启和定期重新认证的值守时间。为巡检器本身配置独立的失联提醒，例如由另一台机器检查最近一次样本时间。同一台机器整机掉电时，本机进程无法自行推送通知。已经停采的时间段会在报告中标为缺口。
+
+## 初始化与不下单检查
+
+以下示例仅用于首次在独立工作目录建立一份计划。加载该实例的 `env.sh`，从每个私有进程会话设置相同的只读路径。数据根、试跑目录、策略文件均用无符号链接的绝对路径。试跑目录放在数据根和备份树之外。
+
+```sh
+umask 077
+root=${FERTILE_ROOT:?请先加载实例环境}
+release=$(readlink -f "$root/current")
+control="$release/fertile/scripts"
+finance="$release/finance/scripts"
+export FERTILE_MARKET_SOURCE=ib
+FERTILE_DATA_ROOT=$("$control/fertile" data-root)
+export FERTILE_DATA_ROOT
+export FINANCE_PYTHON="$release/runtime/venv/bin/python"
+export FINANCE_STRATEGY_BIN="$release/bin/finance-strategy"
+SESSION="$HOME/paper-observation"
+install -d -m 700 "$SESSION"
+```
+
+仅首次创建 SDK 环境和计划。已有文件先核对内容及摘要，勿在试跑中覆盖。
+
+```sh
+uv venv --python "$FINANCE_PYTHON" "$SESSION/sdk"
+uv pip install --python "$SESSION/sdk/bin/python" -r "$finance/requirements-paper.txt"
+"$FINANCE_STRATEGY_BIN" compile-paper-sma SPY.ARCA 10 30 1 > "$SESSION/plan.json"
+```
+
+使用私有编辑器准备两个权限 0600 的普通文件。示例的标的和参数用于演示运行流程。实际委托限额及策略需自行审核。
+
+- `$SESSION/grant.json` 使用雷达 `ib.access` 对应的 JSON 对象，七个字段为 `source`、`product`、`license`、`display_live`、`record_local`、`derive_non_display`、`backup_personal_drive`。只有真正获准用 IB 底层行情进行展示、本机留存与非展示计算，且未启用网盘备份时才运行。
+- `$SESSION/policy.json` 使用下列结构。示例哈希和合约号为无效占位值，不能直接运行。将其替换为计划的 `content_sha256` 和独立查询核准的真实 IBKR conId，核对标的代码、主上市地、价格偏差、单笔金额和最大整股数。分钟策略有效期最多 180 秒。
+
+```json
+{
+  "plan_sha256": "REPLACE_WITH_APPROVED_SHA256",
+  "contracts": {"SPY.ARCA": 0},
+  "max_shares": 1,
+  "max_order_usd": "1000.00",
+  "max_deviation_bps": 50,
+  "max_signal_age_seconds": 120
+}
+```
+
+仅在独立执行会话中以私有渠道注入 `IB_ALLOWED_ACCOUNT`，格式为 DU 后接数字。不要将账户和执行环境写到通用 `runtime.env`、仓库、命令行参数或日志中。登录密码留在 Gateway。下列检查不会调用提交接口。先离线检查，再于交易时段探测。
+
+```sh
+export FINANCE_EXECUTION_PYTHON="$SESSION/sdk/bin/python"
+export IB_ACCOUNT_MODE=paper IB_PAPER_GATEWAY_ADDRESS=127.0.0.1:4003
+export IB_TRADER_CLIENT_ID=93 IB_QUOTE_CLIENT_ID=94
+unset IB_GATEWAY_ADDRESS
+"$finance/finance-execute" --mode paper --policy "$SESSION/policy.json" --check
+"$finance/finance-execute" --mode paper --policy "$SESSION/policy.json" --probe SPY.ARCA
+```
+
+`--check` 检查本机配置、SDK 与未决。若已有未决，先按下文对账。`--probe` 在专用会话读取唯一账户、未结、持仓、合约、时段、最小价格变动和实时双边报价。返回 `order_permission=unverified` 是预期行为。只有明确启用执行后在券商端看到对应 Paper 回报才能验证写权限。
+
+## 开始运行
+
+在专用进程管理环境分别保持以下三个前台进程。前两项不读取执行账户配置，不发送委托。保留各自退出码和受限日志，避免进程随 SSH 会话一起退出。可用运行账户持有的独立终端复用会话。主机重启后先对账，再恢复跟随。按顺序启动，勿将三个长驻命令顺序粘贴在同一终端。监控器会检查进程心跳和数据。当前版本不会替你创建可写网关或自动重启下单进程。
+
+第一步，先启动本机分钟转换。仅读取实时采集器确认持久化的已收盘柱，检查交易日历、心跳、采集目录、授权、序号及水位。只从最新一根开始，缺口会停止。等待创建流文件。
+
+```sh
+"$finance/finance-paper-feed" --plan "$SESSION/plan.json" --asset etf \
+  --grant "$SESSION/grant.json" --replay "$SESSION/stream.ndjson" --follow
+```
+
+第二步，启动决策。确认已有分钟进入同一数据根下的 `finance-state/decisions/decisions.sqlite3`。10/30 分钟示例需要足够的历史柱才能形成目标。让执行器在预热期内开始跟随，避免启动时读到一个已经过期的旧目标。
+
+```sh
+"$finance/finance-decision" --plan "$SESSION/plan.json" \
+  --replay "$SESSION/stream.ndjson" --follow
+```
+
+第三步，仅在账户和限制已人工确认且决定发出模拟委托时执行。**下列命令会提交 Paper 订单**。未核对账户、存在未决、仍在调试或仅做信号验收时，停在上一步。
+
+```sh
+"$finance/finance-execute" --mode paper --policy "$SESSION/policy.json" \
+  --follow --intraday --verify-every 300
+```
+
+- 必须是跟随中的决策。每次提交前复核决策心跳、信号、合约、会话、仓位、价格和账本。没有新目标时约每 300 秒只读核验。仅空闲时遇到临时连接故障才限速重连，断线期间不推进执行。
+- 最后一根收盘柱仍参与计算。休市时未提交的目标记作 `closed_skip`，同一目标不会次日重发。已有持仓不会自动平仓。不要把它当成隔夜风险保护。
+- 日线方案单独运行，改用已审核的收盘策略及会话输入，把下面的 `paper_input` 改成 `session`，将执行参数 `--intraday` 换为 `--wait-for-open`。常规休市且尚未写入账本时约每 60 秒复核。核对下一次开盘前的有效期，上限 96 小时。分钟桥不会生成日线会话。两种方案不共享数据根或同一窗口。
+
+## 开启巡检与告警
+
+先确认三个进程正常、计划摘要匹配、账本只有一个，再以此时作为正式观察起点。修改该实例专用的巡检覆盖文件。以下为默认门槛，只有 `paper_trial` 默认是关闭的。扫描数量与预期权限应在试跑前确定，验收过程中不要为通过检查临时降低门槛。
+
+```yaml
+paper_trial: true
+interval_seconds: 30
+paper_input: minute
+paper_theta: true
+paper_scanners: 10
+paper_min_live_pct: 80
+paper_min_ready_pct: 50
+paper_min_daily_pct: 50
+paper_probe_max_age_seconds: 420
+```
+
+在 `config/runtime.env` 写入 `FERTILE_HEALTH_CONFIG`，其值为该 YAML 的实际绝对路径。首次设置环境或调整启动计划按[部署手册](ruler-runbook.md)应用。在已启用的实例上更改 YAML 内容后重启 healthwatch，检查新样本。运行环境变量优先于文件。采样间隔不超过 60 秒。没有订阅 ThetaData 或没有扫描器时，可以提前按实际范围改为 `false` 和 `0`，同时从雷达配置移除未使用的数据源。报告不能替未启用的产品背书。
+
+```sh
+"$control/fertile" status --json
+tail -1 "$root/logs/healthwatch/samples.jsonl" | python3 -m json.tool
+tail -f "$root/logs/alerts/alerts.jsonl"
+```
+
+- 巡检只读本机服务与两个 SQLite 账本，不需要 DU 号、登录口令或订单权限。`paper:decision`、`paper:executor`、`paper:account`、`paper:binding` 和 `paper:pending` 必须持续正常。心跳超过 75 秒、积压超过 90 秒、确认未知或未决超过 30 秒需要立即核对。一个月每 30 秒约 86,400 条样本，预留磁盘并保持完整日志。
+- `paper:radar` 先核对纽约交易日与时钟，开盘 5 分钟后检查实时行情池、扫描榜、期权流和分钟输入，20 分钟后检查指标。日线模式在收盘 15 分钟后检查当日收盘输入。期权大单页面短暂占用读锁时，在原超时内重试只读请求。
+- 休市或开盘头两分钟，只有 API 仍有新鲜心跳、采集器连接和持久化检查均正常，且只有旧柱过期时才跳过新鲜度。日常重启按 `IB_GATEWAY_AUTO_RESTART_TIME` 的 UTC 时刻识别，默认 23:45。仅限盘外、进程和存活探针正常、确有 `recovering` 的头 180 秒。周末或长时间休市时，若已在该窗口观察到恢复、采样持续、连接已恢复、目录可写且仍在逐小时补录，1 至 3 个核心采集标的可按已过期至少 3 小时的水位每小时增加 20 秒，含重启最长 90 分钟。真正的断线仍只给 180 秒，盘中无宽限。报告还要求看到成功恢复。Paper 账户在盘外空闲、无未决也无积压时，可容忍 180 秒以内的只读探测断线，仍须有成功复核。
+- [HTTPS 通知](monitoring.md#可选-webhook)默认关闭。启用后用隔离环境验证故障和恢复通知。HTTP 成功仅表示端点接收，不能证明人员阅读。备份时效、外部可达性、通知接收和账户报表均应额外检查。
+
+## 每日看异常，每周查覆盖，第 30 天验收
+
+在完整交易日结束、盘后补录完成后查看，建议纽约时间 20:05 之后。默认从当前时刻回看 30 × 24 小时，`--days` 支持 1 至 60。只读，不连接 broker，不发消息。HTML 是自包含的本机文件，适合保存每周对比。返回 1 或 2 仍会输出报告。
+
+```sh
+"$control/paper-report" --days 1
+"$control/paper-report" --days 7 --format text
+"$control/paper-report" --days 30 --format html > "$SESSION/month.html"
+"$control/paper-report" --days 30 --format json > "$SESSION/month.json"
+```
+
+| 结果 | 解释 | 下一步 |
+| --- | --- | --- |
+| 0 通过 | 本期观察与启用的触发验收条件满足 | 核对券商对账单、风险限制、漏捕、真实费用与人工告警 |
+| 1 失败 | 确认有故障、拦截、数据冲突、部分成交、未决或必检项失败 | 逐项排查，交易异常先停执行 |
+| 2 证据不足 | 缺少完整时段、输入、真实触发或双向完整成交样本 | 补齐观察，不把合成回放混进实测 |
+| 3 环境缺失 | 找不到控制 Python、对应运行环境或配置无效 | 核对当前发布、控制环境、覆盖文件与数据路径 |
+
+1. 看运行稳定性。检查采样首尾和间隔，超过 1.5 个采样周期的空窗无法证明连续。版本、来源、账本或策略发生变化需分段。只统计完整落入窗口的纽约交易时段，节假日排除，提前收盘按实际分钟计。逐日检查日内输入、可用行情线、指标、扫描器、期权流和回补。
+2. 看触发证据。区分可计算、实际命中、盘后计算、可追溯命中、漏捕、修订和未复盘。正常但安静的规则可以通过运行稳定性，综合验证仍显示证据不足。候选池外或盘后才补到的信号也会计入漏捕。评估发现能力时同时查看完整、部分与未知覆盖的标的日数。没有已授权的历史源时不能推断全市场召回率。日线 RSI 按候选标的分钟统计覆盖，便于判断停止追加数据后的衰减。
+3. 看 Paper。按唯一引用核对实时目标、受理、提交数量、目标和全部终态。报告会按行情权限、信号过期、风控、拒单、回报不明等归类。相邻目标之间如果合约或实际仓位与上次确认不一致，核对外部交易、公司行动、券商更新延迟及恢复记录。盘中异常跳过、断线后未决、部分成交或拒单均须排查。跨窗口成交单列，不计入当期实时双向验证。统计按本地预留时间归窗，限价不等于成交价。请在 IBKR 核对真实模拟成交明细及期末仓位。
+4. 看通知。核对本地故障与恢复、已收到的 HTTP 回执及端点的实际送达。无人接收、自然触发次数为零、回放成功或仅有心跳，都无法独立验证整条路径。
+
+同一窗口是否通过只用于部署验收。它不评价收益，也不保证订单在实盘能成交。请在 62 天内导出摘要。雷达原始分钟与逐笔告警只保留约 14 天，异常发生时及时核对原始证据。
+
+## 发生异常与恢复
+
+先停止执行器，再处理其他进程。若有 `pending`、断线或不明确终态，在原数据根按对应 Paper 账号执行下列命令。仅核对，可能更新本地账本，绝不提交新单。
+
+```sh
+"$finance/finance-execute" --mode paper --policy "$SESSION/policy.json" --reconcile-only
+```
+
+查不到唯一券商记录时保持停机，手工核对模拟账户成交、撤单和持仓。检查完成订单的券商返回时限。若遇 `minute_gap`、`inactive_decision`、`collector_changed` 或计划不匹配，先查交易日历、授权、水位和进程状态。保留原始文件，按[执行手册](https://github.com/viramoon/finance/blob/main/docs/target-execution.md)处理断点与恢复。禁止无条件循环重启发单程序。停止试跑后先停执行、核对仓位，再停决策和输入，关闭额外巡检。
+
+## 低频规则与迁移
+
+没有极端波动时，在同一提交的独立开发检出中回归合成价格、期权打印和拒单等分支。以下命令不需要连接券商。Python 环境需按前文安装锁定 SDK 和控制依赖。源码检出用构建所需的 Rust 工具链。任何测试都不写入部署试跑账本。
+
+```sh
+cargo test --locked --manifest-path finance/Cargo.toml -p finance-collector radar::tests
+cargo test --locked --manifest-path finance/Cargo.toml -p finance-api radar::tests::trial_cases
+PYTHONPATH=finance/python "$SESSION/sdk/bin/python" -B -m unittest discover -s finance/tests -p test_target_execution.py
+"$root/tools/supervisor/bin/python" -B tests/paper_trial_test.py
+```
+
+IBKR 的 [Paper 账户说明](https://www.interactivebrokers.com/campus/glossary-terms/paper-trading-account/)和 [TWS 下单文档](https://www.interactivebrokers.com/docs/tws-api/doc/orders/place-order)表明两种账户可复用 API 和大部分委托流程。Paper 基于顶档模拟，排队、深度、滑点、复杂单、止损和部分成交可能不同，部分订单类型不可用。它不进入交易所清算。该版本把 Live 保持在只读路径。实盘需独立设计权限、限额、撤单、紧急停止与成交对账，再做小规模验证。
