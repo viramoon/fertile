@@ -116,8 +116,23 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 4. `FERTILE_MARKET_SOURCE=replay` 仅允许雷达使用本机来源。网络源要求 `ib` 运行模式。IBKR 需单独的正整数 client ID，与核心采集器和其它客户端分开。默认总额度示例为 100 条，预留 5 条。按实际账户、TWS、其他 API 的占用调整，历史分钟请求另受限。若雷达使用 IBKR，不可同时启用旧的 `api.subscription_owner`，旧 OPRA 时间轴依赖后者。ThetaData 全市场逐笔依赖本机已登录的 Terminal 和对应权限。VIX 指数、VIX 期权与 CFE 的 `VX-YYYYMMDD` 单独核对，期货合约需手动换月。
 5. 在 `$FERTILE_ROOT/config/runtime.env` 写入 `FERTILE_ENABLE_MARKET_RADAR=1`。只向所选发布的 finance-api 注入私有文件路径。supervisord 使用 `scripts/fertile ensure` 更新计划。systemd 的卷声明发生变化，需要在维护窗口按[主机安装流程](../deploy/linux-server.md)重新生成单元。关闭时改为 0 或移除该行，按同样步骤应用。回退到不支持该键的旧控制器前须移除该行。
 
+### IBKR 市场扫描
+
+- 已启用并获授权的雷达可在私有文件现有 `ib` 段下增加 `scanner: {}`。省略该字段时不申请扫描。不要新建第二个 IB 行情所有者。默认十榜为日内涨跌、开盘以来涨跌、异常放量、成交量最活跃、成交笔数速率、成交量速率、期权异常放量、隐含波动率上升。范围为美股 STK.US.MAJOR，盘中按实际参数目录和权限启用。仅提供候选合约及名次。
+- 其它方向见[采集端榜单与配置](https://github.com/viramoon/finance/blob/main/docs/integrations/market-radar.md#ibkr-市场扫描)。`ib.scanner.codes` 是完整替换清单。可选 1 至 10 个不同代码，`ib.scanner.rows` 为每榜 1 至 50 行。其它程序占用扫描名额时相应减少。例如以下子段只请求开盘跳空、美元成交额与隐波相对历史水平四榜。
+
+```yaml
+scanner:
+  rows: 30
+  codes: [HIGH_OPEN_GAP, LOW_OPEN_GAP, MOST_ACTIVE_USD, HIGH_OPT_IMP_VOLAT_OVER_HIST]
+```
+
+- 十榜各 50 行仍受现有行情线约束。按默认 100 条减 5 条预留，开启后保护 10、常驻 20、盘前 15、到期 15、异动 15、扫描 20。空位可借，实际持仓保护、总额度和行情权限优先。按需设置 `budget.scanner` 并核对 `premarket` 和 `flow`。只禁用扫描时同时移除扫描配额。
+- 无账户验证用 `/market/radar?market=replay&view=scan`。正式入口为 `/market/radar?view=scan`。先看每榜最后更新和有效状态，再查去重上榜、入池及实时报价差额。单榜 180 秒未更新失效。拒绝或目录不支持时核对权限和代码，等新会话验证。速率榜只表示活跃度，急涨急跌基于实时池内四根连续闭合分钟收盘价，阈值为三分钟 ±1%。指数和期货可参与实时池计算，无法通过股票榜取得它们的行情。
+
 ### 验收与异常恢复
 
 - 启动和热升级前，控制器在同一环境下调用目标版本的 `finance-api check-market-radar`。它只检查设置及文件权限，无需中断现有实例。配置错误时检查所选发布是否支持该功能、属主与权限、数据根、来源冲突及 client ID。修复后重新生成计划。热升级期间不要替换私有配置，详见[交接约束](../deploy/hot-upgrade.md#市场雷达交接)。
+- 隔离验收 `tests/t3c_radar.py` 使用合成授权与离线预检覆盖默认和替代榜单、行数与数量上限、客户端编号与回放限制。真实进程只启用本地来源，验证网关权限与未启用时的空筛选。该测试不会连接券商。
 - `/healthz/ready` 不验证行情订阅。用有受限行情权限的 web 管理员在 `/market/radar` 核对数据源、日 RSI 可筛数、入池、实际订阅、实时、分钟就绪和停查状态。期权流另核对日内首末成交、中断和迟到计数。行情缺失时保留未知。盘后补录默认关闭，启用后只将完整交易时段计入补齐，回补不会改写已发出的信号。
 - 使用当日可见的实际期权根与到期日查看 ThetaData 日更 OI。做市商对侧张数仅从成交与有效前置 NBBO 估计，不能识别交易者或推导真实净持仓。保留期、口径和盘后限制见 finance 的说明。授权中止后关闭来源，按许可处置对应本地记录。
