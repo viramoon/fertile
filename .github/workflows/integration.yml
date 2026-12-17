@@ -286,6 +286,13 @@ jobs:
           python3 -B tests/t3c_integration.py --release "$FERTILE_ROOT/current"
           (cd frontend && pnpm exec vitest run src/testing/market-web.test.tsx \
             src/testing/operations-web.test.tsx src/testing/options-flow-live.test.tsx)
+      - name: Read a synthetic Paper session from the packaged decision and execution ledgers
+        run: |
+          source "$FERTILE_ROOT/env.sh"
+          sdk="$RUNNER_TEMP/paper-sdk"
+          uv venv --python "$FERTILE_ROOT/current/runtime/venv/bin/python" "$sdk"
+          uv pip install --python "$sdk/bin/python" -r "$FERTILE_ROOT/current/finance/scripts/requirements-paper.txt"
+          "$sdk/bin/python" -B tests/paper_trial_bridge.py --release "$FERTILE_ROOT/current"
       - name: Exercise T7 backtests and pagination with decoy live targets
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_t7 == true }}
         run: |

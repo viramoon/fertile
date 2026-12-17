@@ -105,6 +105,17 @@ def run_radar(release, work):
           child([binary], work, env, "finance-radar", lambda log: bound in log.splitlines()),
           gateway(release, work, database, origin) as (web, token)):
         check()
+        evidence = subprocess.run(
+            [binary, "radar-evidence", "2024-11-27", "2024-11-29"],
+            env=env, cwd=work, check=True, timeout=15, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True,
+        )
+        month = json.loads(evidence.stdout)
+        require(month["version"] == 1 and month["ib"] is False and "SYNTH" not in evidence.stdout
+                and [(day["day"], day["close_minute"], day["evidence"])
+                     for day in month["sessions"]] == [
+                         ("2024-11-27", 960, None), ("2024-11-29", 780, None)
+                     ], "invalid local holiday or missing-session evidence")
         auth = {"Authorization": f"Bearer {token}"}
         web.read(RADAR, expected=401)
         web.read(RADAR + "?scope=invalid", headers=auth, expected=400)

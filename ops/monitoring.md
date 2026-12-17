@@ -78,6 +78,12 @@ scripts/healthwatch --once
 
 仅在游标已原子替换并同步父目录后才确认本次推进。写入失败时可能再次投递相同事件 ID。负数、非整数或落在记录中间的游标会暂停该通道，巡检继续采样并报告故障。先保存游标和日志，依据接收端的事件 ID 核对最后确认的完整 JSON 行，将其末尾换行之后的字节偏移原子写回游标。下轮会重新读取，禁止通过删除游标跳过积压。轮换日志时停巡检并先确认投递进度，保留原日志和游标的匹配副本。新建空日志时把游标同步设为 0，再启动并核对新事件。
 
+## 可选的 IBKR Paper 首月验收
+
+[完整操作手册](paper-trial.md)说明独立 Gateway、零委托探测和首次执行。巡检覆盖文件增加 `paper_trial: true` 后，healthwatch 检查本机雷达、采集新鲜度、决策输入、心跳、待确认委托及账户核验，无需执行权限。可配置 `paper_input`、`paper_scanners`、`paper_theta`、`paper_min_live_pct`、`paper_min_ready_pct`、`paper_min_daily_pct` 和 `paper_probe_max_age_seconds`。同一窗口内保持门槛固定。
+
+执行 `scripts/paper-report --days 30` 读取截至当前的连续样本。另可加 `--format html` 生成只在本机查看的 HTML，或用 `--format json` 接入受限检查流程。已开通 webhook 时，报告统计观察期间成功收到的去重 HTTP 回执。所有必检项正常仍可能缺少自然触发或完整双向成交，查看综合验证的待核实项。
+
 ## 24 小时观察
 
 在完整部署启动后记录观察开始时刻和环境，持续采样实际墙钟 24 小时。用 [soak_report.py](../scripts/soak_report.py) 指定同一窗口及报告路径。下例创建当前部署的本地报告；提交前复核来源、域名和跨版本情况。
