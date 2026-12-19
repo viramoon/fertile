@@ -457,7 +457,8 @@ scripts/fertile down
 
      old_env=(env -u FERTILE_SERVICE_MANIFEST -u FERTILE_ROLLBACK_EXTERNAL_DB "FERTILE_DATA_ROOT=$old_data"
               "FERTILE_RESEARCH_ROOT=$old_data/research" "FERTILE_WEB_DATABASE=$old_db"
-              FERTILE_ENABLE_WEB_NOTIFIER=0 FERTILE_BACKUP_REMOTE= FERTILE_ENABLE_ACCOUNTS=0 FERTILE_LOG_REMOTE= FERTILE_RUN_MODE=normal)
+              FERTILE_ENABLE_OPTION_HISTORY=0 FERTILE_ENABLE_MARKET_RADAR=0
+                 FERTILE_ENABLE_WEB_NOTIFIER=0 FERTILE_BACKUP_REMOTE= FERTILE_ENABLE_ACCOUNTS=0 FERTILE_LOG_REMOTE= FERTILE_RUN_MODE=normal)
      rollback_target=("$old_sha")
      if [[ "$rollback_db_mode" == external ]]; then
        old_env+=(FERTILE_ROLLBACK_EXTERNAL_DB=1)
@@ -499,6 +500,7 @@ systemd 使用独立实例的启动配置和恢复目标。连接外部库时，
     [[ -d "$old_data" && ! -L "$old_data" ]]
     launch_env+=("FERTILE_DATA_ROOT=$old_data" "FERTILE_RESEARCH_ROOT=$old_data/research"
                  "FERTILE_WEB_DATABASE=web_rollback_$launch_sha"
+                 FERTILE_ENABLE_OPTION_HISTORY=0 FERTILE_ENABLE_MARKET_RADAR=0
                  FERTILE_ENABLE_WEB_NOTIFIER=0 FERTILE_BACKUP_REMOTE= FERTILE_ENABLE_ACCOUNTS=0 FERTILE_LOG_REMOTE= FERTILE_RUN_MODE=normal)
     if (( ${#rollback_target[@]} == 2 )) && [[ "${rollback_target[1]}" == external ]]; then
       launch_env+=(FERTILE_ROLLBACK_EXTERNAL_DB=1)

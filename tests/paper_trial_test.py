@@ -267,6 +267,91 @@ class TrialTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.f = Fixture(self.root)
 
+    def test_option_monitor_requires_continuous_business_health_not_only_a_running_process(self):
+        os.environ["FERTILE_ENABLE_OPTION_HISTORY"] = "1"
+        f = self.f
+
+        def sampling(index, row):
+            row["checks"]["service:finance-options:process"] = {"state": "ok"}
+            row["checks"]["options:collection"] = dict(
+                state="ok", age_seconds=19, blocked=0, retrying=0, pending=5, due=17,
+            )
+
+        f.samples()
+        self.assertIn("observer_missing", f.build()["insufficient"])
+        f.samples(sampling)
+        healthy = f.build()
+        self.assertEqual(healthy["result"], "passed", healthy["failed"])
+        self.assertIn("options:collection", "".join(report.text_report(healthy)))
+
+        def fail(index, row):
+            sampling(index, row)
+            if 20 <= index < 25:
+                row["checks"]["options:collection"]["state"] = "failed"
+
+        f.samples(fail)
+        os.environ["FERTILE_ENABLE_OPTION_HISTORY"] = "0"
+        self.assertIn("observer_failure", f.build()["failed"])
+
+        def gap(index, row):
+            if index:
+                sampling(index, row)
+            if index == 1:
+                row["checks"]["options:collection"]["age_seconds"] = 301
+
+        f.samples(gap)
+        report_data = f.build()
+        self.assertIn("observer_missing", report_data["insufficient"])
+        self.assertEqual(report_data["samples"]["observation"]["probes"]["options:collection"]["missing"], 2)
+
+    def test_missing_observations_break_the_continuous_failure_clock(self):
+        from soak_report import Sample
+
+        for gap in ("missing", "skipped", "time"):
+            with self.subTest(gap=gap):
+                coverage = report.ObservationCoverage(self.root, END)
+                for n in range(200):
+                    checks = {
+                        report.OPTION_PROBES[0]: dict(state="ok"),
+                        report.OPTION_PROBES[1]: dict(state="ok", age_seconds=20, blocked=0,
+                                                      retrying=0, pending=0, due=0),
+                    }
+                    if n == 100:
+                        checks["options:collection"]["state"] = "failed"
+                    if 100 < n < 105:
+                        if gap == "time":
+                            continue
+                        if gap == "missing":
+                            del checks["options:collection"]
+                        else:
+                            checks["options:collection"]["state"] = "skipped"
+                    coverage.record(Sample(END + timedelta(minutes=n), 60, checks, ()), False, False)
+                failed, missing = set(), set()
+                row = coverage.finish(failed, missing)["probes"]["options:collection"]
+                self.assertNotIn("observer_failure", failed)
+                self.assertIn("observer_missing", missing)
+                self.assertEqual((row["failed"], row["longest_seconds"], row["recovered"]), (1, 0, 0))
+
+    def test_off_hours_do_not_extend_a_last_minute_producer_failure(self):
+        from soak_report import Sample
+
+        os.environ["FERTILE_RUN_MODE"] = "observation"
+        coverage = report.ObservationCoverage(self.root, END)
+        for n in range(1200):
+            active = n < 100 or n >= 1150
+            checks = {key: dict(state="ok") for key in report.LOG_PROBES}
+            checks[report.PRODUCER] = dict(
+                state=("failed" if n == 99 else "ok") if active else "skipped",
+                paper_recorded=active,
+            )
+            coverage.record(Sample(END + timedelta(minutes=n), 60, checks, ()), active, False)
+        failed, missing = set(), set()
+        row = coverage.finish(failed, missing)["probes"][report.PRODUCER]
+        self.assertNotIn("observer_failure", failed)
+        self.assertIn("observer_missing", missing)
+        self.assertEqual((row["samples"], row["failed"], row["longest_seconds"], row["recovered"]),
+                         (150, 1, 0, 0))
+
     def test_monthly_observers_distinguish_missing_transient_and_continuous_faults(self):
         f = self.f
         os.environ.update(

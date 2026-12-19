@@ -33,6 +33,7 @@ STORAGE_KEYS = {
     "FERTILE_DATA_ROOT",
     "FERTILE_RESEARCH_ROOT",
     "FERTILE_ENABLE_MARKET_RADAR",
+    "FERTILE_ENABLE_OPTION_HISTORY",
     "FERTILE_ENABLE_ACCOUNTS",
 }
 MOUNTINFO = Path("/proc/self/mountinfo")
@@ -203,6 +204,11 @@ def validate_configured_roots(plan, name):
         enabled = "FINANCE_MARKET_RADAR_FILE" in plan["services"][name]["env"]
         if enabled != (radar == "1"):
             raise ValueError("market radar storage changed. Please reinstall systemd units")
+    if name in ("finance-api", "finance-options") and expected_data is not None:
+        if plan["services"][name].get("option_generation") != os.environ.get(
+            "FERTILE_SYSTEMD_OPTION_GENERATION"
+        ):
+            raise ValueError("option history configuration changed. Please reinstall systemd units")
     accounts = os.environ.get("FERTILE_SYSTEMD_ACCOUNTS")
     if name in ("finance-api", "web", "finance-accounts") and accounts is not None:
         env = plan["services"][name]["env"]
@@ -225,7 +231,12 @@ def validate_configured_roots(plan, name):
 
 
 def render(root, commit, user, group, *, include_optional=False, settings=None, mounts=None):
-    from runtime_root import account_generation, service_volumes
+    from runtime_root import (
+        account_generation,
+        option_generation,
+        option_history_enabled,
+        service_volumes,
+    )
 
     if not ACCOUNT.fullmatch(user) or not ACCOUNT.fullmatch(group) or "root" in (user, group):
         raise ValueError("systemd units require a non-root user and group name")
@@ -237,6 +248,9 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
     launcher = quote(release / "fertile/scripts/systemd-service.sh")
     units = {}
     settings = storage_settings(root) if settings is None else settings
+    options = option_generation(root) if option_history_enabled(settings) else None
+    if options and not (release / "finance/scripts/finance-options").is_file():
+        raise ValueError("selected release has no option history service")
     version = (
         account_generation(root, settings.get("FERTILE_MARKET_SOURCE", "ib"))
         if settings.get("FERTILE_ENABLE_ACCOUNTS") == "1"
@@ -283,6 +297,8 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
             if radar not in {"0", "1"}:
                 raise ValueError("FERTILE_ENABLE_MARKET_RADAR must be 0 or 1")
             storage += f'\nEnvironment="FERTILE_SYSTEMD_MARKET_RADAR={radar}"'
+        if options and name in ("finance-api", "finance-options"):
+            storage += f'\nEnvironment="FERTILE_SYSTEMD_OPTION_GENERATION={options}"'
         if name in ("finance-api", "web", "finance-accounts"):
             accounts = settings.get("FERTILE_ENABLE_ACCOUNTS", "0")
             if accounts not in {"0", "1"}:
@@ -639,10 +655,17 @@ def installed_observation(root, unit, name):
                 "FERTILE_SYSTEMD_ACCOUNTS",
                 "FERTILE_SYSTEMD_ACCOUNT_GENERATION",
                 "FERTILE_SYSTEMD_MARKET_RADAR",
+                "FERTILE_SYSTEMD_OPTION_GENERATION",
             }:
                 if key in checked:
                     raise ValueError("ambiguous installed settings")
                 checked[key] = value
+    if name in ("finance-api", "finance-options"):
+        from runtime_root import option_generation, option_history_enabled
+
+        options = option_generation(root) if option_history_enabled(settings) else None
+        if checked.get("FERTILE_SYSTEMD_OPTION_GENERATION") != options:
+            raise ValueError("option history configuration changed. Please reinstall systemd units")
     if name in ("finance-api", "web", "finance-accounts"):
         configured = settings.get("FERTILE_ENABLE_ACCOUNTS", "0")
         if (
@@ -688,11 +711,11 @@ def service_command(root, action, name):
                 "unfinished restore; run scripts/restore.sh before restarting services"
             )
         radar = name == "finance-api" and installed_radar(root, unit)
-        if name in {"finance-api", "finance-accounts", "web", "diagnostics"}:
+        if name in {"finance-api", "finance-accounts", "finance-options", "web", "diagnostics"}:
             guards = installed_observation(root, unit, name)
             if (
                 radar
-                or name in {"finance-accounts", "diagnostics"}
+                or name in {"finance-accounts", "finance-options", "diagnostics"}
                 or guards.get("FERTILE_SYSTEMD_ACCOUNTS") == "1"
             ):
                 # Avoid invoking Web's database preparation on the incumbent.

@@ -97,6 +97,7 @@ ENABLE_SETTINGS = {
     "FERTILE_ENABLE_FINANCE_HYPERLIQUID",
     "FERTILE_ENABLE_FINANCE_PROJECTOR",
     "FERTILE_ENABLE_MARKET_RADAR",
+    "FERTILE_ENABLE_OPTION_HISTORY",
     "FERTILE_ENABLE_WEB_NOTIFIER",
 }
 ROLLBACK_DB_ENV_FILE = "web-rollback-database.env"
@@ -407,7 +408,77 @@ def local_environment(service):
         if service.get("market_radar_version") != radar_version(path):
             raise ValueError("market radar configuration changed. Rebuild the service plan")
         env["FINANCE_MARKET_RADAR_FILE"] = radar_file
+    if service.get("option_generation"):
+        check_option_generation(service)
+        if service.get("option_writer"):
+            preflight_options(service, env)
+            check_option_generation(service)
     return env
+
+
+def check_option_generation(service):
+    from runtime_root import option_generation
+
+    if (
+        check_secret(ROOT / "secrets/market-radar.yaml")
+        or check_secret(ROOT / "secrets/option-history.json")
+        or option_generation(ROOT) != service["option_generation"]
+    ):
+        raise ValueError("option history configuration changed. Rebuild the service plan")
+
+
+def preflight_options(service, env):
+    """Run the selected release's own read-only parser without starting the CLI."""
+    try:
+        config = yaml.safe_load((ROOT / "secrets/market-radar.yaml").read_bytes())
+        theta = config["theta"]
+        grant = theta["access"]
+        http_port = theta.get("http_port", 25503)
+        if (
+            grant["source"] != "thetadata"
+            or grant["product"] != "options"
+            or not isinstance(grant["license"], str)
+            or type(http_port) is not int
+            or any(
+                grant[key] is not True
+                for key in ("record_local", "display_live", "derive_non_display")
+            )
+            or grant["backup_personal_drive"] is not False
+            or (theta.get("history_only") and theta.get("capture_trades"))
+        ):
+            raise ValueError
+        result = subprocess.run(
+            [
+                env["FINANCE_PYTHON"],
+                "-I",
+                "-B",
+                str(Path(service["release"]) / "fertile/scripts/option_preflight.py"),
+                service["release"],
+                str(ROOT / "secrets/option-history.json"),
+                env["FERTILE_DATA_ROOT"],
+            ],
+            cwd=service["directory"],
+            env=env,
+            input=json.dumps([grant["license"], http_port]).encode(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+        if result.returncode:
+            raise ValueError
+    except (
+        OSError,
+        TypeError,
+        AttributeError,
+        KeyError,
+        ValueError,
+        RecursionError,
+        yaml.YAMLError,
+        subprocess.SubprocessError,
+    ):
+        raise ValueError(
+            "option history preflight failed. Check both private grants, Terminal port and ledger ownership"
+        ) from None
 
 
 def preflight_market_radar(service):
@@ -436,13 +507,18 @@ def preflight_market_radar(service):
 def preflight_observer(name, service):
     """Use the selected release's offline validator before replacing a worker."""
     if (
-        name not in ("finance-accounts", "diagnostics")
+        name not in ("finance-accounts", "finance-options", "diagnostics")
         or not service
         or service.get("skip") == "disabled"
     ):
         return
     if service.get("skip"):
         raise ValueError(f"{name}: {service['skip']}")
+    if name == "finance-options":
+        if not service.get("option_writer") or not service.get("option_generation"):
+            raise ValueError("option history writer is missing configuration guards")
+        local_environment(service)
+        return
     option = "--check" if name == "finance-accounts" else "check"
     try:
         result = subprocess.run(
@@ -522,6 +598,19 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
     radar = settings.get("FERTILE_ENABLE_MARKET_RADAR", "0")
     if radar not in {"0", "1"}:
         raise ValueError("FERTILE_ENABLE_MARKET_RADAR must be 0 or 1")
+    from runtime_root import option_generation, option_history_enabled
+
+    options = option_history_enabled(settings)
+    option_version = None
+    if options:
+        if not rows.get("finance-options", {}).get("options_volume") or not rows.get(
+            "finance-api", {}
+        ).get("market_radar_volume"):
+            raise ValueError("selected release has no option history service")
+        try:
+            option_version = option_generation(ROOT)
+        except (OSError, ValueError):
+            pass  # Keep status and stop available. The writer cannot be started.
     profile = settings.get("FERTILE_PROFILE", "cloudbox")
     if profile not in ("cloudbox", "stable"):
         raise ValueError("unsupported profile")
@@ -613,7 +702,17 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                 selected_rows[service_release] = manifest_rows(
                     service_release / "fertile/deploy/services.yaml"
                 )
-            row = selected_rows[service_release][name]
+            chosen = selected_rows[service_release]
+            if (
+                options
+                and name in ("finance-api", "finance-options")
+                and (
+                    not chosen.get("finance-options", {}).get("options_volume")
+                    or not chosen.get("finance-api", {}).get("market_radar_volume")
+                )
+            ):
+                raise ValueError("pinned release has no option history service")
+            row = chosen[name]
         fields["release"] = str(service_release)
         contract = defaults.get(name, {})
         cmd = [expand(s) for s in row["command"]]
@@ -687,6 +786,7 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             env["FERTILE_RUN_MODE"] = run_mode
         if name == "healthwatch":
             env["FERTILE_ACCOUNTS_PROBE"] = accounts
+            env["FERTILE_OPTION_PROBE"] = "1" if options else "0"
             env["FERTILE_LOG_PROBE"] = "1" if sync else "0"
         if name == "diagnostics":
             if not sync and run_mode == "normal":
@@ -722,6 +822,15 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                     if not Path(python).is_absolute():
                         raise ValueError("FINANCE_ACCOUNTS_PYTHON must be absolute")
                     env["FINANCE_ACCOUNTS_PYTHON"] = python
+        if name == "finance-options" and not skip:
+            if not options or not row.get("options_volume") or not option_version:
+                skip = "invalid_option_history_configuration"
+            else:
+                for key, file in (
+                    ("FINANCE_OPTION_CONFIG_VERSION", "option-history.json"),
+                    ("FINANCE_OPTION_RADAR_VERSION", "market-radar.yaml"),
+                ):
+                    env[key] = ":".join(map(str, radar_version(ROOT / "secrets" / file)))
         ib_client = name in {"finance-api", "finance-collector", "finance-accounts"}
         ib_gateway = row.get("ib")
         ib_selected = None
@@ -841,6 +950,21 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             services[name]["market_radar_version"] = radar_version(
                 ROOT / "secrets/market-radar.yaml"
             )
+        if name in ("finance-api", "finance-options") and options and option_version:
+            services[name]["option_generation"] = option_version
+            if name == "finance-options":
+                services[name]["option_writer"] = True
+        if name in ("finance-api", "finance-options"):
+            services[name]["option_overrides"] = {
+                key: settings[key]
+                for key in (
+                    "FERTILE_ENABLE_MARKET_RADAR",
+                    "FERTILE_ENABLE_OPTION_HISTORY",
+                    "FERTILE_MARKET_SOURCE",
+                    "FERTILE_DATA_ROOT",
+                )
+                if key in os.environ or key in (settings_overrides or {})
+            }
         if name in ("finance-accounts", "finance-api", "web"):
             # Status may be called with healthwatch's derived environment.
             # Preserve only actual startup overrides, never the probe's.
@@ -926,6 +1050,8 @@ def run_child(path, name, controller=None):
         from handoff_start import require_start
 
         require_start(ROOT, name, Path(svc["release"]).name, "supervisord", launch=True)
+    if name == "finance-options" and option_plan_changed(svc):
+        raise ValueError("option settings changed. Run fertile ensure first")
     env = local_environment(svc)
     if limits := svc.get("limits"):
         _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -1501,6 +1627,7 @@ def check_observer_restart(name, service, plan):
             for key in (
                 "accounts_version",
                 "accounts_generation",
+                "option_generation",
                 "ibkr_selection",
                 "source",
                 "release",
@@ -1513,6 +1640,7 @@ def check_observer_restart(name, service, plan):
                 *OBSERVATION_SETTINGS,
                 "FERTILE_ENABLE_ACCOUNTS",
                 "FERTILE_ACCOUNTS_PROBE",
+                "FERTILE_OPTION_PROBE",
                 "FERTILE_LOG_PROBE",
                 "FINANCE_ACCOUNTS_GENERATION",
                 "FINANCE_ACCOUNTS_FILE",
@@ -1525,8 +1653,29 @@ def check_observer_restart(name, service, plan):
     ):
         raise ValueError("observation settings changed. Run fertile ensure first")
     preflight_observer(name, current)
+    if name == "finance-options":
+        preflight_option_radar(plan)
+    if name == "finance-api" and current.get("option_generation"):
+        preflight_observer("finance-options", plan["services"]["finance-options"])
     if name in ("web", "finance-api") and current["env"].get("FERTILE_ENABLE_ACCOUNTS") == "1":
         preflight_account_worker(plan)
+
+
+def preflight_option_radar(plan):
+    services = plan["services"]
+    api, writer = services.get("finance-api"), services.get("finance-options")
+    if (
+        not api
+        or not writer
+        or api["skip"]
+        or writer["skip"]
+        or not api["env"].get("FINANCE_MARKET_RADAR_FILE")
+        or not api.get("option_generation")
+        or api.get("option_generation") != writer.get("option_generation")
+        or api["env"]["FERTILE_DATA_ROOT"] != writer["env"]["FERTILE_DATA_ROOT"]
+    ):
+        raise ValueError("option history requires a matching private market radar")
+    preflight_market_radar(api)
 
 
 def preflight_account_worker(plan):
@@ -1544,8 +1693,11 @@ def prepare_supervisor_plan():
     svc = plan["services"]
     if plan["default"]:
         prepare_data_root(plan)
-        preflight_market_radar(svc.get("finance-api", {}))
-        for name in ("finance-accounts", "diagnostics"):
+        if svc.get("finance-options", {}).get("option_writer"):
+            preflight_option_radar(plan)
+        else:
+            preflight_market_radar(svc.get("finance-api", {}))
+        for name in ("finance-accounts", "finance-options", "diagnostics"):
             preflight_observer(name, svc.get(name))
         if "postgres" in svc and not svc["postgres"]["skip"]:
             subprocess.run(
@@ -1634,6 +1786,23 @@ def http_status(url, user_agent, timeout: float = HTTP_TIMEOUT):
         return 0
 
 
+def option_plan_changed(service):
+    from runtime_root import option_history_enabled, read_settings
+
+    try:
+        settings = read_settings(ROOT / "config/runtime.env")
+        settings.update(service.get("option_overrides", {}))
+        if not option_history_enabled(settings):
+            return bool(service.get("option_generation"))
+        source, data = market_data(settings)
+        check_option_generation(service)
+        return service["env"]["FERTILE_MARKET_SOURCE"] != source or service["env"][
+            "FERTILE_DATA_ROOT"
+        ] != str(data)
+    except (OSError, ValueError, KeyError):
+        return True
+
+
 def account_plan_changed(service):
     """Compare active, pinned account readers and writer with current settings."""
     from runtime_root import account_generation, read_settings
@@ -1715,6 +1884,13 @@ def report():
                 continue
             info = infos.get(name, {})
             state = svc["skip"] or info.get("statename", "STOPPED")
+            if (
+                confirmed
+                and name in ("finance-options", "finance-api")
+                and info.get("pid")
+                and option_plan_changed(svc)
+            ):
+                state = "CONFIG_DRIFT"
             if (
                 confirmed
                 and name in ("finance-accounts", "finance-api", "web")
@@ -1858,11 +2034,14 @@ def rollback(ref, switch_only=False):
     settings = runtime_settings()
     if (
         settings.get("FERTILE_ENABLE_ACCOUNTS") == "1"
+        or settings.get("FERTILE_ENABLE_OPTION_HISTORY") == "1"
         or settings.get("FERTILE_LOG_REMOTE")
         or settings.get("FERTILE_RUN_MODE", "normal") != "normal"
     ):
-        candidate = build_plan(release=target)
-        for name in ("finance-accounts", "diagnostics"):
+        candidate = build_plan(release=target, use_pins=True)
+        if settings.get("FERTILE_ENABLE_OPTION_HISTORY") == "1":
+            preflight_option_radar(candidate)
+        for name in ("finance-accounts", "finance-options", "diagnostics"):
             preflight_observer(name, candidate["services"].get(name))
     # Reconcile only changed groups, including when reversing a failed switch.
     switch(ROOT / "current", target)
@@ -1971,6 +2150,7 @@ def main():
                 preflight_market_radar(svc)
             if args.action == "restart" and args.name in (
                 "finance-accounts",
+                "finance-options",
                 "diagnostics",
                 "finance-api",
                 "web",

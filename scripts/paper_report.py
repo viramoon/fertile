@@ -6,6 +6,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from html import escape
 import json
+import os
 import re
 import subprocess
 import sys
@@ -34,7 +35,7 @@ from paper_trial import (
     storage_check,
     BACKFILL_CAP,
 )
-from runtime_root import resolve_root
+from runtime_root import read_settings, resolve_root
 from soak_report import iso, read_samples, summarize
 
 CORE = (
@@ -55,8 +56,8 @@ CORE = (
     "paper:storage",
 )
 MESSAGES = {
-    "observer_failure": "账户或诊断检查持续失败，或失败样本超过 1%",
-    "observer_missing": "账户或诊断检查缺失、未恢复，或未观察到真实业务日志",
+    "observer_failure": "账户、期权采集或诊断检查持续失败，或失败样本超过 1%",
+    "observer_missing": "账户、期权采集或诊断检查缺失、未恢复，或未观察到真实业务日志",
     "no_account_receipts": "期末账户回执未完整覆盖同一 Paper 账本的非零委托",
     "no_archive_receipts": "已启用日志同步，但窗口内没有密文回读证据",
     "storage": "配置了私人 Drive 或无法确认备份范围，先检查实例数据授权",
@@ -130,6 +131,7 @@ LABELS = {
 
 
 ACCOUNT_PROBES = ("service:finance-accounts:process", "accounts:fresh", "accounts:reconciliation")
+OPTION_PROBES = ("service:finance-options:process", "options:collection")
 LOG_PROBES = ("service:diagnostics:process", "diagnostics:recording", "diagnostics:sync")
 PRODUCER = "diagnostics:finance"
 
@@ -142,6 +144,14 @@ class ObservationCoverage:
 
         settings = load(root)
         self.accounts = settings.accounts
+        switches = read_settings(root / "config/runtime.env")
+        self.options = (
+            os.environ.get(
+                "FERTILE_ENABLE_OPTION_HISTORY", switches.get("FERTILE_ENABLE_OPTION_HISTORY", "0")
+            )
+            == "1"
+        )
+        self.samples = 0
         self.logs = settings.enabled
         self.observing = settings.mode != "normal"
         self.remote = bool(settings.remote)
@@ -152,19 +162,34 @@ class ObservationCoverage:
         self.paper_evidence = False
         self.rows = {}
         self.since = {}
+        self.last_sample = None
+        self.interrupted = False
 
     def record(self, sample, paper_active, restarting):
         checks = sample.checks
+        if (
+            self.last_sample is not None
+            and self.since
+            and (sample.at - self.last_sample).total_seconds() > sample.interval * 1.5
+        ):
+            # Never count an unobserved interval as a continuous failure or a
+            # confirmed recovery. The sampler tracks the actual time gaps.
+            self.since.clear()
+            self.interrupted = True
+        self.last_sample = sample.at
 
         def seen(names):
             return any(checks.get(k, {}).get("state") in ("ok", "failed") for k in names)
 
         sync = checks.get("diagnostics:sync", {})
         self.accounts |= seen(ACCOUNT_PROBES)
+        self.options |= seen(OPTION_PROBES)
         self.logs |= seen(LOG_PROBES) or PRODUCER in checks
         self.observing |= sync.get("mode") in ("observation", "debug") or PRODUCER in checks
         self.remote |= sync.get("encrypted_remote") is True
         required = []
+        if self.options:
+            required.extend(OPTION_PROBES)
         if self.accounts:
             required.extend(ACCOUNT_PROBES[:1] if restarting else ACCOUNT_PROBES)
             check = checks.get("accounts:reconciliation", {})
@@ -191,18 +216,46 @@ class ObservationCoverage:
                 self.verified = True
         if self.observing and (self.accounts or paper_active):
             required.append(PRODUCER)
+        for inactive in self.since.keys() - set(required):
+            # An overnight closure or a planned restart ends this probe's
+            # observation window. Do not report the whole closure as downtime.
+            del self.since[inactive]
+            self.interrupted = True
         for key in required:
             item = checks.get(key, {})
+            # Starting the worker halfway through the window cannot supply the
+            # first half's missing evidence, even if it was disabled again.
+            prior = self.samples if key in OPTION_PROBES else 0
             row = self.rows.setdefault(
                 key,
                 dict(
-                    samples=0, ok=0, failed=0, missing=0, recovered=0, longest_seconds=0, warming=0
+                    samples=prior,
+                    ok=0,
+                    failed=0,
+                    missing=prior,
+                    recovered=0,
+                    longest_seconds=0,
+                    warming=0,
                 ),
             )
             row["samples"] += 1
             state = item.get("state")
+            if state == "ok" and key == "options:collection":
+                if any(
+                    type(item.get(field)) is not int or not 0 <= item[field] <= maximum
+                    for field, maximum in (
+                        ("blocked", 0),
+                        ("retrying", 0),
+                        ("age_seconds", 300),
+                        ("pending", 10000),
+                        ("due", 10000),
+                    )
+                ):
+                    state = "missing"
             if key == PRODUCER and state == "skipped" and item.get("warming") is True:
                 row["warming"] += 1
+                if self.since.pop(key, None) is not None:
+                    self.interrupted = True
                 continue
             if state == "ok" and key == PRODUCER:
                 if paper_active and item.get("paper_recorded") is not True:
@@ -233,12 +286,14 @@ class ObservationCoverage:
                 self.since.setdefault(key, sample.at)
             else:
                 row["missing"] += 1
+                self.since.pop(key, None)
             if key in self.since:
                 age = int((sample.at - self.since[key]).total_seconds())
                 row["longest_seconds"] = max(row["longest_seconds"], age)
                 if state == "ok":
                     row["recovered"] += 1
                     del self.since[key]
+        self.samples += 1
 
     def finish(self, failed, unknown):
         for name, row in self.rows.items():
@@ -248,6 +303,8 @@ class ObservationCoverage:
                 unknown.add("observer_missing")
         if self.accounts and not self.confirmed:
             unknown.add("no_account_receipts")
+        if self.interrupted or (self.options and not self.samples):
+            unknown.add("observer_missing")
         if self.remote and not self.verified:
             unknown.add("no_archive_receipts")
         if self.observing and (
@@ -258,6 +315,7 @@ class ObservationCoverage:
             probes=self.rows,
             confirmed=self.confirmed,
             accounts=self.accounts,
+            options=self.options,
             remote=self.remote,
             verified=self.verified,
         )
@@ -587,7 +645,7 @@ def panels(report):
         coverage = samples.get("observation", {})
         if coverage.get("probes"):
             yield (
-                "账户与诊断覆盖",
+                "账户与诊断覆盖" + ("及期权采集" if coverage.get("options") else ""),
                 ["检查", "正常 / 应检", "失败", "缺失", "预热", "已恢复", "最长异常秒数"],
                 [
                     (

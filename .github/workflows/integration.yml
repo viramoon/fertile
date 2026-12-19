@@ -287,6 +287,8 @@ jobs:
           source "$FERTILE_ROOT/env.sh"
           export CARGO_NET_OFFLINE=true
           python3 -B tests/t3c_integration.py --release "$FERTILE_ROOT/current"
+          FERTILE_OPTION_TEST_RELEASE="$FERTILE_ROOT/current" \
+            "$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/option_history_test.py Options.test_packaged_worker_preflights_recovers_and_stops
           (cd frontend && pnpm exec vitest run src/testing/market-web.test.tsx \
             src/testing/operations-web.test.tsx src/testing/options-flow-live.test.tsx)
       - name: Read a synthetic Paper session from the packaged decision and execution ledgers
