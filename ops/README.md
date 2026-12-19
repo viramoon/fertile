@@ -6,6 +6,7 @@ Maas · Ruler 在总仓库固定提交下操作。本地压测盒子默认使用
 - [普通服务器部署](../deploy/linux-server.md)说明 systemd 安装、看板与 HTTPS 反代。
 - [健康检查](health-checks.md)列出各服务对应的 HTTP 探测和业务验证。
 - [监控与告警](monitoring.md)说明状态迁移、备份年龄、公网与采样记录。
+- [只读账户和诊断](accounts-diagnostics.md)说明账户接入、观察模式、巡检与独立加密日志归档。
 - [备份与恢复](backup.md)给出本机快照与私人 Drive 加密备份的范围、轮转和隔离恢复步骤。
 - [环境引导](../deploy/bootstrap.md)说明持久化工具链与系统依赖重建。
 - [Gateway](../docs/ibkr-gateway.md)说明 paper 和 live 登录、只读 API 与人工处理条件。

@@ -366,6 +366,32 @@ class Snapshots(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "backup source overlaps private IB Gateway state"):
                         backup.backup_locations(self.root, settings)
 
+    def test_private_ledger_and_log_sources_are_outside_ordinary_backup_and_restore(self):
+        data = self.root / "data"
+        data.mkdir()
+        for name, filename in (("private-accounts", "ledger.sqlite3"),
+                               ("private-diagnostics", "finance-500000.jsonl")):
+            private = data / name
+            private.mkdir()
+            (private / filename).write_bytes(b"synthetic")
+            self.assertEqual(backup.backup_locations(self.root, {})[1], data)
+            reason = "private account or diagnostic"
+            for settings in ({"FERTILE_DATA_ROOT": str(private)},
+                             {"FERTILE_BACKUP_CATALOG": str(private / "nested")}):
+                with self.assertRaisesRegex(ValueError, reason):
+                    backup.backup_locations(self.root, settings)
+            with self.assertRaisesRegex(ValueError, reason):
+                backup.Box.select_targets(SimpleNamespace(root=self.root), private, "demo", None)
+            tree = self.root / ("old-" + name) / "finance-state"
+            nested = tree / "old-instance" / name
+            nested.mkdir(parents=True)
+            (nested / filename).write_bytes(b"synthetic")
+            for remote in (True, False):
+                with self.assertRaisesRegex(ValueError, reason):
+                    list(backup.payload_files(tree, "finance-state", remote=remote))
+            with self.assertRaisesRegex(ValueError, reason):
+                list(backup.members(tree.parent))
+
     def test_archive_manifest_and_format_checked_before_mapping(self):
         box = SimpleNamespace(source="ib", db="mapped", data=self.root, trees={})
         metadata = dict(source="ib", database="original", has_database=True)
@@ -878,6 +904,41 @@ class UnreadableDirectories(unittest.TestCase):
 
         with patch.object(self.box, "exists", return_value=True), patch.object(self.box, "command", side_effect=dump):
             return backup.backup(self.box)
+
+    def test_restore_scans_skipped_subtrees_even_after_successful_verification(self):
+        snapshot = self.root / "clean"
+        snapshot.mkdir()
+        with (patch.object(self.box, "exists", return_value=False),
+              patch.object(self.box, "sql", return_value="0")):
+            backup.capture_snapshot(self.box, snapshot, recovery=True)
+            meta = backup.verify_restore(self.box, snapshot, None)
+            for parent in ("finance-state/.old-instance", "finance-state/run-old",
+                           "catalog/market-events/legacy", "research/.old", "finance-state/secrets"):
+                for name in ("private-accounts", "private-diagnostics"):
+                    with self.subTest(parent=parent, name=name):
+                        private = self.box.data / parent / name
+                        private.mkdir(parents=True)
+                        ledger = private / "kept"
+                        ledger.write_bytes(b"synthetic")
+                        for action, args in (
+                            (backup.verify_restore, (self.box, snapshot, None)),
+                            (backup.restore, (self.box, snapshot, meta, True, (None, None, None))),
+                            (backup.remove_tree, (private.parent,)),
+                        ):
+                            with self.assertRaisesRegex(ValueError, "private account or diagnostic"):
+                                action(*args)
+                            self.assertEqual(ledger.read_bytes(), b"synthetic")
+                        ledger.unlink()
+                        private.rmdir()
+            hidden = self.box.data / "finance-state/.old-instance"
+            with self.deny_scan(hidden), self.assertRaises(OSError):
+                backup.verify_restore(self.box, snapshot, None)
+            sibling = self.box.data / "private-accounts"
+            sibling.mkdir()
+            kept = sibling / "kept"
+            kept.write_bytes(b"synthetic")
+            backup.restore(self.box, snapshot, meta, True, (None, None, None))
+            self.assertEqual(kept.read_bytes(), b"synthetic")
 
     def test_unchanged_parquet_requires_two_content_reads_and_changed_size_skips_comparison(self):
         self.box.catalog.mkdir()

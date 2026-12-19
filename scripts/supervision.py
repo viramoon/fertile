@@ -84,7 +84,16 @@ NOTIFIER_SETTINGS = {
     "WEB_NOTIFIER_URGENT_HOURLY_LIMIT",
     "WEB_NOTIFIER_URGENT_BYPASS_QUIET",
 }
+OBSERVATION_SETTINGS = {
+    "FERTILE_RUN_MODE",
+    "FERTILE_LOG_REMOTE",
+    "FERTILE_LOG_RETENTION_DAYS",
+    "FERTILE_LOG_AGE",
+    "FERTILE_LOG_RCLONE",
+    "FINANCE_ACCOUNTS_PYTHON",
+}
 ENABLE_SETTINGS = {
+    "FERTILE_ENABLE_ACCOUNTS",
     "FERTILE_ENABLE_FINANCE_HYPERLIQUID",
     "FERTILE_ENABLE_FINANCE_PROJECTOR",
     "FERTILE_ENABLE_MARKET_RADAR",
@@ -93,6 +102,7 @@ ENABLE_SETTINGS = {
 ROLLBACK_DB_ENV_FILE = "web-rollback-database.env"
 IB_RUNTIME_SETTINGS = {"IB_GATEWAY_ADDRESS", "IB_GATEWAY_AUTO_RESTART_TIME"}
 SUPPORTED = {
+    *OBSERVATION_SETTINGS,
     *WEB_RUNTIME_SETTINGS,
     *ENABLE_SETTINGS,
     *IB_RUNTIME_SETTINGS,
@@ -114,7 +124,13 @@ SUPPORTED = {
     "FERTILE_BACKUP_REMOTE",
 }
 INHERIT = {
-    *(SUPPORTED - WEB_RUNTIME_SETTINGS - ENABLE_SETTINGS - IB_RUNTIME_SETTINGS),
+    *(
+        SUPPORTED
+        - WEB_RUNTIME_SETTINGS
+        - ENABLE_SETTINGS
+        - IB_RUNTIME_SETTINGS
+        - OBSERVATION_SETTINGS
+    ),
     "HOME",
     "PATH",
     "LANG",
@@ -345,6 +361,39 @@ def local_environment(service):
                 env["IB_ALLOWED_ACCOUNT"] = config.allowed_account
         else:
             env[AUTO_RESTART_TIME] = config.restart_time
+    # Independent service secrets must never turn on a private reader or
+    # reassign the account writer. The public plan selects both.
+    if base_url := service["env"].get("FINANCE_BASE_URL"):
+        env["FINANCE_BASE_URL"] = base_url
+    env.pop("FINANCE_ACCOUNTS_GENERATION", None)
+    env.pop("FINANCE_ACCOUNTS_FILE_VERSION", None)
+    env.pop("FINANCE_ACCOUNTS_FILE", None)
+    env.pop("FERTILE_ENABLE_ACCOUNTS", None)
+    if service["env"].get("FERTILE_ENABLE_ACCOUNTS") == "1":
+        env["FERTILE_ENABLE_ACCOUNTS"] = "1"
+    if service.get("accounts_version") is not None:
+        from runtime_root import account_generation
+
+        path = ROOT / "secrets/accounts.json"
+        if (
+            check_secret(path)
+            or service["accounts_version"] != radar_version(path)
+            or service.get("accounts_generation")
+            != account_generation(ROOT, service["env"]["FERTILE_MARKET_SOURCE"])
+        ):
+            raise ValueError("private accounts configuration changed. Rebuild the service plan")
+        if digest := service["env"].get("FINANCE_ACCOUNTS_GENERATION"):
+            env["FINANCE_ACCOUNTS_GENERATION"] = digest
+    if account_file := service["env"].get("FINANCE_ACCOUNTS_FILE"):
+        accounts = ROOT / "secrets/accounts.json"
+        if (
+            account_file != str(accounts)
+            or check_secret(accounts)
+            or service.get("accounts_version") != radar_version(accounts)
+        ):
+            raise ValueError("private accounts configuration changed. Rebuild the service plan")
+        env["FINANCE_ACCOUNTS_FILE"] = account_file
+        env["FINANCE_ACCOUNTS_FILE_VERSION"] = ":".join(map(str, service["accounts_version"]))
     if service.get("pinned") and "WEB_STATIC_ROOT" in env:
         env["WEB_AUTO_MIGRATE"] = "false"
     # The temporary listener overlaps the incumbent. Only the final process
@@ -382,6 +431,35 @@ def preflight_market_radar(service):
         raise RuntimeError("market radar configuration check timed out") from error
     if result.returncode:
         raise ValueError("market radar preflight failed. Check the private file and data root")
+
+
+def preflight_observer(name, service):
+    """Use the selected release's offline validator before replacing a worker."""
+    if (
+        name not in ("finance-accounts", "diagnostics")
+        or not service
+        or service.get("skip") == "disabled"
+    ):
+        return
+    if service.get("skip"):
+        raise ValueError(f"{name}: {service['skip']}")
+    option = "--check" if name == "finance-accounts" else "check"
+    try:
+        result = subprocess.run(
+            [service["command"][0], option],
+            cwd=service["directory"],
+            env=local_environment(service),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"{name} offline configuration check timed out") from error
+    if result.returncode:
+        raise ValueError(
+            f"{name} offline check failed. Verify the independent private configuration"
+        )
 
 
 def rollback_database_url(value, database):
@@ -422,6 +500,25 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         pins = selections(ROOT, release)
     settings = runtime_settings()
     settings.update(settings_overrides or {})
+    accounts = settings.get("FERTILE_ENABLE_ACCOUNTS", "0")
+    run_mode = settings.get("FERTILE_RUN_MODE", "normal")
+    sync = bool(settings.get("FERTILE_LOG_REMOTE"))
+    account_path = ROOT / "secrets/accounts.json"
+    account_problem = check_secret(account_path) if accounts == "1" else ""
+    account_version = None
+    if accounts == "1" and not account_problem:
+        account_version = radar_version(account_path)
+        if account_path.resolve() != account_path or account_path.lstat().st_nlink != 1:
+            account_problem = "invalid_credentials_permissions"
+    if accounts not in ("0", "1"):
+        raise ValueError("FERTILE_ENABLE_ACCOUNTS must be 0 or 1")
+    if run_mode not in ("normal", "observation", "debug"):
+        raise ValueError("FERTILE_RUN_MODE must be normal, observation or debug")
+    if not custom:
+        if accounts == "1" and "finance-accounts" not in rows:
+            raise ValueError("selected release has no account service")
+        if (sync or run_mode != "normal") and "diagnostics" not in rows:
+            raise ValueError("selected release has no diagnostics service")
     radar = settings.get("FERTILE_ENABLE_MARKET_RADAR", "0")
     if radar not in {"0", "1"}:
         raise ValueError("FERTILE_ENABLE_MARKET_RADAR must be 0 or 1")
@@ -492,6 +589,7 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             and key not in web_settings
             and key not in ENABLE_SETTINGS
             and key not in IB_RUNTIME_SETTINGS
+            and key not in OBSERVATION_SETTINGS
         }
     )
     common["FERTILE_POSTGRES_PORT"] = common["PGPORT"]
@@ -585,7 +683,46 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                 raise ValueError(f"{setting} must be 0 or 1")
             if value == "0":
                 skip = "disabled"
-        ib_client = name in {"finance-api", "finance-collector"}
+        if name in ("finance-accounts", "healthwatch", "diagnostics", "finance-live-decision"):
+            env["FERTILE_RUN_MODE"] = run_mode
+        if name == "healthwatch":
+            env["FERTILE_ACCOUNTS_PROBE"] = accounts
+            env["FERTILE_LOG_PROBE"] = "1" if sync else "0"
+        if name == "diagnostics":
+            if not sync and run_mode == "normal":
+                skip = "disabled"
+            if not skip:
+                if not row.get("diagnostic_worker"):
+                    skip = "diagnostics_release_incompatible"
+                env.update(
+                    {
+                        key: settings.get(key, default)
+                        for key, default in (
+                            ("FERTILE_LOG_REMOTE", ""),
+                            ("FERTILE_LOG_RETENTION_DAYS", "45"),
+                            ("FERTILE_LOG_AGE", "/usr/bin/age"),
+                            ("FERTILE_LOG_RCLONE", "/usr/bin/rclone"),
+                        )
+                    }
+                )
+        if accounts == "1" and name in ("finance-api", "web"):
+            if not row.get("accounts_volume" if name == "finance-api" else "accounts_reader"):
+                raise ValueError(f"{name}: accounts reader unavailable in selected release")
+            if account_problem:
+                skip = "accounts_" + account_problem
+            else:
+                env["FERTILE_ENABLE_ACCOUNTS"] = "1"
+        if name == "finance-accounts" and not skip:
+            path = account_path
+            if account_problem:
+                skip = "accounts_" + account_problem
+            else:
+                env["FINANCE_ACCOUNTS_FILE"] = str(path)
+                if python := settings.get("FINANCE_ACCOUNTS_PYTHON"):
+                    if not Path(python).is_absolute():
+                        raise ValueError("FINANCE_ACCOUNTS_PYTHON must be absolute")
+                    env["FINANCE_ACCOUNTS_PYTHON"] = python
+        ib_client = name in {"finance-api", "finance-collector", "finance-accounts"}
         ib_gateway = row.get("ib")
         ib_selected = None
         if ib_client or ib_gateway:
@@ -704,6 +841,21 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             services[name]["market_radar_version"] = radar_version(
                 ROOT / "secrets/market-radar.yaml"
             )
+        if name in ("finance-accounts", "finance-api", "web"):
+            # Status may be called with healthwatch's derived environment.
+            # Preserve only actual startup overrides, never the probe's.
+            services[name]["account_overrides"] = {
+                key: settings[key]
+                for key in ("FERTILE_ENABLE_ACCOUNTS", "FERTILE_MARKET_SOURCE", "FERTILE_DATA_ROOT")
+                if key in os.environ or key in (settings_overrides or {})
+            }
+        if "FINANCE_ACCOUNTS_FILE" in env or env.get("FERTILE_ENABLE_ACCOUNTS") == "1":
+            from runtime_root import account_generation
+
+            services[name]["accounts_version"] = account_version
+            services[name]["accounts_generation"] = account_generation(ROOT, source)
+            if name in ("finance-api", "finance-accounts"):
+                env["FINANCE_ACCOUNTS_GENERATION"] = services[name]["accounts_generation"]
         if ib_selected is not None:
             services[name].update(ibkr_selection=ib_selected, ibkr_client=ib_client)
         if rollback_web_process:
@@ -1339,6 +1491,51 @@ def prepare_data_root(plan):
         raise ValueError(f"configured data root is unavailable: {data}")
 
 
+def check_observer_restart(name, service, plan):
+    current = plan["services"].get(name)
+    if (
+        not current
+        or current["skip"]
+        or any(
+            current.get(key) != service.get(key)
+            for key in (
+                "accounts_version",
+                "accounts_generation",
+                "ibkr_selection",
+                "source",
+                "release",
+                "volumes",
+            )
+        )
+        or any(
+            current["env"].get(key) != service["env"].get(key)
+            for key in (
+                *OBSERVATION_SETTINGS,
+                "FERTILE_ENABLE_ACCOUNTS",
+                "FERTILE_ACCOUNTS_PROBE",
+                "FERTILE_LOG_PROBE",
+                "FINANCE_ACCOUNTS_GENERATION",
+                "FINANCE_ACCOUNTS_FILE",
+                "FERTILE_DATA_ROOT",
+                "FERTILE_RESEARCH_ROOT",
+                "FERTILE_MARKET_SOURCE",
+                *IB_RUNTIME_SETTINGS,
+            )
+        )
+    ):
+        raise ValueError("observation settings changed. Run fertile ensure first")
+    preflight_observer(name, current)
+    if name in ("web", "finance-api") and current["env"].get("FERTILE_ENABLE_ACCOUNTS") == "1":
+        preflight_account_worker(plan)
+
+
+def preflight_account_worker(plan):
+    writer = plan["services"].get("finance-accounts")
+    if not writer or writer.get("skip") or not writer["env"].get("FINANCE_ACCOUNTS_GENERATION"):
+        raise ValueError("private accounts worker unavailable")
+    preflight_observer("finance-accounts", writer)
+
+
 def prepare_supervisor_plan():
     plan = build_plan()
     check_queue_compatibility(plan)
@@ -1348,6 +1545,8 @@ def prepare_supervisor_plan():
     if plan["default"]:
         prepare_data_root(plan)
         preflight_market_radar(svc.get("finance-api", {}))
+        for name in ("finance-accounts", "diagnostics"):
+            preflight_observer(name, svc.get(name))
         if "postgres" in svc and not svc["postgres"]["skip"]:
             subprocess.run(
                 [Path(plan["release"]) / "fertile/scripts/postgres.sh", "init"],
@@ -1435,6 +1634,30 @@ def http_status(url, user_agent, timeout: float = HTTP_TIMEOUT):
         return 0
 
 
+def account_plan_changed(service):
+    """Compare active, pinned account readers and writer with current settings."""
+    from runtime_root import account_generation, read_settings
+
+    try:
+        settings = read_settings(ROOT / "config/runtime.env")
+        settings.update(service.get("account_overrides", {}))
+        enabled = settings.get("FERTILE_ENABLE_ACCOUNTS", "0")
+        pinned = service.get("accounts_generation")
+        if enabled != "1":
+            return enabled != "0" or pinned is not None
+        source, data = market_data(settings)
+        env = service["env"]
+        return (
+            not pinned
+            or pinned != account_generation(ROOT, source)
+            or env.get("FERTILE_MARKET_SOURCE") != source
+            or env.get("FERTILE_DATA_ROOT", str(data)) != str(data)
+            or bool(check_secret(ROOT / "secrets/accounts.json"))
+        )
+    except (OSError, ValueError, KeyError):
+        return True
+
+
 def report():
     # Read the version in the controller. Rendered _exec launchers have no VERSION file.
     user_agent = (
@@ -1492,6 +1715,13 @@ def report():
                 continue
             info = infos.get(name, {})
             state = svc["skip"] or info.get("statename", "STOPPED")
+            if (
+                confirmed
+                and name in ("finance-accounts", "finance-api", "web")
+                and info.get("pid")
+                and account_plan_changed(svc)
+            ):
+                state = "CONFIG_DRIFT"
             services[name] = dict(
                 enabled=svc["enabled"],
                 state=state,
@@ -1521,7 +1751,7 @@ def report():
                             services[name]["application_code"] = "login_or_2fa"
                 except (OSError, ValueError):
                     pass  # Process startup may precede the first published state.
-            if not svc["skip"]:
+            if not svc["skip"] and state != "CONFIG_DRIFT":
                 for check in ("live", "ready"):
                     pending[name, check] = pool.submit(http_status, svc[check + "_url"], user_agent)
         for (name, check), result in pending.items():
@@ -1621,7 +1851,19 @@ def rollback(ref, switch_only=False):
         if not switch_only:
             ensure()
         return
-    check_queue_compatibility(build_plan(), release=target)
+    current = build_plan()
+    check_queue_compatibility(current, release=target)
+    # Even a switch-only rollback must not strand an enabled private reader
+    # on a release predating its writer or diagnostics contract.
+    settings = runtime_settings()
+    if (
+        settings.get("FERTILE_ENABLE_ACCOUNTS") == "1"
+        or settings.get("FERTILE_LOG_REMOTE")
+        or settings.get("FERTILE_RUN_MODE", "normal") != "normal"
+    ):
+        candidate = build_plan(release=target)
+        for name in ("finance-accounts", "diagnostics"):
+            preflight_observer(name, candidate["services"].get(name))
     # Reconcile only changed groups, including when reversing a failed switch.
     switch(ROOT / "current", target)
     if switch_only:
@@ -1727,6 +1969,14 @@ def main():
                 if requested != active:
                     raise ValueError("market radar setting changed. Run fertile ensure first")
                 preflight_market_radar(svc)
+            if args.action == "restart" and args.name in (
+                "finance-accounts",
+                "diagnostics",
+                "finance-api",
+                "web",
+                "healthwatch",
+            ):
+                check_observer_restart(args.name, svc, build_plan())
             stop_group(api, args.name)
             if args.action == "stop":
                 return

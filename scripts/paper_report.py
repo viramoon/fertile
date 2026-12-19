@@ -55,6 +55,10 @@ CORE = (
     "paper:storage",
 )
 MESSAGES = {
+    "observer_failure": "账户或诊断检查持续失败，或失败样本超过 1%",
+    "observer_missing": "账户或诊断检查缺失、未恢复，或未观察到真实业务日志",
+    "no_account_receipts": "期末账户回执未完整覆盖同一 Paper 账本的非零委托",
+    "no_archive_receipts": "已启用日志同步，但窗口内没有密文回读证据",
     "storage": "配置了私人 Drive 或无法确认备份范围，先检查实例数据授权",
     "trial_disabled": "未开启 Paper 巡检",
     "radar_unavailable": "无法从本机版本读取雷达日汇总",
@@ -125,12 +129,147 @@ LABELS = {
 }
 
 
+ACCOUNT_PROBES = ("service:finance-accounts:process", "accounts:fresh", "accounts:reconciliation")
+LOG_PROBES = ("service:diagnostics:process", "diagnostics:recording", "diagnostics:sync")
+PRODUCER = "diagnostics:finance"
+
+
+class ObservationCoverage:
+    """Track opt-in checks without treating a single pending receipt as a month-long outage."""
+
+    def __init__(self, root, start):
+        from diagnostic_events import load
+
+        settings = load(root)
+        self.accounts = settings.accounts
+        self.logs = settings.enabled
+        self.observing = settings.mode != "normal"
+        self.remote = bool(settings.remote)
+        self.start_ms = int(start.timestamp() * 1000)
+        self.confirmed = 0
+        self.verified = False
+        self.account_evidence = False
+        self.paper_evidence = False
+        self.rows = {}
+        self.since = {}
+
+    def record(self, sample, paper_active, restarting):
+        checks = sample.checks
+
+        def seen(names):
+            return any(checks.get(k, {}).get("state") in ("ok", "failed") for k in names)
+
+        sync = checks.get("diagnostics:sync", {})
+        self.accounts |= seen(ACCOUNT_PROBES)
+        self.logs |= seen(LOG_PROBES) or PRODUCER in checks
+        self.observing |= sync.get("mode") in ("observation", "debug") or PRODUCER in checks
+        self.remote |= sync.get("encrypted_remote") is True
+        required = []
+        if self.accounts:
+            required.extend(ACCOUNT_PROBES[:1] if restarting else ACCOUNT_PROBES)
+            check = checks.get("accounts:reconciliation", {})
+            if not restarting:
+                self.confirmed = 0
+                if (
+                    check.get("state") == "ok"
+                    and check.get("reconciled") == 1
+                    and type(check.get("confirmed")) is int
+                    and type(check.get("orders")) is int
+                    and check["confirmed"] == check["orders"]
+                    and check["confirmed"] > 0
+                ):
+                    self.confirmed = check["confirmed"]
+        if self.logs:
+            required.extend(LOG_PROBES)
+            verified = sync.get("verified_ms")
+            if (
+                sync.get("state") == "ok"
+                and sync.get("encrypted_remote") is True
+                and type(verified) is int
+                and self.start_ms <= verified <= int(sample.at.timestamp() * 1000) + 10000
+            ):
+                self.verified = True
+        if self.observing and (self.accounts or paper_active):
+            required.append(PRODUCER)
+        for key in required:
+            item = checks.get(key, {})
+            row = self.rows.setdefault(
+                key,
+                dict(
+                    samples=0, ok=0, failed=0, missing=0, recovered=0, longest_seconds=0, warming=0
+                ),
+            )
+            row["samples"] += 1
+            state = item.get("state")
+            if key == PRODUCER and state == "skipped" and item.get("warming") is True:
+                row["warming"] += 1
+                continue
+            if state == "ok" and key == PRODUCER:
+                if paper_active and item.get("paper_recorded") is not True:
+                    state = "missing"
+                if self.accounts and (
+                    item.get("account_recorded") is not True
+                    or (
+                        not restarting
+                        and self.confirmed
+                        and item.get("reconciliation_recorded") is not True
+                    )
+                ):
+                    state = "missing"
+                if state == "ok":
+                    self.paper_evidence |= paper_active
+                    self.account_evidence |= self.accounts
+            if (
+                key == "diagnostics:sync"
+                and state == "ok"
+                and self.remote
+                and sync.get("encrypted_remote") is not True
+            ):
+                state = "missing"
+            if state == "ok":
+                row["ok"] += 1
+            elif state == "failed":
+                row["failed"] += 1
+                self.since.setdefault(key, sample.at)
+            else:
+                row["missing"] += 1
+            if key in self.since:
+                age = int((sample.at - self.since[key]).total_seconds())
+                row["longest_seconds"] = max(row["longest_seconds"], age)
+                if state == "ok":
+                    row["recovered"] += 1
+                    del self.since[key]
+
+    def finish(self, failed, unknown):
+        for name, row in self.rows.items():
+            if row["longest_seconds"] >= 300 or row["failed"] * 100 > row["samples"]:
+                failed.add("observer_failure")
+            if row["missing"] or not row["ok"] or name in self.since:
+                unknown.add("observer_missing")
+        if self.accounts and not self.confirmed:
+            unknown.add("no_account_receipts")
+        if self.remote and not self.verified:
+            unknown.add("no_archive_receipts")
+        if self.observing and (
+            not self.paper_evidence or (self.accounts and not self.account_evidence)
+        ):
+            unknown.add("observer_missing")
+        return dict(
+            probes=self.rows,
+            confirmed=self.confirmed,
+            accounts=self.accounts,
+            remote=self.remote,
+            verified=self.verified,
+        )
+
+
 def sample_summary(root, conf, context, trial, calendar, start, end, failed, unknown):
     path = check_file(root / "logs/healthwatch/samples.jsonl")
     errors = Counter()
     missing = Counter()
     required = Counter()
     sent = set()
+    observers = ObservationCoverage(root, start)
     last = None
     peak = 0
     restart_since = None
@@ -249,6 +388,9 @@ def sample_summary(root, conf, context, trial, calendar, start, end, failed, unk
                         keys.append("paper:theta")
                 if closing and minute >= closing + 16 and conf["paper_input"] == "session":
                     keys.append("paper:input")
+                observers.record(
+                    sample, "paper:input" in keys, bool(restart_since is not None and not session)
+                )
                 for key in keys:
                     required[key] += 1
                     state = checks.get(key, {}).get("state")
@@ -307,10 +449,12 @@ def sample_summary(root, conf, context, trial, calendar, start, end, failed, unk
                 failed.add("identity")
     if summary.counts["webhook:delivery"]["failed"]:
         failed.add("webhook")
+    coverage = observers.finish(failed, unknown)
     # Keep only fixed check names. Neither provider text nor raw alerts leave
     # the sampling process through this report.
     return {
         "samples": summary.samples,
+        "observation": coverage,
         "scheduled_recoveries": recoveries,
         "longest_restart_seconds": longest_reset,
         "gaps": len(gaps),
@@ -326,7 +470,7 @@ def sample_summary(root, conf, context, trial, calendar, start, end, failed, unk
         "incidents": [
             {"check": name, "since": iso(row.since), "last": iso(row.last), "state": row.outcome}
             for name, row in summary.incidents
-            if name in required or name == "webhook:delivery"
+            if name in required or name in observers.rows or name == "webhook:delivery"
         ][-30:],
     }
 
@@ -368,6 +512,12 @@ def build(root, conf, days, end=None):
         )
     except ERRORS:
         unknown.add("samples_unavailable")
+    if samples and samples["observation"]["accounts"]:
+        coverage = samples["observation"]
+        expected = ledger.get("orders", {}).get("account_expected")
+        coverage["expected"] = expected
+        if expected is None or coverage["confirmed"] != expected:
+            unknown.add("no_account_receipts")
     if radar:
         quiet = [name for name, v in radar["rules"].items() if not v["emitted"]]
         if not radar["totals"]["up"] or not radar["totals"]["down"]:
@@ -380,6 +530,7 @@ def build(root, conf, days, end=None):
             unknown.add("quiet_rules")
     stability_reasons = unknown - {
         "no_fills",
+        "no_account_receipts",
         "one_side",
         "quiet_rules",
         "scanner_quiet",
@@ -433,6 +584,44 @@ def panels(report):
                 ),
             ],
         )
+        coverage = samples.get("observation", {})
+        if coverage.get("probes"):
+            yield (
+                "账户与诊断覆盖",
+                ["检查", "正常 / 应检", "失败", "缺失", "预热", "已恢复", "最长异常秒数"],
+                [
+                    (
+                        key,
+                        f"{row['ok']} / {row['samples']}",
+                        row["failed"],
+                        row["missing"],
+                        row["warming"],
+                        row["recovered"],
+                        row["longest_seconds"],
+                    )
+                    for key, row in sorted(coverage["probes"].items())
+                ],
+            )
+            yield (
+                "核验证据",
+                ["项目", "结果"],
+                [
+                    (
+                        "期末已核验 / 应核验的 Paper 委托",
+                        f"{coverage['confirmed']} / {coverage.get('expected') if coverage.get('expected') is not None else '—'}"
+                        if coverage["accounts"]
+                        else "未启用",
+                    ),
+                    (
+                        "窗口内成功回读日志密文",
+                        "已验证"
+                        if coverage["verified"]
+                        else "缺少回执"
+                        if coverage["remote"]
+                        else "未启用",
+                    ),
+                ],
+            )
         if samples["errors"] or samples["missing"]:
             yield (
                 "异常检查项",

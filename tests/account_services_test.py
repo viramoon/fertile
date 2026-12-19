@@ -1,0 +1,587 @@
+"""Dry-run both managers and healthwatch without a connected account."""
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from unittest.mock import patch
+
+REPO = Path(__file__).resolve().parents[1]
+ACCOUNT_WORKER = REPO / "finance/scripts/finance-accounts"
+sys.path.insert(0, str(REPO / "scripts"))
+import healthwatch as watch
+import supervision as ctl
+import systemd_units as units
+import diagnostic_events as events
+import diagnostics as logs
+
+
+class Services(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.release = self.root / "releases" / ("a" * 40)
+        self.data = self.root / "data"
+        for name in ("config", "run", "secrets", "data"):
+            (self.root / name).mkdir(mode=0o700)
+        for path in (
+            "finance/config/collector",
+            "web",
+            "fertile/scripts",
+            "fertile/deploy",
+            "finance/scripts",
+        ):
+            (self.release / path).mkdir(parents=True)
+        shutil.copy(REPO / "deploy/services.yaml", self.release / "fertile/deploy/services.yaml")
+        for path in (
+            "finance/scripts/finance-accounts",
+            "fertile/scripts/diagnostics",
+            "fertile/scripts/ibkr_config.py",
+            "fertile/scripts/prepare-web-db.sql",
+        ):
+            (self.release / path).touch()
+        for name, source in (("cloudbox", "replay"), ("ib-cloudbox", "ib")):
+            (self.release / "finance/config/collector" / f"{name}.yaml").write_text(
+                "source: " + source + "\n"
+            )
+        (self.root / "current").symlink_to(self.release)
+        self.start(
+            patch.dict(
+                os.environ,
+                {
+                    "PATH": os.defpath,
+                    "FERTILE_MARKET_SOURCE": "replay",
+                    "FERTILE_DATA_ROOT": str(self.data),
+                },
+                clear=True,
+            )
+        )
+        self.start(patch.object(ctl, "ROOT", self.root))
+        self.start(patch.object(ctl, "RUN", self.root / "run"))
+        self.start(patch.object(ctl.shutil, "which", return_value="/bin/true"))
+        self.config = self.secret("accounts.json", '{"credentials":"never-listed"}')
+
+    def secret(self, name, text):
+        path = self.root / "secrets" / name
+        path.write_text(text)
+        path.chmod(0o600)
+        return path
+
+    def start(self, patcher):
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def plan(self, **values):
+        return ctl.build_plan(settings_overrides=values)["services"]
+
+    def test_pinned_worker_rechecks_version_and_writes_private_evidence(self):
+        if not ACCOUNT_WORKER.exists():
+            self.skipTest("requires the finance submodule")
+        extras = {
+            "FERTILE_ENABLE_ACCOUNTS": "1",
+            "FERTILE_RUN_MODE": "debug",
+            "FINANCE_ACCOUNTS_PYTHON": sys.executable,
+        }
+        statement = self.secret(
+            "source",
+            json.dumps(
+                dict(
+                    account="demo",
+                    version=1,
+                    mode="simulation",
+                    identity="synthetic-private",
+                    balance=dict(
+                        at=time.time_ns() // 1_000_000, currency="USD", equity="100", positions=[]
+                    ),
+                )
+            ),
+        )
+        self.config.write_text(
+            json.dumps(
+                dict(
+                    accounts=[
+                        dict(
+                            id="demo",
+                            source="statement",
+                            type="cash",
+                            mode="simulation",
+                            currency="USD",
+                            options=dict(path=str(statement)),
+                        )
+                    ]
+                )
+            )
+        )
+
+        def launch(env, action, expected):
+            result = subprocess.run(
+                [ACCOUNT_WORKER, action],
+                env=env,
+                timeout=20,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+            self.assertNotIn("synthetic-private", result.stdout + result.stderr)
+
+        old = ctl.local_environment(self.plan(**extras)["finance-accounts"])
+        launch(old, "--check", 0)
+        replacement = self.secret("replacement", self.config.read_text())
+        replacement.replace(self.config)
+        for option in ("--check", "--once"):
+            launch(old, option, 2)
+        self.assertFalse((self.data / "private-accounts").exists())
+        current = ctl.local_environment(self.plan(**extras)["finance-accounts"])
+        launch(current, "--once", 0)
+        launch(current, "--once", 0)
+        cfg = events.load(self.root, current)
+        summary = logs.report(cfg, 1, None, time.time_ns() // 1_000_000)
+        self.assertEqual(summary["invalid_segments"], 0)
+        self.assertEqual(summary["records"], 2)
+        for file in cfg.directory.glob("*.jsonl"):
+            self.assertNotIn("synthetic-private", file.read_text())
+
+    def test_opt_in_and_scope_are_separate(self):
+        off = self.plan()
+        for name in ("finance-accounts", "diagnostics"):
+            self.assertEqual(off[name]["skip"], "disabled")
+        self.assertNotIn("FERTILE_ENABLE_ACCOUNTS", off["web"]["env"])
+        enabled = self.plan(
+            FERTILE_ENABLE_ACCOUNTS="1",
+            FERTILE_RUN_MODE="observation",
+            FINANCE_ACCOUNTS_PYTHON="/example/sdk/python",
+            FERTILE_LOG_REMOTE="private:log",
+        )
+        self.assertNotIn("never-listed", json.dumps(enabled))
+        for name, row in enabled.items():
+            env = ctl.local_environment(row) if not row["skip"] else row["env"]
+            self.assertEqual("FINANCE_ACCOUNTS_FILE" in env, name == "finance-accounts")
+            self.assertEqual("FINANCE_ACCOUNTS_PYTHON" in env, name == "finance-accounts")
+            self.assertEqual("FERTILE_ENABLE_ACCOUNTS" in env, name in ("web", "finance-api"))
+            self.assertEqual("FERTILE_LOG_REMOTE" in env, name == "diagnostics")
+        for name in ("finance-accounts", "diagnostics"):
+            self.assertFalse(enabled[name]["skip"])
+            self.assertEqual(enabled[name]["env"]["FERTILE_RUN_MODE"], "observation")
+        for name, mode in (("finance-accounts", "rw"), ("finance-api", "ro")):
+            self.assertEqual(enabled[name]["volumes"][str(self.data / "private-accounts")], mode)
+        self.assertNotIn(str(self.data / "private-accounts"), enabled["web"]["volumes"])
+        self.assertEqual(self.plan(FERTILE_ENABLE_ACCOUNTS="1")["diagnostics"]["skip"], "disabled")
+        self.assertFalse(self.plan(FERTILE_LOG_REMOTE="private:logs")["diagnostics"]["skip"])
+        self.assertRaises(ValueError, self.plan, FERTILE_ENABLE_ACCOUNTS="true")
+        self.assertRaises(ValueError, self.plan, FERTILE_RUN_MODE="verbose")
+
+    def test_offline_preflight_binds_secret_metadata_and_rejects_unavailable_configuration(self):
+        worker = self.plan(FERTILE_ENABLE_ACCOUNTS="1")["finance-accounts"]
+        with patch.object(
+            ctl.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)
+        ) as run:
+            ctl.preflight_observer("finance-accounts", worker)
+        self.assertEqual(run.call_args.args[0][-1], "--check")
+        self.assertEqual(run.call_args.kwargs["env"]["FINANCE_ACCOUNTS_FILE"], str(self.config))
+        self.config.write_text("changed")
+        with self.assertRaisesRegex(ValueError, "configuration changed"):
+            ctl.local_environment(worker)
+        self.config.chmod(0o644)
+        denied = self.plan(FERTILE_ENABLE_ACCOUNTS="1")["finance-accounts"]
+        self.assertRaises(ValueError, ctl.preflight_observer, "finance-accounts", denied)
+        diag = self.plan(FERTILE_RUN_MODE="debug")["diagnostics"]
+        with patch.object(
+            ctl.subprocess, "run", return_value=subprocess.CompletedProcess([], 2)
+        ) as run:
+            self.assertRaises(ValueError, ctl.preflight_observer, "diagnostics", diag)
+        self.assertEqual(run.call_args.args[0][-1], "check")
+
+    def test_switch_generation_and_restarts_validate_worker_before_stop(self):
+        active = self.plan(FERTILE_ENABLE_ACCOUNTS="1")
+        writer = active["finance-accounts"]
+        reader = active["finance-api"]
+        generation = writer["env"]["FINANCE_ACCOUNTS_GENERATION"]
+        version = ":".join(map(str, ctl.radar_version(self.config)))
+        self.assertEqual(ctl.local_environment(writer)["FINANCE_ACCOUNTS_FILE_VERSION"], version)
+        self.assertNotIn("FINANCE_ACCOUNTS_FILE_VERSION", ctl.local_environment(reader))
+        self.assertEqual(reader["env"]["FINANCE_ACCOUNTS_GENERATION"], generation)
+        self.assertNotIn("FINANCE_ACCOUNTS_GENERATION", active["web"]["env"])
+        self.assertRaisesRegex(
+            ValueError,
+            "settings changed",
+            ctl.check_observer_restart,
+            "finance-accounts",
+            writer,
+            {"services": self.plan()},
+        )
+        with patch.object(ctl, "preflight_observer") as validated:
+            ctl.check_observer_restart("finance-api", reader, {"services": active})
+            validated.assert_any_call("finance-accounts", writer)
+        self.config.write_text("changed-private-content")
+        updated = self.plan(FERTILE_ENABLE_ACCOUNTS="1")
+        self.assertNotEqual(
+            updated["finance-api"]["env"]["FINANCE_ACCOUNTS_GENERATION"], generation
+        )
+        self.assertRaisesRegex(
+            ValueError,
+            "settings changed",
+            ctl.check_observer_restart,
+            "finance-api",
+            reader,
+            {"services": updated},
+        )
+        self.assertRaisesRegex(ValueError, "configuration changed", ctl.local_environment, reader)
+        self.config.unlink()
+        for name in ("finance-accounts", "finance-api", "web"):
+            missing = self.plan(FERTILE_ENABLE_ACCOUNTS="1")[name]
+            self.assertTrue(missing["skip"].startswith("accounts_"))
+            self.assertNotIn("FERTILE_ENABLE_ACCOUNTS", missing["env"])
+
+    def test_external_database_env_cannot_change_the_approved_finance_endpoint(self):
+        name = "web-database.env"
+        self.secret(name, "DATABASE_URL=synthetic\nFINANCE_BASE_URL=http://127.0.0.1:19001\n")
+        service = self.plan(FERTILE_ENABLE_ACCOUNTS="1")["web"]
+        service["env_file"] = name
+        actual = ctl.local_environment(service)
+        self.assertEqual(actual["DATABASE_URL"], "synthetic")
+        self.assertEqual(actual["FINANCE_BASE_URL"], service["env"]["FINANCE_BASE_URL"])
+        self.assertNotIn("19001", actual["FINANCE_BASE_URL"])
+
+    def test_drift_reaches_status_when_running_services_use_the_previous_configuration(self):
+        import systemd_runtime as manager
+
+        (self.root / "config/runtime.env").write_text(
+            "FERTILE_ENABLE_ACCOUNTS=1\nFERTILE_MARKET_SOURCE=replay\n"
+        )
+        name = "finance-accounts"
+        unit = units.service_unit(name)
+        directory = self.root / "units"
+        directory.mkdir()
+        rendered = units.render(self.root, self.release.name, "trader", "trading", mounts=set())
+        (directory / unit).write_text(rendered[unit])
+        states = {
+            units.TARGET: dict(ActiveState="active"),
+            unit: dict(ActiveState="active", MainPID="22222", FragmentPath=str(directory / unit)),
+        }
+        pinned = self.plan()
+        with (
+            patch.object(manager, "UNIT_DIR", directory),
+            patch.object(units, "UNIT_DIR", directory),
+            patch.object(manager, "unit_state", return_value=states),
+            patch.object(ctl, "observation_source", return_value={}),
+            patch.object(ctl, "http_status", return_value=None),
+        ):
+
+            def status():
+                data = manager.report({"services": {name: self.plan()[name]}})
+                return data["services"][name]["state"]
+
+            self.assertEqual(status(), "RUNNING")
+            for service in (name, "web", "finance-api"):
+                self.assertFalse(ctl.account_plan_changed(pinned[service]))
+            self.config.write_text("changed")
+            self.assertEqual(status(), "CONFIG_DRIFT")
+            for service in (name, "web", "finance-api"):
+                self.assertTrue(ctl.account_plan_changed(pinned[service]))
+
+    def test_status_respects_startup_override_but_detects_an_unpinned_switch_change(self):
+        runtime = self.root / "config/runtime.env"
+        for saved, enabled in (("1", "0"), ("0", "1")):
+            runtime.write_text(f"FERTILE_ENABLE_ACCOUNTS={saved}\n")
+            with patch.dict(os.environ, FERTILE_ENABLE_ACCOUNTS=enabled):
+                plan = self.plan()
+            with patch.dict(os.environ, ctl.local_environment(plan["healthwatch"]), clear=True):
+                self.assertFalse(ctl.account_plan_changed(plan["web"]))
+                self.assertFalse(ctl.account_plan_changed(plan["finance-api"]))
+            service = self.plan()["finance-api"]
+            runtime.write_text(f"FERTILE_ENABLE_ACCOUNTS={enabled}\n")
+            self.assertTrue(ctl.account_plan_changed(service))
+
+    def test_healthwatch_environment_does_not_hide_data_or_source_drift(self):
+        runtime = self.root / "config/runtime.env"
+        settings = {
+            "FERTILE_ENABLE_ACCOUNTS": "1",
+            "FERTILE_MARKET_SOURCE": "replay",
+            "FERTILE_DATA_ROOT": str(self.data),
+        }
+
+        def save(**updates):
+            runtime.write_text("".join(f"{k}={v}\n" for k, v in (settings | updates).items()))
+
+        with patch.dict(os.environ, {"PATH": os.defpath}, clear=True):
+            save()
+            unpinned = self.plan()
+            pinned = self.plan(**settings)
+            for update in (
+                dict(FERTILE_MARKET_SOURCE="ib"),
+                dict(FERTILE_DATA_ROOT=str(self.root / "other")),
+            ):
+                save(**update)
+                with patch.dict(
+                    os.environ, ctl.local_environment(unpinned["healthwatch"]), clear=True
+                ):
+                    self.assertTrue(ctl.account_plan_changed(unpinned["finance-api"]))
+                    self.assertFalse(ctl.account_plan_changed(pinned["finance-api"]))
+
+    def test_disabled_setting_does_not_hide_a_running_systemd_worker(self):
+        import systemd_runtime as manager
+
+        service = self.plan()["finance-accounts"]
+        unit = units.service_unit("finance-accounts")
+        states = {
+            units.TARGET: dict(ActiveState="active"),
+            unit: dict(
+                ActiveState="active", MainPID="22222", FragmentPath=str(units.UNIT_DIR / unit)
+            ),
+        }
+        with (
+            patch.object(manager, "unit_state", return_value=states),
+            patch.object(ctl, "observation_source", return_value={}),
+        ):
+            current = manager.report({"services": {"finance-accounts": service}})["services"][
+                "finance-accounts"
+            ]
+        self.assertEqual(
+            (current["enabled"], current["state"], current["pid"]), (True, "CONFIG_DRIFT", 22222)
+        )
+        self.assertEqual(
+            watch.service_checks(
+                dict(services={"finance-accounts": current}, supervisor="RUNNING")
+            )["service:finance-accounts:process"]["state"],
+            "failed",
+        )
+
+    def test_restart_checks_installed_mode_mounts_and_workers_before_stopping(self):
+        directory = self.root / "units"
+        directory.mkdir()
+        file = self.root / "config/runtime.env"
+        file.write_text("FERTILE_ENABLE_ACCOUNTS=1\nFERTILE_RUN_MODE=debug\n")
+
+        def install():
+            for name, description in units.render(
+                self.root, self.release.name, "trader", "trading", mounts=set()
+            ).items():
+                (directory / name).write_text(description)
+
+        install()
+
+        def state(unit):
+            return {unit: dict(FragmentPath=str(directory / unit))}
+
+        with (
+            patch.object(units, "UNIT_DIR", directory),
+            patch.object(units, "unit_state", side_effect=state),
+            patch.object(units, "managed_release", return_value=self.release),
+            patch.object(units, "matching_unit", return_value={"release": self.release.name}),
+            patch.object(units, "systemctl") as ctl_run,
+            patch.object(
+                units.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "prepare")
+            ) as prepare,
+        ):
+            for name in ("finance-api", "finance-accounts", "diagnostics", "web"):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    units.service_command(self.root, "restart", name)
+                self.assertEqual(prepare.call_args.args[0][-1], name)
+                self.assertIn("FERTILE_SYSTEMD_MOUNTS", prepare.call_args.kwargs["env"])
+            self.config.write_text("changed-configuration")
+            for name in ("finance-api", "finance-accounts", "web"):
+                with self.assertRaisesRegex(ValueError, "accounts configuration changed"):
+                    units.service_command(self.root, "restart", name)
+            file.write_text("FERTILE_ENABLE_ACCOUNTS=0\n")
+            self.assertRaisesRegex(
+                ValueError,
+                "storage changed",
+                units.service_command,
+                self.root,
+                "restart",
+                "finance-api",
+            )
+            file.write_text(
+                "FERTILE_ENABLE_ACCOUNTS=1\nFERTILE_DATA_ROOT="
+                + str(self.root / "elsewhere")
+                + "\n"
+            )
+            self.assertRaisesRegex(
+                ValueError,
+                "roots changed",
+                units.service_command,
+                self.root,
+                "restart",
+                "finance-accounts",
+            )
+            ctl_run.assert_not_called()
+
+    def test_generation_only_tracks_the_active_gateway_secret(self):
+        from runtime_root import account_generation
+
+        def current():
+            return account_generation(self.root, "ib")
+
+        old = self.secret("ibkr-paper.env", "legacy")
+        legacy = current()
+        unified = self.secret("ibkr.env", "unified")
+        active = current()
+        self.assertNotEqual(legacy, active)
+        old.chmod(0o644)
+        self.assertEqual(current(), active)
+        old.unlink()
+        self.assertEqual(current(), active)
+        self.secret("ibkr-paper.env", "legacy")
+        unified.chmod(0o644)
+        self.assertRaises(ValueError, current)
+
+    def test_gateway_read_only_identity_never_in_plan_or_analytics(self):
+        self.secret(
+            "ibkr.env",
+            "IBKR_USERNAME=synthetic\nIBKR_PASSWORD=dummy\nIB_ACCOUNT_MODE=paper\nIB_ALLOWED_ACCOUNT=DU123456\n",
+        )
+        plan = self.plan(FERTILE_ENABLE_ACCOUNTS="1", FERTILE_MARKET_SOURCE="ib")
+        self.assertNotIn("DU123456", json.dumps(plan))
+        env = ctl.local_environment(plan["finance-accounts"])
+        self.assertEqual(env.get("IB_ALLOWED_ACCOUNT"), "DU123456")
+        self.assertEqual(env["IB_GATEWAY_ADDRESS"], "127.0.0.1:4002")
+        for key in (
+            "IBKR_USERNAME",
+            "IBKR_PASSWORD",
+            "IB_PAPER_GATEWAY_ADDRESS",
+            "FINANCE_EXECUTION_PYTHON",
+        ):
+            self.assertNotIn(key, env)
+        for name in ("web", "healthwatch"):
+            self.assertNotIn("IB_ALLOWED_ACCOUNT", ctl.local_environment(plan[name]))
+
+    def test_systemd_mount_drift_is_detected(self):
+        (self.root / "config/runtime.env").write_text("FERTILE_ENABLE_ACCOUNTS=1\n")
+        rendered = units.render(self.root, self.release.name, "trader", "trading")
+        api = rendered["fertile-finance-api.service"]
+        self.assertIn(str(self.data / "private-accounts"), api)
+        self.assertIn("FERTILE_SYSTEMD_ACCOUNTS=1", api)
+        self.assertIn("fertile-finance-accounts.service", rendered)
+        self.assertIn("fertile-diagnostics.service", rendered)
+        plan = {"services": self.plan(FERTILE_ENABLE_ACCOUNTS="1")}
+        with (
+            patch.dict(os.environ, {"FERTILE_SYSTEMD_ACCOUNTS": "0"}),
+            self.assertRaisesRegex(ValueError, "accounts storage changed"),
+        ):
+            units.validate_configured_roots(plan, "finance-api")
+
+    def test_probes_report_only_counts_and_record_failures_without_raw_rows(self):
+        row = dict(
+            id="private-alias",
+            equity="999.123",
+            state="ready",
+            issues=[],
+            differences=[],
+            reconciliation=dict(orders=1, confirmed=0, position_differences=0),
+        )
+        response = dict(state="available", accounts=[row])
+        with patch.object(watch, "http_json", return_value=(200, response)) as fetch:
+            failed = watch.account_checks("8081", 2)
+            fetch.assert_called_once_with("http://127.0.0.1:8081/api/v1/accounts", 2, local=True)
+            self.assertEqual(failed["accounts:fresh"]["state"], "ok")
+            self.assertEqual(failed["accounts:reconciliation"]["state"], "failed")
+            row["reconciliation"]["confirmed"] = 1
+            self.assertEqual(
+                watch.account_checks("8081", 2)["accounts:reconciliation"]["state"], "ok"
+            )
+            row["state"] = "stale"
+            self.assertEqual(watch.account_checks("8081", 2)["accounts:fresh"]["state"], "failed")
+            with patch.dict(
+                os.environ, {"FERTILE_RUN_MODE": "debug", "FERTILE_ACCOUNTS_PROBE": "1"}
+            ):
+                opts = events.load(self.root)
+                logs.cycle(opts)
+                checks = {"healthwatch:runtime": {"state": "ok"}}
+                watch.diagnostic_sample(
+                    self.root,
+                    {"timeout_seconds": 2},
+                    checks,
+                    datetime.now(timezone.utc),
+                    time.monotonic(),
+                )
+            self.assertEqual(checks["diagnostics:sync"]["state"], "ok")
+            self.assertEqual(checks["diagnostics:recording"]["state"], "ok")
+            self.assertEqual(checks["accounts:fresh"]["state"], "failed")
+            text = json.dumps(checks) + next(opts.directory.glob("system-*.jsonl")).read_text()
+            self.assertNotIn("private-alias", text)
+            self.assertNotIn("999.123", text)
+
+    def test_real_finance_trace_required_during_active_paper_but_not_when_closed(self):
+        os.environ.update(FERTILE_RUN_MODE="observation")
+        opts = events.load(self.root)
+        now = datetime.now(timezone.utc)
+        ms = int(now.timestamp() * 1000)
+        logs.cycle(opts, ms - 180000)
+        check = {
+            "healthwatch:runtime": {"state": "ok"},
+            "paper:input": {"state": "ok"},
+            "paper:radar": {"regular": True},
+        }
+
+        def probe():
+            watch.diagnostic_sample(
+                self.root,
+                {"paper_trial": True, "paper_input": "minute"},
+                check,
+                now,
+                time.monotonic(),
+            )
+            return check["diagnostics:finance"]["state"]
+
+        self.assertEqual(probe(), "failed")
+        path = opts.directory / f"finance-{ms // events.HOUR}.jsonl"
+
+        def put(phase, key="a"):
+            with path.open("ab") as file:
+                path.chmod(0o600)
+                file.write(
+                    events.encoded(
+                        dict(
+                            v=1,
+                            at_ms=ms,
+                            mode="observation",
+                            phase=phase,
+                            code="published" if phase == "feed" else "checked",
+                            trace=key * 32,
+                        )
+                    )
+                )
+
+        for phase in ("feed", "indicator", "decision"):
+            put(phase)
+        put("execution", "b")
+        self.assertEqual(probe(), "failed")
+        put("execution")
+        self.assertEqual(probe(), "ok")
+        self.assertTrue(check["diagnostics:finance"]["paper_recorded"])
+        check["paper:radar"]["regular"] = False
+        self.assertEqual(probe(), "skipped")
+        self.assertFalse(
+            events.finance_evidence(opts, ms, account_start=ms - 120000, reconcile=True)["complete"]
+        )
+        put("account")
+        self.assertFalse(
+            events.finance_evidence(opts, ms, account_start=ms - 120000, reconcile=True)["complete"]
+        )
+        put("reconciliation")
+        self.assertTrue(
+            events.finance_evidence(opts, ms, account_start=ms - 120000, reconcile=True)["complete"]
+        )
+
+    def test_malformed_and_missing_projections_do_not_count_as_success(self):
+        for response in (
+            (200, {}),
+            (503, None),
+            (200, dict(state="available", accounts=[])),
+            (200, dict(state="available", accounts=[{"state": "ready"}])),
+        ):
+            with patch.object(watch, "http_json", return_value=response):
+                self.assertEqual(
+                    watch.account_checks("8081", 2)["accounts:fresh"]["state"], "failed"
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

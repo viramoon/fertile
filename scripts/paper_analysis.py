@@ -676,6 +676,13 @@ def ledger_summary(data, start, end, conf, days, calendar, failed, unknown):
         if orders["full"] != attempts["submitted"]:
             unknown.add("submission_counts")
         orders["unresolved_all_time"] = pending
+        # The account collector reconciles all nonzero reservations, including
+        # those before the reporting window. Compare the same ledger cutoff.
+        orders["account_expected"] = one(
+            broker,
+            "SELECT count(*) FROM executions WHERE delta!=0 AND CAST(created_ns AS INTEGER)<=?",
+            (end_ns,),
+        )[0]
     for key, row in by_day.items():
         expected = row["expected"] if conf["paper_input"] == "minute" else 1
         row["input"] = len(live_inputs[key])

@@ -12,6 +12,7 @@
       "name": "finance-api", "systemd": true, "role": "reader", "after": ["postgres"],
       "directory": "${release}/finance", "command": ["${release}/bin/finance-api"],
       "market_radar_volume": "${data}/market-radar",
+      "accounts_volume": "${data}/private-accounts",
       "volumes": {
         "${data}/finance-state/backtests": "rw",
         "${data}/catalog": "ro",
@@ -46,7 +47,7 @@
       "limits": {"nofile": 8192, "stop_seconds": 60}
     },
     {
-      "name": "web", "systemd": true, "role": "reader", "after": ["postgres"],
+      "name": "web", "systemd": true, "accounts_reader": true, "role": "reader", "after": ["postgres"],
       "wants": ["postgres"], "local_database_role": "fertile_web",
       "directory": "${release}/web", "command": ["${release}/bin/web"],
       "env_file": "web-database.env", "env_file_optional": true,
@@ -117,6 +118,25 @@
       "env_file": "web-database.env", "env_file_optional": true, "local_env_file": "web-notifier.env",
       "volumes": {"${run}/postgres": "rw"},
       "limits": {"nofile": 1024, "stop_seconds": 75}
+    },
+    {
+      "name": "finance-accounts", "systemd": true, "role": "auxiliary",
+      "availability": "finance-accounts", "enable_setting": "FERTILE_ENABLE_ACCOUNTS",
+      "directory": "${release}/finance",
+      "command": ["${release}/finance/scripts/finance-accounts", "--follow"],
+      "volumes": {
+        "${data}/private-accounts": "rw",
+        "${data}/private-diagnostics": "rw",
+        "${data}/finance-state/decisions": "ro"
+      },
+      "limits": {"nofile": 1024, "stop_seconds": 75}
+    },
+    {
+      "name": "diagnostics", "systemd": true, "role": "auxiliary",
+      "availability": "diagnostics", "diagnostic_worker": true,
+      "command": ["${release}/fertile/scripts/diagnostics", "follow"],
+      "volumes": {"${data}/private-diagnostics": "rw"},
+      "limits": {"nofile": 1024, "stop_seconds": 60}
     },
     {
       "name": "xvfb", "role": "auxiliary", "ib": true,

@@ -774,6 +774,174 @@ def observe(root, conf, backup, delivery, once):
     return checks, deployment
 
 
+def account_checks(port, timeout):
+    """Read only the internal loopback projection. No balances, aliases or paths in results."""
+    failure = {
+        "accounts:fresh": result("failed", "account view unavailable"),
+        "accounts:reconciliation": result("failed", "account checks unavailable"),
+    }
+    try:
+        port = int(port)
+        if not 0 < port < 65536:
+            return failure
+        status, body = http_json(f"http://127.0.0.1:{port}/api/v1/accounts", timeout, local=True)
+        if status != 200 or not isinstance(body, dict) or body.get("state") != "available":
+            return failure
+        accounts = body["accounts"]
+        if not isinstance(accounts, list) or not 1 <= len(accounts) <= 24:
+            return failure
+        ready = sum(row["state"] == "ready" for row in accounts)
+        mismatches = {
+            "paper_pending",
+            "paper_fee_missing",
+            "paper_holdings",
+            "paper_fill_mismatch",
+            "paper_ledger",
+            "position_mismatch",
+            "inventory_gap",
+        }
+        bad = 0
+        observed = 0
+        reconciled = 0
+        confirmed = 0
+        latest = 0
+        for row in accounts:
+            if row.get("mode") in {"live", "paper"} and row["state"] == "ready":
+                latest = max(latest, row.get("as_of_ms") or 0)
+            problems = bool(mismatches.intersection(row["issues"]) or row["differences"])
+            rec = row.get("reconciliation")
+            if rec is not None:
+                problems |= rec["orders"] != rec["confirmed"] or rec["position_differences"] != 0
+                observed += rec["orders"]
+                confirmed += rec["confirmed"]
+                reconciled += 1
+            bad += int(problems)
+        return {
+            "accounts:fresh": measured(
+                ready == len(accounts),
+                "current account snapshots",
+                ready=ready,
+                accounts=len(accounts),
+                latest_ms=latest,
+            ),
+            "accounts:reconciliation": measured(
+                not bad and ready == len(accounts),
+                "ledger exceptions"
+                if bad or ready != len(accounts)
+                else "no detected ledger conflicts",
+                discrepancies=bad,
+                orders=observed,
+                confirmed=confirmed,
+                reconciled=reconciled,
+            ),
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return failure
+
+
+def diagnostic_sample(root, conf, checks, instant, started):
+    """Isolate the optional recorder from fail-closed trading and other probes."""
+    try:
+        from diagnostic_events import load, record_checks, finance_evidence
+        from diagnostics import health, local
+        from runtime_root import read_settings
+
+        settings = read_settings(root / "config/runtime.env")
+        for key in (
+            "FERTILE_DATA_ROOT",
+            "FERTILE_MARKET_SOURCE",
+            "FERTILE_RUN_MODE",
+            "FERTILE_LOG_REMOTE",
+            "FERTILE_ENABLE_ACCOUNTS",
+            "FINANCE_API_PORT",
+        ):
+            if key in os.environ:
+                settings[key] = os.environ[key]
+        if "FERTILE_LOG_PROBE" in os.environ:
+            settings["FERTILE_LOG_REMOTE"] = (
+                "configured" if os.environ["FERTILE_LOG_PROBE"] == "1" else ""
+            )
+        if "FERTILE_ACCOUNTS_PROBE" in os.environ:
+            settings["FERTILE_ENABLE_ACCOUNTS"] = os.environ["FERTILE_ACCOUNTS_PROBE"]
+        options = load(root, settings)
+        if options.accounts:
+            checks.update(
+                account_checks(settings.get("FINANCE_API_PORT", "8081"), conf["timeout_seconds"])
+            )
+        if options.enabled:
+            at = int(instant.timestamp() * 1000)
+            healthy = health(options, at)
+            status = (local(options.directory / "archive/status.json") or {}) if healthy else {}
+            checks["diagnostics:sync"] = measured(
+                healthy,
+                "diagnostic archive current"
+                if healthy
+                else "check diagnostic worker, age and pending files",
+                encrypted_remote=bool(options.remote),
+                verified_ms=status.get("last_verified_ms"),
+                mode=options.mode,
+            )
+            if options.mode != "normal":
+                account_start = None
+                decision_start = None
+                minute = conf.get("paper_input") == "minute"
+                if options.accounts:
+                    last = checks["accounts:fresh"].get("latest_ms") or 0
+                    # Poll intervals range from 30 s to 1 h. Use the observed
+                    # balance cutoff and a short grace for the publishing race.
+                    account_start = max(at - 2 * 3600000, min(at - 300000, last - 60000))
+                if conf.get("paper_trial") and checks.get("paper:input", {}).get("state") in (
+                    "ok",
+                    "failed",
+                ):
+                    radar = checks.get("paper:radar", {})
+                    if minute and radar.get("regular") is True:
+                        decision_start = at - 300000
+                    elif not minute and (close := radar.get("close")):
+                        local_time = instant.astimezone(paper_trial.NY)
+                        decision_start = (
+                            int(
+                                local_time.replace(
+                                    hour=close // 60, minute=close % 60, second=0, microsecond=0
+                                ).timestamp()
+                            )
+                            * 1000
+                        )
+                evidence = finance_evidence(
+                    options,
+                    at,
+                    decision_start=decision_start,
+                    minute=minute,
+                    account_start=account_start,
+                    reconcile=bool(checks.get("accounts:reconciliation", {}).get("reconciled")),
+                )
+                if evidence is not None:
+                    ok = evidence.pop("complete")
+                    if not ok and at - status.get("enabled_since_ms", 0) < 120000:
+                        checks["diagnostics:finance"] = result(
+                            "skipped", "diagnostics warming up", warming=True, **evidence
+                        )
+                    else:
+                        checks["diagnostics:finance"] = measured(
+                            ok,
+                            "producer evidence current"
+                            if ok
+                            else "missing recent account or Paper evidence",
+                            **evidence,
+                        )
+                else:
+                    checks["diagnostics:finance"] = result(
+                        "skipped", "outside required activity window", paper_required=False
+                    )
+            elapsed = max(0, int((time.monotonic() - started) * 1_000_000))
+            record_checks(options, checks, at, elapsed)
+            checks["diagnostics:recording"] = result("ok", "diagnostic sample recorded")
+    except Exception:
+        checks["diagnostics:recording"] = result(
+            "failed", "diagnostic configuration or write failure"
+        )
+
+
 def run(root, conf, once=False):
     stop = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
@@ -800,6 +968,7 @@ def run(root, conf, once=False):
                 }
                 print(checks["healthwatch:runtime"]["detail"], file=sys.stderr, flush=True)
             instant = now()
+            diagnostic_sample(root, conf, checks, instant, start)
             record = {
                 "timestamp": iso(instant),
                 "interval_seconds": conf["interval_seconds"],

@@ -36,6 +36,10 @@
 
 本机只做本地压力测试和部署复验。保持 `FERTILE_PUBLIC_ORIGIN` 未设置，巡检覆盖文件中的 `public_origin` 省略或设为 `null`。公网采样记录为跳过，部署冒烟使用 `tests/e2e-smoke.sh local --paper-only`。未来的生产服务器由运维配置自己的 HTTPS origin。公网冒烟还需在 `tests/e2e-smoke.sh public` 后显式传入该 origin。[巡检与告警](../ops/monitoring.md)
 
+## 只读账户与诊断
+
+`FERTILE_ENABLE_ACCOUNTS=1` 启用独立采集进程和管理员接口。只读输入放在 `secrets/accounts.json`。IBKR 需设置 `FINANCE_ACCOUNTS_PYTHON` 和单一允许账号。`FERTILE_RUN_MODE` 支持 normal、observation、debug。`FERTILE_LOG_REMOTE` 非空时独立归档结构化诊断。前两项默认关闭或 normal，日志远端默认空。私有配置和恢复见[只读账户与诊断归档](../ops/accounts-diagnostics.md)。
+
 ## IBKR 账户模式
 
 运行账户在 `$FERTILE_ROOT/secrets/ibkr.env` 填写以下设置。新文件存在时优先使用。纸面实例仍可用旧版 `secrets/ibkr-paper.env`，其中仅填写两项登录凭据。使用 `FERTILE_MARKET_SOURCE=ib` 时，每个实例只使用一个账户模式。准备 live 专用第二用户名、开通权限及回退步骤见 [Gateway 运维](../ops/ibgateway.md)。
