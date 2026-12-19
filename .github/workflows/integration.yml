@@ -213,6 +213,9 @@ jobs:
           fi
           source "$FERTILE_ROOT/env.sh"
           "$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/t3a_contract_test.py
+          test -x finance/scripts/finance-accounts
+          "$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/account_services_test.py Services.test_pinned_worker_rechecks_version_and_writes_private_evidence
+          "$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/diagnostics_test.py Events.test_schema_matches_pinned_worker_without_loading_any_broker_module
           "$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/f12_gitlink_test.py
           "$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/published_queue_readback_test.py
       - name: Prepare locked test dependencies and rclone for the local encrypted remote

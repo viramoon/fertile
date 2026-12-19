@@ -33,6 +33,7 @@ STORAGE_KEYS = {
     "FERTILE_DATA_ROOT",
     "FERTILE_RESEARCH_ROOT",
     "FERTILE_ENABLE_MARKET_RADAR",
+    "FERTILE_ENABLE_ACCOUNTS",
 }
 MOUNTINFO = Path("/proc/self/mountinfo")
 
@@ -202,6 +203,20 @@ def validate_configured_roots(plan, name):
         enabled = "FINANCE_MARKET_RADAR_FILE" in plan["services"][name]["env"]
         if enabled != (radar == "1"):
             raise ValueError("market radar storage changed. Please reinstall systemd units")
+    accounts = os.environ.get("FERTILE_SYSTEMD_ACCOUNTS")
+    if name in ("finance-api", "web", "finance-accounts") and accounts is not None:
+        env = plan["services"][name]["env"]
+        enabled = env.get("FERTILE_ENABLE_ACCOUNTS", "0")
+        if name == "finance-accounts":
+            enabled = "1" if env.get("FINANCE_ACCOUNTS_FILE") else "0"
+        if enabled != accounts:
+            raise ValueError("accounts storage changed. Please reinstall systemd units")
+        if accounts == "1" and plan["services"][name].get("accounts_generation") != os.environ.get(
+            "FERTILE_SYSTEMD_ACCOUNT_GENERATION"
+        ):
+            raise ValueError(
+                "accounts configuration changed. Stop the target and reinstall systemd units"
+            )
     expected = json.loads(os.environ.get("FERTILE_SYSTEMD_MOUNTS", "[]"))
     if expected:
         missing = set(map(Path, expected)) - mounted_paths()
@@ -210,7 +225,7 @@ def validate_configured_roots(plan, name):
 
 
 def render(root, commit, user, group, *, include_optional=False, settings=None, mounts=None):
-    from runtime_root import service_volumes
+    from runtime_root import account_generation, service_volumes
 
     if not ACCOUNT.fullmatch(user) or not ACCOUNT.fullmatch(group) or "root" in (user, group):
         raise ValueError("systemd units require a non-root user and group name")
@@ -222,6 +237,11 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
     launcher = quote(release / "fertile/scripts/systemd-service.sh")
     units = {}
     settings = storage_settings(root) if settings is None else settings
+    version = (
+        account_generation(root, settings.get("FERTILE_MARKET_SOURCE", "ib"))
+        if settings.get("FERTILE_ENABLE_ACCOUNTS") == "1"
+        else None
+    )
     data, research = storage_roots(root, settings)
     if mounts is None:
         mounts = mounted_paths() | declared_mounts()
@@ -263,6 +283,13 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
             if radar not in {"0", "1"}:
                 raise ValueError("FERTILE_ENABLE_MARKET_RADAR must be 0 or 1")
             storage += f'\nEnvironment="FERTILE_SYSTEMD_MARKET_RADAR={radar}"'
+        if name in ("finance-api", "web", "finance-accounts"):
+            accounts = settings.get("FERTILE_ENABLE_ACCOUNTS", "0")
+            if accounts not in {"0", "1"}:
+                raise ValueError("FERTILE_ENABLE_ACCOUNTS must be 0 or 1")
+            storage += f'\nEnvironment="FERTILE_SYSTEMD_ACCOUNTS={accounts}"'
+            if version:
+                storage += f'\nEnvironment="FERTILE_SYSTEMD_ACCOUNT_GENERATION={version}"'
         # The ':' prefix disables systemd's environment expansion in command arguments.
         command = f":/bin/bash {launcher}"
         prepare = f"ExecStartPre={command} prepare {name}"
@@ -596,6 +623,53 @@ def installed_radar(root, unit):
     return configured == "1"
 
 
+def installed_observation(root, unit, name):
+    """Read only installed mount and mode guards. Never execute unit assignments."""
+    settings = storage_settings(root)
+    contents = (UNIT_DIR / unit).read_text()
+    checked = {}
+    for line in contents.splitlines():
+        if line.startswith('Environment="FERTILE_SYSTEMD_'):
+            assignment = json.loads(line.split("=", 1)[1]).replace("%%", "%")
+            key, _, value = assignment.partition("=")
+            if key in {
+                "FERTILE_SYSTEMD_DATA_ROOT",
+                "FERTILE_SYSTEMD_RESEARCH_ROOT",
+                "FERTILE_SYSTEMD_MOUNTS",
+                "FERTILE_SYSTEMD_ACCOUNTS",
+                "FERTILE_SYSTEMD_ACCOUNT_GENERATION",
+                "FERTILE_SYSTEMD_MARKET_RADAR",
+            }:
+                if key in checked:
+                    raise ValueError("ambiguous installed settings")
+                checked[key] = value
+    if name in ("finance-api", "web", "finance-accounts"):
+        configured = settings.get("FERTILE_ENABLE_ACCOUNTS", "0")
+        if (
+            configured not in {"0", "1"}
+            or checked.get("FERTILE_SYSTEMD_ACCOUNTS", "0") != configured
+        ):
+            raise ValueError("accounts storage changed. Please reinstall systemd units")
+    data, research = storage_roots(root, settings)
+    if (checked.get("FERTILE_SYSTEMD_DATA_ROOT"), checked.get("FERTILE_SYSTEMD_RESEARCH_ROOT")) != (
+        str(data),
+        str(research),
+    ):
+        raise ValueError("storage roots changed. Please reinstall systemd units")
+    if checked.get("FERTILE_SYSTEMD_ACCOUNTS") == "1":
+        from runtime_root import account_generation
+
+        version = account_generation(root, settings.get("FERTILE_MARKET_SOURCE", "ib"))
+        if checked.get("FERTILE_SYSTEMD_ACCOUNT_GENERATION") != version:
+            raise ValueError(
+                "accounts configuration changed. Stop the target and reinstall systemd units"
+            )
+    expected = json.loads(checked["FERTILE_SYSTEMD_MOUNTS"])
+    if expected and set(map(Path, expected)) - mounted_paths():
+        raise RuntimeError("required systemd mount is unavailable")
+    return checked
+
+
 def service_command(root, action, name):
     release = managed_release(root)
     if release is None:
@@ -613,12 +687,25 @@ def service_command(root, action, name):
             raise RuntimeError(
                 "unfinished restore; run scripts/restore.sh before restarting services"
             )
-        if name == "finance-api" and installed_radar(root, unit):
-            subprocess.run(
-                ["/bin/bash", release / "fertile/scripts/systemd-service.sh", "prepare", name],
-                env={**SYSTEM_ENV, "FERTILE_ROOT": str(root), "FERTILE_SYSTEMD_MARKET_RADAR": "1"},
-                check=True,
-            )
+        radar = name == "finance-api" and installed_radar(root, unit)
+        if name in {"finance-api", "finance-accounts", "web", "diagnostics"}:
+            guards = installed_observation(root, unit, name)
+            if (
+                radar
+                or name in {"finance-accounts", "diagnostics"}
+                or guards.get("FERTILE_SYSTEMD_ACCOUNTS") == "1"
+            ):
+                # Avoid invoking Web's database preparation on the incumbent.
+                subprocess.run(
+                    [
+                        "/bin/bash",
+                        release / "fertile/scripts/systemd-service.sh",
+                        "preflight" if name == "web" else "prepare",
+                        name,
+                    ],
+                    env={**SYSTEM_ENV, "FERTILE_ROOT": str(root), **guards},
+                    check=True,
+                )
         systemctl("restart", unit, check=True)
     else:
         subprocess.run(

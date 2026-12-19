@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=/dev/null
+source "$scripts/runtime-root.sh"
+root=$(fertile_root)
+python=${FERTILE_CONTROL_PYTHON:-${FERTILE_SUPERVISOR_BIN:-$root/tools/supervisor/bin}/python}
+[[ -x "$python" ]] || { echo "diagnostics requires the control Python" >&2; exit 1; }
+export PYTHONDONTWRITEBYTECODE=1 FERTILE_ROOT="$root"
+exec "$python" "$scripts/diagnostics.py" "$@"

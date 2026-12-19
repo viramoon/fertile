@@ -65,6 +65,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           python -m pip install --disable-pip-version-check -r deploy/supervisor-requirements.txt
           python tests/backup_crypt_test.py
+          python tests/diagnostics_test.py -v Encrypted
           python tests/backup_remote_test.py
           python tests/backup_coverage_test.py
           python tests/backup_job_test.py

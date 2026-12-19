@@ -1,0 +1,70 @@
+# 只读账户与诊断归档
+
+面向独立的单用户实例。三个开关彼此独立，安装或升级后不会自行开始读账户、发出委托或上传日志。先按[运行手册](ruler-runbook.md)检查当前版本、持久根、挂载与权限。以下文件相对 `$FERTILE_ROOT`。使用实例运行用户，先设 `umask 077`。凭据不能放进仓库、公开环境配置、命令行或排障材料。
+
+## 第一步，核对权限和来源
+
+| 功能 | 在 config/runtime.env 中设置 | 独立私有输入 |
+| --- | --- | --- |
+| 账户 | `FERTILE_ENABLE_ACCOUNTS=1`，默认 0 | `secrets/accounts.json`，本用户 0600，目录 0700。填写别名、来源、模式、账户类型、计价币种和账户范围 |
+| 观察 | `FERTILE_RUN_MODE=observation`。默认为 `normal`，排障可选 `debug` | 无需券商或云盘凭据 |
+| 日志异地副本 | `FERTILE_LOG_REMOTE=private_logs:observation`。默认留空，仅本地 | `secrets/diagnostics.env` 与 `secrets/diagnostics-rclone.conf`，本用户 0600。具体设置见下文 |
+
+配置格式、轮询间隔、历史补录、合约乘数和合成输入示例见同发布 finance 的[账户说明](https://github.com/viramoon/finance/blob/main/docs/accounts.md)。单实例最多 24 个别名，不要重复导入同一个经济账户。密钥轮换保持原账户身份。更换账户另设别名，移除后停止展示，私有账本不会自动擦除。报表、标注和密钥放在私有目录，不能放到普通备份、代码库或静态资源目录。API、Web 不读取此配置。各进程共享实例用户，参数隔离不能替代主机安全措施。
+
+- IBKR 用现有受管只读 Gateway。配置 `FERTILE_MARKET_SOURCE=ib`，`secrets/ibkr.env` 写明账户模式和唯一允许账号，Paper 模拟账号也需填写。Paper 端口 4002，Live 端口 4001，均限 IPv4 回环。指定 `FINANCE_ACCOUNTS_PYTHON` 为安装了同一发布 `finance/scripts/requirements-paper.txt` 的独立 Python 3.12 解释器绝对路径。专用 client ID 默认 97。旧网关不支持核实只读开关时，只允许受管 Paper，并提示核查。Live 必须核实只读。该进程不使用独立 Paper 下单网关。
+- Paper 要核对试跑账本，配置 `options.reconcile_paper`，保证账户、计划与回报可对应。跨客户端的成交可见性和历史天数受 Gateway 限制。用完整本地 Flex XML 补齐可核实的执行与资金变动。确认未知时人工复核，不会重发。不得用试跑授权接实盘执行。
+- Binance 国际站现货和 USD-M 分开，限 USDT 计价。只用禁用交易、提币和资金划转的读取密钥，限制来源 IP。按指定交易对查询，记录范围有限。Hyperliquid 按地址分别读传统账户现货与主永续，限 USDC。不要提供签名私钥。未启用统一保证金、多交易所下单或调拨。
+- 本机报表 `statement` 可用于离线实测前演练，环境选 `simulation` 或 `backtest`。不要将虚构持仓并入实盘。首次接入前的成本、非本币手续费、未覆盖流水等信息缺失时，部分盈亏或收益率可能为空。
+
+## 第二步，开启持续观察
+
+- Normal 保留原巡检和 Paper 证据。单独启用日志异地副本时还会采集巡检心跳、归档状态和失败检查项。
+- Observation 适用于首月。记录已闭合输入、指标预热、筛选和风控原因、目标、执行或拦截、只读轮询与对账状态，以及已知巡检项。策略证据关联到同一计划与信号时钟的追踪号。
+- Debug 加入可用的数据年龄与耗时，单位分别为毫秒、微秒。不会开启原始 SDK 报文、请求体或逐笔行情日志。切回 Observation 需重启对应进程。
+
+在[首月试跑](paper-trial.md)的独立行情桥、决策和执行终端中同时显式导出 `FERTILE_RUN_MODE=observation`，确认数据根相同。受管进程由服务计划注入配置。模式开关不会启动交易进程。试跑继续要求 `FERTILE_BACKUP_REMOTE` 为空。
+
+```sh
+control="$FERTILE_ROOT/current/fertile/scripts"
+"$control/diagnostics" check
+"$control/fertile" status --json
+```
+
+`check` 离线检查路径、公钥与二进制，未验证网络或远端可写。按[运行手册](ruler-runbook.md)的停启检查执行 `fertile ensure-up`，账户和归档进程启动前分别做离线校验。修改私有主文件或开关后重建计划。受管读取接口与采集器校验同一配置版本，重启切换期间不展示旧版本快照。更新主文件后单独重启旧 worker 会被拒绝。systemd 实例开启账户后，单元会固定主配置与适用 IB 文件的元数据摘要。变更后需停止目标，按[普通服务器说明](../deploy/linux-server.md)重装挂载和单元并让读写进程一起切换。完整 Paper 验收使用 supervisord 与 healthwatch，独立 systemd 服务不能替代巡检样本。单实例只运行一套进程管理器。
+
+## 第三步，验证是否正常
+
+- 管理员进入 `/portfolio`，或直接选 `/portfolio?portfolio=accounts`。检查来源、交易环境、计价币种、最后估值和数据覆盖提示。停更超过三个刷新周期的快照排除于总计。分批成交按 FIFO 匹配。展开一笔平仓检查费用、可归属资金费、滑点和持有期。对照净转入和收益日历，避免把入金计为利润。持仓与组合风险沿用所选账户。多账户合成示例使用 `?portfolio=replay&view=accounts`。
+- 检查 `accounts:fresh`、`accounts:reconciliation`、`diagnostics:recording`、`diagnostics:sync` 和对应进程。巡检只留计数与状态。零笔委托的无冲突结果不能证明已跑通成交链路。另核对 `paper-report` 的必检项、窗口和样本覆盖。若发现回报未知、委托或持仓不符，先停止独立执行再核对源账本。
+- 云端归档按 UTC 小时分段，刚结束的小时等待两分钟。确认 `encrypted_remote`、`checked_ms`、`last_verified_ms`、`pending`、`errors` 和最近对象回执。同步进程每 5 分钟写入独立心跳并在整点切段，即使没启用巡检，也会产生可验证的加密小时段。首次成功前没有远端可用性证明。已绑定归档的本地源消失后，先按待确认摘要查验云端。未确认的缺件持续告警，不会擦除上一份已核实的回执。心跳或积压超过 15 分钟、存储异常、归档错误均需调查。网络失败独立退避，到 8 分钟封顶。持续积压先看磁盘和凭据，不要清空队列。
+
+```sh
+"$control/diagnostics" status
+"$control/diagnostics" report --days 30
+# 从 latest_by_event 或 Paper 对账展开行复制追踪号
+"$control/diagnostics" trace "$TRACE" --days 30
+# 仅在已启用并绑定异地副本时列出本机确认回执。纯本地模式跳过此命令。
+"$control/diagnostics" list
+# 仅在已配置 Paper 试跑的实例上验收
+"$control/paper-report" --days 30 --format text
+```
+
+`report` 按事件行计数，包含最近的追踪号及失败巡检次数。出现重复轮询时并不等于独立委托数。缺少记录、分段异常或 `truncated` 要单独调查。查询只读本机数据，单追踪号最多显示 1000 条。交易月份是否达标仍以完整试跑报告、券商回报和人工核对为准。
+
+## 私人 Drive 与加密恢复
+
+仅在拥有私人 Drive 权限且数据用途允许时开启。使用独立的私人文件夹与独立 rclone 配置，仅一个与远端名相同的 `drive` 配置节。必须有私有 `root_folder_id` 与 OAuth 令牌，不接受共享盘。参考[原备份配置格式](../deploy/backup-rclone.conf.example)，改用独立名称和授权。凭据文件只填 `AGE_RECIPIENT` 和 `DRIVE_ACCOUNT`。使用原生 age X25519 公钥。在受控离线环境生成并妥善保存对应私钥，采集机只需要公钥与自己的云盘授权。恢复机临时使用私钥。私钥丢失无法解密。
+
+默认使用 `/usr/bin/age` 和 `/usr/bin/rclone`，可以用 `FERTILE_LOG_AGE` 和 `FERTILE_LOG_RCLONE` 指定可信二进制绝对路径。CI 在本机测试 rclone 1.76.0。生产中不用本地测试 remote。远端名和前缀使用中性、无身份信息的路径。更换收件人或远端前先验证旧回执、导出可信清单、完成离线恢复演练，另建隔离目录和新归档，不能靠删除绑定文件绕过校验。
+
+1. 本地 `private-diagnostics` 是账户同级独立私有目录，权限 0700，源文件 0600，未做应用层静态加密，建议用加密磁盘。普通 stdout、原始巡检 JSON、账本、持仓、价格、凭据、报表和订单明文均不上传。每小时每类源文件最多 32 MiB。超限需排查丢失记录和磁盘。默认本机保留 45 天，用 `FERTILE_LOG_RETENTION_DAYS` 设 1～365 天。
+2. 校验固定字段后 gzip 压缩，age 加密。将待传摘要写入本机回执，再向 `diagnostics-v1/<随机实例标识>/<UTC 小时序号>/<密文 SHA-256>` 上传。云端能看到路径、大小和时间。读回密文字节核验成功后才记成功，删除到期源文件前再次校验。上传失败保留本地记录，远端没有自动删除。未启用远端的纯本地模式只按保留期清理。已有远端绑定时停用同步会保护待核实文件。
+3. 服务停止时可手工执行 `diagnostics once`，每批最多处理 8 个待传或待复核分段。返回 1 表示仍有积压或错误，2 表示配置或命令失败。不要与常驻进程抢锁。保存独立可信的 `list` 输出，防止整机丢失后只剩远端文件名。公钥可公开，单靠远端文件名无法证明来源。
+4. 在隔离恢复环境配置相同的加密远端。私钥用工作树和实例根外的单链接 0600 临时文件，输出目录为外部独立 0700 目录，输出文件必须尚不存在。从可信回执选 `object`，勿直接信任远端列表。校验密文、解密和重新校验结构后才发布输出。恢复结果只用于排查，不能导入交易或重放委托。事后移除临时的密钥与明文副本。
+
+```sh
+"$control/diagnostics" restore "$OBJECT" --identity "$IDENTITY_FILE" --output "$NEW_PRIVATE_FILE"
+```
+
+账户库位于 `private-accounts/ledger.sqlite3`，不在该日志归档或通用备份采集目录内。单独规划受控账本备份和恢复。通用备份和恢复保留 `private-accounts`、`private-diagnostics` 两个目录名。不能将它们指定为备份来源或恢复目标，也不要把其他实例的数据根嵌入 `finance-state`、`catalog`、`config` 或研究目录。通用备份在采集范围内遇到保留目录会拒绝采集，原本排除的子树仍会跳过。遇到目录冲突时先停止变更并核实各实例的归属。恢复预检和正式恢复会独立扫描要替换的目录，包括备份通常跳过的隐藏或运行时目录。无法读取或发现私有目录时先解决冲突，不能强制覆盖。紧急停用时先关账户读取开关、停用进程并撤销访问权限。已绑定云盘后清空 FERTILE_LOG_REMOTE 会暂停同步，已上传的密文保持原状。继续本地观察时，每分钟检查一次，所有已封口日志（含此前确认的分段）都列为待复核并暂停到期清理，巡检会报告异常。留意可用空间。恢复原目的地后会核对原回执，补传暂停期间的新日志和变更分段。定期回读最近的两类密文，每小时再抽查一个旧对象。复核失败会持续告警，新小时上传成功也不会消除该错误。

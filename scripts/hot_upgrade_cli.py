@@ -37,6 +37,11 @@ INSTANCE_ENV = {
     "PGPORT",
     "FINANCE_BASE_URL",
     "FINANCE_MARKET_RADAR_FILE",
+    "FERTILE_ENABLE_ACCOUNTS",
+    "FINANCE_ACCOUNTS_GENERATION",
+    "FERTILE_RUN_MODE",
+    "FERTILE_LOG_PROBE",
+    "FERTILE_ACCOUNTS_PROBE",
     "FINANCE_API_PORT",
     "FINANCE_COLLECTOR_BIND",
     "WEB_PORT",
@@ -244,6 +249,16 @@ class Systemd:
         ):
             raise ValueError(f"service outside the installed systemd baseline: {name}")
         return unit, state
+
+    def check_accounts(self, name, service):
+        unit, _ = self.unit(name)
+        checked = units.installed_observation(ctl.ROOT, unit, name)
+        if checked.get("FERTILE_SYSTEMD_ACCOUNTS", "0") != service["env"].get(
+            "FERTILE_ENABLE_ACCOUNTS", "0"
+        ):
+            raise ValueError("account deployment and service plan disagree")
+        if checked.get("FERTILE_SYSTEMD_ACCOUNT_GENERATION") != service.get("accounts_generation"):
+            raise ValueError("account configuration generation changed. Reinstall systemd units")
 
     def check_radar(self, service):
         unit, _ = self.unit("finance-api")
@@ -472,6 +487,12 @@ class Handoff:
                 if self.service["env"].get("FINANCE_MARKET_RADAR_FILE"):
                     # Check the validated file identity once more after the warmup.
                     ctl.local_environment(self.service)
+            if self.name in READER_ENV:
+                if isinstance(self.manager, Systemd):
+                    self.manager.check_accounts(self.name, self.service)
+                if self.service["env"].get("FERTILE_ENABLE_ACCOUNTS") == "1":
+                    ctl.local_environment(self.service)
+                    ctl.preflight_account_worker(ctl.build_plan(names={"finance-accounts"}))
             self.close_candidate()
             self.manager.stop(self.name)
             self.start_target(record)
@@ -560,12 +581,19 @@ def upgrade(args, hook):
                 raise ValueError("active supervisor plan and selected release disagree")
             if any(running["env"].get(key) != current["env"].get(key) for key in INSTANCE_ENV):
                 raise ValueError("instance settings changed since the incumbent started")
+            if running.get("accounts_generation") != current.get("accounts_generation"):
+                raise ValueError("accounts configuration changed. Run fertile ensure first")
             if running.get("market_radar_version") != current.get("market_radar_version"):
                 raise ValueError("market radar configuration changed. Run fertile ensure first")
         if name == "finance-api":
             if isinstance(manager, Systemd):
                 manager.check_radar(candidate)
             ctl.preflight_market_radar(candidate)
+        if name in READER_ENV:
+            if isinstance(manager, Systemd):
+                manager.check_accounts(name, candidate)
+            if candidate["env"].get("FERTILE_ENABLE_ACCOUNTS") == "1":
+                ctl.preflight_account_worker(ctl.build_plan(names={"finance-accounts"}))
         role = current["role"]
         if role in {"notifier", "decision"}:
             role = "worker"

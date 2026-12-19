@@ -267,6 +267,124 @@ class TrialTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.f = Fixture(self.root)
 
+    def test_monthly_observers_distinguish_missing_transient_and_continuous_faults(self):
+        f = self.f
+        os.environ.update(
+            FERTILE_ENABLE_ACCOUNTS="1",
+            FERTILE_RUN_MODE="observation",
+            FERTILE_LOG_REMOTE="test:private",
+        )
+        f.samples()
+        empty = f.build()
+        self.assertEqual(empty["result"], "insufficient")
+        self.assertIn("observer_missing", empty["insufficient"])
+        self.assertIn("no_account_receipts", empty["insufficient"])
+        self.assertIn("no_archive_receipts", empty["insufficient"])
+
+        def add(index, row):
+            for label in report.ACCOUNT_PROBES + report.LOG_PROBES + (report.PRODUCER,):
+                row["checks"][label] = {"state": "ok"}
+            row["checks"]["diagnostics:sync"].update(
+                encrypted_remote=True,
+                verified_ms=int(f.start.timestamp()) * 1000,
+                mode="observation",
+            )
+            row["checks"]["diagnostics:finance"].update(
+                paper_recorded=True, account_recorded=True, reconciliation_recorded=True
+            )
+            row["checks"]["accounts:reconciliation"].update(confirmed=2, orders=2, reconciled=1)
+            if index == 15:
+                row["checks"]["accounts:reconciliation"]["state"] = "failed"
+
+        f.samples(add)
+        recovered = f.build()
+        self.assertEqual(
+            recovered["result"], "passed", recovered["failed"] + recovered["insufficient"]
+        )
+        coverage = recovered["samples"]["observation"]
+        self.assertEqual(coverage["probes"]["accounts:reconciliation"]["recovered"], 1)
+        self.assertEqual(coverage["probes"]["accounts:reconciliation"]["longest_seconds"], 60)
+        self.assertTrue(coverage["verified"])
+        self.assertIn("账户与诊断覆盖", "".join(report.text_report(recovered)))
+        self.assertNotIn("test:private", json.dumps(recovered))
+
+        def restart(index, row):
+            add(index, row)
+            at = datetime.fromisoformat(row["timestamp"])
+            if (at.hour, at.minute) == (23, 45):
+                for key in ("market:fresh", "service:finance-collector:ready"):
+                    row["checks"][key].update(
+                        state="skipped", source="ib-realtime", scheduled_restart=True
+                    )
+                for key in ("accounts:fresh", "accounts:reconciliation"):
+                    row["checks"][key] = {"state": "failed"}
+                row["checks"][report.PRODUCER]["reconciliation_recorded"] = False
+            elif (at.hour, at.minute) == (23, 46):
+                row["checks"]["market:fresh"].update(bar_pause=True)
+
+        f.samples(restart)
+        recovery = f.build()
+        self.assertEqual(recovery["samples"]["scheduled_recoveries"], 1)
+        self.assertEqual(
+            recovery["result"], "passed", recovery["failed"] + recovery["insufficient"]
+        )
+
+        def lag(index, row):
+            add(index, row)
+            if index == 1440:
+                row["checks"]["accounts:reconciliation"].update(confirmed=1, orders=1)
+
+        f.samples(lag)
+        lagging = f.build()
+        self.assertEqual(lagging["samples"]["observation"]["expected"], 2)
+        self.assertIn("no_account_receipts", lagging["insufficient"])
+
+        def fail(index, row):
+            add(index, row)
+            for label in report.ACCOUNT_PROBES + report.LOG_PROBES:
+                row["checks"][label]["state"] = "failed"
+
+        f.samples(fail)
+        failed = f.build()
+        self.assertEqual((failed["stability"], failed["result"]), ("failed", "failed"))
+        self.assertIn("observer_failure", failed["failed"])
+        self.assertEqual(
+            failed["samples"]["observation"]["probes"]["diagnostics:sync"]["failed"], 1441
+        )
+
+        def consecutive(index, row):
+            add(index, row)
+            if 60 <= index < 65:
+                row["checks"]["diagnostics:recording"]["state"] = "failed"
+
+        f.samples(consecutive)
+        self.assertIn("observer_failure", f.build()["failed"])
+
+        def tail(index, row):
+            add(index, row)
+            if index == 1440:
+                row["checks"]["accounts:fresh"]["state"] = "failed"
+
+        f.samples(tail)
+        self.assertIn("observer_missing", f.build()["insufficient"])
+
+        def inactive(index, row):
+            add(index, row)
+            row["checks"]["accounts:reconciliation"]["confirmed"] = 0
+            row["checks"]["diagnostics:sync"]["verified_ms"] = None
+
+        f.samples(inactive)
+        no_evidence = f.build()
+        self.assertIn("no_account_receipts", no_evidence["insufficient"])
+        self.assertIn("no_archive_receipts", no_evidence["insufficient"])
+
+    def test_observed_failure_is_not_erased_by_disabling_feature_before_report(self):
+        def sample(index, row):
+            row["checks"]["accounts:fresh"] = {"state": "failed"}
+
+        self.f.samples(sample)
+        self.assertIn("observer_failure", self.f.build()["failed"])
+
     def test_complete_half_session_no_double_counting_or_secret_output(self):
         f = self.f
         f.samples()

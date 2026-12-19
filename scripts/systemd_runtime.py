@@ -15,6 +15,7 @@ from systemd_units import (
     TARGET,
     UNIT_DIR,
     host_rows,
+    installed_observation,
     service_unit,
     unit_state,
     validate_configured_roots,
@@ -60,9 +61,15 @@ def start(plan, action, name):
     if service["skip"]:
         raise ValueError(f"{name}: {service['skip']}")
     validate_configured_roots(plan, name)
+    if action == "preflight":
+        ctl.preflight_account_worker(plan)
+        return 0
     if action == "prepare":
         ctl.check_queue_compatibility(plan)
         ctl.prepare_data_root(plan)
+        ctl.preflight_observer(name, service)
+        if service["env"].get("FERTILE_ENABLE_ACCOUNTS") == "1":
+            ctl.preflight_account_worker(plan)
         if name == "finance-api":
             ctl.preflight_market_radar(service)
         if name == "postgres":
@@ -103,6 +110,16 @@ def report(plan):
                 "ready_url": service["ready_url"],
                 "release": service["release"],
             }
+            if item["pid"] or state["ActiveState"] in ("active", "activating", "reloading"):
+                if service["skip"]:
+                    item.update(enabled=True, state="CONFIG_DRIFT")
+                elif name in ("finance-accounts", "finance-api", "web") and (
+                    service.get("accounts_generation") or (UNIT_DIR / unit).is_file()
+                ):
+                    try:
+                        installed_observation(ctl.ROOT, unit, name)
+                    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                        item.update(enabled=True, state="CONFIG_DRIFT")
             if item["state"] == "RUNNING":
                 for check in ("live", "ready"):
                     pending[name, check] = pool.submit(
@@ -125,7 +142,7 @@ def main():
     parser = argparse.ArgumentParser(prog="fertile")
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("status").add_argument("--json", action="store_true")
-    for action in ("prepare", "run", "ready", "condition"):
+    for action in ("prepare", "preflight", "run", "ready", "condition"):
         commands.add_parser(action).add_argument("name", choices=SYSTEMD_ROWS)
     args = parser.parse_args()
     # Unit configuration comes from runtime.env. An interactive status call

@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from decimal import Decimal
+import os
 import argparse, json, sys, time, socket
 from types import SimpleNamespace
 from datetime import datetime, timezone, timedelta
@@ -36,6 +37,7 @@ def run(release, fixtures):
         wrapper, client, contract, order = paper_gateway._native()
         pos = [0]
         sides = []
+        receipts = []
 
         class TradingFixture(client):
             def reqPositions(self):
@@ -46,6 +48,7 @@ def run(release, fixtures):
                 action = msg.order.action
                 assert action in ("BUY", "SELL")
                 sides.append(action)
+                receipts.append((time.time_ns(), msg.order))
                 pos[0] += 3 if action == "BUY" else -3
                 super().placeOrderProtoBuf(msg)
 
@@ -57,6 +60,7 @@ def run(release, fixtures):
 
         with (
             TemporaryDirectory() as tmp,
+            patch.dict(os.environ, FERTILE_DATA_ROOT=tmp, FERTILE_RUN_MODE="debug"),
             patch.object(
                 paper_gateway, "_native", return_value=(wrapper, TradingFixture, contract, order)
             ),
@@ -102,6 +106,8 @@ def run(release, fixtures):
                             moment[0],
                         )
                     )
+                # Match the publication callback of the live minute bridge.
+                feed.diagnostics.published(plan.content_sha256, end)
 
             publish()
             stopped = [False]
@@ -150,6 +156,8 @@ def run(release, fixtures):
                 and result["verified_sell"] >= 1
             )
             assert len(sides) == result["full"] and days[0]["input"] == 210
+            from paper_observation import verify
+            verify(folder, receipts, moment[0] // 1_000_000, SYMBOL, ACCOUNT, pos[0])
             checks, _ = pt.ledger_checks(folder, pt.DEFAULTS, moment[0] + pt.NS)
             assert checks["executor"]["state"] == checks["decision"]["state"] == "failed"
             assert checks["binding"]["state"] == checks["pending"]["state"] == "ok"

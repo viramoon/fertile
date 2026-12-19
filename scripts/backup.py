@@ -47,6 +47,16 @@ TRADE_ARCHIVE = "binance-spot-trades"
 BAR_ARCHIVES = {"yahoo-daily", "ibkr-minute", "binance", "hyperliquid"}
 RESEARCH_METADATA = {"dataset.json", "yahoo-lineage.json"}
 IB_GATEWAY_STATE_DIRS = ("data/ibgateway", "data/ibgateway-live")
+PRIVATE_RUNTIME_DIRS = {"private-accounts", "private-diagnostics"}
+
+
+def check_backup_path(path):
+    # A former data root can be nested in the current one. Never include
+    # its private files or replace them during an in-place restore.
+    require(
+        PRIVATE_RUNTIME_DIRS.isdisjoint(path.parts),
+        "backup path overlaps a private account or diagnostic directory",
+    )
 
 
 def utc_stamp():
@@ -113,6 +123,8 @@ def backup_locations(root, settings, *, restoring=False):
     research = research_root(root, data, settings)
     data = data.resolve()
     catalog = Path(settings.get("FERTILE_BACKUP_CATALOG", data / "catalog"))
+    for tree in (catalog, research, data / "finance-state", root / "config"):
+        check_backup_path(tree.resolve())
     gateway_state = [(root / name).resolve() for name in IB_GATEWAY_STATE_DIRS]
     require(
         all(
@@ -239,6 +251,9 @@ class Box:
             and (not data.exists() or data.is_dir()),
             "--target-data-root must be an absolute concrete directory with an existing parent",
         )
+        check_backup_path(data)
+        if research is not None:
+            check_backup_path(research)
         require(not self.root.is_relative_to(data), "restore target overlaps FERTILE_ROOT")
         protected = [
             (self.root / name).resolve()
@@ -334,12 +349,14 @@ def secret_name(name):
 
 
 def payload_files(tree, kind, *, remote=False):
+    check_backup_path(tree)
     require(stat.S_ISDIR(tree.lstat().st_mode), f"invalid {kind} root: {tree}")
     for folder, dirs, names in os.walk(tree, onerror=raise_walk_error):
         base = Path(folder)
         dirs.sort()
         for name in dirs.copy():
             path = base / name
+            check_backup_path(path)
             if kind == "catalog" and path == tree / "historical":
                 # Capture versioned series separately, under their publication locks.
                 dirs.remove(name)
@@ -684,6 +701,7 @@ def members(snapshot):
     for parent, dirs, names in os.walk(snapshot, onerror=raise_walk_error):
         base = Path(parent)
         for name in dirs + names:
+            check_backup_path((base / name).relative_to(snapshot))
             require(not (base / name).is_symlink(), "snapshot contains symlink")
         for name in names:
             path = base / name
@@ -977,9 +995,31 @@ def backup(box, recovery=False):
             shutil.rmtree(stage)
 
 
+def check_restore_tree(path):
+    # The snapshot walk skips transient and unlicensed data. Directory
+    # replacement does not, so inspect all target directories independently.
+    check_backup_path(path)
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    require(stat.S_ISDIR(mode), "unexpected path during restore")
+    for _, directories, _ in os.walk(path, onerror=raise_walk_error, followlinks=False):
+        require(
+            PRIVATE_RUNTIME_DIRS.isdisjoint(directories),
+            "restore would overwrite a private account or diagnostic directory",
+        )
+
+
+def check_restore_trees(box, meta):
+    for key, path in box.trees.items():
+        if key in meta["trees"]:
+            check_restore_tree(path)
+
+
 def remove_tree(path):
     if path.exists():
-        require(path.is_dir() and not path.is_symlink(), "unexpected path during restore")
+        check_restore_tree(path)
         shutil.rmtree(path)
         sync_dir(path.parent)
 
@@ -1124,6 +1164,7 @@ def verify_restore(box, snapshot, targets):
             all(not overlaps(snapshot.resolve(), path) for path in (box.data, *box.trees.values())),
             "snapshot overlaps the restore destination",
         )
+    check_restore_trees(box, meta)
     target = (
         f", target_database={box.db}, target_data_root={box.data}" if targets is not None else ""
     )
@@ -1216,6 +1257,7 @@ def restore(box, snapshot, meta, overwrite, targets):
             "configure FERTILE_BACKUP_WAL_BIN to restore the sealed WAL",
         )
     with restore_locks(box):
+        check_restore_trees(box, meta)
         had_db = check_occupancy(box, meta, overwrite)
         journal = box.run / "restore-journal.json"
         before = backup(box, recovery=True)

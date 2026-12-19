@@ -1,5 +1,6 @@
 """Resolve the deployment root before reading its runtime configuration."""
 
+import hashlib
 import os
 import re
 import stat
@@ -78,6 +79,39 @@ def market_data(root, settings):
     return source, data
 
 
+def account_generation(root, source):
+    """A shared service-plan guard over public file metadata only, never credential contents."""
+    directory = root / "secrets"
+    if directory.resolve() != directory or not directory.is_dir():
+        raise ValueError("invalid private configuration directory")
+    names = ["accounts.json"]
+    if source == "ib":
+        names.extend(("ibkr.env", "ibkr-paper.env"))
+    parts = [source]
+    for name in names:
+        try:
+            info = (directory / name).lstat()
+        except FileNotFoundError:
+            if name == "accounts.json":
+                raise ValueError("missing accounts configuration") from None
+            parts.append("absent")
+            continue
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != 0o600
+        ):
+            raise ValueError("invalid private configuration permissions")
+        parts.append(
+            str((name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        )
+        # Keep the same precedence as ibkr_config._open_secret. Only missing
+        # unified files allow fallback to the legacy Paper secret.
+        if name == "ibkr.env":
+            break
+    return hashlib.sha256("\x00".join(parts).encode()).hexdigest()
+
+
 def service_volumes(row, settings):
     """Share the opt-in volume selection between both process managers."""
     volumes = dict(row.get("volumes", {}))
@@ -86,6 +120,11 @@ def service_volumes(row, settings):
         if row["name"] != "finance-api" or radar != "${data}/market-radar":
             raise ValueError("invalid market radar volume")
         volumes[radar] = "rw"
+    accounts = row.get("accounts_volume")
+    if accounts and settings.get("FERTILE_ENABLE_ACCOUNTS") == "1":
+        if row["name"] != "finance-api" or accounts != "${data}/private-accounts":
+            raise ValueError("invalid accounts volume")
+        volumes[accounts] = "ro"
     return volumes
 
 
