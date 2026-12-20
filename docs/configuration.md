@@ -15,7 +15,7 @@
 | FERTILE_POSTGRES_PORT | 受管 PostgreSQL 的 Unix socket 端口编号，默认 5432。 |
 | FERTILE_RESEARCH_ROOT | 默认为当前 FERTILE_ROOT 下的 data/research，API、worker、备份共用。可显式设置为该目录本身或其具体子目录，恢复到独立数据根时也可设为 `$FERTILE_DATA_ROOT/research`。使用具体的绝对路径。 |
 | FERTILE_WEB_DATABASE | 受管本机 web 的数据库名称，默认 `web`。可通过控制器命令环境临时选择已恢复的库。使用普通 PostgreSQL 库名，开头为字母或下划线，随后可含字母、数字或下划线，最多 63 字符。 |
-| FINANCE_COLLECTOR_CONFIG | 指向当前行情源的配置。 |
+| FINANCE_COLLECTOR_CONFIG | 指向当前行情源的配置。运行绑定时用发布目录外的私有文件绝对路径，按[分钟试跑](../ops/paper-trial.md)核对目标与参考。 |
 | IB_GATEWAY_ADDRESS | 本机 Gateway 地址 `host:port`。默认 paper 为 `127.0.0.1:4002`，live 为 `127.0.0.1:4001`。端口须与所属账户模式匹配。`localhost` 按 `127.0.0.1` 处理，受管 Gateway 只监听 IPv4 回环。 |
 | IB_GATEWAY_AUTO_RESTART_TIME | IBC 每日自动重启时间，24 小时制 `HH:MM`，时区为 UTC，默认 `23:45`。live 每周日 01:00 `America/New_York` 的 IB Key 验证按交易方时区执行。 |
 | FERTILE_ENABLE_MARKET_RADAR | 默认 0。设为 1 时为 finance-api 配置[市场雷达](#市场雷达)，增加私有目录与启动前检查。 |
@@ -46,7 +46,7 @@
 - 在私人 Google Drive 上使用独立、未共享的策略目录。每份文件以完整 SHA-256 加 `.json` 命名。目录里不放授权、行情、账户、凭据、日志或其他内容。文档在 Drive 中可读，保密性依赖账号和文件夹权限。使用前检查所有者和共享范围。
 - 同步进程需要 `rclone` 和当前用户持有的 `$FERTILE_ROOT/secrets/paper-strategies.conf`（普通文件，0600，禁止硬链接和符号链接）。用 `rclone config --config "$FERTILE_ROOT/secrets/paper-strategies.conf"` 授权该账号，只保留 `[strategies]`，`type = drive`，`root_folder_id` 为私有文件夹 ID，并包含单行 `token`。可选字段为 `scope`、`client_id` 和 `client_secret`。键名小写、等号分隔、行首无缩进。确保既能读到已有文件，又能在发布端新增文件。其他应用创建的对象可能在受限授权下不可见，首次只拉取并人工核对清单。
 - 部署机使用自己的 rclone OAuth 授权。策略服务不读取服务账号私钥，也不需要日志或备份的 age 解密私钥。请勿把令牌放进环境变量、命令行、仓库或排障记录。离线演练用临时目录验证传输和恢复，正式授权须在部署机上核对。
-- 声明同步服务的发行包必须包含可执行的 `finance-strategy` 和 `finance/scripts/finance-strategies` 以及分钟策略、同步模块。构建和复核发行包时会检查这些文件。同步用的 `rclone` 由宿主提供。
+- 声明同步服务的发行包必须包含可执行的 `finance-strategy` 和 `finance/scripts/finance-strategies` 以及分钟策略、同步模块。v2 还要一起打包 `minute_inputs.py` 和 `market_seats.py`。构建和复核发行包时会检查这些文件。同步用的 `rclone` 由宿主提供。
 - 在支持自动拉取的版本上，supervisord 和 systemd 启动时都会检查独立配置。升级前如已放置配置文件却希望保持离线，先在 `config/runtime.env` 显式设 `FERTILE_ENABLE_STRATEGY_SYNC=0`，并保持发布关闭。仅用手工挂载目录同步的实例也应这样设置。
 - `finance-strategy-sync` 每 300 秒核对。只拉取时不会上传本机新版本。发布端先验证云盘对象和版本绑定，再补传本机独有对象并读回。两端都不主动删除、覆盖或选择新版。发布机可能补回从云端移除的对象。故障时先停止发布，核查目录、权限和版本冲突。失败轮次不更新回执。重试从 30 秒退避至最多 600 秒。
 - 私有缓存为 `$FERTILE_DATA_ROOT/private-strategies`（0700）。更换云盘目录时，先核对旧目录和所有未发布版本，再从空的独立缓存只读恢复。历史回执不能证明实时连通。未获回执的版本不能固定试跑，已固定的版本不依赖盘中网络同步。
@@ -64,6 +64,8 @@
 仅设置发布开关为 1 会报错。省略同步开关时，已配置同步的隔离实例显示 `isolated`，仅支持手动启用的旧制品由新版控制器显示 `legacy`，两种情况均不自动启动。使用新版控制器接管旧制品时，先停止原同步进程，再执行 `scripts/fertile ensure`。supervisord 会在重建计划时更新启动检查，保留所选制品的同步程序和运行时。
 
 首次补齐配置或工具后，supervisord 执行 `scripts/fertile ensure` 重建计划，systemd 重启 `fertile-finance-strategy-sync.service`。若进程已在运行，临时断网或令牌失效后会自行重试。启用发布前及每次变更 OAuth 权限后，先用只读模式核对文件数和获批版本的完整摘要。成功返回的空清单也会更新回执，详见[远端清单变化](../ops/accounts-diagnostics.md#同步与固定版本的日志)。变更模式、数据根、数据库或发布机前先停止原进程，确认已停。修改配置不会中止正在进行的发布。数据根改变后还需重新安装 systemd 单元。出现 `CONFIG_DRIFT` 时先核对运行模式、启动时的环境覆盖和挂载点，再核对上传计数与核验时间。
+
+v1 的固定文档与 v2 的角色模板都按同一套规范字节和摘要同步。若旧版同步器看到未知版本，将拒绝整个批次。先升级所有读取、上传、校验和执行端，或用全新私有目录和独立空缓存试迁移。回退前恢复原版专用目录和原缓存。不要把新旧目录绑定到同一个缓存。目录只存由编译器登记的版本对象。研究数据、快照、运行绑定草稿与授权分目录，执行批准和账本留在本机。详见[按版本固定计划](../ops/paper-trial.md#固定计划)。
 
 授权配置文件、同步目标和回执只供相应的进程使用。不要与 `FERTILE_BACKUP_REMOTE`、`FERTILE_LOG_REMOTE` 复用目录或配置。参阅[试跑固定步骤](../ops/paper-trial.md#固定计划)和[试跑排障](../ops/accounts-diagnostics.md#分钟策略排障)。
 
@@ -152,8 +154,40 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 1. 在已交付的 finance 仓库查看 `docs/integrations/market-radar.md` 中的完整样例和[来源说明](https://github.com/viramoon/finance/blob/main/docs/integrations/market-radar.md)。逐个核对展示、非展示计算和本机记录许可。省略尚未获得授权的来源。历史初始化只读本机 CSV，不发起 Databento 下载。
 2. 以运行用户在 `$FERTILE_ROOT/secrets/market-radar.yaml` 保存样例中 `market_radar` 下的字段。顶层可包含 `core`、`budget`、`local`、`theta` 和 `ib`，不包裹 `api` 或 `market_radar`。要求文件为同一用户持有的 0600 普通文件，目录 0700。不要存入 release、公共配置目录或 Git。不得写入券商登录信息或 Terminal 凭据。
 3. 运行 `scripts/fertile data-root` 核对数据根。其下的 `market-radar` 须为服务用户的 0700 目录，首次启动可由 API 创建。提前导入时放置 `daily.csv`、可选的 `minutes/YYYY-MM-DD.csv`。启用 `ib.protect_positions` 后，以 `held.txt` 每行一个大写底层代码维护保护名单。不会自动查账户持仓。私有目录包含行情和派生状态，排除在现有备份范围外。
-4. `FERTILE_MARKET_SOURCE=replay` 仅允许雷达使用本机来源。网络源要求 `ib` 运行模式。IBKR 需单独的正整数 client ID，与核心采集器和其它客户端分开。默认总额度示例为 100 条，预留 5 条。按实际账户、TWS、其他 API 的占用调整，历史分钟请求另受限。若雷达使用 IBKR，不可同时启用旧的 `api.subscription_owner`，旧 OPRA 时间轴依赖后者。ThetaData 全市场逐笔依赖本机已登录的 Terminal 和对应权限。VIX 指数、VIX 期权与 CFE 的 `VX-YYYYMMDD` 单独核对，期货合约需手动换月。
+4. `FERTILE_MARKET_SOURCE=replay` 仅允许雷达使用本机来源。网络源要求 `ib` 运行模式。IBKR 需单独的正整数 client ID，与核心采集器和其它客户端分开。未覆写预算时，配额示例为 100 条，预留 5 条。此值不代表账号的可用行数。按实际账户、TWS、其他 API 的占用调整，历史分钟请求另受限。若雷达使用 IBKR，不可同时启用旧的 `api.subscription_owner`，旧 OPRA 时间轴依赖后者。ThetaData 全市场逐笔依赖本机已登录的 Terminal 和对应权限。VIX 指数、VIX 期权与 CFE 的 `VX-YYYYMMDD` 单独核对，期货合约需手动换月。
 5. 在 `$FERTILE_ROOT/config/runtime.env` 写入 `FERTILE_ENABLE_MARKET_RADAR=1`。只向所选发布的 finance-api 注入私有文件路径。supervisord 使用 `scripts/fertile ensure` 更新计划。systemd 的卷声明发生变化，需要在维护窗口按[主机安装流程](../deploy/linux-server.md)重新生成单元。关闭时改为 0 或移除该行，按同样步骤应用。回退到不支持该键的旧控制器前须移除该行。
+
+### 从私有快照准备席位
+
+雷达只从本机已审批的 `core` 读取常驻集合。未配置时为空。升级前把原有常驻名单写入独立私有快照，先完成授权、合约和额度核对。Google Drive 上的证券主表、原始名录、衍生品关系和席位快照放在研究目录，和[策略同步目录](#私有分钟策略同步)分开。总表只供查询。按日期保存新版本，审核后固定文件摘要，禁止把浏览器改表、云盘拉取或策略上传当作运行审批。
+
+席位文件采用 UTF-8 JSON 对象，字段固定。版本 `apiVersion` 为 `fertile.finance/market-seats/v1`，`kind` 为 `MarketSeats`，`as_of` 为 `YYYY-MM-DD`。另有以下两项。
+
+- `core` 为不重复的雷达代码数组，数量必须等于 `budget.core`。按本机已确认的交易所、品种、币种与合约身份逐项核验。雷达只按集合分配，数组顺序不保证连接顺序。证券、现金指数、期权根、期货根及具体月份不能相互替代。
+- `budget` 中 `lines` 为分配总量，`reserve` 为其他消费者预留。常驻、锁定、盘前、到期、异动分别对应 `core`、`locked`、`premarket`、`expiring`、`flow`，可选 `scanner`。以上各池加预留必须正好等于总量。另填 `hold_minutes` 与 `replacement_margin` 控制轮换。全部字段为非负整数。指定扫描配额须有本机 `ib.scanner`。开启扫描而省略配额时，按服务规则从盘前和异动合计调出至多 20 条，来源不足就拒绝候选。
+
+从唯一审批的 Drive 文件取得原始字节，放在工作树外的独立 0700 目录。使用单独保存的审批摘要。下列命令假设已加载实例环境，设置了 `FERTILE_ROOT`、`FERTILE_DATA_ROOT`，并在本机核实所有私有路径和当前权限。工具要求快照和原配置都是同一运行用户持有的 0600 单链接普通文件，路径绝对且不经过符号链接。YAML 不接受别名、锚点、重复键、合并键和自定义标签。
+
+```sh
+release=$(readlink -f "$FERTILE_ROOT/current")
+private="$FERTILE_ROOT/secrets"
+"$FERTILE_ROOT/tools/supervisor/bin/python" -B "$release/fertile/scripts/market_seats.py" \
+  --snapshot "$APPROVED_SEATS_FILE" --sha256 "$APPROVED_SEATS_SHA256" \
+  --lines "$CONFIRMED_LINES" --reserve "$OTHER_CLIENTS_PEAK" --secrets "$private"
+```
+
+`--lines` 是账户已确认上限，`--reserve` 是不小于 1 的最小保留量。独立计入 TWS、采集、执行报价、其他客户端与切换重叠的峰值。每个期权或期货合约单独核算，不按根计整条链。不要假设跨客户端自动去重。历史补数速率、扫描榜名额和行情深度还需单独核对。只有已分配并通过时效检查的订阅才能提供实时观察。
+
+工具只在同目录新建一次 `market-radar.candidate.yaml`，只替换 `core` 和 `budget`。本机 `ib`、`theta`、授权、锁定、关注和交易时段继续沿用，最多 64 KiB。失败时先核对摘要、预留量、扫描分配和文件权限。若候选已存在，先归档并复核，不覆盖。在同一受限终端检查候选与原文件差异。使用当前发布的离线解析器核对其余配置，沿用运行实例的 IB 模式和环境。
+
+```sh
+FERTILE_MARKET_SOURCE=ib FERTILE_PROFILE=stable \
+  FINANCE_CONFIG_DIR="$release/finance/config" \
+  FINANCE_MARKET_RADAR_FILE="$private/market-radar.candidate.yaml" \
+  "$release/bin/finance-api" check-market-radar
+```
+
+预检不连接券商，不证明权限或实际容量。操作员复核快照日期、原配置未变、执行白名单、持仓和外部用量。在维护窗口按现有配置发布流程安装候选并重建计划。保留上一个获批文件供回退。上线后核对占用峰值、受保护标的、拒权、延迟与挤出，不能只看文件里的额度。
 
 ### 期权历史与热力图
 

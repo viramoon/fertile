@@ -86,8 +86,24 @@ class FinanceReleaseArtifacts(unittest.TestCase):
                 if not name.endswith(".py"):
                     rejected_by(name)
                     asset.chmod(0o700)
-            # The complete bundle is now past the strategy check.
+            # The complete v1 bundle is still accepted for rollback.
             rejected_by("bin/finance-api")
+            tool = release / "fertile/scripts/market_seats.py"
+            tool.parent.mkdir(parents=True)
+            tool.touch()
+            reader = "finance/python/fertile_finance/runtime/minute_inputs.py"
+            rejected_by(reader)
+            (release / reader).touch()
+            rejected_by("bin/finance-api")
+            # Missing either half (or both) must fail even before hashing.
+            tool.unlink()
+            rejected_by("fertile/scripts/market_seats.py")
+            (release / reader).unlink()
+            for consumer in ("paper_feed.py", "decision.py"):
+                module = (release / reader).with_name(consumer)
+                module.write_text("from .minute_inputs import MinuteInputs\n")
+                rejected_by("fertile/scripts/market_seats.py")
+                module.unlink()
 
     def test_optional_finance_binaries_come_from_selected_cargo_targets(self):
         manifest = Path(__file__).resolve().parents[1] / "scripts/release-manifest.py"

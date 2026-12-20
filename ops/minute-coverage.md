@@ -30,9 +30,11 @@ minute_ingest init --universe /private/ref/approved.csv --approved --no-seed \
   --through 2025-11-26 --ib-license private-underlying
 ```
 
+如使用私有目录中的两份 Nasdaq Trader 官方名录，将上面的 `--universe` 换成 `--listed "$NASDAQ_LISTED_FILE" --other-listed "$OTHER_LISTED_FILE"`，同样需要 `--approved`、`--no-seed`、已核准的起点和许可。两份原文件的生成日必须相同，逐次校验审批摘要。合并后的研究总表可包含权证、优先股、单位、未分类和未确认的合约。只有导入器认定的股票及 ETF 候选才进入后续核对。不能用今天的名单代替历史成分或把期权名称当成交易目标。初始日期与当期名录匹配，先核对导入统计、被排除的类别与券商匹配结果。
+
 如有历史变动，在 `init` 后、**首次启用雷达前**，按生效日从早到晚导入各版完整名录。例如下一版于 2025-12-01 生效，可执行 `minute_ingest roster --universe /private/ref/next.csv --approved --as-of 2025-12-01`。新版本生效日须晚于既有名录和已排程的最新日期。服务启动会优先排今天，即便仍在补早年的数据，旧日期的名录也不能再插入。
 
-3. 在私有 `market-radar.yaml` 合并以下片段，保留原有的授权与候选策略。按实际额度、其他客户端占用和专属客户端编号调整。未获指数权限时省略指数对应的 `references`，同时从 `core`、锁定列表和其他订阅入口移除未授权代码。除示例外支持 XSP、RUT、VVIX、NDX 和按到期日指定的 `VX-YYYYMMDD`。参考代码配置的是含当日在内的起点，不能替代股票名录和交接。
+3. 也可从[已审核的席位快照](../docs/configuration.md#从私有快照准备席位)生成候选配置。以下为手动示例，使用快照时保留其 `core` 和 `budget`，不要再用示例覆盖。在私有 `market-radar.yaml` 合并以下片段，保留原有的授权与候选策略。按实际额度、其他客户端占用和专属客户端编号调整。未获指数权限时省略指数对应的 `references`，同时从 `core`、锁定列表和其他订阅入口移除未授权代码。除示例外支持 XSP、RUT、VVIX、NDX 和按到期日指定的 `VX-YYYYMMDD`。参考代码配置的是含当日在内的起点，不能替代股票名录和交接。
 
 ```yaml
 core: [SPY, QQQ, SPX, VIX]

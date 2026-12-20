@@ -64,6 +64,17 @@ control="$FERTILE_ROOT/current/fertile/scripts"
 
 先对照预热进度和缺值数，再按子策略顺序看进入、退出投票（`+` 成立、`-` 未成立、`?` 缺值）、持有分钟、冷却和约束。区分无目标、零目标与多头。`attempt` 为最近一次非探测尝试，`probe` 单独保留最近一次空闲核对，`order` 对应同一计划和信号时间的本地委托。没有记录、没有账本、启动时未进入跟随都不能证明未下单。多个 Paper 账本时拒绝猜测。发现 `inconsistent_ledger`、`ledger_clock`、未决、部分成交或持仓不符，先停止执行并按原账户核对。
 
+角色计划先检查 `match`（历史、合成或未匹配）、`reference_count` 和 `reference_lag_ms`（最迟参考观测相对该分钟结束的毫秒数）。没有参考时延迟记为 0。汇总值不能单独定位具体哪条参考延迟，须在本机对照各源的订阅和水位。常见的停止位置如下。
+
+| 看到的原因 | 先做的检查 |
+| --- | --- |
+| `paper_binding_required`、`binding_not_pinned` | 核对模板、云盘回执、版本和本机固定的计划文件。仅下载请求不产生审批 |
+| `paper_backtest_mismatch`、`strategy_digest_mismatch` | 逐个核对选定记录的全部角色和文件摘要。停止使用有冲突的版本，保留原文件 |
+| `missing_subscription_boundary`、`paper_reference_wait` | 检查采集器版本、本次订阅开始、全部参考连接和同一闭合分钟的进度 |
+| `paper_reference_unavailable`、`invalid_paper_reference` | 查同分钟时间戳、许可、配置、指数席位和两类行情权限。历史分钟拒权后当天不能靠重启恢复凭据 |
+| `stale_signal` | 按信号原始时间与执行检查时间计算年龄，核对策略外的 `max_signal_age_seconds`。参考数据的 90 秒上限不延长信号寿命。对比最迟参考到达、决策、风险和执行阶段，定位延迟。不要重写时间戳或重发旧信号 |
+| `invalid_minute_sequence`、`minute_gap`、`feed_changed` | 比对已处理前缀与原目录，核对修订、切换和断点。不要删除账本或把回填数据改作实时数据 |
+
 可提供经人工检查的摘要、同追踪号的诊断、试跑窗口、时区和发布版本。全量因子值和报价留在本机，不发原始数据库、路径、凭据、策略正文或账户标识。同步异常只记录固定错误码和数量，不要复制授权或 rclone 原始输出。
 
 ### 如何定位同一笔信号
