@@ -410,6 +410,41 @@ def confirmed_holding(row, kind):
     return None
 
 
+def block_receipts(broker, plan, end_ns):
+    """Look up no-send evidence through the cutoff, independently of window counts."""
+    # Keep the earliest instance of each claim. A later retry cannot repair
+    # a bad clock or replace an inconsistent receipt from before the window.
+    checks = defaultdict(list)
+    skipped_offsets = set()
+    for row in broker.execute(
+        """SELECT replay_offset, min(at_ns) AS at_ns, result, targets, submitted, policy
+        FROM trial_attempts WHERE plan_sha256=? AND result IN ('checked','closed_skip')
+        AND at_ns<=? AND replay_offset IN (
+            SELECT replay_offset FROM executions WHERE plan=? AND status IN (?,?,?)
+        ) GROUP BY replay_offset,result,targets,submitted,policy""",
+        (plan, end_ns, plan, *BUY_BLOCKS),
+    ):
+        if row["result"] == "closed_skip":
+            skipped_offsets.add(row["replay_offset"])
+        else:
+            checks[row["replay_offset"]].append(row)
+    # The minute executor also indexes closed skips by stable signal across
+    # replay offsets. Older SMA ledgers only have trial_attempts.
+    skipped_traces = set()
+    if broker.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='minute_attempts'"
+    ).fetchone():
+        skipped_traces.update(
+            row[0]
+            for row in broker.execute(
+                """SELECT trace FROM minute_attempts
+                WHERE probe=0 AND result='closed_skip' AND at_ns<=?""",
+                (end_ns,),
+            )
+        )
+    return checks, skipped_offsets, skipped_traces
+
+
 def ledger_summary(data, start, end, conf, days, calendar, failed, unknown):
     start_ns, end_ns = epoch_ns(start), epoch_ns(end)
     frames = Counter()
@@ -443,6 +478,24 @@ def ledger_summary(data, start, end, conf, days, calendar, failed, unknown):
         ):
             failed.add("target_mismatch")
             return
+        minute = conf["paper_input"] == "minute"
+        strategy = frame["input_kind"] == "ib_strategy"
+        live_minute = frame["following"] == 1 and frame["input_kind"] in (
+            "ib_minutes",
+            "ib_strategy",
+        )
+        if (
+            (minute and not live_minute)
+            or (not minute and frame["input_kind"] != "session")
+            or (row["status"] == "position_value_limit" and not strategy)
+            or offset in closed_offsets
+        ):
+            failed.add("target_mismatch")
+        if strategy and closed_traces:
+            signal_key = f"decision\0{plan}\0{row['signal_ns']}".encode()
+            trace = hashlib.sha256(signal_key).hexdigest()[:32]
+            if trace in closed_traces:
+                failed.add("target_mismatch")
         n = count(frame["targets"])
         targets = source.execute(
             """SELECT plan_sha256,instrument_id,signal_ns,shares FROM execution_targets
@@ -452,7 +505,7 @@ def ledger_summary(data, start, end, conf, days, calendar, failed, unknown):
         expected = (row["plan"], row["instrument"], row["signal_ns"], str(row["target"]))
         if (
             n != len(targets)
-            or (frame["input_kind"] == "ib_strategy" and n != 1)
+            or (strategy and n != 1)
             or not any(tuple(target) == expected for target in targets)
         ):
             failed.add("target_mismatch")
@@ -465,7 +518,8 @@ def ledger_summary(data, start, end, conf, days, calendar, failed, unknown):
         signal, created = int(row["signal_ns"]), int(row["created_ns"])
         if (
             not signal <= count(frame["at_ns"]) <= created
-            or created - signal > (180 if conf["paper_input"] == "minute" else 96 * 3600) * NS
+            or (minute and signal % (60 * NS) != 0)
+            or created - signal > (180 if minute else 96 * 3600) * NS
             or (start_ns <= created <= end_ns and calendar and not in_session(created, created))
         ):
             failed.add("order_time")
@@ -473,7 +527,15 @@ def ledger_summary(data, start, end, conf, days, calendar, failed, unknown):
         if not checks:
             unknown.add("missing_execution_receipt")
         for receipt in checks:
-            if receipt["policy"] != policy:
+            # The verification interval may change between trials. Check
+            # historical evidence against its plan. In-window attempts
+            # are also checked against the current policy below.
+            receipt_policy = receipt["policy"]
+            if (
+                not isinstance(receipt_policy, str)
+                or not re.fullmatch("[a-f0-9]{64}", receipt_policy)
+                or (created >= start_ns and receipt_policy != policy)
+            ):
                 failed.add("plan_mismatch")
             if created > count(receipt["at_ns"]):
                 failed.add("order_time")
@@ -500,18 +562,7 @@ def ledger_summary(data, start, end, conf, days, calendar, failed, unknown):
         if faults:
             failed.add("decision_halted")
         frames["halted"] = faults
-        # Find the earliest receipt for each distinct claim in one pass.
-        # Retries can cross the cutoff, but only in-window attempts count.
-        block_checks = defaultdict(list)
-        for check in broker.execute(
-            """SELECT replay_offset, min(at_ns) AS at_ns, targets, submitted, policy
-            FROM trial_attempts WHERE plan_sha256=? AND result='checked' AND at_ns<=?
-            AND replay_offset IN (
-                SELECT replay_offset FROM executions WHERE plan=? AND status IN (?,?,?)
-            ) GROUP BY replay_offset,targets,submitted,policy""",
-            (plan, end_ns, plan, *BUY_BLOCKS),
-        ):
-            block_checks[check["replay_offset"]].append(check)
+        block_checks, closed_offsets, closed_traces = block_receipts(broker, plan, end_ns)
         for row in broker.execute(
             "SELECT * FROM trial_attempts WHERE at_ns BETWEEN ? AND ? ORDER BY rowid",
             (start_ns, end_ns),

@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import hashlib
 from io import StringIO
 import json
 import os
@@ -691,6 +692,74 @@ class TrialTests(unittest.TestCase):
         self.assertIn("missing_execution_receipt", missing)
         self.assertEqual(data["orders"]["risk_blocked"], 0)
         self.assertEqual(data["attempts"]["checked"], 209)
+
+    def test_prior_block_allows_a_policy_change_between_windows_only(self):
+        f = self.blocked_buy(2)
+        opened, _ = analysis.window(*next(iter(f.cal.items())))
+        cut = opened + timedelta(seconds=90)
+        # Restarting with another verification interval changes the execution
+        # policy digest. The old plan and inventory have not changed.
+        f.change(f.orders, "UPDATE trial_attempts SET policy=? WHERE replay_offset=1", ("e" * 64,))
+        for start, expected in ((f.start, {"plan_mismatch"}), (cut, set())):
+            failed, unknown = set(), set()
+            analysis.ledger_summary(f.data, start, f.end, f.conf, [], f.cal, failed, unknown)
+            self.assertEqual(failed, expected)
+            self.assertEqual(unknown, set())
+        f.change(f.orders, "UPDATE trial_attempts SET policy='bad' WHERE replay_offset=1")
+        failed = set()
+        analysis.ledger_summary(f.data, cut, f.end, f.conf, [], f.cal, failed, set())
+        self.assertIn("plan_mismatch", failed)
+
+    def test_minute_block_must_be_executable_on_the_original_input(self):
+        f = self.blocked_buy(2)
+        opened, _ = analysis.window(*next(iter(f.cal.items())))
+        for kind, following, reason, valid in (
+            ("ib_strategy", 0, "session_buy_count", False),
+            ("session", 1, "session_buy_count", False),
+            ("replay", 1, "session_buy_budget", False),
+            ("ib_minutes", 1, "position_value_limit", False),
+            ("ib_minutes", 1, "session_buy_count", True),
+            ("ib_minutes", 1, "session_buy_budget", True),
+            ("ib_strategy", 1, "position_value_limit", True),
+        ):
+            f.change(f.decisions, "UPDATE trial_frames SET input_kind=?,following=? WHERE replay_offset=1",
+                     (kind, following))
+            f.change(f.orders, "UPDATE executions SET status=? WHERE replay_offset=1", (reason,))
+            for seconds in (30, 90):
+                with self.subTest(kind=kind, following=following, reason=reason, cut=seconds):
+                    failed = set()
+                    start = opened + timedelta(seconds=seconds)
+                    analysis.ledger_summary(f.data, start, f.end, f.conf, [], f.cal, failed, set())
+                    self.assertEqual(failed, set() if valid else {"target_mismatch"})
+
+    def test_prior_closed_skip_conflicts_with_a_block_but_other_plans_do_not(self):
+        f = self.blocked_buy(2)
+        opened, _ = analysis.window(*next(iter(f.cal.items())))
+        cut = opened + timedelta(seconds=90)
+        f.change(f.orders, """INSERT INTO trial_attempts
+                 SELECT at_ns-1,replay_offset,?,'closed_skip',0,targets,policy
+                 FROM trial_attempts WHERE replay_offset=1""", ("e" * 64,))
+        for plan, expected in (("e" * 64, set()), (PLAN, {"target_mismatch"})):
+            f.change(f.orders, "UPDATE trial_attempts SET plan_sha256=? WHERE result='closed_skip'", (plan,))
+            failed = set()
+            analysis.ledger_summary(f.data, cut, f.end, f.conf, [], f.cal, failed, set())
+            self.assertEqual(failed, expected)
+
+    def test_prior_minute_skip_matches_the_same_signal_after_a_replay_offset_change(self):
+        f = self.blocked_buy(2)
+        opened, _ = analysis.window(*next(iter(f.cal.items())))
+        cut = opened + timedelta(seconds=90)
+        signal = analysis.epoch_ns(opened + timedelta(minutes=1))
+        trace = hashlib.sha256(f"decision\0{PLAN}\0{signal}".encode()).hexdigest()[:32]
+        f.change(f.orders, """CREATE TABLE minute_attempts(
+                 trace TEXT,at_ns INTEGER,result TEXT,probe INTEGER)""")
+        f.change(f.orders, "INSERT INTO minute_attempts VALUES(?,?,'closed_skip',0)", (trace, signal + 1))
+        for probe, at, expected in ((0, signal + 1, {"target_mismatch"}), (1, signal + 1, set()),
+                                    (0, analysis.epoch_ns(f.end) + 1, set())):
+            f.change(f.orders, "UPDATE minute_attempts SET probe=?, at_ns=?", (probe, at))
+            failed = set()
+            analysis.ledger_summary(f.data, cut, f.end, f.conf, [], f.cal, failed, set())
+            self.assertEqual(failed, expected)
 
     def test_new_signal_after_a_block_is_not_an_already_satisfied_repeat(self):
         f = self.blocked_buy(3)
