@@ -240,6 +240,26 @@ class ImportTests(unittest.TestCase):
                     note_and_grant = old[old.index("#") : old.index("ib:") + len(grant)]
                     self.assertIn(note_and_grant.encode(), content)
 
+    def test_missing_fields_preserve_final_block_scalar_without_newline(self):
+        for style in ("|", ">", "|+", ">-"):
+            for start in ("", "---\n", "# private\n--- # header\n"):
+                for missing in ("", "core: [OLD]\n", "budget: {reserve: 3}\n"):
+                    for body in (
+                        f"ib:\n  client_id: 96\n  access:\n    license: {style}\n      synthetic",
+                        "ib: {client_id: 96, access: {license: synthetic}}\n"
+                        f"locked:\n  - {style}\n    KEEP",
+                    ):
+                        with self.subTest(style=style, start=start, missing=missing, body=body):
+                            grant = "# local authorization\n" + body
+                            original = start + missing + grant
+                            content, _ = seats.prepare(original.encode(), POLICY)
+                            expected = yaml.safe_load(original)
+                            expected.update(core=POLICY["core"], budget=POLICY["budget"])
+                            self.assertEqual(yaml.safe_load(content), expected)
+                            self.assertIn(grant.encode(), content)
+                            self.assertTrue(content.startswith(start.encode()))
+                            self.assertEqual(seats.prepare(content, POLICY)[0], content)
+
     def test_refuse_ambiguous_yaml_and_impossible_scanner(self):
         for text in (
             CONFIG + "ib: {}\n",

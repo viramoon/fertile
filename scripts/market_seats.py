@@ -223,12 +223,16 @@ def prepare(original, snapshot):
             pos = root.start_mark.index + 1
             insertion = ", ".join(missing) + ", "
         else:
-            # Insert before the document terminator. Keep the first key
-            # immediately after any local comments that introduce it.
-            pos = root.end_mark.index
+            # Appending a line break can change a final | or > scalar.
+            # Insert after the optional document marker and before comments
+            # attached to the first key. Directives are rejected by decode.
+            pos = root.start_mark.index - root.start_mark.column
+            for line in reversed(text[:pos].splitlines(keepends=True)):
+                if line.startswith("---"):
+                    break
+                pos -= len(line)
             indent = " " * root.start_mark.column
-            prefix = "\n" if root.end_mark.column else ""
-            insertion = prefix + "".join(indent + item + "\n" for item in missing)
+            insertion = "".join(indent + item + "\n" for item in missing)
         changes.append((pos, pos, insertion))
     for start, end, replacement in sorted(changes, reverse=True):
         text = text[:start] + replacement + text[end:]
