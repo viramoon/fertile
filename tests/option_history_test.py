@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -267,14 +268,54 @@ class Options(unittest.TestCase):
         path.chmod(0o644)
         self.assertEqual(read()["state"], "failed")
 
+    def no_seed_ledger(self, release, env):
+        # Reserve a non-listening loopback port for the paper client. No real
+        # Gateway, config, or market data source is used in this test.
+        reserved = self.enterContext(socket.socket())
+        reserved.bind(("127.0.0.1", 0))
+        access = dict(self.grant, source="ibkr", product="underlying", license="synthetic-ib")
+        combined = self.root / "secrets/combined.yaml"
+        self.private(combined, dict(
+            json.loads(self.radar.read_text()), core=["EXAMPLE"],
+            ib=dict(access=access, client_id=96, full_market=dict(references={"VIX": "2025-11-28"})),
+        ))
+        env.update(FINANCE_MARKET_RADAR_FILE=str(combined), IB_ACCOUNT_MODE="paper",
+                   IB_GATEWAY_ADDRESS="127.0.0.1:" + str(reserved.getsockname()[1]))
+        universe = self.root / "approved.csv"
+        # The production importer refuses any group or other permissions,
+        # including on a runner whose default umask is 0022.
+        universe.touch(mode=0o600, exist_ok=False)
+        universe.write_text("symbol,venue,asset\nEXAMPLE,NASDAQ,stock\n")
+        init = subprocess.run([
+            release / "finance/scripts/finance-ingest", "--data-root", self.data, "init",
+            "--universe", universe, "--approved", "--no-seed", "--through", "2025-11-26",
+            "--ib-license", access["license"],
+        ], cwd=release, env=dict(PATH=os.defpath, FINANCE_PYTHON=str(release / "runtime/venv/bin/python")),
+            capture_output=True, timeout=45)
+        self.assertEqual(init.returncode, 0, init.stderr)
+        # An independent, synthetic IB snapshot from the closing-minute
+        # ledger. Readers must label it with the start of the minute.
+        bars = json.dumps({"571": dict(open="11", high="12", low="10", close="11.25", volume="3.5")})
+        with closing(sqlite3.connect(self.data / "market-radar/minutes-v1.sqlite")) as db, db:
+            self.assertEqual(db.execute("SELECT seed_license FROM handoff").fetchone(), (None,))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs").fetchone(), (0,))
+            db.execute(
+                """INSERT INTO jobs(day,symbol,asset,venue,source,state,cause,expected,actual,bars)
+                   VALUES('2025-11-28','EXAMPLE','stock','NASDAQ','ibkr','retry','partial',210,1,?)""",
+                (bars.encode(),),
+            )
+
     def check_published_views(self, release):
         from t3b_integration import child, ephemeral_port, gateway, postgres
 
         plan = ctl.build_plan(release=release, names={RADAR, WRITER})
         api = plan["services"][RADAR]
-        port = ephemeral_port()
         env = dict(ctl.local_environment(api), FINANCE_API_BIND_HOST="127.0.0.1",
-                   FINANCE_API_PORT=str(port), TOKIO_WORKER_THREADS="2")
+                   TOKIO_WORKER_THREADS="2")
+        self.no_seed_ledger(release, env)
+        # Choose the API port after reserving the loopback paper endpoint.
+        port = ephemeral_port()
+        env["FINANCE_API_PORT"] = str(port)
         listening = f"finance-api listening on 127.0.0.1:{port}".encode()
         with (
             patch.dict(os.environ, {"PATH": TEST_PATH}),
@@ -288,8 +329,34 @@ class Options(unittest.TestCase):
             matrix = path + "heatmap?" + query
             prints = path + "prints?" + query + "&expiry=2025-12-19&strike=101.5&right=C"
             audit = path + "reconciliation?root=EXAMPLE&start=2025-11-28&end=2025-11-28"
-            for endpoint in (matrix, prints, audit):
+            minutes = (
+                path + "coverage?symbol=EXAMPLE&start=2025-11-27&end=2025-12-01"
+                "&expiry=2025-12-19&strike=101.500&right=C&detail=2025-11-28"
+            )
+            spot = path + "coverage?symbol=EXAMPLE&start=2025-11-28&end=2025-11-28&detail=2025-11-28"
+            for endpoint in (matrix, prints, audit, minutes, spot):
                 web.read(endpoint, expected=401)
+            stock = web.read(spot, headers=auth)
+            self.assertEqual(stock["asset"], "equity")
+            self.assertEqual(stock["days"][0]["minutes"], "b" + "n" * 209)
+            self.assertEqual([(r["minute"], r["close"], r["volume"]) for r in stock["bars"]],
+                             [(570, "11.25", "3.5")])
+            overview = web.read(minutes, headers=auth)
+            self.assertEqual(overview["asset"], "option")
+            self.assertEqual([d["state"] for d in overview["days"]],
+                             ["closed", "checked", "closed", "closed", "unplanned"])
+            # Half-day, a reported bar, explicit zero, missing, and a gap
+            # despite OI having been collected on the following Monday.
+            self.assertEqual(overview["days"][1]["minutes"], "bzn" + "n" * 207)
+            self.assertEqual(overview["days"][4]["minutes"], "u" * 390)
+            self.assertEqual(len(overview["bars"]), 1)
+            bar = overview["bars"][0]
+            self.assertEqual((bar["minute"], bar["close"], bar["volume"], bar["trades"]),
+                             (570, "1.23456789", "9", "2"))
+            put = web.read(minutes.replace("right=C", "right=P"), headers=auth)
+            self.assertEqual(put["days"][1]["minutes"], "n" * 210)
+            self.assertEqual(put["bars"], [])
+            web.read(minutes.replace("&right=C", ""), headers=auth, expected=400)
             grid = web.read(matrix, headers=auth)
             self.assertFalse(grid["pending"])
             self.assertEqual(len(grid["cells"]), 1)
@@ -323,18 +390,38 @@ class Options(unittest.TestCase):
             b"symbol,expiration,strike,right,timestamp,open_interest\n"
             b"EXAMPLE,2025-12-19,101.500,call,2025-11-28T06:30:00.000,42\n"
         )
+        bars = (
+            b"symbol,expiration,strike,right,timestamp,open,high,low,close,volume,count\n"
+            b"EXAMPLE,2025-12-19,101.500,call,2025-11-28T09:30:00.000,1.1,2,1,1.23456789,9,2\n"
+            b"EXAMPLE,2025-12-19,101.500,call,2025-11-28T09:31:00.000,0,0,0,0,0,0\n"
+            b"EXAMPLE,2026-06-19,102.500,put,2025-11-28T09:32:00.000,1,1,1,1,3,2\n"
+        )
 
         class Terminal(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
             def do_GET(self):
+                from urllib.parse import parse_qs, urlsplit
+
                 received.set()
-                if not allowed.is_set() or not self.path.startswith("/v3/option/history/open_interest?"):
+                route = urlsplit(self.path)
+                params = parse_qs(route.query)
+                minute_request = (
+                    route.path == "/v3/option/history/ohlc"
+                    and params.get("symbol") == ["EXAMPLE"]
+                    and params.get("expiration") == ["*"] and params.get("interval") == ["1m"]
+                    and params.get("date") == ["20251128"]
+                    and params.get("start_time") == ["09:30:00.000"]
+                    and params.get("end_time") == ["12:59:59.999"]
+                )
+                if not allowed.is_set() or not (
+                    minute_request or route.path == "/v3/option/history/open_interest"
+                ):
                     self.send_response(403)
                     self.end_headers()
                     return
-                payload = body
+                payload = bars if minute_request else body
                 if "date=20251201" in self.path:
                     payload = body.replace(b"2025-11-28", b"2025-12-01").replace(b"101.500", b"102.500")
                 self.send_response(200)
@@ -348,7 +435,10 @@ class Options(unittest.TestCase):
         thread.start()
         self.addCleanup(thread.join, 2)
         self.addCleanup(server.shutdown)
-        self.options.update(http_port=server.server_port, daily_greeks=False)
+        self.options.update(
+            http_port=server.server_port, daily_greeks=False, trade_quotes=False,
+            ohlc="focus", intraday_ohlc=["EXAMPLE"],
+        )
         self.private(self.config, self.options)
         self.private(self.radar, dict(theta=dict(
             access=self.grant, history_only=True, http_port=server.server_port,
@@ -390,6 +480,10 @@ class Options(unittest.TestCase):
         self.assertEqual(command("status", *dates)["work"][0]["records"], 1)
         command("plan", "--daily-only", "--start", "2025-12-01", "--end", "2025-12-01")
         self.assertFalse(command("sync", "--limit", "1")["failures"])
+        received.clear()
+        command("plan", *dates)
+        self.assertFalse(command("sync", "--limit", "1")["failures"])
+        self.assertTrue(received.is_set())
         received.clear()
         self.check_published_views(Path(RELEASE).resolve())
         self.assertFalse(received.is_set(), "reading a view initiated a Terminal request")

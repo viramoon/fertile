@@ -32,6 +32,8 @@ Finance 和 Web 各新增四个操作。浏览器经 Web 管理员会话和 `str
 
 [期权热力图](../ops/option-history.md)复用管理员只读网关，新增 `/api/v1/market/radar/heatmap`、`/api/v1/market/radar/prints` 和 `/api/v1/market/radar/reconciliation`。按实际根、纽约交易日、到期日、千分位行权价及 Call/Put 定位。大额数量、序号、金额和纳秒时刻通过精确文本传递。查询不发起补录。web 契约共享等价的参数和响应组件，省略可选查询参数的默认 `required: false`。
 
+[分钟覆盖](../ops/minute-coverage.md)使用 `GET /api/v1/market/radar/coverage`。底层按 IBKR 代码查询，期权另带 `expiry`、`strike` 和 `right`，根代码保留在 `symbol`。按纽约日期提供 `start` 和 `end`，最多 93 个自然日。每个交易日从 `start_minute` 开始，每个字符表示一分钟。可加 `detail` 查看指定日实收的价格和数量，均用精确文本传输。只有授权匹配时才能读取对应的本机账本，页面访问不会发起补采。覆盖状态区分未返回、零成交、休市、盘中待复核、归档和独立种子，不能由 OI 推断成交记录。
+
 ## 验证
 
 检出 fertile 对应的子模块，使用锁定的 Rust（含 rustfmt）、Node 和 pnpm，准备 JDK 17 或更高版本（含 `javac`）、`unzip`、`patch` 和 `flock`。T3a 回归使用 Python 3 和 `PyYAML==6.0.3`。Integration 通过 `scripts/setup-supervisor.sh` 安装锁定依赖，文档门禁的子进程从同一虚拟环境的解释器路径启动。在仓库根目录运行下列命令。
