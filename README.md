@@ -6,6 +6,8 @@ fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部�
 
 [期权热力图与采集核验](ops/option-history.md) 从仪表盘进入 `/options/heatmap`，按实际期权根、交易日、行权价与到期日查询。可用 `/options/heatmap?market=replay` 离线体验。受管补录默认关闭，实收、当日顺序和次日两种历史配对分别保留。
 
+[Paper 分钟策略](ops/paper-trial.md#固定计划)支持固定版与角色模板。管理员可登记规范文档、核验回读、查看完整研究记录并导出绑定草稿。只允许本机批准的唯一目标进入执行。独立的[策略同步](docs/configuration.md#私有分钟策略同步)和[席位快照](docs/configuration.md#从私有快照准备席位)分别管理策略与市场覆盖。
+
 [分钟历史与空洞图](ops/minute-coverage.md) 支持从空库使用 IBKR 补录底层，以 ThetaData 获取期权分钟柱。用 `/market/coverage?market=replay` 查看合成缺口，按日期和分钟定位。
 
 ## 开发机快速安装

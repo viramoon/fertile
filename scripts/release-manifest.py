@@ -63,6 +63,20 @@ def check_strategy_artifacts(root):
     ):
         if not (root / name).is_file():
             raise ValueError(f"missing strategy deployment file: {name}")
+    # The controller also builds and verifies v1 revisions on rollback.
+    # Detect a partial v2 payload even if both newly shipped files are absent.
+    seats = "fertile/scripts/market_seats.py"
+    runtime = "finance/python/fertile_finance/runtime"
+    reader = f"{runtime}/minute_inputs.py"
+    consumers = (root / runtime / name for name in ("paper_feed.py", "decision.py"))
+    if (
+        (root / seats).is_file()
+        or (root / reader).is_file()
+        or any(path.is_file() and b"minute_inputs" in path.read_bytes() for path in consumers)
+    ):
+        for name in (seats, reader):
+            if not (root / name).is_file():
+                raise ValueError(f"missing strategy deployment file: {name}")
 
 
 def main():

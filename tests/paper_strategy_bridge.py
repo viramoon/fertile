@@ -23,10 +23,15 @@ def disabled(*args, **kwargs):
 
 
 def check(release):
+    for version in ("v1", "v2"):
+        check_version(release, version)
+
+
+def check_version(release, version):
     # The exchange calendar belongs to the release. The Paper SDK has its
     # own interpreter and must not depend on the planner's site-packages.
     subprocess.run(
-        [release / "runtime/venv/bin/python", "-B", SCRIPT, release, sys.executable],
+        [release / "runtime/venv/bin/python", "-B", SCRIPT, release, sys.executable, version],
         check=True,
         timeout=180,
         env={
@@ -35,6 +40,53 @@ def check(release):
             "OMP_NUM_THREADS": "1",
         },
     )
+
+
+def preflight(release, data):
+    from test_target_execution import PaperAdapterTests, SYMBOL
+    from fertile_finance.runtime import execution, strategy_library as library
+    from fertile_finance.runtime.execution_checks import Halt
+
+    fixture = PaperAdapterTests()
+    policy = data.parent / "policy.json"
+    path = data.parent / "plan.json"
+    state = data / "finance-state/decisions"
+    try:
+        fixture.setUp()
+        with patch.dict(
+            os.environ,
+            FERTILE_DATA_ROOT=str(data),
+            FINANCE_STRATEGY_BIN=str(release / "bin/finance-strategy"),
+        ):
+            plan = library.checked_file(path)
+            assert not state.exists()
+            offline = execution.preflight(data, policy, None, minute_plan=path)
+            assert offline["minute_plan"] == "verified" and offline["orders"] == 0
+            fixture.trade.connect.assert_not_called()
+            probe = execution.preflight(data, policy, SYMBOL, minute_plan=path)
+            assert probe["minute_plan"] == "verified" and probe["approved"] == 1
+            assert probe["orders"] == 0 and probe["order_permission"] == "unverified"
+            assert fixture.trade.connect.called
+            fixture.trade.reset_mock()
+            if plan.instruments is not None:
+                pin = data / "private-strategies/.bindings" / (plan.content_sha256 + ".json")
+                offline_pin = pin.with_suffix(".offline")
+                pin.rename(offline_pin)
+                try:
+                    for symbol in (None, SYMBOL):
+                        try:
+                            execution.preflight(data, policy, symbol, minute_plan=path)
+                        except Halt as error:
+                            assert str(error) == "strategy_not_verified"
+                        else:
+                            raise AssertionError("missing private binding accepted")
+                finally:
+                    offline_pin.rename(pin)
+                fixture.trade.connect.assert_not_called()
+            assert not fixture.messages and not state.exists()
+    finally:
+        fixture.doCleanups()
+    print("PASS minute preflight before the first decision, no ledger or submitted order")
 
 
 def execute(release, data, stamp, previous):
@@ -48,9 +100,7 @@ def execute(release, data, stamp, previous):
 
         class Offline(client):
             def reqPositions(self):
-                self.wrapper.position(
-                    ACCOUNT, SimpleNamespace(conId=37), Decimal(previous), 0
-                )
+                self.wrapper.position(ACCOUNT, SimpleNamespace(conId=37), Decimal(previous), 0)
                 self.wrapper.positionEnd()
 
         clock = Mock(wraps=time)
@@ -73,9 +123,7 @@ def execute(release, data, stamp, previous):
             redirect_stdout(StringIO()),
         ):
             try:
-                execution.run(
-                    data, data.parent / "policy.json", True, intraday=True, strict=True
-                )
+                execution.run(data, data.parent / "policy.json", True, intraday=True, strict=True)
             except KeyboardInterrupt:
                 pass
         print(json.dumps([msg.order.action for msg in fixture.messages]))
@@ -83,14 +131,58 @@ def execute(release, data, stamp, previous):
         fixture.doCleanups()
 
 
-def publish(base, data):
+def template_for_sdk(symbol):
+    from test_minute_roles import digest, template
+
+    draft = template()
+    spec = draft["spec"]
+    spec["inputs"]["target"] = "stock"
+    spec["sleeves"][0]["shares"] = 3
+    trial = draft["evidence"]["backtests"][0]
+    trial["spec_sha256"] = digest(spec)
+    trial["instruments"]["target"] = symbol
+    draft["evidence"]["development"] = list(trial["instruments"].values())
+    return draft
+
+
+def bind_template(base, library, draft, item, output):
+    trial = draft["evidence"]["backtests"][0]
+    request = dict(
+        apiVersion="fertile.finance/paper-binding/v1",
+        kind="PaperBinding",
+        id=item["id"],
+        version=item["version"],
+        strategy_sha256=item["content_sha256"],
+        instruments=trial["instruments"],
+        backtest_id=trial["id"],
+    )
+    source = base / "request.json"
+    source.write_text(json.dumps(request))
+    source.chmod(0o600)
+    try:
+        library.bind(source, output)
+    except library.LibraryError as error:
+        assert str(error) == "experimental_binding_requires_opt_in"
+    else:
+        raise AssertionError("synthetic backtest promoted without explicit approval")
+    assert not output.exists()
+    bound = library.bind(source, output, allow_untested=True)
+    assert bound["reference_count"] == 2 and bound["evidence"] == "synthetic"
+    assert bound["strategy_sha256"] == item["content_sha256"] != bound["plan_sha256"]
+    return bound["plan_sha256"]
+
+
+def publish(base, data, roles):
     from test_minute_strategy import document
     from test_target_execution import SYMBOL
     from fertile_finance.runtime import execution, strategy_library as library
 
-    draft = document()
-    draft["spec"].update(instrument_id=SYMBOL, asset="stock")
-    draft["spec"]["sleeves"][0]["shares"] = 3
+    if roles:
+        draft = template_for_sdk(SYMBOL)
+    else:
+        draft = document()
+        draft["spec"].update(instrument_id=SYMBOL, asset="stock")
+        draft["spec"]["sleeves"][0]["shares"] = 3
     publisher, remote = base / "publisher", base / "mounted"
     for directory in (publisher, remote, data):
         directory.mkdir(mode=0o700)
@@ -101,10 +193,16 @@ def publish(base, data):
         assert library.sync(library.Mounted(remote))["uploaded"] == 1
     assert library.sync(library.Mounted(remote), pull_only=True)["downloaded"] == 1
     pinned = base / "plan.json"
-    digest = item["content_sha256"]
-    library.pin(item["id"], item["version"], digest, pinned)
-    obj = remote / (digest + ".json")
-    assert pinned.read_bytes() == obj.read_bytes()
+    obj = remote / (item["content_sha256"] + ".json")
+    if roles:
+        digest = bind_template(base, library, draft, item, pinned)
+        assert library.checked_file(pinned).strategy_sha256 == item["content_sha256"]
+        assert library.sync(library.Mounted(remote))["uploaded"] == 0
+        assert list(remote.iterdir()) == [obj]
+    else:
+        digest = item["content_sha256"]
+        library.pin(item["id"], item["version"], digest, pinned)
+        assert pinned.read_bytes() == obj.read_bytes()
     check_offline_recovery(data, pinned, obj, digest)
     limits = execution.Limits(
         digest,
@@ -129,6 +227,7 @@ def check_offline_recovery(data, pinned, obj, digest):
     receipt = data / "private-strategies/.verified"
     previous = receipt.read_bytes()
     canonical = obj.read_bytes()
+    approved = pinned.read_bytes()
     detached = obj.parent.with_name("offline")
     obj.parent.rename(detached)
     try:
@@ -153,11 +252,34 @@ def check_offline_recovery(data, pinned, obj, digest):
     recovered = library.sync(replica, pull_only=True)
     assert recovered["verified"] == 1 and not recovered["uploaded"]
     assert json.loads(receipt.read_bytes())["verified_at_ms"] == recovered["verified_at_ms"]
-    assert pinned.read_bytes() == canonical
+    assert pinned.read_bytes() == approved and obj.read_bytes() == canonical
+    assert library.checked_file(pinned).content_sha256 == digest
     print("PASS offline restart, unchanged receipt on failure and verified recovery", flush=True)
 
 
-def observe(release, sdk, base):
+def joined(raw, plan, price, end, catalog):
+    from fertile_finance.runtime.minute_inputs import MinuteInputs, collector_digest
+
+    rows = {}
+    for role, instrument in plan.references.items():
+        index = role == "regime"
+        mark = "10" if index else str(price)
+        rows[role] = dict(
+            instrument_id=instrument,
+            license="synthetic",
+            end_ns=str(end),
+            seen_ns=str(end + (250_000_000 if index else 0)),
+            config_sha256="a" * 64 if index else collector_digest(catalog),
+            open=mark,
+            high=mark,
+            low=mark,
+            close=mark,
+            volume="0" if index else "90",
+        )
+    return MinuteInputs(plan).pack(raw, rows)
+
+
+def observe(release, sdk, base, roles):
     from fertile_finance.runtime import decision, minute_report, paper_feed as feed
     from test_target_execution import ACCOUNT
     import diagnostic_events
@@ -170,7 +292,8 @@ def observe(release, sdk, base):
         FERTILE_DATA_ROOT=str(data),
         FERTILE_RUN_MODE="observation",
     )
-    plan = publish(base, data)
+    plan = publish(base, data, roles)
+    subprocess.run([sdk, "-B", SCRIPT, release, "--preflight", data], check=True, timeout=30)
     replay = base / "stream.ndjson"
     folder = data / "finance-state/decisions"
     opened = feed.timestamp("2025-11-28T14:30:00Z")
@@ -187,7 +310,9 @@ def observe(release, sdk, base):
         price = Decimal(prices[index]) / 100
         index += 1
         bar_close = now() - feed.NS
-        number = SimpleNamespace(as_decimal=lambda: price)
+        # In the role run the target stays flat. Only its peer can generate
+        # the entry and exit signals, while the index gates entry.
+        number = SimpleNamespace(as_decimal=lambda: Decimal("10") if roles else price)
         bar = SimpleNamespace(
             ts_event=bar_close,
             ts_init=bar_close,
@@ -198,18 +323,10 @@ def observe(release, sdk, base):
             close=number,
             volume=number,
         )
+        catalog = "00000000-0000-4000-a000-000000000001"
+        raw = feed.encode(bar, plan, "stock", "synthetic", catalog, index, now())
         with replay.open("ab") as stream:
-            stream.write(
-                feed.encode(
-                    bar,
-                    plan,
-                    "stock",
-                    "synthetic",
-                    "00000000-0000-4000-a000-000000000001",
-                    index,
-                    now(),
-                )
-            )
+            stream.write(joined(raw, plan, price, bar_close, catalog) if roles else raw)
         feed.diagnostics.published(plan.content_sha256, bar_close)
 
     def step():
@@ -255,6 +372,12 @@ def observe(release, sdk, base):
     assert sent == ["BUY", "SELL"] and held == 0
     result = minute_report.report(data, len(prices), None)
     assert result["count"] == len(prices) and result["orders"]["full"] == 2
+    if roles:
+        for row in result["frames"]:
+            assert row["match"] == "synthetic" and row["reference_count"] == 2
+            assert row["reference_lag_ms"] == 250
+        for private in (*plan.references.values(), plan.strategy_sha256):
+            assert private not in json.dumps(result)
     last = result["frames"][-1]
     assert last["target"] == "long" and last["order"] == "session_buy_count"
     assert minute_report.report(data, 1, last["trace"])["frames"] == [last]
@@ -274,9 +397,7 @@ def observe(release, sdk, base):
         "risk",
         "execution",
     }
-    assert {"risk:session_buy_count", "execution:filter_blocked"} <= trace[
-        "counts"
-    ].keys()
+    assert {"risk:session_buy_count", "execution:filter_blocked"} <= trace["counts"].keys()
     encoded = json.dumps(trace)
     for private in (ACCOUNT, plan.instrument_id, plan.content_sha256, str(data), "ft-"):
         assert private not in encoded
@@ -291,7 +412,8 @@ def observe(release, sdk, base):
         ]
         assert rows[-1]["previous"] == rows[-1]["filled"] == 0
     print(
-        "PASS private strategy sync, pinned plan, SDK restarts, buy limit and trace readback"
+        "PASS private strategy sync, pinned plan, SDK restarts, buy limit and trace readback",
+        "with reference roles" if roles else "legacy",
     )
 
 
@@ -306,8 +428,10 @@ if __name__ == "__main__":
         patch.object(socket.socket, "connect", disabled),
         patch.object(socket, "create_connection", disabled),
     ):
-        if sys.argv[2] == "--execute":
+        if sys.argv[2] == "--preflight":
+            preflight(release, Path(sys.argv[3]))
+        elif sys.argv[2] == "--execute":
             execute(release, Path(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]))
         else:
             with TemporaryDirectory() as directory:
-                observe(release, sys.argv[2], Path(directory))
+                observe(release, sys.argv[2], Path(directory), sys.argv[3] == "v2")

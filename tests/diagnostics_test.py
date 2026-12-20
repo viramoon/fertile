@@ -63,6 +63,28 @@ class Runtime(unittest.TestCase):
 
 
 class Events(Runtime):
+    def test_mixed_minute_records_require_publication_and_keep_later_evidence(self):
+        wait = dict(RECORD, phase="feed", code="paper_reference_wait")
+        published = dict(RECORD, phase="feed", code="published")
+        tail = [
+            dict(RECORD, phase="indicator", code="warmup"),
+            dict(RECORD, code="no_target"),
+            dict(RECORD, phase="execution", code="no_target"),
+        ]
+        self.add(wait, *tail)
+        self.assertFalse(
+            events.finance_evidence(self.conf, NOW, decision_start=AT, minute=True)["complete"]
+        )
+        self.add(published, wait, published, *tail)
+        summary = logs.report(self.conf, 1, TRIAL, NOW)
+        self.assertEqual((summary["invalid_segments"], summary["records"]), (0, 6))
+        self.assertEqual(summary["counts"]["feed:published"], 2)
+        self.assertEqual(summary["counts"]["feed:paper_reference_wait"], 1)
+        self.assertEqual(summary["events"][-1], tail[-1])
+        self.assertTrue(
+            events.finance_evidence(self.conf, NOW, decision_start=AT, minute=True)["complete"]
+        )
+
     def test_only_execution_checks_complete_a_minute_trace(self):
         prefix = [
             dict(RECORD, phase="feed", code="published"),
@@ -266,6 +288,23 @@ class Encrypted(Runtime):
 
     def files(self):
         return [item for item in self.remote.rglob("*") if item.is_file()]
+
+    def test_restore_an_hour_with_both_fixed_and_role_event_codes(self):
+        self.add(
+            RECORD,
+            dict(RECORD, phase="feed", code="paper_reference_wait"),
+            dict(RECORD, phase="feed", code="missing_subscription_boundary"),
+            dict(RECORD, phase="feed", code="published"),
+        )
+        original = self.path.read_bytes()
+        self.assertEqual(logs.cycle(self.conf, NOW)["published"], 1)
+        (receipt,) = logs.receipts(self.conf)
+        restored = self.base / "mixed.jsonl"
+        result = archive.restore(self.conf, receipt["object"], self.identity, restored)
+        self.assertEqual(result["events"], 4)
+        self.assertEqual(restored.read_bytes(), original)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(list(logs.receipts(self.conf)), [receipt])
 
     def test_check_active_hour_retained_ciphertext_only_idempotence_and_verified_restore(
         self,
