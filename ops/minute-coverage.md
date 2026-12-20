@@ -28,6 +28,8 @@ minute_ingest init --universe /private/ref/approved.csv --approved --no-seed \
   --through 2025-11-26 --ib-license private-underlying
 ```
 
+如有历史变动，在 `init` 后、**首次启用雷达前**，按生效日从早到晚导入各版完整名录。例如下一版于 2025-12-01 生效，可执行 `minute_ingest roster --universe /private/ref/next.csv --approved --as-of 2025-12-01`。新版本生效日须晚于既有名录和已排程的最新日期。服务启动会优先排今天，即便仍在补早年的数据，旧日期的名录也不能再插入。
+
 3. 在私有 `market-radar.yaml` 合并以下片段，保留原有的授权与候选策略。按实际额度、其他客户端占用和专属客户端编号调整。未获指数权限时省略指数对应的 `references`，同时从 `core`、锁定列表和其他订阅入口移除未授权代码。除示例外支持 XSP、RUT、VVIX、NDX 和按到期日指定的 `VX-YYYYMMDD`。参考代码配置的是含当日在内的起点，不能替代股票名录和交接。
 
 ```yaml
