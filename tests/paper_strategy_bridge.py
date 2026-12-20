@@ -122,6 +122,9 @@ def publish(base, data):
 
 def observe(release, sdk, base):
     from fertile_finance.runtime import decision, minute_report, paper_feed as feed
+    from test_target_execution import ACCOUNT
+    import diagnostic_events
+    import diagnostics
     import paper_analysis
 
     data = base / "consumer"
@@ -218,6 +221,28 @@ def observe(release, sdk, base):
     last = result["frames"][-1]
     assert last["target"] == "long" and last["order"] == "session_buy_count"
     assert minute_report.report(data, 1, last["trace"])["frames"] == [last]
+    settings = diagnostic_events.load(base)
+    at = now() // 1_000_000
+    evidence = diagnostic_events.finance_evidence(
+        settings, at, decision_start=at - 30_000, minute=True
+    )
+    assert evidence["complete"] and evidence["paper_recorded"]
+    trace = diagnostics.report(settings, 1, last["trace"], at)
+    assert not trace["invalid_segments"] and not trace["truncated"]
+    assert {event["trace"] for event in trace["events"]} == {last["trace"]}
+    assert {event["phase"] for event in trace["events"]} >= {
+        "feed",
+        "indicator",
+        "decision",
+        "risk",
+        "execution",
+    }
+    assert {"risk:session_buy_count", "execution:filter_blocked"} <= trace[
+        "counts"
+    ].keys()
+    encoded = json.dumps(trace)
+    for private in (ACCOUNT, plan.instrument_id, plan.content_sha256, str(data), "ft-"):
+        assert private not in encoded
     (ledger,) = folder.glob("paper-*.sqlite3")
     with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row

@@ -80,6 +80,8 @@ control="$FERTILE_ROOT/current/fertile/scripts"
 
 ### 同步与固定版本的日志
 
+巡检报告的 `failed_probes` 会统计 `service:finance-strategy-sync:process` 失败次数。查看本机服务状态可区分启动文件缺失、进程停止和 `CONFIG_DRIFT`。即使启动脚本已删除，仍要核对已安装的 systemd 单元是否在发布。进程正常运行也可能发生传输错误，须同时检查核验时间。
+
 `finance-strategy-sync` 成功时输出本轮 `downloaded`、`uploaded`、`pending`、`verified` 和 `verified_at_ms`。这里的 `pending` 是尚未在远端核验的本机版本数，与委托无关。记录故障前最后一次成功、首次失败及恢复后的第一轮。失败时可能已有部分文件写入，保留现场并按内容核对。
 
 | 错误码 | 下一步 |
@@ -105,4 +107,4 @@ control="$FERTILE_ROOT/current/fertile/scripts"
 "$control/diagnostics" restore "$OBJECT" --identity "$IDENTITY_FILE" --output "$NEW_PRIVATE_FILE"
 ```
 
-账户库位于 `private-accounts/ledger.sqlite3`，不在该日志归档或通用备份采集目录内。单独规划受控账本备份和恢复。通用备份和恢复保留 `private-accounts`、`private-diagnostics` 两个目录名。不能将它们指定为备份来源或恢复目标，也不要把其他实例的数据根嵌入 `finance-state`、`catalog`、`config` 或研究目录。通用备份在采集范围内遇到保留目录会拒绝采集，原本排除的子树仍会跳过。遇到目录冲突时先停止变更并核实各实例的归属。恢复预检和正式恢复会独立扫描要替换的目录，包括备份通常跳过的隐藏或运行时目录。无法读取或发现私有目录时先解决冲突，不能强制覆盖。紧急停用时先关账户读取开关、停用进程并撤销访问权限。已绑定云盘后清空 FERTILE_LOG_REMOTE 会暂停同步，已上传的密文保持原状。继续本地观察时，每分钟检查一次，所有已封口日志（含此前确认的分段）都列为待复核并暂停到期清理，巡检会报告异常。留意可用空间。恢复原目的地后会核对原回执，补传暂停期间的新日志和变更分段。定期回读最近的两类密文，每小时再抽查一个旧对象。复核失败会持续告警，新小时上传成功也不会消除该错误。
+账户库位于 `private-accounts/ledger.sqlite3`，不在该日志归档或通用备份采集目录内。单独规划受控账本备份和恢复。通用备份和恢复保留 `private-accounts`、`private-diagnostics`、`market-radar` 和 `private-strategies` 四个目录名。不能将它们指定为备份来源或恢复目标，也不要把其他实例的数据根嵌入 `finance-state`、`catalog`、`config` 或研究目录。通用备份在采集范围内遇到保留目录会拒绝采集，原本排除的子树仍会跳过。遇到目录冲突时先停止变更并核实各实例的归属。恢复预检和正式恢复会独立扫描要替换的目录，包括备份通常跳过的隐藏或运行时目录。无法读取或发现私有目录时先解决冲突，不能强制覆盖。紧急停用时先关账户读取开关、停用进程并撤销访问权限。已绑定云盘后清空 FERTILE_LOG_REMOTE 会暂停同步，已上传的密文保持原状。继续本地观察时，每分钟检查一次，所有已封口日志（含此前确认的分段）都列为待复核并暂停到期清理，巡检会报告异常。留意可用空间。恢复原目的地后会核对原回执，补传暂停期间的新日志和变更分段。定期回读最近的两类密文，每小时再抽查一个旧对象。复核失败会持续告警，新小时上传成功也不会消除该错误。

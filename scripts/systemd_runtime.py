@@ -36,7 +36,15 @@ def plan_for_release():
     release = ctl.SCRIPTS.parents[1]
     if release.parent != ctl.ROOT / "releases":
         raise ValueError("systemd launcher must be in a built release under FERTILE_ROOT/releases")
-    names = tuple(row["name"] for row in host_rows(release))
+    available = {row["name"] for row in host_rows(release)}
+    # An installed worker may still be publishing after exec even if its
+    # launcher is later lost. Keep it in status and check the real unit.
+    sync = "finance-strategy-sync"
+    if sync in SYSTEMD_ROWS and (UNIT_DIR / service_unit(sync)).is_file():
+        available.add(sync)
+    if sync not in available and ctl.runtime_settings().get("FERTILE_ENABLE_STRATEGY_SYNC") == "1":
+        raise ValueError("strategy sync service is missing from this release")
+    names = tuple(name for name in SYSTEMD_ROWS if name in available)
     plan = ctl.build_plan(release=release, names=names, use_pins=True)
     if (
         plan["services"].get("finance-api", {}).get("option_generation")

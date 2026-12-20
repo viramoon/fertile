@@ -481,6 +481,13 @@ class ParquetReuse:
 
 def copy_payload_file(src, dst, kind, reuse, rel):
     source, target = src / rel, dst / rel
+    # A second name in a permitted tree could expose a private object.
+    # Parquet reuse links two snapshots, never the live source checked here.
+    info = source.lstat()
+    require(
+        stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+        "unexpected file or hard link in backup source",
+    )
     target.parent.mkdir(parents=True, exist_ok=True)
     if kind == "finance-state" and source.suffix in (".db", ".sqlite", ".sqlite3"):
         copy_sqlite(source, target)

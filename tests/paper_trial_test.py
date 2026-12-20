@@ -593,6 +593,56 @@ class TrialTests(unittest.TestCase):
         f.change(f.orders, "UPDATE executions SET status='session_buy_count',filled=0 WHERE replay_offset=11")
         self.assertIn("order_outcome", f.build()["failed"])
 
+    def blocked_buy(self, next_offset):
+        f = self.f
+        f.change(f.decisions, "UPDATE trial_frames SET input_kind='ib_strategy'")
+        f.change(f.orders, "UPDATE executions SET status='session_buy_count',filled=0 WHERE replay_offset=1")
+        f.change(f.orders, "UPDATE trial_attempts SET submitted=0 WHERE replay_offset=1")
+        f.change(f.orders, """UPDATE executions SET status='Filled', previous=0, delta=1,
+                     filled=1, price='15.25' WHERE replay_offset=?""", (next_offset,))
+        f.change(f.orders, "UPDATE trial_attempts SET submitted=1 WHERE replay_offset=?", (next_offset,))
+        return f
+
+    def test_blocked_buy_must_be_between_decision_and_check_even_outside_the_report(self):
+        f = self.blocked_buy(2)
+        with closing(sqlite3.connect(f.orders)) as orders:
+            signal, created = map(int, orders.execute(
+                "SELECT signal_ns,created_ns FROM executions WHERE replay_offset=1"
+            ).fetchone())
+        # A later duplicate check must not repair an impossible first receipt.
+        f.change(f.orders, """INSERT INTO trial_attempts
+                 SELECT at_ns+300000000000,replay_offset,plan_sha256,result,0,targets,policy
+                 FROM trial_attempts WHERE replay_offset=1""")
+        for value in ("1", str(signal - 1), str(signal + 1), str(created + 2),
+                      str(created + 181 * trial.NS), str(created + 8 * 3600 * trial.NS),
+                      str(analysis.epoch_ns(f.end) + 1), "0" + str(created), "invalid"):
+            with self.subTest(stamp=value):
+                f.change(f.orders, "UPDATE executions SET created_ns=? WHERE replay_offset=1", (value,))
+                failed = set()
+                analysis.ledger_summary(f.data, f.start, f.end, f.conf, [], f.cal, failed, set())
+                self.assertIn("order_time", failed)
+        f.change(f.orders, "UPDATE executions SET created_ns=? WHERE replay_offset=1", (str(created),))
+        f.samples()
+        self.assertEqual(f.build()["result"], "passed")
+
+    def test_new_signal_after_a_block_is_not_an_already_satisfied_repeat(self):
+        f = self.blocked_buy(3)
+        f.change(f.orders, "DELETE FROM trial_attempts WHERE replay_offset=2")
+        f.change(f.orders, "DELETE FROM executions WHERE replay_offset=2")
+        f.samples()
+        value = f.build()
+        self.assertIn("unchecked_change", value["insufficient"])
+        self.assertEqual(value["paper"]["frames"]["unchecked_changes"], 1)
+        self.assertNotEqual(value["result"], "passed")
+
+    def test_blocked_buy_requires_whole_units_even_when_the_delta_balances(self):
+        f = self.blocked_buy(2)
+        f.change(f.orders, "UPDATE executions SET previous=0.5,delta=0.5 WHERE replay_offset=1")
+        with closing(sqlite3.connect(f.orders)) as orders:
+            orders.row_factory = sqlite3.Row
+            row = orders.execute("SELECT * FROM executions WHERE replay_offset=1").fetchone()
+            self.assertEqual(analysis.outcome(row), "invalid")
+
     def test_structural_coherence_pending_from_before_window_partial_and_cancel(self):
         f = self.f
         f.samples()

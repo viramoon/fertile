@@ -34,6 +34,21 @@ UTC = timezone.utc
 
 
 class RecipientOnlyChecks(unittest.TestCase):
+    def test_snapshot_export_rejects_strategy_cache_before_receiving_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            private = root / "private-strategies"
+            with patch.object(remote_backup, "read_journal", return_value={"synthetic": True}), \
+                    patch.object(remote_backup, "stage_restore", side_effect=AssertionError("unexpected remote read")) as stage:
+                for target in (private, private / "restored"):
+                    with self.subTest(child=target.name), self.assertRaisesRegex(ValueError, "strategy cache"):
+                        args = SimpleNamespace(snapshot_to=target, point="latest")
+                        remote_backup.run_restore(args, root, "test", None, root)
+                    self.assertFalse(target.exists())
+                    private.mkdir(exist_ok=True)
+                stage.assert_not_called()
+                self.assertEqual(list(private.iterdir()), [])
+
     def test_configuration_refuses_public_permissions_on_backup_env(self):
         with tempfile.TemporaryDirectory(prefix="fertile-backup-config-", dir="/tmp") as temporary:
             root = Path(temporary)

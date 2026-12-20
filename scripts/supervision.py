@@ -616,7 +616,13 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         raise ValueError("strategy sync settings must be 0 or 1")
     if strategy_publish == "1" and strategy_sync != "1":
         raise ValueError("strategy publication requires strategy sync")
-    if strategy_sync == "1" and "finance-strategy-sync" not in rows:
+    # Per-service handoffs inspect the candidate for that process only.
+    # The running baseline still owns the independent sync service.
+    if (
+        strategy_sync == "1"
+        and (names is None or "finance-strategy-sync" in names)
+        and "finance-strategy-sync" not in rows
+    ):
         raise ValueError("selected release has no strategy sync service")
     accounts = settings.get("FERTILE_ENABLE_ACCOUNTS", "0")
     run_mode = settings.get("FERTILE_RUN_MODE", "normal")
@@ -675,6 +681,8 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
     research = research_root(ROOT, data, settings)
     web_db = settings.get("FERTILE_WEB_DATABASE", "web")
     validate_web_database(web_db)
+    if strategy_sync == "1" and re.fullmatch(r"web_rollback_[0-9a-f]{40}", web_db):
+        raise ValueError("disable strategy sync and publication for an isolated rollback")
     rollback_mode = os.environ.get("FERTILE_ROLLBACK_EXTERNAL_DB", "")
     external_rollback = rollback_mode == "1"
     if rollback_mode and (
@@ -2110,6 +2118,7 @@ def rollback(ref, switch_only=False):
     if (
         settings.get("FERTILE_ENABLE_ACCOUNTS") == "1"
         or settings.get("FERTILE_ENABLE_OPTION_HISTORY") == "1"
+        or settings.get("FERTILE_ENABLE_STRATEGY_SYNC") == "1"
         or settings.get("FERTILE_LOG_REMOTE")
         or settings.get("FERTILE_RUN_MODE", "normal") != "normal"
     ):

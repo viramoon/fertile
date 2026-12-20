@@ -366,6 +366,23 @@ class Snapshots(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "backup source overlaps private IB Gateway state"):
                         backup.backup_locations(self.root, settings)
 
+    def test_private_strategy_cannot_be_captured_by_a_hard_link_under_another_name(self):
+        cache = self.root / "private-strategies"
+        cache.mkdir()
+        source = cache / ("a" * 64 + ".json")
+        source.write_bytes(b"private-strategy-fixture")
+        for kind, name in (("finance-state", "alias.json"), ("config", "options.json"),
+                           ("catalog", "alias.parquet"), ("research", "alias.parquet")):
+            tree = self.root / kind
+            tree.mkdir()
+            (tree / name).hardlink_to(source)
+            for remote in (False, True):
+                with self.subTest(kind=kind, remote=remote):
+                    target = self.root / f"snapshot-{kind}-{remote}"
+                    with self.assertRaisesRegex(ValueError, "hard link"):
+                        backup.copy_tree_payload(tree, target, kind, None, remote=remote)
+                    self.assertFalse((target / name).exists())
+
     def test_private_ledger_and_log_sources_are_outside_ordinary_backup_and_restore(self):
         data = self.root / "data"
         data.mkdir()

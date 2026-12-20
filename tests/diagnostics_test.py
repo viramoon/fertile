@@ -63,6 +63,32 @@ class Runtime(unittest.TestCase):
 
 
 class Events(Runtime):
+    def test_only_execution_checks_complete_a_minute_trace(self):
+        prefix = [
+            dict(RECORD, phase="feed", code="published"),
+            dict(RECORD, phase="indicator", code="warmup"),
+            dict(RECORD, code="no_target"),
+        ]
+        for phase, code, complete in (
+            ("execution", "verified", False),
+            ("execution", "probe_offline", False),
+            ("execution", "open_orders", False),
+            ("execution", "execution_unavailable", False),
+            ("execution", "filter_blocked", True),
+            ("execution", "no_target", True),
+            ("execution", "no_change", True),
+            ("execution", "submitted", True),
+            ("risk", "checked", True),
+            ("risk", "closed_skip", True),
+        ):
+            with self.subTest(code=code):
+                self.add(*prefix, dict(RECORD, phase=phase, code=code))
+                evidence = events.finance_evidence(self.conf, NOW, minute=True, decision_start=AT)
+                self.assertEqual(evidence["complete"], complete)
+                self.assertEqual(evidence["paper_recorded"], complete)
+                summary = logs.report(self.conf, 1, TRIAL, NOW)
+                self.assertEqual(summary["counts"][phase + ":" + code], 1)
+
     def test_check_verifies_local_archive_and_lock_without_taking_it(self):
         directory = events.secure_dir(self.directory / "archive", create=True)
         directory.chmod(0o755)

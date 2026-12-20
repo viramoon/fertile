@@ -458,6 +458,7 @@ scripts/fertile down
      old_env=(env -u FERTILE_SERVICE_MANIFEST -u FERTILE_ROLLBACK_EXTERNAL_DB "FERTILE_DATA_ROOT=$old_data"
               "FERTILE_RESEARCH_ROOT=$old_data/research" "FERTILE_WEB_DATABASE=$old_db"
               FERTILE_ENABLE_OPTION_HISTORY=0 FERTILE_ENABLE_MARKET_RADAR=0
+              FERTILE_ENABLE_STRATEGY_SYNC=0 FERTILE_ENABLE_STRATEGY_PUBLISH=0
                  FERTILE_ENABLE_WEB_NOTIFIER=0 FERTILE_BACKUP_REMOTE= FERTILE_ENABLE_ACCOUNTS=0 FERTILE_LOG_REMOTE= FERTILE_RUN_MODE=normal)
      rollback_target=("$old_sha")
      if [[ "$rollback_db_mode" == external ]]; then
@@ -477,7 +478,9 @@ scripts/fertile down
 3. 隔离回滚期间用支持当前配置字段的新版控制脚本，显式停用账户读取和日志归档。旧版控制器不认识新增字段时，使用移除这些字段的独立兼容配置，不覆盖原实例。核对 `current`、实际 web 连接的库名、SQLx 台账、finance 数据根与研究根，再确认 web 和 finance API 就绪并读到升级前已有的作业。核对行情来源和缺口，保持 IBKR paper 只读与单一采集订阅。只有在上述核对通过后才恢复接单。`migration-rollback.sha` 首行记录已恢复的旧发布 SHA，外部库另有一行 `external`，先写入持久盘再切换 `current`。回退期间的手动启动、重启及巡检恢复一律使用[重启检查](#重启与外部入口)从记录重建隔离参数，继续停用裸启动入口。重新启用 notifier 或异地备份前，先核对回退窗口的状态，避免重复投递或把隔离分支发布为原备份链的后继。外部库需另按 [备份操作](backup.md#配置) 为隔离库安排 libpq 备份连接。
 4. 切回新版时，暂停接单、排空旧版作业并停止隔离栈。需要保留窗口内的写入时，将隔离数据根和旧库另作快照，记录待对账的作业、事件、邮件和行情缺口。保持业务停止，先选回并核对部署记录中的新版制品及原数据根、研究根和库，再将 `migration-rollback.sha` 移入本次私有归档。按[重启检查](#重启与外部入口)启动新版，核对迁移台账、就绪和已有作业后恢复业务及普通调度。两套数据分别留存，回退窗口的写入经业务对账后再决定如何补录。
 
-systemd 使用独立实例的启动配置和恢复目标。连接外部库时，在隔离实例的常规 web 凭据文件中配置只指向 `web_rollback_<sha>` 的 `DATABASE_URL`，`FERTILE_WEB_DATABASE` 使用默认值。按[普通服务器部署指南](../deploy/linux-server.md#systemd)安装指向旧版的 unit，启动前核对卷和数据库连接。原实例的配置文件保留供切回新版。
+隔离恢复和重启时同步与发布必须同时关闭。新版控制器会拒绝在 `web_rollback_<sha>` 库上启用策略同步。切回原实例前停掉隔离服务，先核对本机私有缓存、云盘目录和唯一发布端。保留隔离期间的新增版本，逐项审核后再在正式发布端登记。
+
+systemd 使用独立实例的启动配置和恢复目标，不复制策略凭据、不启用同步与发布。连接外部库时，在隔离实例的常规 web 凭据文件中配置只指向 `web_rollback_<sha>` 的 `DATABASE_URL`，`FERTILE_WEB_DATABASE` 使用默认值。按[普通服务器部署指南](../deploy/linux-server.md#systemd)安装指向旧版的 unit，启动前核对卷和数据库连接。原实例的配置文件保留供切回新版。
 
 ## 重启与外部入口
 
@@ -501,6 +504,7 @@ systemd 使用独立实例的启动配置和恢复目标。连接外部库时，
     launch_env+=("FERTILE_DATA_ROOT=$old_data" "FERTILE_RESEARCH_ROOT=$old_data/research"
                  "FERTILE_WEB_DATABASE=web_rollback_$launch_sha"
                  FERTILE_ENABLE_OPTION_HISTORY=0 FERTILE_ENABLE_MARKET_RADAR=0
+                 FERTILE_ENABLE_STRATEGY_SYNC=0 FERTILE_ENABLE_STRATEGY_PUBLISH=0
                  FERTILE_ENABLE_WEB_NOTIFIER=0 FERTILE_BACKUP_REMOTE= FERTILE_ENABLE_ACCOUNTS=0 FERTILE_LOG_REMOTE= FERTILE_RUN_MODE=normal)
     if (( ${#rollback_target[@]} == 2 )) && [[ "${rollback_target[1]}" == external ]]; then
       launch_env+=(FERTILE_ROLLBACK_EXTERNAL_DB=1)

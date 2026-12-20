@@ -96,6 +96,7 @@ PROBES = frozenset(
         "webhook:delivery",
         "healthwatch:runtime",
         "service:ib-gateway:ib-key",
+        "service:finance-strategy-sync:process",
         "accounts:fresh",
         "accounts:reconciliation",
         "options:collection",
@@ -365,6 +366,16 @@ def finance_evidence(
                         or decision_start is None
                         or at < decision_start
                     ):
+                        continue
+                    # Idle probes share the latest trace with a decision. A
+                    # probe (even a successful one) cannot verify that target.
+                    if phase == "execution" and event["code"] not in {
+                        "checked",
+                        "submitted",
+                        "no_change",
+                        "no_target",
+                        "filter_blocked",
+                    }:
                         continue
                     trace = traces.setdefault(event["trace"], set())
                     if phase == "risk" and event["code"] in ("closed_skip", "closed", "checked"):
