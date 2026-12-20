@@ -42,8 +42,16 @@ def plan_for_release():
     sync = "finance-strategy-sync"
     if sync in SYSTEMD_ROWS and (UNIT_DIR / service_unit(sync)).is_file():
         available.add(sync)
-    if sync not in available and ctl.runtime_settings().get("FERTILE_ENABLE_STRATEGY_SYNC") == "1":
-        raise ValueError("strategy sync service is missing from this release")
+    if sync not in available:
+        settings = ctl.runtime_settings()
+        mode = ctl.strategy_mode(settings)
+        if mode in ("pull", "publish"):
+            raise ValueError("strategy sync service is missing from this release")
+        if mode == "auto_pull" and sync in SYSTEMD_ROWS:
+            # A missing optional launcher must not silently hide a configured
+            # consumer, or prevent unrelated units from starting.
+            if ctl.strategy_skip(mode, ctl.market_data(settings)[1]) != "disabled":
+                available.add(sync)
     names = tuple(name for name in SYSTEMD_ROWS if name in available)
     plan = ctl.build_plan(release=release, names=names, use_pins=True)
     if (
@@ -128,18 +136,30 @@ def report(plan):
         for name, service in plan["services"].items():
             unit = service_unit(name)
             state = states[unit]
-            if state["FragmentPath"] != str(UNIT_DIR / unit):
+            absent_sync = (
+                name == "finance-strategy-sync"
+                and state.get("LoadState") == "not-found"
+                and not state["FragmentPath"]
+                and state["ActiveState"] == "inactive"
+                and not int(state.get("MainPID", 0))
+            )
+            if not absent_sync and state["FragmentPath"] != str(UNIT_DIR / unit):
                 raise RuntimeError(f"unexpected systemd unit file for {unit}")
             item = services[name] = {
                 "enabled": service["enabled"],
                 "state": service["skip"] or STATES.get(state["ActiveState"], state["ActiveState"]),
-                "pid": int(state["MainPID"]),
+                "pid": 0 if absent_sync else int(state["MainPID"]),
                 "live": None,
                 "ready": None,
                 "live_url": service["live_url"],
                 "ready_url": service["ready_url"],
                 "release": service["release"],
             }
+            if "strategy_mode" in service:
+                item["strategy_mode"] = service["strategy_mode"]
+            if absent_sync:
+                item["state"] = service["skip"] or "missing_unit"
+                continue
             if item["pid"] or state["ActiveState"] in ("active", "activating", "reloading"):
                 if service["skip"]:
                     item.update(enabled=True, state="CONFIG_DRIFT")
@@ -201,8 +221,9 @@ def main():
         else:
             print(f"systemd {TARGET} {data['systemd']}")
             for name, item in data["services"].items():
+                extra = " strategy_mode=" + item["strategy_mode"] if "strategy_mode" in item else ""
                 print(
-                    f"{name:24} {item['state']:24} pid={item['pid']} live={item['live']} ready={item['ready']}"
+                    f"{name:24} {item['state']:24} pid={item['pid']} live={item['live']} ready={item['ready']}{extra}"
                 )
     else:
         return start(plan, args.action, args.name)

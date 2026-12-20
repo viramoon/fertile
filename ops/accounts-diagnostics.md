@@ -80,6 +80,8 @@ control="$FERTILE_ROOT/current/fertile/scripts"
 
 ### 同步与固定版本的日志
 
+先在 `scripts/fertile status --json` 查看 [`strategy_mode` 和 `state`](../docs/configuration.md#私有分钟策略同步)。`auto_pull` 下首次无配置时进程为 `disabled`，已有本机绑定后配置丢失则为 `needs_credentials`。授权文件不安全时为 `invalid_credentials_permissions`。检查宿主工具和发行包可执行文件以排查 `missing_binary`。遇到 `missing_unit` 时检查服务安装记录。首次配置后仍在使用旧计划的 supervisord 可能报告 `CONFIG_DRIFT`，用 `scripts/fertile ensure` 重新读取配置。systemd 按已安装版本重启该单元。
+
 巡检报告的 `failed_probes` 会统计 `service:finance-strategy-sync:process` 失败次数。查看本机服务状态可区分启动文件缺失、进程停止和 `CONFIG_DRIFT`。即使启动脚本已删除，仍要核对已安装的 systemd 单元是否在发布。进程正常运行也可能发生传输错误，须同时检查核验时间。
 
 `finance-strategy-sync` 成功时输出本轮 `downloaded`、`uploaded`、`pending`、`verified` 和 `verified_at_ms`。这里的 `pending` 是尚未在远端核验的本机版本数，与委托无关。记录故障前最后一次成功、首次失败及恢复后的第一轮。失败时可能已有部分文件写入，保留现场并按内容核对。
