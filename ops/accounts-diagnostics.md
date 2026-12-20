@@ -52,6 +52,46 @@ control="$FERTILE_ROOT/current/fertile/scripts"
 
 `report` 按事件行计数，包含最近的追踪号及失败巡检次数。出现重复轮询时并不等于独立委托数。缺少记录、分段异常或 `truncated` 要单独调查。查询只读本机数据，单追踪号最多显示 1000 条。交易月份是否达标仍以完整试跑报告、券商回报和人工核对为准。
 
+## 分钟策略排障
+
+用 `FERTILE_RUN_MODE=observation` 排查阶段和原因。需要时才切到 `debug` 查看耗时。先在原试跑数据根按[初始化说明](paper-trial.md#初始化与不下单检查)加载同版运行环境，然后读取摘要。无需配置执行账户。
+
+```sh
+"$finance/finance-strategies" report --last 60
+"$finance/finance-strategies" report --trace "$TRACE"
+"$control/diagnostics" trace "$TRACE" --days 30
+```
+
+先对照预热进度和缺值数，再按子策略顺序看进入、退出投票（`+` 成立、`-` 未成立、`?` 缺值）、持有分钟、冷却和约束。区分无目标、零目标与多头。`attempt` 为最近一次非探测尝试，`probe` 单独保留最近一次空闲核对，`order` 对应同一计划和信号时间的本地委托。没有记录、没有账本、启动时未进入跟随都不能证明未下单。多个 Paper 账本时拒绝猜测。发现 `inconsistent_ledger`、`ledger_clock`、未决、部分成交或持仓不符，先停止执行并按原账户核对。
+
+可提供经人工检查的摘要、同追踪号的诊断、试跑窗口、时区和发布版本。全量因子值和报价留在本机，不发原始数据库、路径、凭据、策略正文或账户标识。同步异常只记录固定错误码和数量，不要复制授权或 rclone 原始输出。
+
+### 如何定位同一笔信号
+
+从事件中取 `trace`（32 位小写十六进制）。按时间保留故障前后各几分钟，并用单条摘要对照。先读 `order` 再判断能否继续。重复核对可能使 `attempt` 变成 `checked`，它只表示本轮检查完成。
+
+| 观察到的状态 | 在本机核对什么 |
+| --- | --- |
+| `target=none` | 比较 `warmed` 与 `required`，确认是否还在预热。缺少分钟时查采集器就绪检查中失败的具体项目，单看 503 无法区分行情过期、补录未完成和心跳未发布。 |
+| `target=flat` | 查看 `gates` 及各子策略 `reason`，核对提前收盘、跳空、振幅、回撤锁定或退出投票。另查账户余仓。 |
+| `order=position_value_limit`、`session_buy_count` 或 `session_buy_budget` | 该次买入被挡，核对限价估值、纽约交易日内已预留次数和金额。保留当日账本，继续检查后续减仓。 |
+| `order=pending`、`attempt=order_unconfirmed` 或 `attempt=execution_unavailable` | 暂停发送。在原账户和账本完成只读核对，先排除未知成交。不要通过修改版本、清空数据根或重启来重发。 |
+| `probe=probe_offline` | 查看后续探测是否恢复，保留同一条信号的尝试与订单状态。探测掉线无法说明委托成败。 |
+
+### 同步与固定版本的日志
+
+巡检报告的 `failed_probes` 会统计 `service:finance-strategy-sync:process` 失败次数。查看本机服务状态可区分启动文件缺失、进程停止和 `CONFIG_DRIFT`。即使启动脚本已删除，仍要核对已安装的 systemd 单元是否在发布。进程正常运行也可能发生传输错误，须同时检查核验时间。
+
+`finance-strategy-sync` 成功时输出本轮 `downloaded`、`uploaded`、`pending`、`verified` 和 `verified_at_ms`。这里的 `pending` 是尚未在远端核验的本机版本数，与委托无关。记录故障前最后一次成功、首次失败及恢复后的第一轮。失败时可能已有部分文件写入，保留现场并按内容核对。
+
+| 错误码 | 下一步 |
+| --- | --- |
+| `strategy_sync_busy` | 查是否同时启用了托管服务和手工同步，避免并发发布。 |
+| `invalid_strategy_remote`、`strategy_transfer_failed` | 检查本机配置、令牌权限、目录可见性及网络。不要外发原始错误或授权。 |
+| `strategy_remote_changed` | 暂停发布，确认绑定目录与本轮起止清单是否一致，检查其他写入端。 |
+| `paper_version_conflict`、`strategy_digest_mismatch`、`noncanonical_strategy`、`duplicate_remote_object`、`strategy_readback_failed` | 先停发布，保留冲突副本，在私有环境对照原始规范字节和摘要。同一版本有不同内容时核清来源，修订必须使用新版本。 |
+| 固定计划时出现 `strategy_not_verified` | 查该版本的核验回执和已批准摘要，恢复只拉取核对后再固定计划。不要手改回执。 |
+
 ## 私人 Drive 与加密恢复
 
 仅在拥有私人 Drive 权限且数据用途允许时开启。使用独立的私人文件夹与独立 rclone 配置，仅一个与远端名相同的 `drive` 配置节。必须有私有 `root_folder_id` 与 OAuth 令牌，不接受共享盘。参考[原备份配置格式](../deploy/backup-rclone.conf.example)，改用独立名称和授权。凭据文件只填 `AGE_RECIPIENT` 和 `DRIVE_ACCOUNT`。使用原生 age X25519 公钥。在受控离线环境生成并妥善保存对应私钥，采集机只需要公钥与自己的云盘授权。恢复机临时使用私钥。私钥丢失无法解密。
@@ -67,4 +107,4 @@ control="$FERTILE_ROOT/current/fertile/scripts"
 "$control/diagnostics" restore "$OBJECT" --identity "$IDENTITY_FILE" --output "$NEW_PRIVATE_FILE"
 ```
 
-账户库位于 `private-accounts/ledger.sqlite3`，不在该日志归档或通用备份采集目录内。单独规划受控账本备份和恢复。通用备份和恢复保留 `private-accounts`、`private-diagnostics` 两个目录名。不能将它们指定为备份来源或恢复目标，也不要把其他实例的数据根嵌入 `finance-state`、`catalog`、`config` 或研究目录。通用备份在采集范围内遇到保留目录会拒绝采集，原本排除的子树仍会跳过。遇到目录冲突时先停止变更并核实各实例的归属。恢复预检和正式恢复会独立扫描要替换的目录，包括备份通常跳过的隐藏或运行时目录。无法读取或发现私有目录时先解决冲突，不能强制覆盖。紧急停用时先关账户读取开关、停用进程并撤销访问权限。已绑定云盘后清空 FERTILE_LOG_REMOTE 会暂停同步，已上传的密文保持原状。继续本地观察时，每分钟检查一次，所有已封口日志（含此前确认的分段）都列为待复核并暂停到期清理，巡检会报告异常。留意可用空间。恢复原目的地后会核对原回执，补传暂停期间的新日志和变更分段。定期回读最近的两类密文，每小时再抽查一个旧对象。复核失败会持续告警，新小时上传成功也不会消除该错误。
+账户库位于 `private-accounts/ledger.sqlite3`，不在该日志归档或通用备份采集目录内。单独规划受控账本备份和恢复。通用备份和恢复保留 `private-accounts`、`private-diagnostics`、`market-radar` 和 `private-strategies` 四个目录名。不能将它们指定为备份来源或恢复目标，也不要把其他实例的数据根嵌入 `finance-state`、`catalog`、`config` 或研究目录。通用备份在采集范围内遇到保留目录会拒绝采集，原本排除的子树仍会跳过。遇到目录冲突时先停止变更并核实各实例的归属。恢复预检和正式恢复会独立扫描要替换的目录，包括备份通常跳过的隐藏或运行时目录。无法读取或发现私有目录时先解决冲突，不能强制覆盖。紧急停用时先关账户读取开关、停用进程并撤销访问权限。已绑定云盘后清空 FERTILE_LOG_REMOTE 会暂停同步，已上传的密文保持原状。继续本地观察时，每分钟检查一次，所有已封口日志（含此前确认的分段）都列为待复核并暂停到期清理，巡检会报告异常。留意可用空间。恢复原目的地后会核对原回执，补传暂停期间的新日志和变更分段。定期回读最近的两类密文，每小时再抽查一个旧对象。复核失败会持续告警，新小时上传成功也不会消除该错误。

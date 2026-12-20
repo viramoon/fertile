@@ -1,0 +1,276 @@
+"""Exercise the released minute planner and isolated, offline Paper SDK together."""
+
+from contextlib import closing, redirect_stdout
+from decimal import Decimal
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+SCRIPT = Path(__file__).resolve()
+
+
+def disabled(*args, **kwargs):
+    raise AssertionError("network disabled")
+
+
+def check(release):
+    # The exchange calendar belongs to the release. The Paper SDK has its
+    # own interpreter and must not depend on the planner's site-packages.
+    subprocess.run(
+        [release / "runtime/venv/bin/python", "-B", SCRIPT, release, sys.executable],
+        check=True,
+        timeout=180,
+        env={
+            "PATH": os.defpath,
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+        },
+    )
+
+
+def execute(release, data, stamp, previous):
+    from test_target_execution import ACCOUNT, PaperAdapterTests
+    from fertile_finance.runtime import execution, paper_gateway
+
+    fixture = PaperAdapterTests()
+    try:
+        fixture.setUp()
+        wrapper, client, contract, order = paper_gateway._native()
+
+        class Offline(client):
+            def reqPositions(self):
+                self.wrapper.position(
+                    ACCOUNT, SimpleNamespace(conId=37), Decimal(previous), 0
+                )
+                self.wrapper.positionEnd()
+
+        clock = Mock(wraps=time)
+        clock.sleep.side_effect = KeyboardInterrupt
+        with (
+            patch.dict(
+                os.environ,
+                FERTILE_DATA_ROOT=str(data),
+                FINANCE_STRATEGY_BIN=str(release / "bin/finance-strategy"),
+                FERTILE_RUN_MODE="observation",
+            ),
+            patch.object(
+                paper_gateway,
+                "_native",
+                return_value=(wrapper, Offline, contract, order),
+            ),
+            patch.object(time, "time_ns", return_value=stamp),
+            patch.object(time, "monotonic_ns", return_value=stamp),
+            patch.object(execution, "time", clock),
+            redirect_stdout(StringIO()),
+        ):
+            try:
+                execution.run(
+                    data, data.parent / "policy.json", True, intraday=True, strict=True
+                )
+            except KeyboardInterrupt:
+                pass
+        print(json.dumps([msg.order.action for msg in fixture.messages]))
+    finally:
+        fixture.doCleanups()
+
+
+def publish(base, data):
+    from test_minute_strategy import document
+    from test_target_execution import SYMBOL
+    from fertile_finance.runtime import execution, strategy_library as library
+
+    draft = document()
+    draft["spec"].update(instrument_id=SYMBOL, asset="stock")
+    draft["spec"]["sleeves"][0]["shares"] = 3
+    publisher, remote = base / "publisher", base / "mounted"
+    for directory in (publisher, remote, data):
+        directory.mkdir(mode=0o700)
+    with patch.dict(os.environ, FERTILE_DATA_ROOT=str(publisher)):
+        item = library.compiler(
+            "register-paper", "--format", "json", "-", raw=json.dumps(draft).encode()
+        )
+        assert library.sync(library.Mounted(remote))["uploaded"] == 1
+    assert library.sync(library.Mounted(remote), pull_only=True)["downloaded"] == 1
+    pinned = base / "plan.json"
+    digest = item["content_sha256"]
+    library.pin(item["id"], item["version"], digest, pinned)
+    assert pinned.read_bytes() == (remote / (digest + ".json")).read_bytes()
+    limits = execution.Limits(
+        digest,
+        {SYMBOL: 37},
+        3,
+        "100",
+        100,
+        60,
+        max_session_buys=1,
+        max_session_buy_usd="100.00",
+    )
+    policy = base / "policy.json"
+    policy.write_text(json.dumps(vars(limits)))
+    policy.chmod(0o600)
+    return library.checked_file(pinned)
+
+
+def observe(release, sdk, base):
+    from fertile_finance.runtime import decision, minute_report, paper_feed as feed
+    from test_target_execution import ACCOUNT
+    import diagnostic_events
+    import diagnostics
+    import paper_analysis
+
+    data = base / "consumer"
+    os.environ.update(
+        FINANCE_STRATEGY_BIN=str(release / "bin/finance-strategy"),
+        FERTILE_DATA_ROOT=str(data),
+        FERTILE_RUN_MODE="observation",
+    )
+    plan = publish(base, data)
+    replay = base / "stream.ndjson"
+    folder = data / "finance-state/decisions"
+    opened = feed.timestamp("2025-11-28T14:30:00Z")
+    # After warmup, enter and exit three shares, cool down, then hit the
+    # executor's persistent buy-count limit on a second entry signal.
+    prices = (1000, 1000, 1001, 1002, 999, 999, 999, 1002)
+    index, held, sent = 0, 0, []
+
+    def now():
+        return opened + index * feed.MINUTE + feed.NS
+
+    def append():
+        nonlocal index
+        price = Decimal(prices[index]) / 100
+        index += 1
+        bar_close = now() - feed.NS
+        number = SimpleNamespace(as_decimal=lambda: price)
+        bar = SimpleNamespace(
+            ts_event=bar_close,
+            ts_init=bar_close,
+            bar_type=plan.instrument_id + "-" + feed.SPEC + "-EXTERNAL",
+            open=number,
+            high=number,
+            low=number,
+            close=number,
+            volume=number,
+        )
+        with replay.open("ab") as stream:
+            stream.write(
+                feed.encode(
+                    bar,
+                    plan,
+                    "stock",
+                    "synthetic",
+                    "00000000-0000-4000-a000-000000000001",
+                    index,
+                    now(),
+                )
+            )
+        feed.diagnostics.published(plan.content_sha256, bar_close)
+
+    def step():
+        nonlocal held
+        # A new SDK process each time forces recovery from the same ledger.
+        output = subprocess.check_output(
+            [sdk, "-B", SCRIPT, release, "--execute", data, str(now()), str(held)],
+            timeout=30,
+        )
+        actions = json.loads(output)
+        for action in actions:
+            held += {"BUY": 3, "SELL": -3}[action]
+        sent.extend(actions)
+        return actions
+
+    done = False
+
+    def idle(_):
+        nonlocal done
+        if step() or index == len(prices):
+            assert not step(), "restart must not send twice"
+        if index == len(prices):
+            done = True
+        else:
+            append()
+
+    clock = Mock(wraps=time)
+    clock.sleep.side_effect = idle
+    with (
+        patch.object(time, "time_ns", side_effect=now),
+        patch.object(time, "monotonic_ns", side_effect=now),
+        patch.object(decision, "time", clock),
+        redirect_stdout(StringIO()),
+    ):
+        append()
+        decision._consume(
+            plan,
+            replay,
+            folder / "decisions.sqlite3",
+            follow=True,
+            stopped=lambda: done,
+        )
+    assert sent == ["BUY", "SELL"] and held == 0
+    result = minute_report.report(data, len(prices), None)
+    assert result["count"] == len(prices) and result["orders"]["full"] == 2
+    last = result["frames"][-1]
+    assert last["target"] == "long" and last["order"] == "session_buy_count"
+    assert minute_report.report(data, 1, last["trace"])["frames"] == [last]
+    settings = diagnostic_events.load(base)
+    at = now() // 1_000_000
+    evidence = diagnostic_events.finance_evidence(
+        settings, at, decision_start=at - 30_000, minute=True
+    )
+    assert evidence["complete"] and evidence["paper_recorded"]
+    trace = diagnostics.report(settings, 1, last["trace"], at)
+    assert not trace["invalid_segments"] and not trace["truncated"]
+    assert {event["trace"] for event in trace["events"]} == {last["trace"]}
+    assert {event["phase"] for event in trace["events"]} >= {
+        "feed",
+        "indicator",
+        "decision",
+        "risk",
+        "execution",
+    }
+    assert {"risk:session_buy_count", "execution:filter_blocked"} <= trace[
+        "counts"
+    ].keys()
+    encoded = json.dumps(trace)
+    for private in (ACCOUNT, plan.instrument_id, plan.content_sha256, str(data), "ft-"):
+        assert private not in encoded
+    (ledger,) = folder.glob("paper-*.sqlite3")
+    with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute("SELECT * FROM executions ORDER BY replay_offset").fetchall()
+        assert [paper_analysis.outcome(row) for row in rows if row["delta"]] == [
+            "full",
+            "full",
+            "risk_blocked",
+        ]
+        assert rows[-1]["previous"] == rows[-1]["filled"] == 0
+    print(
+        "PASS private strategy sync, pinned plan, SDK restarts, buy limit and trace readback"
+    )
+
+
+if __name__ == "__main__":
+    release = Path(sys.argv[1])
+    sys.path[:0] = [
+        str(release / "finance/python"),
+        str(release / "fertile/scripts"),
+        str(SCRIPT.parents[1] / "finance/tests"),
+    ]
+    with (
+        patch.object(socket.socket, "connect", disabled),
+        patch.object(socket, "create_connection", disabled),
+    ):
+        if sys.argv[2] == "--execute":
+            execute(release, Path(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]))
+        else:
+            with TemporaryDirectory() as directory:
+                observe(release, sys.argv[2], Path(directory))

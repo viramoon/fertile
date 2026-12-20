@@ -52,6 +52,19 @@ def tree_digest(directory):
     return result.hexdigest()
 
 
+def check_strategy_artifacts(root):
+    for name in ("bin/finance-strategy", "finance/scripts/finance-strategies"):
+        path = root / name
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise ValueError(f"missing deployment executable: {name}")
+    for name in (
+        "finance/python/fertile_finance/domain/minute_strategy.py",
+        "finance/python/fertile_finance/runtime/strategy_library.py",
+    ):
+        if not (root / name).is_file():
+            raise ValueError(f"missing strategy deployment file: {name}")
+
+
 def main():
     command, *args = sys.argv[1:]
     if command == "optional-bins":
@@ -87,7 +100,10 @@ def main():
     root = Path(directory)
     services = root / "fertile/deploy/services.yaml"
     # Releases predating the worker may use plain YAML rather than JSON.
-    if services.is_file() and b"finance-options" in services.read_bytes():
+    declared = services.read_bytes() if services.is_file() else b""
+    if b"finance-strategy-sync" in declared:
+        check_strategy_artifacts(root)
+    if b"finance-options" in declared:
         worker = root / "finance/scripts/finance-options"
         if not worker.is_file() or not os.access(worker, os.X_OK):
             raise ValueError("missing deployment executable: finance-options")

@@ -28,6 +28,7 @@ from backup import (
     backup_runtime_settings,
     backup_settings,
     capture_snapshot,
+    check_backup_path,
     digest,
     locked,
     overlaps,
@@ -1391,6 +1392,7 @@ def run_restore(args, root, name, remote, work):
                 raise RecoveryError("local recovery journal has no trusted publication records")
         if args.snapshot_to is not None:
             target = args.snapshot_to
+            check_backup_path(target)
             require(
                 target.is_absolute()
                 and target == target.resolve()

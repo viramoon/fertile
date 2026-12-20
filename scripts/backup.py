@@ -47,7 +47,12 @@ TRADE_ARCHIVE = "binance-spot-trades"
 BAR_ARCHIVES = {"yahoo-daily", "ibkr-minute", "binance", "hyperliquid"}
 RESEARCH_METADATA = {"dataset.json", "yahoo-lineage.json"}
 IB_GATEWAY_STATE_DIRS = ("data/ibgateway", "data/ibgateway-live")
-PRIVATE_RUNTIME_DIRS = {"private-accounts", "private-diagnostics", "market-radar"}
+PRIVATE_RUNTIME_DIRS = {
+    "private-accounts",
+    "private-diagnostics",
+    "market-radar",
+    "private-strategies",
+}
 
 
 def check_backup_path(path):
@@ -55,7 +60,7 @@ def check_backup_path(path):
     # its private files or replace them during an in-place restore.
     require(
         PRIVATE_RUNTIME_DIRS.isdisjoint(path.parts),
-        "backup path overlaps a private account or diagnostic directory or market radar",
+        "backup path overlaps a private account or diagnostic directory, market radar or strategy cache",
     )
 
 
@@ -476,6 +481,13 @@ class ParquetReuse:
 
 def copy_payload_file(src, dst, kind, reuse, rel):
     source, target = src / rel, dst / rel
+    # A second name in a permitted tree could expose a private object.
+    # Parquet reuse links two snapshots, never the live source checked here.
+    info = source.lstat()
+    require(
+        stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+        "unexpected file or hard link in backup source",
+    )
     target.parent.mkdir(parents=True, exist_ok=True)
     if kind == "finance-state" and source.suffix in (".db", ".sqlite", ".sqlite3"):
         copy_sqlite(source, target)
@@ -1007,7 +1019,7 @@ def check_restore_tree(path):
     for _, directories, _ in os.walk(path, onerror=raise_walk_error, followlinks=False):
         require(
             PRIVATE_RUNTIME_DIRS.isdisjoint(directories),
-            "restore would overwrite a private account or diagnostic directory",
+            "restore would overwrite a private account or diagnostic directory, market radar or strategy cache",
         )
 
 

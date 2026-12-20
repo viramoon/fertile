@@ -51,6 +51,10 @@ no_checkpoint order_permission paper_follow_required unsafe_path unsafe_policy u
 broker_error client_id_in_use duplicate_order_id invalid_client_id invalid_open_order invalid_position
 order_rejected paper_endpoint_required paper_sdk_version quote_permission unknown_timezone
 whole_share_rounding
+stop_loss trailing_stop take_profit holding_limit cooldown exit_priority held target_cap entry_limit
+opening_window volume_floor range_shock gap_shock session_drawdown session_flatten
+entry_votes exit_votes session_buy_count session_buy_budget position_value_limit
+inconsistent_minute invalid_paper_strategy minute_policy_required ledger_clock inconsistent_ledger strategy_not_verified
 """.split()
 )
 SOURCES = frozenset("ibkr binance_spot binance_usdm hyperliquid hyperliquid_spot statement".split())
@@ -92,6 +96,7 @@ PROBES = frozenset(
         "webhook:delivery",
         "healthwatch:runtime",
         "service:ib-gateway:ib-key",
+        "service:finance-strategy-sync:process",
         "accounts:fresh",
         "accounts:reconciliation",
         "options:collection",
@@ -361,6 +366,16 @@ def finance_evidence(
                         or decision_start is None
                         or at < decision_start
                     ):
+                        continue
+                    # Idle probes share the latest trace with a decision. A
+                    # probe (even a successful one) cannot verify that target.
+                    if phase == "execution" and event["code"] not in {
+                        "checked",
+                        "submitted",
+                        "no_change",
+                        "no_target",
+                        "filter_blocked",
+                    }:
                         continue
                     trace = traces.setdefault(event["trace"], set())
                     if phase == "risk" and event["code"] in ("closed_skip", "closed", "checked"):

@@ -36,7 +36,15 @@ def plan_for_release():
     release = ctl.SCRIPTS.parents[1]
     if release.parent != ctl.ROOT / "releases":
         raise ValueError("systemd launcher must be in a built release under FERTILE_ROOT/releases")
-    names = tuple(row["name"] for row in host_rows(release))
+    available = {row["name"] for row in host_rows(release)}
+    # An installed worker may still be publishing after exec even if its
+    # launcher is later lost. Keep it in status and check the real unit.
+    sync = "finance-strategy-sync"
+    if sync in SYSTEMD_ROWS and (UNIT_DIR / service_unit(sync)).is_file():
+        available.add(sync)
+    if sync not in available and ctl.runtime_settings().get("FERTILE_ENABLE_STRATEGY_SYNC") == "1":
+        raise ValueError("strategy sync service is missing from this release")
+    names = tuple(name for name in SYSTEMD_ROWS if name in available)
     plan = ctl.build_plan(release=release, names=names, use_pins=True)
     if (
         plan["services"].get("finance-api", {}).get("option_generation")
@@ -98,6 +106,19 @@ def start(plan, action, name):
         os.execvpe(service["command"][0], service["command"], env)
 
 
+def strategy_mode_matches(pid, service):
+    # systemd rebuilds the plan on every status request. Check the worker
+    # actually running with this PID before reporting a change of mode.
+    if pid <= 0:
+        return False
+    expected = [os.fsencode(arg) for arg in service["command"][1:]]
+    try:
+        args = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return args[-len(expected) - 1 :] == [*expected, b""]
+
+
 def report(plan):
     states = unit_state(TARGET, *(service_unit(name) for name in plan["services"]))
     services = {}
@@ -122,8 +143,22 @@ def report(plan):
             if item["pid"] or state["ActiveState"] in ("active", "activating", "reloading"):
                 if service["skip"]:
                     item.update(enabled=True, state="CONFIG_DRIFT")
-                elif name in ("finance-accounts", "finance-api", "finance-options", "web") and (
-                    service.get("accounts_generation") or (UNIT_DIR / unit).is_file()
+                elif (
+                    name == "finance-strategy-sync"
+                    and item["state"] == "RUNNING"
+                    and not strategy_mode_matches(item["pid"], service)
+                ):
+                    item.update(state="CONFIG_DRIFT")
+                elif name in (
+                    "finance-accounts",
+                    "finance-api",
+                    "finance-options",
+                    "finance-strategy-sync",
+                    "web",
+                ) and (
+                    name == "finance-strategy-sync"
+                    or service.get("accounts_generation")
+                    or (UNIT_DIR / unit).is_file()
                 ):
                     try:
                         installed_observation(ctl.ROOT, unit, name)

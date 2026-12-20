@@ -11,6 +11,21 @@
 
 接口示例、生成快照及客户端测试输入适用 [四仓数据发布政策](../docs/data-policy.md)。行情 fixture 可复现并登记合成来源，CI 报告只发布获准公开的摘要。
 
+## Paper 分钟策略
+
+Finance 和 Web 各新增四个操作。浏览器经 Web 管理员会话和 `strategy_research` 权限访问，写请求遵循同源和 CSRF 检查。日线策略库及回测接口保持原契约。
+
+| 操作 | 成功时返回 |
+| --- | --- |
+| `POST /api/v1/paper-strategies/validate` | 规范 JSON 字符串和元数据，不写库 |
+| `POST /api/v1/paper-strategies` | 本机登记的版本元数据 |
+| `GET /api/v1/paper-strategies` | 本机版本清单，不含正文 |
+| `GET /api/v1/paper-strategies/{id}/versions/{version}` | 指定版本的规范 JSON 字符串和元数据 |
+
+两个 POST 使用 `StrategyDocument`，只接收字符串 `format` 和 `content`，解码后正文最多 32 KiB。`content_sha256` 按规范字符串的 UTF-8 字节计算，不含尾换行。金额保持十进制字符串。同一 ID 和版本只能对应一份内容。登记超时或冲突时，先回查该版本并核对摘要。读取返回 409 时暂停登记并排查本机库，禁止据此判定版本不存在。
+
+`verified_at_ms` 仅表示上次成功核验的 Unix 毫秒，可以为空。升级时先核对三个组件和快照，再按[私有分钟策略同步](../docs/configuration.md#私有分钟策略同步)启用只拉取。登记或同步不会启动交易。试跑使用[明确固定的计划](../ops/paper-trial.md#固定计划)。回退到不支持此库的版本前，先停同步、核对未决和持仓，保留私有目录及原账本。
+
 ## 市场雷达和持仓量
 
 当日候选与线路、按日翻页的大单、两日公布 OI 使用 `/api/v1/market/radar`、`/api/v1/market/radar/alerts`、`/api/v1/market/radar/interest`。独立的 IBKR OPRA 接收时间轴使用 `/api/v1/options/open-interest`。web 要求管理员行情权限，保留十进制字符串与缺测信息。按[配置说明](../docs/configuration.md#市场雷达)验收。T3c 在临时 PostgreSQL 和真实服务二进制上追加[合成日线用例](../tests/t3c_radar.py)，检查权限、错误参数、关闭的网络来源和候选可用性。

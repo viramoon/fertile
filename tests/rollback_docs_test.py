@@ -163,6 +163,7 @@ class RollbackExampleTests(unittest.TestCase):
             "FERTILE_POSTGRES_PORT": "5432", "old_sha": SHA, "pre_upgrade": str(snapshot),
             "PGHOSTADDR": "192.0.2.1", "PGSERVICE": "wrong_service", "FERTILE_WEB_DATABASE": "web",
             "FERTILE_DATA_ROOT": str(self.instance / "data-paper"),
+            "FERTILE_ENABLE_STRATEGY_SYNC": "1", "FERTILE_ENABLE_STRATEGY_PUBLISH": "1",
         }
         for command in ("env", "id", "readlink"):
             (tools / command).symlink_to(shutil.which(command))
@@ -176,6 +177,7 @@ import sys
 command, *args = sys.argv
 name = Path(command).name
 keys = ("PGHOST", "PGHOSTADDR", "PGSERVICE", "PGPORT", "FERTILE_DATA_ROOT", "FERTILE_RESEARCH_ROOT",
+        "FERTILE_ENABLE_STRATEGY_SYNC", "FERTILE_ENABLE_STRATEGY_PUBLISH",
         "FERTILE_WEB_DATABASE", "FERTILE_ENABLE_WEB_NOTIFIER", "FERTILE_BACKUP_REMOTE", "FERTILE_ROLLBACK_EXTERNAL_DB")
 with Path(os.environ["TRACE"]).open("a") as trace:
     trace.write(json.dumps([name, args, {key: os.getenv(key) for key in keys}]) + "\\n")
@@ -231,6 +233,8 @@ if name == "fertile" and args[:2] == ["rollback", "--switch-only"]:
             self.assertIsNone(env["PGHOSTADDR"])
             self.assertIsNone(env["PGSERVICE"])
         for _, _, env in trace[4:]:
+            self.assertEqual(env["FERTILE_ENABLE_STRATEGY_SYNC"], "0")
+            self.assertEqual(env["FERTILE_ENABLE_STRATEGY_PUBLISH"], "0")
             self.assertEqual(env["FERTILE_DATA_ROOT"], str(self.target_data))
             self.assertEqual(env["FERTILE_RESEARCH_ROOT"], str(self.target_data / "research"))
             self.assertEqual(env["FERTILE_WEB_DATABASE"], self.target_db)
@@ -250,6 +254,8 @@ if name == "fertile" and args[:2] == ["rollback", "--switch-only"]:
             ("fertile", ["ensure-up"]), ("fertile", ["status", "--json"]),
         ])
         for _, _, env in trace:
+            self.assertEqual(env["FERTILE_ENABLE_STRATEGY_SYNC"], "0")
+            self.assertEqual(env["FERTILE_ENABLE_STRATEGY_PUBLISH"], "0")
             self.assertEqual(env["FERTILE_DATA_ROOT"], str(self.target_data))
             self.assertEqual(env["FERTILE_RESEARCH_ROOT"], str(self.target_data / "research"))
             self.assertEqual(env["FERTILE_WEB_DATABASE"], self.target_db)
@@ -286,6 +292,8 @@ if name == "fertile" and args[:2] == ["rollback", "--switch-only"]:
             ("fertile", ["ensure-up"]), ("fertile", ["status", "--json"]),
         ])
         for _, _, env in trace[3:] + reboot:
+            self.assertEqual(env["FERTILE_ENABLE_STRATEGY_SYNC"], "0")
+            self.assertEqual(env["FERTILE_ENABLE_STRATEGY_PUBLISH"], "0")
             self.assertEqual(env["FERTILE_DATA_ROOT"], str(self.target_data))
             self.assertEqual(env["FERTILE_RESEARCH_ROOT"], str(self.target_data / "research"))
             self.assertEqual(env["FERTILE_WEB_DATABASE"], self.target_db)
@@ -331,6 +339,8 @@ if name == "fertile" and args[:2] == ["rollback", "--switch-only"]:
             ("fertile", ["ensure-up"]), ("fertile", ["status", "--json"]),
         ])
         for _, _, env in trace:
+            self.assertEqual(env["FERTILE_ENABLE_STRATEGY_SYNC"], "1")
+            self.assertEqual(env["FERTILE_ENABLE_STRATEGY_PUBLISH"], "1")
             self.assertEqual(env["FERTILE_DATA_ROOT"], str(self.instance / "data-paper"))
             self.assertEqual(env["FERTILE_WEB_DATABASE"], "web")
 

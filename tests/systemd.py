@@ -80,11 +80,21 @@ class Render(unittest.TestCase):
             self.assertIn(f'Environment="FERTILE_SYSTEMD_DATA_ROOT={data}"\n', collector)
             self.assertIn(units.quote(f"FERTILE_SYSTEMD_MOUNTS={json.dumps([str(mount)])}"), collector)
             api = rendered["fertile-finance-api.service"]
-            self.assertIn(f'RequiresMountsFor="{root}" "{data}/finance-state/backtests" "{data}/catalog" '
+            self.assertIn(f'RequiresMountsFor="{root}" "{data}/private-strategies" '
+                          f'"{data}/finance-state/backtests" "{data}/catalog" '
                           f'"{data}/finance-state/bars" "{data}/finance-state/collector" '
                           f'"{data}/finance-state/decisions" "{data}/finance-state/factor-research" '
                           f'"{data}/finance-state/market-projection" "{data}/finance-state/market-wal" '
                           f'"{research}"\n', api)
+            self.assertNotIn("fertile-finance-strategy-sync.service", rendered)
+            script = units.release_path(root, "a" * 40) / "finance/scripts/finance-strategies"
+            script.parent.mkdir(parents=True)
+            script.touch()
+            with_sync = units.render(root, "a" * 40, "trader", "trading", mounts={mount})
+            units.validate_units(with_sync)
+            strategy_sync = with_sync["fertile-finance-strategy-sync.service"]
+            self.assertIn(f'RequiresMountsFor="{root}" "{data}/private-strategies"\n', strategy_sync)
+            self.assertIn(units.quote(f"FERTILE_SYSTEMD_MOUNTS={json.dumps([str(mount)])}"), strategy_sync)
             worker = rendered["fertile-finance-backtest-worker.service"]
             self.assertIn(f'RequiresMountsFor="{root}" "{data}/finance-state/backtests" "{research}"\n', worker)
             self.assertNotIn(str(data), rendered["fertile-web.service"].split("[Service]")[0])
@@ -293,6 +303,22 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(set(self.directory.iterdir()), {retained})
         self.assertEqual(self.operations[-3][0], "stop")
         self.assertEqual(self.operations[-2:], [("disable", units.TARGET), ("daemon-reload",)])
+
+    def test_sync_restart_rejects_changed_data_root_before_stopping_worker(self):
+        worker = units.release_path(self.root, self.commit) / "finance/scripts/finance-strategies"
+        worker.parent.mkdir(parents=True)
+        worker.touch()
+        self.install()
+        name = "finance-strategy-sync"
+        units.service_command(self.root, "restart", name)
+        self.assertEqual(self.operations[-1], ("restart", units.service_unit(name)))
+        self.operations.clear()
+        config = self.root / "config/runtime.env"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(f"FERTILE_DATA_ROOT={self.base}/other\n")
+        with self.assertRaisesRegex(ValueError, "storage roots changed"):
+            units.service_command(self.root, "restart", name)
+        self.assertNotIn(("restart", units.service_unit(name)), self.operations)
 
     def test_market_radar_restart_checks_the_installed_mode_and_preflights_before_stop(self):
         self.install()

@@ -14,10 +14,13 @@ finance API 和采集器分别在本机环回的 8081、8082 端口提供健康�
 
 | 进程 | 在 `${data}` 内声明为可写 | 只读数据目录 |
 | --- | --- | --- |
-| `finance-api` | `finance-state/backtests`，启用[市场雷达](../docs/configuration.md#市场雷达)后管理 `market-radar` 下的雷达、分钟线与实收账本 | `catalog`、`finance-state/{bars,collector,decisions,factor-research,market-projection,market-wal}` 以及 `${research}` |
+| `finance-api` | `finance-state/backtests`、`private-strategies`，启用[市场雷达](../docs/configuration.md#市场雷达)后管理 `market-radar` 下的雷达、分钟线与实收账本 | `catalog`、`finance-state/{bars,collector,decisions,factor-research,market-projection,market-wal}` 以及 `${research}` |
 | `finance-options` | [启用历史补录](../ops/option-history.md)后只写 `market-radar` 下的独立研究库、临时文件与锁 | 同目录下只读实收账本 |
 | `finance-collector` | `catalog`、`finance-state/collector` | |
 | `finance-backtest-worker` | `finance-state/backtests` | `${research}` |
+| `finance-strategy-sync`（可选） | `private-strategies` | |
+
+同步进程在 supervisord 和 systemd 下默认关闭。启用后默认只拉取，发布须在唯一一台主机显式开启。该服务只使用同版编译器、运行时和独立的 Drive 配置，不启动执行器。配置缺失、权限不符和二进制缺失分别检查 `needs_credentials`、`invalid_credentials_permissions` 和 `missing_binary`。确认服务存活后，还应刷新本机版本的核验时间。见[私有分钟策略同步](../docs/configuration.md#私有分钟策略同步)。
 
 API 的队列数据库同时承载作业、策略登记和回放输入快照。worker 的租约锁、临时作业目录、日志和结果都在队列目录下。首次建立队列或采集状态时仍可创建所需父目录。核心采集器写 Nautilus catalog、采集状态和回放起点，并在 catalog 根探测可写性。WAL 由独立行情生产者写入。
 

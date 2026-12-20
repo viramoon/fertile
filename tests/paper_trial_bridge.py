@@ -178,3 +178,6 @@ if __name__ == "__main__":
         patch.object(socket, "create_connection", disabled),
     ):
         run(release, Path(__file__).resolve().parents[1] / "finance/tests")
+        from paper_strategy_bridge import check
+
+        check(release)
