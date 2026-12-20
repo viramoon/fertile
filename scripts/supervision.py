@@ -25,7 +25,7 @@ import sys
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qsl, quote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 from urllib.request import Request
 from xmlrpc.client import Fault
 
@@ -237,27 +237,114 @@ def release_path():
     return resolved
 
 
+def is_private_file(st):
+    return (
+        stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600 and st.st_uid == os.getuid()
+    )
+
+
 def check_secret(path):
     try:
-        st = path.lstat()
+        return "" if is_private_file(path.lstat()) else "invalid_credentials_permissions"
     except FileNotFoundError:
         return "needs_credentials"
+
+
+def isolated_strategy_mode(mode):
+    if mode in ("pull", "publish"):
+        raise ValueError("disable strategy sync and publication for an isolated rollback")
+    return "isolated"
+
+
+def strategy_mode(settings):
+    """Default to a consumer. Never infer a publication grant from a file."""
+    sync = settings.get("FERTILE_ENABLE_STRATEGY_SYNC")
+    publish = settings.get("FERTILE_ENABLE_STRATEGY_PUBLISH", "0")
+    if sync not in (None, "0", "1") or publish not in ("0", "1"):
+        raise ValueError("strategy sync settings must be 0 or 1")
+    if publish == "1" and sync != "1":
+        raise ValueError("strategy publication requires explicit strategy sync")
+    if sync == "0":
+        return "disabled"
+    mode = "auto_pull" if sync is None else "publish" if publish == "1" else "pull"
     if (
-        not stat.S_ISREG(st.st_mode)
-        or stat.S_IMODE(st.st_mode) != 0o600
-        or st.st_uid != os.getuid()
+        re.fullmatch(r"web_rollback_[0-9a-f]{40}", settings.get("FERTILE_WEB_DATABASE", "web"))
+        or any(
+            re.fullmatch(r"data-paper-rollback-[0-9a-f]{40}", part)
+            for part in Path(settings.get("FERTILE_DATA_ROOT", "")).parts
+        )
+        or os.path.lexists(ROOT / "migration-rollback.sha")
     ):
-        return "invalid_credentials_permissions"
-    return ""
+        return isolated_strategy_mode(mode)
+    return mode
 
 
-def strategy_secret_problem():
+def strategy_database_version():
+    """Launchers may stat the web configuration, but must never receive its values."""
+    try:
+        return radar_version(ROOT / "secrets/web-database.env")
+    except FileNotFoundError:
+        return None
+
+
+def external_strategy_guard(mode):
+    # A separate systemd restore uses the ordinary web secret, leaving
+    # FERTILE_WEB_DATABASE unset. Only the controller interprets its target.
+    if mode in ("disabled", "legacy", "isolated"):
+        return mode, None
+    try:
+        version = strategy_database_version()
+        if version is None:
+            return mode, None
+        web = read_env(ROOT / "secrets/web-database.env", secret=True)
+        if version != strategy_database_version():
+            return "unconfirmed", None
+        url = urlsplit(web.get("DATABASE_URL", ""))
+        names = [
+            web.get("PGDATABASE", ""),
+            *unquote(url.path, errors="strict").split("/"),
+            *(v for k, v in parse_qsl(url.query, errors="strict") if k == "dbname"),
+        ]
+    except (OSError, ValueError):
+        return "unconfirmed", None
+    if any(re.fullmatch(r"web_rollback_[0-9a-f]{40}", name) for name in names):
+        return isolated_strategy_mode(mode), version
+    return mode, version
+
+
+def strategy_skip(mode, data):
+    """A fresh, unconfigured host stays offline. Losing a binding's credentials is visible."""
+    if mode in ("disabled", "isolated", "legacy"):
+        return "disabled"
+    if mode == "unconfirmed":
+        return "invalid_database_configuration"
     path = ROOT / "secrets/paper-strategies.conf"
-    if problem := check_secret(path):
-        return problem
-    if path.resolve() != path or path.lstat().st_nlink != 1:
+    try:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if mode == "auto_pull":
+                try:
+                    (data / "private-strategies/.destination").lstat()
+                except FileNotFoundError:
+                    return "disabled"
+            return "needs_credentials"
+        if not is_private_file(info) or info.st_nlink != 1 or path.resolve() != path:
+            return "invalid_credentials_permissions"
+    except (OSError, RuntimeError):
         return "invalid_credentials_permissions"
     return ""
+
+
+def strategy_selection(mode, data):
+    """Check local readiness first so offline instances need no web credentials."""
+    skip = strategy_skip(mode, data)
+    if skip == "disabled":
+        return mode, skip, None
+    guarded, version = external_strategy_guard(mode)
+    if guarded != mode:
+        skip = strategy_skip(guarded, data)
+    return guarded, skip, version
 
 
 def strategy_plan_changed(service):
@@ -268,14 +355,20 @@ def strategy_plan_changed(service):
         settings = read_settings(ROOT / "config/runtime.env")
         settings.update(service["strategy_overrides"])
         source, data = market_data(settings)
-        publish = settings.get("FERTILE_ENABLE_STRATEGY_PUBLISH", "0")
+        mode = strategy_mode(settings)
+        if service["skip"] == "disabled":
+            # A skipped snapshot can only be inspected by the controller.
+            # A new source or mount alone does not make an offline host unhealthy.
+            return strategy_selection(mode, data)[1] != "disabled"
+        pull_only = "--pull-only" in service["command"]
+        original = service.get("strategy_mode", "pull" if pull_only else "publish")
         return (
-            settings.get("FERTILE_ENABLE_STRATEGY_SYNC") != "1"
-            or publish not in ("0", "1")
-            or (publish == "0") != ("--pull-only" in service["command"])
+            mode != original
+            or (mode != "publish") != pull_only
             or service["env"]["FERTILE_MARKET_SOURCE"] != source
             or service["env"]["FERTILE_DATA_ROOT"] != str(data)
-            or bool(strategy_secret_problem())
+            or service.get("strategy_database_version") != strategy_database_version()
+            or strategy_skip(mode, data) != service["skip"]
         )
     except (OSError, ValueError, KeyError):
         return True
@@ -349,7 +442,7 @@ def ibkr_selection(config):
 
 
 def local_environment(service):
-    if "strategy_overrides" in service and strategy_plan_changed(service):
+    if "strategy_overrides" in service and (service["skip"] or strategy_plan_changed(service)):
         raise ValueError("strategy sync settings changed. Rebuild the service plan")
     env = dict(service["env"])
     if service["env_file"]:
@@ -610,16 +703,12 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         pins = selections(ROOT, release)
     settings = runtime_settings()
     settings.update(settings_overrides or {})
-    strategy_sync = settings.get("FERTILE_ENABLE_STRATEGY_SYNC", "0")
-    strategy_publish = settings.get("FERTILE_ENABLE_STRATEGY_PUBLISH", "0")
-    if strategy_sync not in ("0", "1") or strategy_publish not in ("0", "1"):
-        raise ValueError("strategy sync settings must be 0 or 1")
-    if strategy_publish == "1" and strategy_sync != "1":
-        raise ValueError("strategy publication requires strategy sync")
+    strategy = strategy_mode(settings)
+    strategy_web_version = None
     # Per-service handoffs inspect the candidate for that process only.
     # The running baseline still owns the independent sync service.
     if (
-        strategy_sync == "1"
+        strategy in ("pull", "publish")
         and (names is None or "finance-strategy-sync" in names)
         and "finance-strategy-sync" not in rows
     ):
@@ -681,8 +770,6 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
     research = research_root(ROOT, data, settings)
     web_db = settings.get("FERTILE_WEB_DATABASE", "web")
     validate_web_database(web_db)
-    if strategy_sync == "1" and re.fullmatch(r"web_rollback_[0-9a-f]{40}", web_db):
-        raise ValueError("disable strategy sync and publication for an isolated rollback")
     rollback_mode = os.environ.get("FERTILE_ROLLBACK_EXTERNAL_DB", "")
     external_rollback = rollback_mode == "1"
     if rollback_mode and (
@@ -826,7 +913,19 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         env.update({k: expand(v) for k, v in row.get("environment", {}).items()})
         skip = "" if row.get("enabled", True) else "disabled"
         setting = row.get("enable_setting")
-        if not skip and setting:
+        if name == "finance-strategy-sync":
+            # Preserve the original opt-in policy of older deployment manifests.
+            if strategy == "auto_pull" and not (
+                rows[name].get("auto_pull") is True and row.get("auto_pull") is True
+            ):
+                strategy = "legacy"
+            strategy, problem, strategy_web_version = strategy_selection(strategy, data)
+            skip = skip or problem
+            if cmd[-1] != "--pull-only":
+                raise ValueError("strategy sync service must default to pull-only")
+            if strategy == "publish":
+                cmd.pop()
+        elif not skip and setting:
             value = settings.get(setting, "0")
             if value not in {"0", "1"}:
                 raise ValueError(f"{setting} must be 0 or 1")
@@ -838,14 +937,6 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             env["FERTILE_ACCOUNTS_PROBE"] = accounts
             env["FERTILE_OPTION_PROBE"] = "1" if options else "0"
             env["FERTILE_LOG_PROBE"] = "1" if sync else "0"
-        if name == "finance-strategy-sync" and not skip:
-            # Publication is a separate opt-in, never inferred from possession
-            # of an OAuth configuration or a successful read of the directory.
-            skip = strategy_secret_problem()
-            if cmd[-1] != "--pull-only":
-                raise ValueError("strategy sync service must default to pull-only")
-            if strategy_publish == "1":
-                cmd.pop()
         if name == "diagnostics":
             if not sync and run_mode == "normal":
                 skip = "disabled"
@@ -1005,11 +1096,14 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             ready_url=expand(row["ready"]) if row.get("ready") else None,
         )
         if name == "finance-strategy-sync":
+            services[name]["strategy_mode"] = strategy
+            services[name]["strategy_database_version"] = strategy_web_version
             services[name]["strategy_overrides"] = {
                 key: settings[key]
                 for key in (
                     "FERTILE_ENABLE_STRATEGY_SYNC",
                     "FERTILE_ENABLE_STRATEGY_PUBLISH",
+                    "FERTILE_WEB_DATABASE",
                     "FERTILE_MARKET_SOURCE",
                     "FERTILE_DATA_ROOT",
                 )
@@ -1154,8 +1248,10 @@ def render(plan, *, reuse=False):
     for idx, (name, svc) in enumerate(plan["services"].items(), 1):
         if svc["skip"]:
             continue
-        # Only processes using the external rollback URL need the validating launcher.
-        controller = SCRIPTS if svc.get("rollback_external_database") else runtime / "scripts"
+        # Use the controller's isolation checks even when restarting an older bundle.
+        # The actual worker and its dependencies still come from the release.
+        validate = svc.get("rollback_external_database") or name == "finance-strategy-sync"
+        controller = SCRIPTS if validate else runtime / "scripts"
         if controller not in launchers:
             code = (controller / "supervision.py").read_text()
             child_script = (
@@ -1695,6 +1791,9 @@ def check_observer_restart(name, service, plan):
             name == "finance-strategy-sync"
             and (
                 service["command"] != current["command"]
+                or service.get("strategy_mode") != current.get("strategy_mode")
+                or service.get("strategy_database_version")
+                != current.get("strategy_database_version")
                 or service.get("strategy_overrides") != current.get("strategy_overrides")
             )
         )
@@ -1977,7 +2076,13 @@ def report():
             if (
                 confirmed
                 and name == "finance-strategy-sync"
-                and info.get("pid")
+                and (
+                    info.get("pid")
+                    or (
+                        svc["skip"] == "disabled"
+                        and svc.get("strategy_mode") in ("auto_pull", "disabled", "isolated")
+                    )
+                )
                 and strategy_plan_changed(svc)
             ):
                 state = "CONFIG_DRIFT"
@@ -1991,6 +2096,8 @@ def report():
                 ready_url=svc["ready_url"],
                 release=svc.get("release", plan.get("release")),
             )
+            if "strategy_mode" in svc:
+                services[name]["strategy_mode"] = svc["strategy_mode"]
             if name == "ib-gateway" and not svc["skip"] and state == "RUNNING":
                 try:
                     gateway = json.loads((RUN / "ibgateway/state.json").read_text())
@@ -2115,14 +2222,22 @@ def rollback(ref, switch_only=False):
     # Even a switch-only rollback must not strand an enabled private reader
     # on a release predating its writer or diagnostics contract.
     settings = runtime_settings()
+    strategy = current.get("services", {}).get("finance-strategy-sync", {})
+    auto_pull = strategy.get("strategy_mode") == "auto_pull" and strategy["skip"] != "disabled"
     if (
         settings.get("FERTILE_ENABLE_ACCOUNTS") == "1"
         or settings.get("FERTILE_ENABLE_OPTION_HISTORY") == "1"
         or settings.get("FERTILE_ENABLE_STRATEGY_SYNC") == "1"
+        or auto_pull
         or settings.get("FERTILE_LOG_REMOTE")
         or settings.get("FERTILE_RUN_MODE", "normal") != "normal"
     ):
         candidate = build_plan(release=target, use_pins=True)
+        if auto_pull and (
+            candidate["services"].get("finance-strategy-sync", {}).get("strategy_mode")
+            != "auto_pull"
+        ):
+            raise ValueError("selected release has no automatic strategy sync service")
         if settings.get("FERTILE_ENABLE_OPTION_HISTORY") == "1":
             preflight_option_radar(candidate)
         for name in ("finance-accounts", "finance-options", "diagnostics"):
@@ -2188,6 +2303,8 @@ def main():
                 extra = " " + item["application_state"] if "application_state" in item else ""
                 if "application_code" in item:
                     extra += " (" + item["application_code"] + ")"
+                if "strategy_mode" in item:
+                    extra += " strategy_mode=" + item["strategy_mode"]
                 print(
                     f"{name:24} {item['state']:24} pid={item['pid']} live={item['live']} ready={item['ready']}{extra}"
                 )

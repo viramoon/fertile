@@ -103,7 +103,9 @@ def publish(base, data):
     pinned = base / "plan.json"
     digest = item["content_sha256"]
     library.pin(item["id"], item["version"], digest, pinned)
-    assert pinned.read_bytes() == (remote / (digest + ".json")).read_bytes()
+    obj = remote / (digest + ".json")
+    assert pinned.read_bytes() == obj.read_bytes()
+    check_offline_recovery(data, pinned, obj, digest)
     limits = execution.Limits(
         digest,
         {SYMBOL: 37},
@@ -118,6 +120,41 @@ def publish(base, data):
     policy.write_text(json.dumps(vars(limits)))
     policy.chmod(0o600)
     return library.checked_file(pinned)
+
+
+def check_offline_recovery(data, pinned, obj, digest):
+    from fertile_finance.runtime import strategy_library as library
+
+    replica = library.Mounted(obj.parent)
+    receipt = data / "private-strategies/.verified"
+    previous = receipt.read_bytes()
+    canonical = obj.read_bytes()
+    detached = obj.parent.with_name("offline")
+    obj.parent.rename(detached)
+    try:
+        library.sync(replica, pull_only=True)
+    except FileNotFoundError:
+        pass
+    else:
+        raise AssertionError("disconnected storage was accepted")
+    assert receipt.read_bytes() == previous
+    assert library.checked_file(pinned).content_sha256 == digest
+    detached.rename(obj.parent)
+    obj.write_bytes(b"{}")
+    try:
+        library.sync(replica, pull_only=True)
+    except library.LibraryError as error:
+        assert str(error) == "strategy_digest_mismatch"
+    else:
+        raise AssertionError("damaged remote object was accepted")
+    assert receipt.read_bytes() == previous
+    assert library.checked_file(pinned).content_sha256 == digest
+    obj.write_bytes(canonical)
+    recovered = library.sync(replica, pull_only=True)
+    assert recovered["verified"] == 1 and not recovered["uploaded"]
+    assert json.loads(receipt.read_bytes())["verified_at_ms"] == recovered["verified_at_ms"]
+    assert pinned.read_bytes() == canonical
+    print("PASS offline restart, unchanged receipt on failure and verified recovery", flush=True)
 
 
 def observe(release, sdk, base):

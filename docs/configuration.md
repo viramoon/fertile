@@ -20,8 +20,8 @@
 | IB_GATEWAY_AUTO_RESTART_TIME | IBC 每日自动重启时间，24 小时制 `HH:MM`，时区为 UTC，默认 `23:45`。live 每周日 01:00 `America/New_York` 的 IB Key 验证按交易方时区执行。 |
 | FERTILE_ENABLE_MARKET_RADAR | 默认 0。设为 1 时为 finance-api 配置[市场雷达](#市场雷达)，增加私有目录与启动前检查。 |
 | FERTILE_ENABLE_OPTION_HISTORY | 默认 0。启用 [ThetaData 补录与逐笔对账](../ops/option-history.md) 时设为 1，要求雷达开启且行情源为 ib，使用独立的 `secrets/option-history.json`。 |
-| FERTILE_ENABLE_STRATEGY_SYNC | 默认 0。设为 1 才启用 `finance-strategy-sync`，默认只拉取[私有策略版本](#私有分钟策略同步)。 |
-| FERTILE_ENABLE_STRATEGY_PUBLISH | 默认 0。只在唯一的发布机设为 1，要求同时启用同步。独立于行情备份和诊断。 |
+| FERTILE_ENABLE_STRATEGY_SYNC | 默认自动拉取[私有策略版本](#私有分钟策略同步)。省略时按专用配置启动，`0` 停用，`1` 要求配置到位。 |
+| FERTILE_ENABLE_STRATEGY_PUBLISH | 默认 0。仅在唯一发布机将本项和 `FERTILE_ENABLE_STRATEGY_SYNC` 都显式设为 `1`。独立于行情备份和诊断。 |
 | FERTILE_ENABLE_FINANCE_PROJECTOR、FERTILE_ENABLE_WEB_NOTIFIER | 值为 `1` 时启用对应进程。projector 需要 F3 模块和 WAL 命令，notifier 需要 W3 制品、已迁移的数据库及专用环境文件。默认关闭。[进程条件与交接](../deploy/hot-upgrade.md#宿主与持久目录) |
 | FERTILE_HEALTH_CONFIG | 站点巡检覆盖文件的路径。可在未来生产服务器的文件里显式填写 `public_origin`。 |
 | FERTILE_PUBLIC_ORIGIN | 运维显式启用公网巡检的 HTTPS origin，如 `https://<your-origin>`。非空环境变量优先于覆盖文件。 |
@@ -45,12 +45,25 @@
 
 - 在私人 Google Drive 上使用独立、未共享的策略目录。每份文件以完整 SHA-256 加 `.json` 命名。目录里不放授权、行情、账户、凭据、日志或其他内容。文档在 Drive 中可读，保密性依赖账号和文件夹权限。使用前检查所有者和共享范围。
 - 同步进程需要 `rclone` 和当前用户持有的 `$FERTILE_ROOT/secrets/paper-strategies.conf`（普通文件，0600，禁止硬链接和符号链接）。用 `rclone config --config "$FERTILE_ROOT/secrets/paper-strategies.conf"` 授权该账号，只保留 `[strategies]`，`type = drive`，`root_folder_id` 为私有文件夹 ID，并包含单行 `token`。可选字段为 `scope`、`client_id` 和 `client_secret`。键名小写、等号分隔、行首无缩进。确保既能读到已有文件，又能在发布端新增文件。其他应用创建的对象可能在受限授权下不可见，首次只拉取并人工核对清单。
-- 在 `config/runtime.env` 中设置 `FERTILE_ENABLE_STRATEGY_SYNC=1`。确认本机列表和已审批的完整摘要一致后，只在发布机另设 `FERTILE_ENABLE_STRATEGY_PUBLISH=1`。两个开关只接受 0、1。请勿将授权正文放进环境文件或命令行。
+- 部署机使用自己的 rclone OAuth 授权。策略服务不读取服务账号私钥，也不需要日志或备份的 age 解密私钥。请勿把令牌放进环境变量、命令行、仓库或排障记录。离线演练用临时目录验证传输和恢复，正式授权须在部署机上核对。
 - 声明同步服务的发行包必须包含可执行的 `finance-strategy` 和 `finance/scripts/finance-strategies` 以及分钟策略、同步模块。构建和复核发行包时会检查这些文件。同步用的 `rclone` 由宿主提供。
-- 变更模式或切换发布机前先停止原同步进程，确认已停。修改设置不会中止正在运行的发布任务。supervisord 用 `fertile ensure` 重建计划，避免按旧快照重启。systemd 用原有服务管理命令重启同步单元。出现 `CONFIG_DRIFT` 时先核对实际运行模式、启动时环境覆盖、数据根与挂载点，再确认上传计数与核验时间。数据根变更须先停止服务，按新路径重新安装 systemd 单元。不可同时启动两个发布端。
+- 在支持自动拉取的版本上，supervisord 和 systemd 启动时都会检查独立配置。升级前如已放置配置文件却希望保持离线，先在 `config/runtime.env` 显式设 `FERTILE_ENABLE_STRATEGY_SYNC=0`，并保持发布关闭。仅用手工挂载目录同步的实例也应这样设置。
 - `finance-strategy-sync` 每 300 秒核对。只拉取时不会上传本机新版本。发布端先验证云盘对象和版本绑定，再补传本机独有对象并读回。两端都不主动删除、覆盖或选择新版。发布机可能补回从云端移除的对象。故障时先停止发布，核查目录、权限和版本冲突。失败轮次不更新回执。重试从 30 秒退避至最多 600 秒。
 - 私有缓存为 `$FERTILE_DATA_ROOT/private-strategies`（0700）。更换云盘目录时，先核对旧目录和所有未发布版本，再从空的独立缓存只读恢复。历史回执不能证明实时连通。未获回执的版本不能固定试跑，已固定的版本不依赖盘中网络同步。
-- 回退到缺少同步服务的旧制品前，停止发布与同步，用新版控制器显式将两个开关设为 0。只切换指针时也会校验目标制品。旧控制器可能拒绝新键，即使值为 0。为其使用移除这两个键的独立配置，保留原实例配置。详见[隔离回退与重启](../ops/ruler-runbook.md#从升级前快照回滚并切回新版)。
+- 隔离恢复时两个开关都设为 0。控制器识别 `migration-rollback.sha`、保留的回退数据根和库名，包括外部 PostgreSQL 连接中的回退库。识别到隔离目标时自动拉取暂停，显式启用会被拒绝。回退到仅支持手动开启的版本时，若需继续只读同步，须先显式启用拉取。在回退到缺少同步服务的旧制品前，停止同步并用新版控制器将两个开关显式设为 0。只切换指针时也会校验已配置实例的目标制品。旧控制器可能拒绝新键，即使值为 0。为其使用移除这两个键的独立配置，保留原实例配置。详见[隔离回退与重启](../ops/ruler-runbook.md#从升级前快照回滚并切回新版)。
+
+查看 `scripts/fertile status --json` 中 `finance-strategy-sync` 的 `strategy_mode` 和 `state`。两个开关只能省略或填写 `0`、`1`。表中“省略”表示整行不写。
+
+| 同步开关 | 发布开关 | 模式与行为 |
+| --- | --- | --- |
+| 省略 | 省略或 0 | `auto_pull`。有专用配置就只读拉取。首次未配置且无本地绑定时，进程状态为 `disabled`，巡检跳过。已有绑定却丢失配置时报告 `needs_credentials`。 |
+| 1 | 省略或 0 | `pull`。只读拉取，即使首次启动也会报告缺少授权。 |
+| 1 | 1 | `publish`。只在唯一发布机启用。Web 和 CLI 都在这台机器登记新版本，后台同步后以云端回读为准。 |
+| 0 | 省略或 0 | `disabled`。明确停用，不检查策略授权或绑定。 |
+
+仅设置发布开关为 1 会报错。省略同步开关时，已配置同步的隔离实例显示 `isolated`，仅支持手动启用的旧制品由新版控制器显示 `legacy`，两种情况均不自动启动。使用新版控制器接管旧制品时，先停止原同步进程，再执行 `scripts/fertile ensure`。supervisord 会在重建计划时更新启动检查，保留所选制品的同步程序和运行时。
+
+首次补齐配置或工具后，supervisord 执行 `scripts/fertile ensure` 重建计划，systemd 重启 `fertile-finance-strategy-sync.service`。若进程已在运行，临时断网或令牌失效后会自行重试。启用发布前及每次变更 OAuth 权限后，先用只读模式核对文件数和获批版本的完整摘要。成功返回的空清单也会更新回执，详见[远端清单变化](../ops/accounts-diagnostics.md#同步与固定版本的日志)。变更模式、数据根、数据库或发布机前先停止原进程，确认已停。修改配置不会中止正在进行的发布。数据根改变后还需重新安装 systemd 单元。出现 `CONFIG_DRIFT` 时先核对运行模式、启动时的环境覆盖和挂载点，再核对上传计数与核验时间。
 
 授权配置文件、同步目标和回执只供相应的进程使用。不要与 `FERTILE_BACKUP_REMOTE`、`FERTILE_LOG_REMOTE` 复用目录或配置。参阅[试跑固定步骤](../ops/paper-trial.md#固定计划)和[试跑排障](../ops/accounts-diagnostics.md#分钟策略排障)。
 

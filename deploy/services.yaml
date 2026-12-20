@@ -135,7 +135,7 @@
     },
     {
       "name": "finance-strategy-sync", "systemd": true, "role": "auxiliary",
-      "availability": "finance-strategy-sync", "enable_setting": "FERTILE_ENABLE_STRATEGY_SYNC",
+      "availability": "finance-strategy-sync", "enable_setting": "FERTILE_ENABLE_STRATEGY_SYNC", "auto_pull": true,
       "directory": "${release}/finance",
       "command": ["${release}/finance/scripts/finance-strategies", "sync", "--config", "${root}/secrets/paper-strategies.conf", "--follow", "--pull-only"],
       "environment": {"FINANCE_STRATEGY_BIN": "${release}/bin/finance-strategy"},
