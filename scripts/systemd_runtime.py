@@ -45,12 +45,15 @@ def plan_for_release():
     if sync not in available:
         settings = ctl.runtime_settings()
         mode = ctl.strategy_mode(settings)
-        if mode in ("pull", "publish"):
+        if mode in ("pull", "publish") and sync not in SYSTEMD_ROWS:
             raise ValueError("strategy sync service is missing from this release")
-        if mode == "auto_pull" and sync in SYSTEMD_ROWS:
+        if sync in SYSTEMD_ROWS:
             # A missing optional launcher must not silently hide a configured
-            # consumer, or prevent unrelated units from starting.
-            if ctl.strategy_skip(mode, ctl.market_data(settings)[1]) != "disabled":
+            # worker, or prevent unrelated units from starting.
+            if mode in ("pull", "publish") or (
+                mode == "auto_pull"
+                and ctl.strategy_skip(mode, ctl.market_data(settings)[1]) != "disabled"
+            ):
                 available.add(sync)
     names = tuple(name for name in SYSTEMD_ROWS if name in available)
     plan = ctl.build_plan(release=release, names=names, use_pins=True)

@@ -82,9 +82,13 @@ control="$FERTILE_ROOT/current/fertile/scripts"
 
 先在 `scripts/fertile status --json` 查看 [`strategy_mode` 和 `state`](../docs/configuration.md#私有分钟策略同步)。`auto_pull` 下首次无配置时进程为 `disabled`，已有本机绑定后配置丢失则为 `needs_credentials`。授权文件不安全时为 `invalid_credentials_permissions`。检查宿主工具和发行包可执行文件以排查 `missing_binary`。遇到 `missing_unit` 时检查服务安装记录。首次配置后仍在使用旧计划的 supervisord 可能报告 `CONFIG_DRIFT`，用 `scripts/fertile ensure` 重新读取配置。systemd 按已安装版本重启该单元。
 
+同步进程的 `strategy_mode=unconfirmed` 和 `state=invalid_database_configuration` 表示控制器无法确认外部数据库配置，已暂停同步。先核对 Web 配置的权限、更新过程和回退目标。supervisord 检测到 Web 数据库配置文件被替换或改写时会报告 `CONFIG_DRIFT`，先停止原同步服务，核实目标再重建计划。同步进程只接收文件元数据，拿不到连接地址或口令。
+
 巡检报告的 `failed_probes` 会统计 `service:finance-strategy-sync:process` 失败次数。查看本机服务状态可区分启动文件缺失、进程停止和 `CONFIG_DRIFT`。即使启动脚本已删除，仍要核对已安装的 systemd 单元是否在发布。进程正常运行也可能发生传输错误，须同时检查核验时间。
 
 `finance-strategy-sync` 成功时输出本轮 `downloaded`、`uploaded`、`pending`、`verified` 和 `verified_at_ms`。这里的 `pending` 是尚未在远端核验的本机版本数，与委托无关。记录故障前最后一次成功、首次失败及恢复后的第一轮。失败时可能已有部分文件写入，保留现场并按内容核对。
+
+断网、传输被拒或摘要不符时，这一轮会失败。本机上次核验回执和固定计划完整时仍可离线加载。只读端成功列出较少的文件或空目录时会按这次清单更新回执，未列出的本机版本仍保留，但重新加载时可能收到 `strategy_not_verified`。若 `verified` 突降或 `pending` 意外增加，暂停发布，核对 OAuth 可见范围、目录和预期版本，再用只读模式重新核验。不要依据进程存活或时间更新单独判定同步成功。
 
 | 错误码 | 下一步 |
 | --- | --- |

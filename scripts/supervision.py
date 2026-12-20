@@ -25,7 +25,7 @@ import sys
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qsl, quote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 from urllib.request import Request
 from xmlrpc.client import Fault
 
@@ -250,6 +250,12 @@ def check_secret(path):
         return "needs_credentials"
 
 
+def isolated_strategy_mode(mode):
+    if mode in ("pull", "publish"):
+        raise ValueError("disable strategy sync and publication for an isolated rollback")
+    return "isolated"
+
+
 def strategy_mode(settings):
     """Default to a consumer. Never infer a publication grant from a file."""
     sync = settings.get("FERTILE_ENABLE_STRATEGY_SYNC")
@@ -260,20 +266,58 @@ def strategy_mode(settings):
         raise ValueError("strategy publication requires explicit strategy sync")
     if sync == "0":
         return "disabled"
-    database = settings.get("FERTILE_WEB_DATABASE", "web")
-    if re.fullmatch(r"web_rollback_[0-9a-f]{40}", database):
-        if sync == "1":
-            raise ValueError("disable strategy sync and publication for an isolated rollback")
-        return "isolated"
-    if sync is None:
-        return "auto_pull"
-    return "publish" if publish == "1" else "pull"
+    mode = "auto_pull" if sync is None else "publish" if publish == "1" else "pull"
+    if (
+        re.fullmatch(r"web_rollback_[0-9a-f]{40}", settings.get("FERTILE_WEB_DATABASE", "web"))
+        or any(
+            re.fullmatch(r"data-paper-rollback-[0-9a-f]{40}", part)
+            for part in Path(settings.get("FERTILE_DATA_ROOT", "")).parts
+        )
+        or os.path.lexists(ROOT / "migration-rollback.sha")
+    ):
+        return isolated_strategy_mode(mode)
+    return mode
+
+
+def strategy_database_version():
+    """Launchers may stat the web configuration, but must never receive its values."""
+    try:
+        return radar_version(ROOT / "secrets/web-database.env")
+    except FileNotFoundError:
+        return None
+
+
+def external_strategy_guard(mode):
+    # A separate systemd restore uses the ordinary web secret, leaving
+    # FERTILE_WEB_DATABASE unset. Only the controller interprets its target.
+    if mode in ("disabled", "legacy", "isolated"):
+        return mode, None
+    try:
+        version = strategy_database_version()
+        if version is None:
+            return mode, None
+        web = read_env(ROOT / "secrets/web-database.env", secret=True)
+        if version != strategy_database_version():
+            return "unconfirmed", None
+        url = urlsplit(web.get("DATABASE_URL", ""))
+        names = [
+            web.get("PGDATABASE", ""),
+            *unquote(url.path, errors="strict").split("/"),
+            *(v for k, v in parse_qsl(url.query, errors="strict") if k == "dbname"),
+        ]
+    except (OSError, ValueError):
+        return "unconfirmed", None
+    if any(re.fullmatch(r"web_rollback_[0-9a-f]{40}", name) for name in names):
+        return isolated_strategy_mode(mode), version
+    return mode, version
 
 
 def strategy_skip(mode, data):
     """A fresh, unconfigured host stays offline. Losing a binding's credentials is visible."""
     if mode in ("disabled", "isolated", "legacy"):
         return "disabled"
+    if mode == "unconfirmed":
+        return "invalid_database_configuration"
     path = ROOT / "secrets/paper-strategies.conf"
     try:
         try:
@@ -292,6 +336,17 @@ def strategy_skip(mode, data):
     return ""
 
 
+def strategy_selection(mode, data):
+    """Check local readiness first so offline instances need no web credentials."""
+    skip = strategy_skip(mode, data)
+    if skip == "disabled":
+        return mode, skip, None
+    guarded, version = external_strategy_guard(mode)
+    if guarded != mode:
+        skip = strategy_skip(guarded, data)
+    return guarded, skip, version
+
+
 def strategy_plan_changed(service):
     """Prevent an automatic restart from reusing a superseded publication grant."""
     from runtime_root import read_settings
@@ -301,6 +356,10 @@ def strategy_plan_changed(service):
         settings.update(service["strategy_overrides"])
         source, data = market_data(settings)
         mode = strategy_mode(settings)
+        if service["skip"] == "disabled":
+            # A skipped snapshot can only be inspected by the controller.
+            # A new source or mount alone does not make an offline host unhealthy.
+            return strategy_selection(mode, data)[1] != "disabled"
         pull_only = "--pull-only" in service["command"]
         original = service.get("strategy_mode", "pull" if pull_only else "publish")
         return (
@@ -308,6 +367,7 @@ def strategy_plan_changed(service):
             or (mode != "publish") != pull_only
             or service["env"]["FERTILE_MARKET_SOURCE"] != source
             or service["env"]["FERTILE_DATA_ROOT"] != str(data)
+            or service.get("strategy_database_version") != strategy_database_version()
             or strategy_skip(mode, data) != service["skip"]
         )
     except (OSError, ValueError, KeyError):
@@ -644,6 +704,7 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
     settings = runtime_settings()
     settings.update(settings_overrides or {})
     strategy = strategy_mode(settings)
+    strategy_web_version = None
     # Per-service handoffs inspect the candidate for that process only.
     # The running baseline still owns the independent sync service.
     if (
@@ -859,7 +920,8 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                 rows[name].get("auto_pull") is True and row.get("auto_pull") is True
             ):
                 strategy = "legacy"
-            skip = skip or strategy_skip(strategy, data)
+            strategy, problem, strategy_web_version = strategy_selection(strategy, data)
+            skip = skip or problem
             if cmd[-1] != "--pull-only":
                 raise ValueError("strategy sync service must default to pull-only")
             if strategy == "publish":
@@ -1036,6 +1098,7 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         )
         if name == "finance-strategy-sync":
             services[name]["strategy_mode"] = strategy
+            services[name]["strategy_database_version"] = strategy_web_version
             services[name]["strategy_overrides"] = {
                 key: settings[key]
                 for key in (
@@ -1728,6 +1791,8 @@ def check_observer_restart(name, service, plan):
             and (
                 service["command"] != current["command"]
                 or service.get("strategy_mode") != current.get("strategy_mode")
+                or service.get("strategy_database_version")
+                != current.get("strategy_database_version")
                 or service.get("strategy_overrides") != current.get("strategy_overrides")
             )
         )

@@ -319,6 +319,86 @@ class Services(unittest.TestCase):
             snapshot.write_text(json.dumps(ctl.build_plan(names={name})))
             self.assertEqual(ctl.report()["services"][name]["state"], "STOPPED")
 
+    def test_offline_supervisor_ignores_unrelated_market_and_path_changes(self):
+        name = "finance-strategy-sync"
+        runtime = self.root / "config/runtime.env"
+        snapshot = self.root / "run/services.json"
+        with (
+            patch.dict(os.environ, {"PATH": os.defpath}, clear=True),
+            patch.object(ctl, "SNAPSHOT", snapshot),
+            patch.object(ctl, "daemon_pid", return_value=0),
+        ):
+            for settings in ("", "FERTILE_ENABLE_STRATEGY_SYNC=0\n",
+                             "FERTILE_WEB_DATABASE=web_rollback_" + "f" * 40 + "\n"):
+                runtime.write_text(settings)
+                snapshot.write_text(json.dumps(ctl.build_plan(names={name})))
+                runtime.write_text(settings + "FERTILE_MARKET_SOURCE=replay\n")
+                report = ctl.report()
+                self.assertEqual(report["services"][name]["state"], "disabled")
+                probe = f"service:{name}:process"
+                self.assertEqual(watch.service_checks(report)[probe]["state"], "skipped")
+
+    def test_external_rollback_pauses_auto_pull_and_fences_existing_launchers(self):
+        import systemd_runtime as manager
+
+        name = "finance-strategy-sync"
+        self.secret("paper-strategies.conf", "private-fixture")
+        (self.release / "finance/scripts/finance-strategies").touch()
+        private = "DATABASE_URL=postgresql://app:synthetic@localhost/"
+        database = "web_rollback_" + "b" * 40
+        web = self.secret("web-database.env", private + "ordinary\n")
+        reader = self.plan()[name]
+        writer = self.plan(FERTILE_ENABLE_STRATEGY_SYNC="1", FERTILE_ENABLE_STRATEGY_PUBLISH="1")[name]
+        with patch.object(ctl, "read_env", side_effect=AssertionError("launcher must not read web secrets")):
+            for service in (reader, writer):
+                self.assertNotIn("DATABASE_URL", ctl.local_environment(service))
+                self.assertNotIn("synthetic", json.dumps(service))
+        with (
+            patch.object(ctl, "SCRIPTS", self.release / "fertile/scripts"),
+            patch.object(manager, "UNIT_DIR", self.root),
+            patch.object(ctl, "daemon_pid", return_value=0),
+        ):
+            for target in (database, database.replace("_", "%5F"), "web?%64bname=" + database):
+                web.write_text(private + target + "\n")
+                plan = manager.plan_for_release()
+                self.assertEqual(plan["web_database"], "external")
+                self.assertNotIn("synthetic", json.dumps(plan))
+                self.assertEqual(manager.start(plan, "condition", name), 1)
+                self.assertEqual(manager.start(plan, "condition", "finance-api"), 0)
+                self.assertEqual(plan["services"][name]["strategy_mode"], "isolated")
+                self.assertEqual(ctl.build_plan(names={name})["services"][name]["skip"], "disabled")
+                for publish in ("0", "1"):
+                    with self.assertRaisesRegex(ValueError, "isolated rollback"):
+                        self.plan(FERTILE_ENABLE_STRATEGY_SYNC="1", FERTILE_ENABLE_STRATEGY_PUBLISH=publish)
+                for old in (reader, writer):
+                    self.assertTrue(ctl.strategy_plan_changed(old))
+                    self.assertRaisesRegex(ValueError, "settings changed", ctl.local_environment, old)
+            web.unlink()
+            self.assertFalse(self.plan()[name]["skip"])
+            self.assertTrue(ctl.strategy_plan_changed(reader))
+            web = self.secret("web-database.env", private + "ordinary\n")
+            web.chmod(0o640)
+            self.assertEqual(self.plan()[name]["skip"], "invalid_database_configuration")
+
+    def test_rollback_root_and_persistent_record_isolate_an_implicit_reader(self):
+        name = "finance-strategy-sync"
+        self.secret("paper-strategies.conf", "private-fixture")
+        reader = self.plan()[name]
+        old = self.root / ("data-paper-rollback-" + "b" * 40)
+        old.mkdir()
+        for data in (old, old / "replay"):
+            settings = {"FERTILE_DATA_ROOT": str(data)}
+            service = self.plan(**settings)[name]
+            self.assertEqual((service["strategy_mode"], service["skip"]), ("isolated", "disabled"))
+            with self.assertRaisesRegex(ValueError, "isolated rollback"):
+                self.plan(**settings, FERTILE_ENABLE_STRATEGY_SYNC="1", FERTILE_ENABLE_STRATEGY_PUBLISH="1")
+        marker = self.root / "migration-rollback.sha"
+        marker.write_text("a" * 40 + "\n")
+        self.assertTrue(ctl.strategy_plan_changed(reader))
+        self.assertEqual(self.plan()[name]["strategy_mode"], "isolated")
+        marker.unlink()
+        self.assertFalse(ctl.strategy_plan_changed(reader))
+
     def test_automatic_consumer_is_visible_in_both_managers_and_on_missing_unit(self):
         import systemd_runtime as manager
 
@@ -337,6 +417,15 @@ class Services(unittest.TestCase):
             self.secret(path.name, "private-fixture")
             broken = manager.plan_for_release()["services"][name]
             self.assertEqual(broken["skip"], "missing_binary")
+            for publish in ("0", "1"):
+                with (
+                    patch.dict(os.environ, FERTILE_ENABLE_STRATEGY_SYNC="1", FERTILE_ENABLE_STRATEGY_PUBLISH=publish),
+                    patch.object(ctl, "daemon_pid", return_value=0),
+                ):
+                    partial = manager.plan_for_release()
+                    self.assertEqual(partial["services"][name]["skip"], "missing_binary")
+                    self.assertEqual(manager.start(partial, "condition", name), 1)
+                    self.assertEqual(manager.start(partial, "condition", "finance-api"), 0)
             script.touch()
             plan = manager.plan_for_release()
             service = plan["services"][name]

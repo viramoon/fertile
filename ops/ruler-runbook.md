@@ -480,7 +480,7 @@ scripts/fertile down
 
 隔离恢复和重启时同步与发布必须同时关闭。新版控制器会拒绝在 `web_rollback_<sha>` 库上启用策略同步。切回原实例前停掉隔离服务，先核对本机私有缓存、云盘目录和唯一发布端。保留隔离期间的新增版本，逐项审核后再在正式发布端登记。
 
-systemd 使用独立实例的启动配置和恢复目标，不复制策略凭据、不启用同步与发布。连接外部库时，在隔离实例的常规 web 凭据文件中配置只指向 `web_rollback_<sha>` 的 `DATABASE_URL`，`FERTILE_WEB_DATABASE` 使用默认值。按[普通服务器部署指南](../deploy/linux-server.md#systemd)安装指向旧版的 unit，启动前核对卷和数据库连接。原实例的配置文件保留供切回新版。
+systemd 使用独立实例的启动配置和恢复目标，不复制策略凭据。在支持策略同步的隔离实例中显式设置 `FERTILE_ENABLE_STRATEGY_SYNC=0` 和 `FERTILE_ENABLE_STRATEGY_PUBLISH=0`。连接外部库时，在隔离实例的常规 web 凭据文件中配置只指向 `web_rollback_<sha>` 的 `DATABASE_URL`，`FERTILE_WEB_DATABASE` 使用默认值。按[普通服务器部署指南](../deploy/linux-server.md#systemd)安装指向旧版的 unit，启动前核对卷和数据库连接。原实例的配置文件保留供切回新版。
 
 ## 重启与外部入口
 
