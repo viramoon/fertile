@@ -51,6 +51,10 @@ no_checkpoint order_permission paper_follow_required unsafe_path unsafe_policy u
 broker_error client_id_in_use duplicate_order_id invalid_client_id invalid_open_order invalid_position
 order_rejected paper_endpoint_required paper_sdk_version quote_permission unknown_timezone
 whole_share_rounding
+stop_loss trailing_stop take_profit holding_limit cooldown exit_priority held target_cap entry_limit
+opening_window volume_floor range_shock gap_shock session_drawdown session_flatten
+entry_votes exit_votes session_buy_count session_buy_budget position_value_limit
+inconsistent_minute invalid_paper_strategy minute_policy_required ledger_clock inconsistent_ledger strategy_not_verified
 """.split()
 )
 SOURCES = frozenset("ibkr binance_spot binance_usdm hyperliquid hyperliquid_spot statement".split())

@@ -59,6 +59,36 @@ class RuntimeRoot(unittest.TestCase):
 
 
 class FinanceReleaseArtifacts(unittest.TestCase):
+    def test_strategy_service_requires_executables_and_modules_in_its_release(self):
+        manifest = Path(__file__).resolve().parents[1] / "scripts/release-manifest.py"
+        with TemporaryDirectory() as directory:
+            release = Path(directory)
+            services = release / "fertile/deploy/services.yaml"
+            services.parent.mkdir(parents=True)
+            services.write_text("services:\n  - name: finance-strategy-sync\n")
+
+            def rejected_by(name):
+                result = subprocess.run(
+                    [sys.executable, manifest, "verify", release, "ref", "finance", "web", "frontend"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("missing", result.stderr)
+                self.assertIn(": " + name, result.stderr)
+
+            for name in ("bin/finance-strategy", "finance/scripts/finance-strategies",
+                         "finance/python/fertile_finance/domain/minute_strategy.py",
+                         "finance/python/fertile_finance/runtime/strategy_library.py"):
+                rejected_by(name)
+                asset = release / name
+                asset.parent.mkdir(parents=True, exist_ok=True)
+                asset.touch()
+                if not name.endswith(".py"):
+                    rejected_by(name)
+                    asset.chmod(0o700)
+            # The complete bundle is now past the strategy check.
+            rejected_by("bin/finance-api")
+
     def test_optional_finance_binaries_come_from_selected_cargo_targets(self):
         manifest = Path(__file__).resolve().parents[1] / "scripts/release-manifest.py"
         with TemporaryDirectory() as directory:
@@ -152,8 +182,12 @@ class RuntimePlan(unittest.TestCase):
         worker_volumes = {str(state / "backtests"): "rw", str(research): "ro"}
         self.assertEqual(services["finance-backtest-worker"]["volumes"], worker_volumes)
         self.assertEqual(services["finance-backtest-worker-f13"]["volumes"], worker_volumes)
+        self.assertEqual(services["finance-strategy-sync"]["volumes"], {
+            str(data / "private-strategies"): "rw",
+        })
         self.assertEqual(services["finance-api"]["volumes"], {
             **worker_volumes,
+            str(data / "private-strategies"): "rw",
             **{str(state / path): "ro" for path in (
                 "bars", "collector", "decisions", "factor-research", "market-projection", "market-wal",
             )},

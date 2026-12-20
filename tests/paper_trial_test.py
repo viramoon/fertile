@@ -569,6 +569,30 @@ class TrialTests(unittest.TestCase):
         self.assertIn("identity", value["failed"])
         self.assertIn("plan_mismatch", value["failed"])
 
+    def test_minute_strategy_buy_block_is_not_a_fill_or_a_holding_change(self):
+        f = self.f
+        f.samples()
+        f.change(f.decisions, "UPDATE trial_frames SET input_kind='ib_strategy'")
+        f.change(f.orders, "UPDATE executions SET filled=0 WHERE replay_offset=1")
+        f.change(f.orders, "UPDATE trial_attempts SET submitted=0 WHERE replay_offset=1")
+        f.change(f.orders, """UPDATE executions SET status='Filled', previous=0, delta=1,
+                     filled=1, price='15.25' WHERE replay_offset=2""")
+        f.change(f.orders, "UPDATE trial_attempts SET submitted=1 WHERE replay_offset=2")
+        for reason in analysis.BUY_BLOCKS:
+            f.change(f.orders, "UPDATE executions SET status=? WHERE replay_offset=1", (reason,))
+            value = f.build()
+            self.assertEqual(value["result"], "passed", value["failed"] + value["insufficient"])
+            self.assertEqual(value["paper"]["frames"]["timely"],210)
+            orders = value["paper"]["orders"]
+            self.assertEqual((orders["full"], orders["unchanged"], orders["risk_blocked"]), (2,207,1))
+            self.assertEqual(orders[reason], 1)
+            self.assertIn("买入风控阻断", "".join(report.text_report(value)))
+        f.change(f.orders, "UPDATE executions SET filled=1 WHERE replay_offset=1")
+        self.assertIn("order_outcome", f.build()["failed"])
+        f.change(f.orders, "UPDATE executions SET filled=0 WHERE replay_offset=1")
+        f.change(f.orders, "UPDATE executions SET status='session_buy_count',filled=0 WHERE replay_offset=11")
+        self.assertIn("order_outcome", f.build()["failed"])
+
     def test_structural_coherence_pending_from_before_window_partial_and_cancel(self):
         f = self.f
         f.samples()

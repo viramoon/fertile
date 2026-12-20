@@ -711,7 +711,14 @@ def service_command(root, action, name):
                 "unfinished restore; run scripts/restore.sh before restarting services"
             )
         radar = name == "finance-api" and installed_radar(root, unit)
-        if name in {"finance-api", "finance-accounts", "finance-options", "web", "diagnostics"}:
+        if name in {
+            "finance-api",
+            "finance-accounts",
+            "finance-options",
+            "finance-strategy-sync",
+            "web",
+            "diagnostics",
+        }:
             guards = installed_observation(root, unit, name)
             if (
                 radar

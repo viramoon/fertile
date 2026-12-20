@@ -98,6 +98,19 @@ def start(plan, action, name):
         os.execvpe(service["command"][0], service["command"], env)
 
 
+def strategy_mode_matches(pid, service):
+    # systemd rebuilds the plan on every status request. Check the worker
+    # actually running with this PID before reporting a change of mode.
+    if pid <= 0:
+        return False
+    expected = [os.fsencode(arg) for arg in service["command"][1:]]
+    try:
+        args = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return args[-len(expected) - 1 :] == [*expected, b""]
+
+
 def report(plan):
     states = unit_state(TARGET, *(service_unit(name) for name in plan["services"]))
     services = {}
@@ -122,8 +135,22 @@ def report(plan):
             if item["pid"] or state["ActiveState"] in ("active", "activating", "reloading"):
                 if service["skip"]:
                     item.update(enabled=True, state="CONFIG_DRIFT")
-                elif name in ("finance-accounts", "finance-api", "finance-options", "web") and (
-                    service.get("accounts_generation") or (UNIT_DIR / unit).is_file()
+                elif (
+                    name == "finance-strategy-sync"
+                    and item["state"] == "RUNNING"
+                    and not strategy_mode_matches(item["pid"], service)
+                ):
+                    item.update(state="CONFIG_DRIFT")
+                elif name in (
+                    "finance-accounts",
+                    "finance-api",
+                    "finance-options",
+                    "finance-strategy-sync",
+                    "web",
+                ) and (
+                    name == "finance-strategy-sync"
+                    or service.get("accounts_generation")
+                    or (UNIT_DIR / unit).is_file()
                 ):
                     try:
                         installed_observation(ctl.ROOT, unit, name)

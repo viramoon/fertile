@@ -47,7 +47,12 @@ TRADE_ARCHIVE = "binance-spot-trades"
 BAR_ARCHIVES = {"yahoo-daily", "ibkr-minute", "binance", "hyperliquid"}
 RESEARCH_METADATA = {"dataset.json", "yahoo-lineage.json"}
 IB_GATEWAY_STATE_DIRS = ("data/ibgateway", "data/ibgateway-live")
-PRIVATE_RUNTIME_DIRS = {"private-accounts", "private-diagnostics", "market-radar"}
+PRIVATE_RUNTIME_DIRS = {
+    "private-accounts",
+    "private-diagnostics",
+    "market-radar",
+    "private-strategies",
+}
 
 
 def check_backup_path(path):
@@ -55,7 +60,7 @@ def check_backup_path(path):
     # its private files or replace them during an in-place restore.
     require(
         PRIVATE_RUNTIME_DIRS.isdisjoint(path.parts),
-        "backup path overlaps a private account or diagnostic directory or market radar",
+        "backup path overlaps a private account or diagnostic directory, market radar or strategy cache",
     )
 
 
@@ -1007,7 +1012,7 @@ def check_restore_tree(path):
     for _, directories, _ in os.walk(path, onerror=raise_walk_error, followlinks=False):
         require(
             PRIVATE_RUNTIME_DIRS.isdisjoint(directories),
-            "restore would overwrite a private account or diagnostic directory",
+            "restore would overwrite a private account or diagnostic directory, market radar or strategy cache",
         )
 
 

@@ -371,7 +371,8 @@ class Snapshots(unittest.TestCase):
         data.mkdir()
         for name, filename in (("private-accounts", "ledger.sqlite3"),
                                ("market-radar", "options-v1.sqlite"),
-                               ("private-diagnostics", "finance-500000.jsonl")):
+                               ("private-diagnostics", "finance-500000.jsonl"),
+                               ("private-strategies", "example.json")):
             private = data / name
             private.mkdir()
             (private / filename).write_bytes(b"synthetic")
@@ -915,7 +916,7 @@ class UnreadableDirectories(unittest.TestCase):
             meta = backup.verify_restore(self.box, snapshot, None)
             for parent in ("finance-state/.old-instance", "finance-state/run-old",
                            "catalog/market-events/legacy", "research/.old", "finance-state/secrets"):
-                for name in ("private-accounts", "private-diagnostics", "market-radar"):
+                for name in ("private-accounts", "private-diagnostics", "market-radar", "private-strategies"):
                     with self.subTest(parent=parent, name=name):
                         private = self.box.data / parent / name
                         private.mkdir(parents=True)

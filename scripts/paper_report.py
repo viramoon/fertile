@@ -749,6 +749,18 @@ def panels(report):
                     orders.get("unverified_fills", 0),
                 ),
                 ("无需调仓", orders["unchanged"], "保留后未发送", orders["not_sent"]),
+                (
+                    "买入风控阻断",
+                    orders.get("risk_blocked", 0),
+                    "持仓金额超限",
+                    orders.get("position_value_limit", 0),
+                ),
+                (
+                    "买入次数已满",
+                    orders.get("session_buy_count", 0),
+                    "买入预算不足",
+                    orders.get("session_buy_budget", 0),
+                ),
                 ("部分成交", orders["partial"], "零成交撤单", orders["cancelled"]),
                 ("待确认，含窗口前", orders["unresolved_all_time"], "记录冲突", orders["invalid"]),
             ],

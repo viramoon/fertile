@@ -177,6 +177,74 @@ class Services(unittest.TestCase):
         self.assertRaises(ValueError, self.plan, FERTILE_ENABLE_ACCOUNTS="true")
         self.assertRaises(ValueError, self.plan, FERTILE_RUN_MODE="verbose")
 
+    def test_strategy_sync_is_private_pull_only_until_explicit_publication(self):
+        name = "finance-strategy-sync"
+        setting = {"FERTILE_ENABLE_STRATEGY_SYNC": "1"}
+        self.assertEqual(self.plan()[name]["skip"], "disabled")
+        self.assertTrue(self.plan(**setting)[name]["skip"])
+        path = self.secret("paper-strategies.conf", "synthetic-private-material")
+        enabled = self.plan(**setting)
+        self.assertFalse(enabled[name]["skip"])
+        self.assertIn("--pull-only", enabled[name]["command"])
+        self.assertEqual(enabled[name]["command"][0], str(self.release / "finance/scripts/finance-strategies"))
+        self.assertEqual(enabled[name]["env"]["FINANCE_PYTHON"], str(self.release / "runtime/venv/bin/python"))
+        self.assertEqual(enabled[name]["env"]["FINANCE_STRATEGY_BIN"], str(self.release / "bin/finance-strategy"))
+        for service, row in enabled.items():
+            self.assertEqual(str(self.data / "private-strategies") in row["volumes"],
+                             service in ("finance-api", name))
+            self.assertEqual(str(path) in row["command"], service == name)
+            self.assertNotIn("synthetic-private-material", json.dumps(row))
+            self.assertNotIn("FERTILE_ENABLE_STRATEGY_PUBLISH", row["env"])
+            self.assertNotIn("FERTILE_ENABLE_STRATEGY_SYNC", row["env"])
+        publish = self.plan(**setting, FERTILE_ENABLE_STRATEGY_PUBLISH="1")[name]
+        self.assertNotIn("--pull-only", publish["command"])
+        self.assertIn("--follow", publish["command"])
+        self.assertRaises(ValueError, self.plan, FERTILE_ENABLE_STRATEGY_PUBLISH="1")
+        self.assertRaises(ValueError, self.plan, FERTILE_ENABLE_STRATEGY_SYNC="true")
+        path.chmod(0o644)
+        self.assertEqual(self.plan(**setting)[name]["skip"], "invalid_credentials_permissions")
+        path.chmod(0o600)
+        alias = path.with_suffix(".backup")
+        alias.hardlink_to(path)
+        self.assertEqual(self.plan(**setting)[name]["skip"], "invalid_credentials_permissions")
+        path.unlink()
+        path.symlink_to(alias)
+        self.assertEqual(self.plan(**setting)[name]["skip"], "invalid_credentials_permissions")
+
+    def test_strategy_sync_restart_rejects_superseded_publication_mode(self):
+        import systemd_runtime as manager
+
+        self.secret("paper-strategies.conf", "synthetic-only")
+        path = self.root / "config/runtime.env"
+        name = "finance-strategy-sync"
+        path.write_text("FERTILE_ENABLE_STRATEGY_SYNC=1\nFERTILE_ENABLE_STRATEGY_PUBLISH=1\n")
+        publisher = self.plan()[name]
+        self.assertFalse(ctl.strategy_plan_changed(publisher))
+        self.assertNotIn("--pull-only", publisher["command"])
+        ctl.local_environment(publisher)
+        path.write_text("FERTILE_ENABLE_STRATEGY_SYNC=1\n")
+        consumer = self.plan()[name]
+        self.assertTrue(ctl.strategy_plan_changed(publisher))
+        self.assertFalse(ctl.strategy_plan_changed(consumer))
+        self.assertRaisesRegex(ValueError, "settings changed", ctl.local_environment, publisher)
+        self.assertRaisesRegex(
+            ValueError,
+            "settings changed",
+            ctl.check_observer_restart,
+            name,
+            publisher,
+            {"services": self.plan()},
+        )
+        for active in (consumer, publisher):
+            args = ["python", "-B", "-m", "fertile_finance.runtime.strategy_library", *active["command"][1:]]
+            with patch.object(Path, "read_bytes", return_value=b"\0".join(map(os.fsencode, args)) + b"\0"):
+                self.assertEqual(manager.strategy_mode_matches(42, publisher), active == publisher)
+                self.assertEqual(manager.strategy_mode_matches(42, consumer), active == consumer)
+        with patch.object(Path, "read_bytes", side_effect=FileNotFoundError):
+            self.assertFalse(manager.strategy_mode_matches(42, consumer))
+        path.write_text("FERTILE_ENABLE_STRATEGY_SYNC=0\n")
+        self.assertRaisesRegex(ValueError, "settings changed", ctl.local_environment, consumer)
+
     def test_offline_preflight_binds_secret_metadata_and_rejects_unavailable_configuration(self):
         worker = self.plan(FERTILE_ENABLE_ACCOUNTS="1")["finance-accounts"]
         with patch.object(
@@ -324,6 +392,35 @@ class Services(unittest.TestCase):
                 ):
                     self.assertTrue(ctl.account_plan_changed(unpinned["finance-api"]))
                     self.assertFalse(ctl.account_plan_changed(pinned["finance-api"]))
+
+    def test_strategy_status_checks_runtime_mode_and_installed_mounts(self):
+        import systemd_runtime as manager
+
+        name = "finance-strategy-sync"
+        self.secret("paper-strategies.conf", "synthetic-only")
+        service = self.plan(FERTILE_ENABLE_STRATEGY_SYNC="1")[name]
+        unit = units.service_unit(name)
+        states = {
+            units.TARGET: dict(ActiveState="active"),
+            unit: dict(ActiveState="active", MainPID="42", FragmentPath=str(units.UNIT_DIR / unit)),
+        }
+
+        def status():
+            return manager.report({"services": {name: service}})["services"][name]["state"]
+
+        with (
+            patch.object(manager, "unit_state", return_value=states),
+            patch.object(ctl, "observation_source", return_value={}),
+            patch.object(manager, "strategy_mode_matches", return_value=True) as mode,
+            patch.object(manager, "installed_observation") as guard,
+        ):
+            self.assertEqual(status(), "RUNNING")
+            guard.assert_called_once_with(self.root, unit, name)
+            guard.side_effect = RuntimeError("missing mount")
+            self.assertEqual(status(), "CONFIG_DRIFT")
+            guard.side_effect = None
+            mode.return_value = False
+            self.assertEqual(status(), "CONFIG_DRIFT")
 
     def test_disabled_setting_does_not_hide_a_running_systemd_worker(self):
         import systemd_runtime as manager

@@ -99,6 +99,8 @@ ENABLE_SETTINGS = {
     "FERTILE_ENABLE_MARKET_RADAR",
     "FERTILE_ENABLE_OPTION_HISTORY",
     "FERTILE_ENABLE_WEB_NOTIFIER",
+    "FERTILE_ENABLE_STRATEGY_SYNC",
+    "FERTILE_ENABLE_STRATEGY_PUBLISH",
 }
 ROLLBACK_DB_ENV_FILE = "web-rollback-database.env"
 IB_RUNTIME_SETTINGS = {"IB_GATEWAY_ADDRESS", "IB_GATEWAY_AUTO_RESTART_TIME"}
@@ -249,6 +251,36 @@ def check_secret(path):
     return ""
 
 
+def strategy_secret_problem():
+    path = ROOT / "secrets/paper-strategies.conf"
+    if problem := check_secret(path):
+        return problem
+    if path.resolve() != path or path.lstat().st_nlink != 1:
+        return "invalid_credentials_permissions"
+    return ""
+
+
+def strategy_plan_changed(service):
+    """Prevent an automatic restart from reusing a superseded publication grant."""
+    from runtime_root import read_settings
+
+    try:
+        settings = read_settings(ROOT / "config/runtime.env")
+        settings.update(service["strategy_overrides"])
+        source, data = market_data(settings)
+        publish = settings.get("FERTILE_ENABLE_STRATEGY_PUBLISH", "0")
+        return (
+            settings.get("FERTILE_ENABLE_STRATEGY_SYNC") != "1"
+            or publish not in ("0", "1")
+            or (publish == "0") != ("--pull-only" in service["command"])
+            or service["env"]["FERTILE_MARKET_SOURCE"] != source
+            or service["env"]["FERTILE_DATA_ROOT"] != str(data)
+            or bool(strategy_secret_problem())
+        )
+    except (OSError, ValueError, KeyError):
+        return True
+
+
 def radar_version(path):
     info = path.lstat()
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
@@ -317,6 +349,8 @@ def ibkr_selection(config):
 
 
 def local_environment(service):
+    if "strategy_overrides" in service and strategy_plan_changed(service):
+        raise ValueError("strategy sync settings changed. Rebuild the service plan")
     env = dict(service["env"])
     if service["env_file"]:
         settings = read_env(ROOT / "secrets" / service["env_file"], secret=True)
@@ -576,6 +610,14 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         pins = selections(ROOT, release)
     settings = runtime_settings()
     settings.update(settings_overrides or {})
+    strategy_sync = settings.get("FERTILE_ENABLE_STRATEGY_SYNC", "0")
+    strategy_publish = settings.get("FERTILE_ENABLE_STRATEGY_PUBLISH", "0")
+    if strategy_sync not in ("0", "1") or strategy_publish not in ("0", "1"):
+        raise ValueError("strategy sync settings must be 0 or 1")
+    if strategy_publish == "1" and strategy_sync != "1":
+        raise ValueError("strategy publication requires strategy sync")
+    if strategy_sync == "1" and "finance-strategy-sync" not in rows:
+        raise ValueError("selected release has no strategy sync service")
     accounts = settings.get("FERTILE_ENABLE_ACCOUNTS", "0")
     run_mode = settings.get("FERTILE_RUN_MODE", "normal")
     sync = bool(settings.get("FERTILE_LOG_REMOTE"))
@@ -788,6 +830,14 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             env["FERTILE_ACCOUNTS_PROBE"] = accounts
             env["FERTILE_OPTION_PROBE"] = "1" if options else "0"
             env["FERTILE_LOG_PROBE"] = "1" if sync else "0"
+        if name == "finance-strategy-sync" and not skip:
+            # Publication is a separate opt-in, never inferred from possession
+            # of an OAuth configuration or a successful read of the directory.
+            skip = strategy_secret_problem()
+            if cmd[-1] != "--pull-only":
+                raise ValueError("strategy sync service must default to pull-only")
+            if strategy_publish == "1":
+                cmd.pop()
         if name == "diagnostics":
             if not sync and run_mode == "normal":
                 skip = "disabled"
@@ -946,6 +996,17 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             live_url=expand(row["live"]) if row.get("live") else None,
             ready_url=expand(row["ready"]) if row.get("ready") else None,
         )
+        if name == "finance-strategy-sync":
+            services[name]["strategy_overrides"] = {
+                key: settings[key]
+                for key in (
+                    "FERTILE_ENABLE_STRATEGY_SYNC",
+                    "FERTILE_ENABLE_STRATEGY_PUBLISH",
+                    "FERTILE_MARKET_SOURCE",
+                    "FERTILE_DATA_ROOT",
+                )
+                if key in os.environ or key in (settings_overrides or {})
+            }
         if "FINANCE_MARKET_RADAR_FILE" in env:
             services[name]["market_radar_version"] = radar_version(
                 ROOT / "secrets/market-radar.yaml"
@@ -1622,6 +1683,13 @@ def check_observer_restart(name, service, plan):
     if (
         not current
         or current["skip"]
+        or (
+            name == "finance-strategy-sync"
+            and (
+                service["command"] != current["command"]
+                or service.get("strategy_overrides") != current.get("strategy_overrides")
+            )
+        )
         or any(
             current.get(key) != service.get(key)
             for key in (
@@ -1898,6 +1966,13 @@ def report():
                 and account_plan_changed(svc)
             ):
                 state = "CONFIG_DRIFT"
+            if (
+                confirmed
+                and name == "finance-strategy-sync"
+                and info.get("pid")
+                and strategy_plan_changed(svc)
+            ):
+                state = "CONFIG_DRIFT"
             services[name] = dict(
                 enabled=svc["enabled"],
                 state=state,
@@ -2149,6 +2224,7 @@ def main():
                     raise ValueError("market radar setting changed. Run fertile ensure first")
                 preflight_market_radar(svc)
             if args.action == "restart" and args.name in (
+                "finance-strategy-sync",
                 "finance-accounts",
                 "finance-options",
                 "diagnostics",

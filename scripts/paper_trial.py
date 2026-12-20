@@ -132,7 +132,7 @@ HALTS = {
     ),
     "strategy": (
         "计划、目标或断点不一致",
-        "checkpoint_regressed inconsistent_bundle_frame inconsistent_target_count inconsistent_target_time plan_changed target_changed unapproved_target route_mismatch",
+        "checkpoint_regressed inconsistent_minute invalid_paper_strategy minute_policy_required strategy_not_verified inconsistent_bundle_frame inconsistent_target_count inconsistent_target_time plan_changed target_changed unapproved_target route_mismatch",
     ),
     "risk": (
         "价格、金额或仓位限制",
@@ -143,7 +143,7 @@ HALTS = {
     "fill": ("部分成交、撤销或减仓未完成", "incomplete_fill incomplete_reduction"),
     "uncertain": (
         "订单回报不明或冲突",
-        "inconsistent_fill invalid_open_order order_unconfirmed order_mismatch unknown_fill",
+        "inconsistent_fill inconsistent_ledger ledger_clock invalid_open_order order_unconfirmed order_mismatch unknown_fill",
     ),
     "other": ("其他拦截，需在本机核对", ""),
 }
@@ -502,7 +502,7 @@ def radar_checks(report, conf, instant, last, fetch):
         valid = (
             last is not None
             and last["following"] == 1
-            and last["input_kind"] == "ib_minutes"
+            and last["input_kind"] in ("ib_minutes", "ib_strategy")
             and 0 <= delay <= 180
             and -1 <= age(current, last["at_ns"]) <= 180
         )

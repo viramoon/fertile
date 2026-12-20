@@ -58,7 +58,17 @@ MINUTES = (
     "positions",
 )
 REVIEW = ("universe", "complete", "partial", "unknown", "via_scanner", "via_flow", "via_premarket")
-OUTCOMES = ("unchanged", "not_sent", "full", "partial", "cancelled", "pending", "invalid")
+BUY_BLOCKS = ("position_value_limit", "session_buy_count", "session_buy_budget")
+OUTCOMES = (
+    "unchanged",
+    "not_sent",
+    "risk_blocked",
+    "full",
+    "partial",
+    "cancelled",
+    "pending",
+    "invalid",
+)
 
 
 def require(valid):
@@ -359,6 +369,12 @@ def outcome(row):
         return "invalid"
     if status == "pending" and filled is None:
         return "pending"
+    if status in BUY_BLOCKS:
+        return (
+            "risk_blocked"
+            if row["delta"] > 0 and type(filled) is int and filled == 0
+            else "invalid"
+        )
     if status == "not_sent" and filled == 0:
         return "not_sent"
     if (
@@ -477,7 +493,7 @@ def ledger_summary(data, start, end, conf, days, calendar, failed, unknown):
                 lag = frame["at_ns"] - event
                 minute = moment.hour * 60 + moment.minute
                 timely = (
-                    frame["input_kind"] == "ib_minutes"
+                    frame["input_kind"] in ("ib_minutes", "ib_strategy")
                     and conf["paper_input"] == "minute"
                     and event % (60 * NS) == 0
                     and 0 <= lag <= 180 * NS
@@ -611,6 +627,10 @@ def ledger_summary(data, start, end, conf, days, calendar, failed, unknown):
                 failed.add("holding_changed")
             if kind in ("full", "unchanged"):
                 positions[row["instrument"]] = (row["con_id"], row["target"])
+            elif kind == "risk_blocked":
+                # A terminal no-send uses the actual pre-check inventory.
+                positions[row["instrument"]] = (row["con_id"], row["previous"])
+                orders[row["status"]] += 1
             if row["plan"] != plan:
                 failed.add("plan_mismatch")
             if kind in ("invalid", "not_sent", "partial", "cancelled", "pending"):
@@ -644,7 +664,8 @@ def ledger_summary(data, start, end, conf, days, calendar, failed, unknown):
                             and prior_frame["event_ns"] == row["signal_ns"]
                             and prior_frame["following"] == 1
                             and prior_frame["plan_sha256"] == plan
-                            and prior_frame["input_kind"] == ("session" if daily else "ib_minutes")
+                            and prior_frame["input_kind"]
+                            in (("session",) if daily else ("ib_minutes", "ib_strategy"))
                             and 0 <= prior_frame["at_ns"] - event_ns <= (900 if daily else 180) * NS
                             and prior_frame["at_ns"]
                             <= int(row["created_ns"])
