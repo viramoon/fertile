@@ -52,7 +52,7 @@ SESSION="$HOME/paper-observation"
 install -d -m 700 "$SESSION"
 ```
 
-仅首次创建 SDK 环境和计划。已有文件先核对内容及摘要，勿在试跑中覆盖。
+确认 `SESSION` 在数据根与备份树之外。仅首次创建 SDK 环境和计划。已有文件先核对内容及摘要，勿在试跑中覆盖。预检须使用此处的独立计划副本，不能直接指定缓存里的文件。
 
 ```sh
 uv venv --python "$FINANCE_PYTHON" "$SESSION/sdk"
@@ -110,16 +110,18 @@ sha256sum "$SESSION/plan.json"
 
 多因子分钟策略的策略文件与授权文件彼此独立。`plan_sha256` 使用上面核验过的完整文件摘要。`policy.json` 须在上例基础上另加 `max_session_buys`（正整数，最多 10000）及 `max_session_buy_usd`（正金额字符串）。把示例中的标的、合约、股数和额度替换为实际获批值，不能照抄。执行器按纽约日历日汇总该账户的持久账本。已发送的部分成交及撤单仍按全额预留并占用一次，卖出不返还。策略的日内入场次数计算模型子策略入场，与实际提交次数分开。
 
-仅在独立执行会话中以私有渠道注入 `IB_ALLOWED_ACCOUNT`，格式为 DU 后接数字。不要将账户和执行环境写到通用 `runtime.env`、仓库、命令行参数或日志中。登录密码留在 Gateway。下列检查不会调用提交接口。先离线检查，再于交易时段探测。
+仅在独立执行会话中以私有渠道注入 `IB_ALLOWED_ACCOUNT`，格式为 DU 后接数字。不要将账户和执行环境写到通用 `runtime.env`、仓库、命令行参数或日志中。登录密码留在 Gateway。下列检查不会调用提交接口。先离线检查，再于交易时段探测。以下两条命令用于固定版和角色版分钟策略，事先将 `TRADE_TARGET` 设为已审批计划的唯一交易标的。旧版 SMA 单独检查，省略两条命令中的 `--minute-plan` 及其路径。
 
 ```sh
 export FINANCE_EXECUTION_PYTHON="$SESSION/sdk/bin/python"
 export IB_ACCOUNT_MODE=paper IB_PAPER_GATEWAY_ADDRESS=127.0.0.1:4003
 export IB_TRADER_CLIENT_ID=93 IB_QUOTE_CLIENT_ID=94
 unset IB_GATEWAY_ADDRESS
-"$finance/finance-execute" --mode paper --policy "$SESSION/policy.json" --check
-"$finance/finance-execute" --mode paper --policy "$SESSION/policy.json" --probe SPY.ARCA
+"$finance/finance-execute" --mode paper --policy "$SESSION/policy.json" --minute-plan "$SESSION/plan.json" --check
+"$finance/finance-execute" --mode paper --policy "$SESSION/policy.json" --minute-plan "$SESSION/plan.json" --probe "${TRADE_TARGET:?需核准的单一交易目标}"
 ```
+
+核对两次回执中的 `minute_plan`。只有 `verified` 表示已经核验本次所选分钟文件。遇到 `cache_only`、`not_checked` 或缺少此字段时，先检查运行版本、参数和本地缓存。`approved` 仅统计授权表内的合约数，不能单独证明分钟计划有效。该参数仅适用于检查与探测，不能带入跟随或仅对账命令。
 
 `--check` 检查本机配置、SDK 与未决。若已有未决，先按下文对账。`--probe` 在专用会话读取唯一账户、未结、持仓、合约、时段、最小价格变动和实时双边报价。返回 `order_permission=unverified` 是预期行为。只有明确启用执行后在券商端看到对应 Paper 回报才能验证写权限。
 
@@ -129,7 +131,7 @@ unset IB_GATEWAY_ADDRESS
 
 在专用进程管理环境分别保持以下三个前台进程。前两项不读取执行账户配置，不发送委托。保留各自退出码和受限日志，避免进程随 SSH 会话一起退出。可用运行账户持有的独立终端复用会话。主机重启后先对账，再恢复跟随。按顺序启动，勿将三个长驻命令顺序粘贴在同一终端。监控器会检查进程心跳和数据。当前版本不会替你创建可写网关或自动重启下单进程。
 
-启动前，按已批准的绑定在发布目录外准备私有采集配置。可复制当前发布的 `finance/config/collector/ib-cloudbox.yaml` 作为格式起点，将 `instruments` 完整替换为目标和所有股票、ETF 参考的合约标识，保留主交易所后缀。核对 `source: ib`、`bar_spec: 1-MINUTE-LAST` 和实时权限。指数走雷达，不填入采集列表。在 `config/runtime.env` 将 `FINANCE_COLLECTOR_CONFIG` 设为私有配置的绝对路径。按运维流程加载后逐一核对实际订阅及最新分钟。更改绑定、雷达常驻名单或行情席位文件均不会自动更改采集订阅。
+启动前，按已批准的绑定在发布目录外准备私有采集配置。可复制当前发布的 `finance/config/collector/ib-cloudbox.yaml` 作为格式起点，将 `instruments` 完整替换为目标和所有股票、ETF 参考的合约标识，保留主交易所后缀。采集器会把后缀直接传给 IB。准备计划与回测记录时优先采用已核对的 IB 主市场名称，避免将其他市场编码直接当作 IB 名称。若需更换后缀，重新核对全部角色与计划摘要。核对 `source: ib`、`bar_spec: 1-MINUTE-LAST` 和实时权限。指数走雷达，不填入采集列表。在 `config/runtime.env` 将 `FINANCE_COLLECTOR_CONFIG` 设为私有配置的绝对路径。按运维流程加载后逐一核对实际订阅及最新分钟。更改绑定、雷达常驻名单或行情席位文件均不会自动更改采集订阅。
 
 第一步，先启动本机分钟转换。仅读取实时采集器确认持久化的已收盘柱，检查交易日历、心跳、采集目录、授权、序号及水位。只从最新一根开始，缺口会停止。等待创建流文件。
 

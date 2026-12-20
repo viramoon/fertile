@@ -12,8 +12,7 @@ import unittest
 
 import yaml
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
-sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import market_seats as seats
 
@@ -74,7 +73,7 @@ class ImportTests(unittest.TestCase):
             [
                 sys.executable,
                 "-B",
-                str(SCRIPTS / "market_seats.py"),
+                seats.__file__,
                 "--snapshot",
                 str(self.snapshot),
                 "--secrets",
@@ -197,6 +196,49 @@ class ImportTests(unittest.TestCase):
                 expected = yaml.safe_load(text)
                 expected.update(core=POLICY["core"], budget=POLICY["budget"])
                 self.assertEqual(yaml.safe_load(content), expected)
+
+    def test_indentless_core_from_default_yaml_dump(self):
+        broker = {"access": {"license": "synthetic"}, "client_id": 96}
+        base = {"core": ["OLD", "EXTRA"], "ib": broker}
+        dumped = yaml.safe_dump(base)
+        self.assertIn("core:\n- OLD", dumped)
+        for text in (
+            dumped,
+            yaml.safe_dump({"ib": broker, "core": base["core"]}, sort_keys=False).rstrip(),
+            "---\r\n" + dumped.replace("\n", "\r\n") + "...\r\n",
+            "".join("  " + line for line in dumped.splitlines(keepends=True)),
+            yaml.safe_dump(dict(base, budget={"reserve": 2})),
+        ):
+            with self.subTest(text=text):
+                candidate, scanner = seats.prepare(text.encode(), POLICY)
+                self.assertEqual(scanner, 0)
+                self.assertEqual(
+                    yaml.safe_load(candidate),
+                    {"ib": broker, "core": POLICY["core"], "budget": POLICY["budget"]},
+                )
+        self.base.write_text(dumped)
+        self.assertEqual(self.invoke(accepted=True)["core"], 2)
+        self.assertEqual(yaml.safe_load(self.output.read_bytes())["core"], POLICY["core"])
+
+    def test_bom_and_comments_before_local_grants(self):
+        grant = yaml.safe_dump({"ib": {"access": {"license": "synthetic"}, "client_id": 96}})
+        for old in (
+            grant,
+            "# keep local grant notes\n" + grant,
+            "---\n# keep local grant notes\n" + grant + "...\n",
+            "core:\n- OLD\n# keep local grant notes\n" + grant,
+            "budget:\n  reserve: 3\n# keep local grant notes\n" + grant,
+            "core:\n  - OLD\r\n# keep local grant notes\r\n" + grant,
+        ):
+            with self.subTest(text=old):
+                content, _ = seats.prepare(old.encode("utf-8-sig"), POLICY)
+                self.assertEqual(content, seats.prepare(old.encode(), POLICY)[0])
+                expected = yaml.safe_load(old)
+                expected.update(core=POLICY["core"], budget=POLICY["budget"])
+                self.assertEqual(yaml.safe_load(content), expected)
+                if "#" in old:
+                    note_and_grant = old[old.index("#") : old.index("ib:") + len(grant)]
+                    self.assertIn(note_and_grant.encode(), content)
 
     def test_refuse_ambiguous_yaml_and_impossible_scanner(self):
         for text in (

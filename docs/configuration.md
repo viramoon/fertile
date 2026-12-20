@@ -65,7 +65,7 @@
 
 首次补齐配置或工具后，supervisord 执行 `scripts/fertile ensure` 重建计划，systemd 重启 `fertile-finance-strategy-sync.service`。若进程已在运行，临时断网或令牌失效后会自行重试。启用发布前及每次变更 OAuth 权限后，先用只读模式核对文件数和获批版本的完整摘要。成功返回的空清单也会更新回执，详见[远端清单变化](../ops/accounts-diagnostics.md#同步与固定版本的日志)。变更模式、数据根、数据库或发布机前先停止原进程，确认已停。修改配置不会中止正在进行的发布。数据根改变后还需重新安装 systemd 单元。出现 `CONFIG_DRIFT` 时先核对运行模式、启动时的环境覆盖和挂载点，再核对上传计数与核验时间。
 
-v1 的固定文档与 v2 的角色模板都按同一套规范字节和摘要同步。若旧版同步器看到未知版本，将拒绝整个批次。先升级所有读取、上传、校验和执行端，或用全新私有目录和独立空缓存试迁移。回退前恢复原版专用目录和原缓存。不要把新旧目录绑定到同一个缓存。目录只存由编译器登记的版本对象。研究数据、快照、运行绑定草稿与授权分目录，执行批准和账本留在本机。详见[按版本固定计划](../ops/paper-trial.md#固定计划)。
+v1 的固定文档与 v2 的角色模板都按同一套规范字节和摘要同步。若旧版同步器看到未知版本，将拒绝整个批次。先升级所有读取、上传、校验和执行端，或用全新私有目录和独立空缓存试迁移。回退前恢复原版专用目录和原缓存，另按[诊断版本切换](../ops/accounts-diagnostics.md#诊断版本切换)保全日志并复核读取能力。不要把新旧目录绑定到同一个缓存。目录只存由编译器登记的版本对象。研究数据、快照、运行绑定草稿与授权分目录，执行批准和账本留在本机。详见[按版本固定计划](../ops/paper-trial.md#固定计划)。
 
 授权配置文件、同步目标和回执只供相应的进程使用。不要与 `FERTILE_BACKUP_REMOTE`、`FERTILE_LOG_REMOTE` 复用目录或配置。参阅[试跑固定步骤](../ops/paper-trial.md#固定计划)和[试跑排障](../ops/accounts-diagnostics.md#分钟策略排障)。
 
@@ -163,31 +163,35 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 
 席位文件采用 UTF-8 JSON 对象，字段固定。版本 `apiVersion` 为 `fertile.finance/market-seats/v1`，`kind` 为 `MarketSeats`，`as_of` 为 `YYYY-MM-DD`。另有以下两项。
 
-- `core` 为不重复的雷达代码数组，数量必须等于 `budget.core`。按本机已确认的交易所、品种、币种与合约身份逐项核验。雷达只按集合分配，数组顺序不保证连接顺序。证券、现金指数、期权根、期货根及具体月份不能相互替代。
-- `budget` 中 `lines` 为分配总量，`reserve` 为其他消费者预留。常驻、锁定、盘前、到期、异动分别对应 `core`、`locked`、`premarket`、`expiring`、`flow`，可选 `scanner`。以上各池加预留必须正好等于总量。另填 `hold_minutes` 与 `replacement_margin` 控制轮换。全部字段为非负整数。指定扫描配额须有本机 `ib.scanner`。开启扫描而省略配额时，按服务规则从盘前和异动合计调出至多 20 条，来源不足就拒绝候选。
+- `core` 为非空且不重复的雷达代码数组，数量必须等于 `budget.core`。按本机已确认的交易所、品种、币种与合约身份逐项核验。雷达只按集合分配，数组顺序不保证连接顺序。证券、现金指数、期权根、期货根及具体月份不能相互替代。
+- `budget` 中 `lines` 为分配总量，`reserve` 为其他消费者预留。常驻、锁定、盘前、到期、异动分别对应 `core`、`locked`、`premarket`、`expiring`、`flow`，可选 `scanner`。以上各池加预留必须正好等于总量。另填 `hold_minutes`（0 至 390）与 `replacement_margin`（0 至 100）控制轮换。全部字段为非负整数。指定扫描配额须有本机 `ib.scanner`。开启扫描而省略配额时，按服务规则从盘前和异动合计调出至多 20 条，来源不足就拒绝候选。
+
+工具返回的 `radar` 是雷达可用总量上限，`reserve` 不可借用。各池配额仅决定分配偏好，空位可借，持仓和手动锁定优先于核心。若受保护的标的过多，常驻标的也可能被挤出。运行前逐项核对实际分配。返回的 `scanner` 是扫描候选的优先配额，值为 0 时仍可能使用空位。要关闭扫描，应在本机删除 `ib.scanner` 并在快照中省略 `budget.scanner`。
 
 从唯一审批的 Drive 文件取得原始字节，放在工作树外的独立 0700 目录。使用单独保存的审批摘要。下列命令假设已加载实例环境，设置了 `FERTILE_ROOT`、`FERTILE_DATA_ROOT`，并在本机核实所有私有路径和当前权限。工具要求快照和原配置都是同一运行用户持有的 0600 单链接普通文件，路径绝对且不经过符号链接。YAML 不接受别名、锚点、重复键、合并键和自定义标签。
 
+首次升级时，先在已核准的总仓检出目录按[部署手册](../ops/ruler-runbook.md)准备环境。将 `candidate` 设为目标发布的完整提交 SHA，执行 `scripts/fertile build --ref "$candidate" --stage-only`。仅在暂存和清单验证成功后继续。旧 `current` 尚无席位工具。若单独固定 `finance-api`，以该服务实际将使用的完整发布为准。候选生成工具、下方预检程序与配置目录须来自同一目标发布，先确认它支持外置常驻集合。
+
 ```sh
-release=$(readlink -f "$FERTILE_ROOT/current")
+release="$FERTILE_ROOT/releases/${candidate:?需核准的目标发布提交}"
 private="$FERTILE_ROOT/secrets"
 "$FERTILE_ROOT/tools/supervisor/bin/python" -B "$release/fertile/scripts/market_seats.py" \
   --snapshot "$APPROVED_SEATS_FILE" --sha256 "$APPROVED_SEATS_SHA256" \
   --lines "$CONFIRMED_LINES" --reserve "$OTHER_CLIENTS_PEAK" --secrets "$private"
 ```
 
-`--lines` 是账户已确认上限，`--reserve` 是不小于 1 的最小保留量。独立计入 TWS、采集、执行报价、其他客户端与切换重叠的峰值。每个期权或期货合约单独核算，不按根计整条链。不要假设跨客户端自动去重。历史补数速率、扫描榜名额和行情深度还需单独核对。只有已分配并通过时效检查的订阅才能提供实时观察。
+确认账户上限 `--lines` 和最小保留量 `--reserve`。取值必须符合 `1 ≤ --reserve ≤ budget.reserve < budget.lines ≤ --lines ≤ 2000`。独立计入 TWS、采集、执行报价、其他客户端与切换重叠的峰值。每个期权或期货合约单独核算，不按根计整条链。不要假设跨客户端自动去重。历史补数速率、扫描榜名额和行情深度还需单独核对。只有已分配并通过时效检查的订阅才能提供实时观察。
 
-工具只在同目录新建一次 `market-radar.candidate.yaml`，只替换 `core` 和 `budget`。本机 `ib`、`theta`、授权、锁定、关注和交易时段继续沿用，最多 64 KiB。失败时先核对摘要、预留量、扫描分配和文件权限。若候选已存在，先归档并复核，不覆盖。在同一受限终端检查候选与原文件差异。使用当前发布的离线解析器核对其余配置，沿用运行实例的 IB 模式和环境。
+工具只在同目录新建一次 `market-radar.candidate.yaml`，只替换 `core` 和 `budget`。本机 `ib`、`theta`、授权、锁定、关注和交易时段继续沿用，最多 64 KiB。失败时先核对摘要、预留量、扫描分配和文件权限。若候选已存在，先归档并复核，不覆盖。在同一受限终端检查候选与原文件差异。使用目标发布的离线解析器核对其余配置。下例仅适用于目标行情源为 `ib` 的实例。先从实例确认并导出实际生效的 `FERTILE_PROFILE`、`FERTILE_DATA_ROOT`、`FERTILE_RESEARCH_ROOT` 和 `IB_ACCOUNT_MODE`，保留相同的本机许可环境。
 
 ```sh
-FERTILE_MARKET_SOURCE=ib FERTILE_PROFILE=stable \
+FERTILE_MARKET_SOURCE=ib \
   FINANCE_CONFIG_DIR="$release/finance/config" \
   FINANCE_MARKET_RADAR_FILE="$private/market-radar.candidate.yaml" \
   "$release/bin/finance-api" check-market-radar
 ```
 
-预检不连接券商，不证明权限或实际容量。操作员复核快照日期、原配置未变、执行白名单、持仓和外部用量。在维护窗口按现有配置发布流程安装候选并重建计划。保留上一个获批文件供回退。上线后核对占用峰值、受保护标的、拒权、延迟与挤出，不能只看文件里的额度。
+预检不连接券商，不证明权限或实际容量。操作员复核快照日期、原配置未变、执行白名单、持仓和外部用量。在维护窗口按现有配置发布流程安装候选并重建计划。启用期权历史的 systemd 实例更换雷达文件后还需按[安装流程](../deploy/linux-server.md)重新生成并安装单元，再核对 API 与期权写入服务使用同一代配置。保留上一个获批文件供回退。上线后核对占用峰值、受保护标的、拒权、延迟与挤出，不能只看文件里的额度。
 
 ### 期权历史与热力图
 

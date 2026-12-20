@@ -42,6 +42,53 @@ def check_version(release, version):
     )
 
 
+def preflight(release, data):
+    from test_target_execution import PaperAdapterTests, SYMBOL
+    from fertile_finance.runtime import execution, strategy_library as library
+    from fertile_finance.runtime.execution_checks import Halt
+
+    fixture = PaperAdapterTests()
+    policy = data.parent / "policy.json"
+    path = data.parent / "plan.json"
+    state = data / "finance-state/decisions"
+    try:
+        fixture.setUp()
+        with patch.dict(
+            os.environ,
+            FERTILE_DATA_ROOT=str(data),
+            FINANCE_STRATEGY_BIN=str(release / "bin/finance-strategy"),
+        ):
+            plan = library.checked_file(path)
+            assert not state.exists()
+            offline = execution.preflight(data, policy, None, minute_plan=path)
+            assert offline["minute_plan"] == "verified" and offline["orders"] == 0
+            fixture.trade.connect.assert_not_called()
+            probe = execution.preflight(data, policy, SYMBOL, minute_plan=path)
+            assert probe["minute_plan"] == "verified" and probe["approved"] == 1
+            assert probe["orders"] == 0 and probe["order_permission"] == "unverified"
+            assert fixture.trade.connect.called
+            fixture.trade.reset_mock()
+            if plan.instruments is not None:
+                pin = data / "private-strategies/.bindings" / (plan.content_sha256 + ".json")
+                offline_pin = pin.with_suffix(".offline")
+                pin.rename(offline_pin)
+                try:
+                    for symbol in (None, SYMBOL):
+                        try:
+                            execution.preflight(data, policy, symbol, minute_plan=path)
+                        except Halt as error:
+                            assert str(error) == "strategy_not_verified"
+                        else:
+                            raise AssertionError("missing private binding accepted")
+                finally:
+                    offline_pin.rename(pin)
+                fixture.trade.connect.assert_not_called()
+            assert not fixture.messages and not state.exists()
+    finally:
+        fixture.doCleanups()
+    print("PASS minute preflight before the first decision, no ledger or submitted order")
+
+
 def execute(release, data, stamp, previous):
     from test_target_execution import ACCOUNT, PaperAdapterTests
     from fertile_finance.runtime import execution, paper_gateway
@@ -246,6 +293,7 @@ def observe(release, sdk, base, roles):
         FERTILE_RUN_MODE="observation",
     )
     plan = publish(base, data, roles)
+    subprocess.run([sdk, "-B", SCRIPT, release, "--preflight", data], check=True, timeout=30)
     replay = base / "stream.ndjson"
     folder = data / "finance-state/decisions"
     opened = feed.timestamp("2025-11-28T14:30:00Z")
@@ -380,7 +428,9 @@ if __name__ == "__main__":
         patch.object(socket.socket, "connect", disabled),
         patch.object(socket, "create_connection", disabled),
     ):
-        if sys.argv[2] == "--execute":
+        if sys.argv[2] == "--preflight":
+            preflight(release, Path(sys.argv[3]))
+        elif sys.argv[2] == "--execute":
             execute(release, Path(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]))
         else:
             with TemporaryDirectory() as directory:

@@ -188,7 +188,9 @@ def scanner_capacity(ib, budget):
 
 
 def prepare(original, snapshot):
-    text = original.decode("utf-8")
+    # Strip a leading BOM before inserting a new top-level key. The original
+    # bytes are still used for the unchanged-file check at publication.
+    text = original.decode("utf-8-sig")
     root, fields, preserved = decode(text)
     scanner = scanner_capacity(fields["ib"], snapshot["budget"])
     # Replace only the two managed YAML values. Re-encoding the other keys
@@ -202,18 +204,31 @@ def prepare(original, snapshot):
             continue
         old = fields[name]
         require(isinstance(old, kind), "radar_fields")
-        start, end = old.start_mark, old.end_mark
+        start, stop = old.start_mark, old.end_mark.index
         if not old.flow_style:
-            value += "\n" + " " * end.column
-        changes.append((start.index, end.index, value))
+            # A block sequence may align its dashes with the parent key.
+            # Its replacement is a flow value and must be indented instead.
+            if isinstance(old, SequenceNode) and start.column == root.start_mark.column:
+                value = "  " + value
+            # A block's end mark can include comments introducing the next
+            # local field. Stop at its last value, retaining line breaks.
+            require(old.value, "radar_fields")
+            last = old.value[-1] if isinstance(old, SequenceNode) else old.value[-1][1]
+            stop = last.end_mark.index
+            while stop > start.index and text[stop - 1].isspace():
+                stop -= 1
+        changes.append((start.index, stop, value))
     if missing:
-        pos = root.start_mark.index
         if root.flow_style:
-            pos += 1
+            pos = root.start_mark.index + 1
             insertion = ", ".join(missing) + ", "
         else:
-            join = "\n" + " " * root.start_mark.column
-            insertion = join.join(missing) + join
+            # Insert before the document terminator. Keep the first key
+            # immediately after any local comments that introduce it.
+            pos = root.end_mark.index
+            indent = " " * root.start_mark.column
+            prefix = "\n" if root.end_mark.column else ""
+            insertion = prefix + "".join(indent + item + "\n" for item in missing)
         changes.append((pos, pos, insertion))
     for start, end, replacement in sorted(changes, reverse=True):
         text = text[:start] + replacement + text[end:]
