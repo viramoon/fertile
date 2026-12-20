@@ -307,10 +307,12 @@ class Options(unittest.TestCase):
 
         plan = ctl.build_plan(release=release, names={RADAR, WRITER})
         api = plan["services"][RADAR]
-        port = ephemeral_port()
         env = dict(ctl.local_environment(api), FINANCE_API_BIND_HOST="127.0.0.1",
-                   FINANCE_API_PORT=str(port), TOKIO_WORKER_THREADS="2")
+                   TOKIO_WORKER_THREADS="2")
         self.no_seed_ledger(release, env)
+        # Choose the API port after reserving the loopback paper endpoint.
+        port = ephemeral_port()
+        env["FINANCE_API_PORT"] = str(port)
         listening = f"finance-api listening on 127.0.0.1:{port}".encode()
         with (
             patch.dict(os.environ, {"PATH": TEST_PATH}),
