@@ -282,6 +282,9 @@ class Options(unittest.TestCase):
         env.update(FINANCE_MARKET_RADAR_FILE=str(combined), IB_ACCOUNT_MODE="paper",
                    IB_GATEWAY_ADDRESS="127.0.0.1:" + str(reserved.getsockname()[1]))
         universe = self.root / "approved.csv"
+        # The production importer refuses any group or other permissions,
+        # including on a runner whose default umask is 0022.
+        universe.touch(mode=0o600, exist_ok=False)
         universe.write_text("symbol,venue,asset\nEXAMPLE,NASDAQ,stock\n")
         init = subprocess.run([
             release / "finance/scripts/finance-ingest", "--data-root", self.data, "init",
