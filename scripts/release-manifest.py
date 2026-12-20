@@ -85,6 +85,20 @@ def main():
         return
     directory, ref, finance, web, frontend, *extra = args
     root = Path(directory)
+    services = root / "fertile/deploy/services.yaml"
+    # Releases predating the worker may use plain YAML rather than JSON.
+    if services.is_file() and b"finance-options" in services.read_bytes():
+        worker = root / "finance/scripts/finance-options"
+        if not worker.is_file() or not os.access(worker, os.X_OK):
+            raise ValueError("missing deployment executable: finance-options")
+        for name in (
+            "fertile/scripts/option_preflight.py",
+            "finance/python/fertile_finance/runtime/options.py",
+            "finance/python/fertile_finance/data_layer/option_history/runner.py",
+            "finance/sql/option-research.sql",
+        ):
+            if not (root / name).is_file():
+                raise ValueError(f"missing option history deployment file: {name}")
     for name in (
         "bin/finance-api",
         "bin/finance-collector",

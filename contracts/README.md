@@ -15,6 +15,8 @@
 
 当日候选与线路、按日翻页的大单、两日公布 OI 使用 `/api/v1/market/radar`、`/api/v1/market/radar/alerts`、`/api/v1/market/radar/interest`。独立的 IBKR OPRA 接收时间轴使用 `/api/v1/options/open-interest`。web 要求管理员行情权限，保留十进制字符串与缺测信息。按[配置说明](../docs/configuration.md#市场雷达)验收。T3c 在临时 PostgreSQL 和真实服务二进制上追加[合成日线用例](../tests/t3c_radar.py)，检查权限、错误参数、关闭的网络来源和候选可用性。
 
+[期权热力图](../ops/option-history.md)复用管理员只读网关，新增 `/api/v1/market/radar/heatmap`、`/api/v1/market/radar/prints` 和 `/api/v1/market/radar/reconciliation`。按实际根、纽约交易日、到期日、千分位行权价及 Call/Put 定位。大额数量、序号、金额和纳秒时刻通过精确文本传递。查询不发起补录。web 契约共享等价的参数和响应组件，省略可选查询参数的默认 `required: false`。
+
 ## 验证
 
 检出 fertile 对应的子模块，使用锁定的 Rust（含 rustfmt）、Node 和 pnpm，准备 JDK 17 或更高版本（含 `javac`）、`unzip`、`patch` 和 `flock`。T3a 回归使用 Python 3 和 `PyYAML==6.0.3`。Integration 通过 `scripts/setup-supervisor.sh` 安装锁定依赖，文档门禁的子进程从同一虚拟环境的解释器路径启动。在仓库根目录运行下列命令。

@@ -8,6 +8,8 @@
 
 ## 数据与位置
 
+[期权研究与雷达](option-history.md)的 `market-radar` 私有目录不进入本机或远端普通备份。遇到旧数据根嵌在备份候选树内时，备份和就地恢复会拒绝覆盖私有目录。需按原授权在独立路径恢复或重新获取数据。加密诊断日志只保留受控状态，不包含逐笔库。
+
 - PostgreSQL 17 使用 `pg_dump --format=custom --create` 导出整个 web 库，包含表、数据、自增序列和数据库级权限。集群角色、服务器扩展或自定义表空间须在目标 PG 实例先准备好。
 - 从 `$FERTILE_DATA_ROOT/finance-state/` 保存业务状态。SQLite 数据库使用在线备份接口和 `quick_check`，包含 WAL 中已提交的记录。进行中的作业临时目录、锁文件与 SQLite sidecar 会被排除。
 - 本机 F3 行情以产品的原子 `checkpoint.json` 为准，保存本机获准留存的 WAL、访问策略与质量记录。已封段按清单核验，活动段只复制该截点的已提交字节。写入端继续追加或封段时，新记录留给下一次备份。投影、写锁和 `.seek` 索引由运行程序重建。快照发布与恢复预检均核对段清单、连续范围和已提交长度。设置了 `FERTILE_BACKUP_WAL_BIN` 或部署中有 `current/bin/finance-market-wal` 时，还用原生读取器复核 `local_durable`。在独立恢复机上也应提供对应版本的读取器。

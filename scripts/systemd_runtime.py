@@ -38,6 +38,11 @@ def plan_for_release():
         raise ValueError("systemd launcher must be in a built release under FERTILE_ROOT/releases")
     names = tuple(row["name"] for row in host_rows(release))
     plan = ctl.build_plan(release=release, names=names, use_pins=True)
+    if (
+        plan["services"].get("finance-api", {}).get("option_generation")
+        and "finance-options" not in names
+    ):
+        raise ValueError("option history service is missing from this release")
     if tuple(plan["services"]) != names:
         raise ValueError("the release manifest disagrees with the systemd core service order")
     return plan
@@ -72,6 +77,10 @@ def start(plan, action, name):
             ctl.preflight_account_worker(plan)
         if name == "finance-api":
             ctl.preflight_market_radar(service)
+            if service.get("option_generation"):
+                ctl.preflight_observer("finance-options", plan["services"]["finance-options"])
+        if name == "finance-options":
+            ctl.preflight_option_radar(plan)
         if name == "postgres":
             subprocess.run([service["command"][0], "init"], env=service["env"], check=True)
         if name == "web":
@@ -113,7 +122,7 @@ def report(plan):
             if item["pid"] or state["ActiveState"] in ("active", "activating", "reloading"):
                 if service["skip"]:
                     item.update(enabled=True, state="CONFIG_DRIFT")
-                elif name in ("finance-accounts", "finance-api", "web") and (
+                elif name in ("finance-accounts", "finance-api", "finance-options", "web") and (
                     service.get("accounts_generation") or (UNIT_DIR / unit).is_file()
                 ):
                     try:

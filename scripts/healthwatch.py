@@ -11,6 +11,8 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -705,6 +707,77 @@ class Delivery:
             self.result = result("failed", "delivery failed: " + type(exc).__name__)
 
 
+def option_collection(root, service):
+    """Read a single numeric heartbeat. Never read the option or trade tables."""
+    from runtime_root import market_data, read_settings
+
+    failure = result("failed", "option collector unavailable")
+    if not service or service.get("state") != "RUNNING":
+        return failure
+    try:
+        settings = read_settings(root / "config/runtime.env")
+        for key in ("FERTILE_DATA_ROOT", "FERTILE_MARKET_SOURCE"):
+            if key in os.environ:
+                settings[key] = os.environ[key]
+        _, data = market_data(root, settings)
+        base = data / "market-radar"
+        path = base / "options-v1.sqlite"
+        if path.resolve() != path:
+            return failure
+        sidecars = [path.with_name(path.name + suffix) for suffix in ("-wal", "-shm", "-journal")]
+        for entry in (base, path, *sidecars):
+            try:
+                info = entry.lstat()
+            except FileNotFoundError:
+                if entry in sidecars:
+                    continue
+                raise
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return failure
+            if entry == base and not stat.S_ISDIR(info.st_mode):
+                return failure
+            if entry != base and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+                return failure
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
+            row = db.execute(
+                "SELECT pid,updated_ns,min_free_mb,blocked,retrying,due,pending "
+                "FROM option_health WHERE id=1"
+            ).fetchone()
+        if not row or not all(type(n) is int for n in row):
+            return failure
+        pid, updated, minimum, blocked, retrying, due, pending = row
+        age = time.time_ns() - updated
+        if (
+            not 0 <= age <= 300_000_000_000
+            or pid != service["pid"]
+            or pid <= 0
+            or not 128 <= minimum <= 10_000_000
+            or any(n < 0 or n > 10000 for n in row[3:])
+        ):
+            return result("failed", "option collector heartbeat invalid or stale")
+        low = shutil.disk_usage(base).free < minimum * 1024**2
+        detail = "option collection current"
+        if low:
+            detail = "option storage low"
+        elif blocked:
+            detail = "option collection blocked"
+        elif retrying:
+            detail = "option collection retrying"
+        return measured(
+            not (blocked or retrying or low),
+            detail,
+            blocked=blocked,
+            retrying=retrying,
+            due=due,
+            pending=pending,
+            age_seconds=age // 1_000_000_000,
+        )
+    except (KeyError, OSError, RuntimeError, ValueError, sqlite3.Error):
+        return failure
+
+
 def observe(root, conf, backup, delivery, once):
     checks = {}
     report = None
@@ -728,6 +801,14 @@ def observe(root, conf, backup, delivery, once):
             )
             deployment = None
             checks["market:fresh"] = result("failed", "status unavailable")
+        rows = report.get("services") if isinstance(report, dict) else None
+        writer = rows.get("finance-options") if isinstance(rows, dict) else None
+        if not isinstance(writer, dict):
+            writer = None
+        if os.environ.get("FERTILE_OPTION_PROBE") == "1" or (
+            writer and writer.get("state") != "disabled"
+        ):
+            checks["options:collection"] = option_collection(root, writer)
         if conf.get("paper_trial"):
             checks.update(paper_trial.observe(root, conf, report, now(), http_json))
             paper_trial.closed_market(checks, report, conf, http_json)

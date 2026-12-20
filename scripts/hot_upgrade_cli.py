@@ -259,6 +259,8 @@ class Systemd:
             raise ValueError("account deployment and service plan disagree")
         if checked.get("FERTILE_SYSTEMD_ACCOUNT_GENERATION") != service.get("accounts_generation"):
             raise ValueError("account configuration generation changed. Reinstall systemd units")
+        if checked.get("FERTILE_SYSTEMD_OPTION_GENERATION") != service.get("option_generation"):
+            raise ValueError("option configuration generation changed. Reinstall systemd units")
 
     def check_radar(self, service):
         unit, _ = self.unit("finance-api")
@@ -585,10 +587,15 @@ def upgrade(args, hook):
                 raise ValueError("accounts configuration changed. Run fertile ensure first")
             if running.get("market_radar_version") != current.get("market_radar_version"):
                 raise ValueError("market radar configuration changed. Run fertile ensure first")
+            if running.get("option_generation") != current.get("option_generation"):
+                raise ValueError("option history configuration changed. Run fertile ensure first")
         if name == "finance-api":
             if isinstance(manager, Systemd):
                 manager.check_radar(candidate)
             ctl.preflight_market_radar(candidate)
+            if candidate.get("option_generation"):
+                writer = ctl.build_plan(names={"finance-options"})["services"]["finance-options"]
+                ctl.preflight_observer("finance-options", writer)
         if name in READER_ENV:
             if isinstance(manager, Systemd):
                 manager.check_accounts(name, candidate)

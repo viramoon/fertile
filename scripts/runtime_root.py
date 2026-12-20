@@ -112,6 +112,39 @@ def account_generation(root, source):
     return hashlib.sha256("\x00".join(parts).encode()).hexdigest()
 
 
+def option_history_enabled(settings):
+    value = settings.get("FERTILE_ENABLE_OPTION_HISTORY", "0")
+    if value not in ("0", "1"):
+        raise ValueError("FERTILE_ENABLE_OPTION_HISTORY must be 0 or 1")
+    if value == "1" and (
+        settings.get("FERTILE_ENABLE_MARKET_RADAR") != "1"
+        or settings.get("FERTILE_MARKET_SOURCE", "ib") != "ib"
+    ):
+        raise ValueError("option history requires the market radar and a non-replay source")
+    return value == "1"
+
+
+def option_generation(root):
+    """Pin both private files together. The system installer only inspects metadata."""
+    directory = root / "secrets"
+    if directory.resolve() != directory or not directory.is_dir():
+        raise ValueError("invalid private configuration directory")
+    parts = []
+    for name in ("market-radar.yaml", "option-history.json"):
+        info = (directory / name).lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_size > 1024 * 1024
+        ):
+            raise ValueError("invalid option configuration permissions or size")
+        parts.append(
+            str((name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        )
+    return hashlib.sha256("\x00".join(parts).encode()).hexdigest()
+
+
 def service_volumes(row, settings):
     """Share the opt-in volume selection between both process managers."""
     volumes = dict(row.get("volumes", {}))
@@ -120,6 +153,11 @@ def service_volumes(row, settings):
         if row["name"] != "finance-api" or radar != "${data}/market-radar":
             raise ValueError("invalid market radar volume")
         volumes[radar] = "rw"
+    options = row.get("options_volume")
+    if options and option_history_enabled(settings):
+        if row["name"] != "finance-options" or options != "${data}/market-radar":
+            raise ValueError("invalid option history volume")
+        volumes[options] = "rw"
     accounts = row.get("accounts_volume")
     if accounts and settings.get("FERTILE_ENABLE_ACCOUNTS") == "1":
         if row["name"] != "finance-api" or accounts != "${data}/private-accounts":

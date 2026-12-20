@@ -28,6 +28,15 @@ components:
       finance-projector: {module: fertile_finance.market_projector, wal_command: current/bin/finance-market-wal, status: optional, enable_env: FERTILE_ENABLE_FINANCE_PROJECTOR, default_enabled: false}
       # finance API / worker 首次打开现有 SQLite 队列时建立 F14 的公开分页索引 jobs_legacy_id。
       finance-backtest-worker: {command: current/finance/scripts/finance-backtest-worker, indicator_command: current/bin/finance-strategy, lease_seconds: 15}
+      finance-options:
+        command: current/finance/scripts/finance-options
+        args: ["--config", "${root}/secrets/option-history.json", "--data-root", "${data}", sync, "--follow"]
+        enable_env: FERTILE_ENABLE_OPTION_HISTORY
+        default_enabled: false
+        private_file: secrets/option-history.json
+        private_storage: "${data}/market-radar/options-v1.sqlite"
+        backup: false
+        probe: options:collection
       finance-accounts: {command: current/finance/scripts/finance-accounts, args: [--follow], enable_env: FERTILE_ENABLE_ACCOUNTS, default_enabled: false, read_only: true, private_file: secrets/accounts.json, private_storage: "${data}/private-accounts", backup: false}
       finance-backtest-worker-f13: {status: integration-template, default_enabled: false}
       finance-live-decision: {command: current/finance/scripts/finance-decision, status: integration-template, required_args: [--plan, --replay], default_enabled: false}
@@ -41,7 +50,8 @@ components:
       private_storage: "${data}/market-radar"
       backup: false
       preflight: current/bin/finance-api check-market-radar
-      routes: [/api/v1/market/radar, /api/v1/market/radar/alerts, /api/v1/market/radar/interest]
+      routes: [/api/v1/market/radar, /api/v1/market/radar/alerts, /api/v1/market/radar/interest, /api/v1/market/radar/heatmap, /api/v1/market/radar/prints, /api/v1/market/radar/reconciliation]
+      option_dashboard: /options/heatmap
       dashboard: /market/radar
       legacy_interest: /api/v1/options/open-interest
     health: {live: /healthz/live, ready: /healthz/ready, market: /api/v1/market/status}

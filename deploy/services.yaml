@@ -120,6 +120,19 @@
       "limits": {"nofile": 1024, "stop_seconds": 75}
     },
     {
+      "name": "finance-options", "systemd": true, "role": "auxiliary",
+      "availability": "finance-options", "enable_setting": "FERTILE_ENABLE_OPTION_HISTORY",
+      "directory": "${release}/finance",
+      "command": [
+        "${release}/finance/scripts/finance-options", "--config", "${root}/secrets/option-history.json",
+        "--data-root", "${data}", "sync", "--follow"
+      ],
+      "requires_bins": ["${release}/runtime/venv/bin/python"],
+      "requires_files": ["${release}/finance/python/fertile_finance/runtime/options.py", "${release}/finance/sql/option-research.sql"],
+      "options_volume": "${data}/market-radar",
+      "limits": {"nofile": 1024, "stop_seconds": 75}
+    },
+    {
       "name": "finance-accounts", "systemd": true, "role": "auxiliary",
       "availability": "finance-accounts", "enable_setting": "FERTILE_ENABLE_ACCOUNTS",
       "directory": "${release}/finance",

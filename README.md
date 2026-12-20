@@ -4,6 +4,8 @@ fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部�
 
 [市场雷达](docs/configuration.md#市场雷达) 可选启用。从仪表盘进入 `/market/radar` 看盘前候选、IBKR 扫描榜单与底层覆盖、3 分钟异动、ThetaData 全期限大单与每日 OI、0DTE 和盘后漏报。无需账户可打开 `/market/radar?market=replay`，或用 `/market/radar?market=replay&view=scan` 直接试用扫描。IBKR OPRA 的两日接收时间轴和 0DTE 专注面板另见 `/options/interest?market=replay`。
 
+[期权热力图与采集核验](ops/option-history.md) 从仪表盘进入 `/options/heatmap`，按实际期权根、交易日、行权价与到期日查询。可用 `/options/heatmap?market=replay` 离线体验。受管补录默认关闭，实收、当日顺序和次日两种历史配对分别保留。
+
 ## 开发机快速安装
 
 在总仓根目录按任务选择一条命令。新机器没有 `just` 时可直接使用 Bash，安装会按需初始化缺失的子模块。

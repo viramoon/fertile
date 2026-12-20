@@ -78,7 +78,7 @@ TRACE = re.compile(r"[a-f0-9]{32}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
 SERVICES = frozenset(
     """
-    postgres finance-api web web-notifier finance-accounts finance-collector
+    postgres finance-api web web-notifier finance-accounts finance-options finance-collector
     finance-collector-hyperliquid finance-backtest-worker finance-projector
     finance-live-decision ib-gateway xvfb healthwatch diagnostics
 """.split()
@@ -94,6 +94,7 @@ PROBES = frozenset(
         "service:ib-gateway:ib-key",
         "accounts:fresh",
         "accounts:reconciliation",
+        "options:collection",
         "diagnostics:heartbeat",
         "diagnostics:finance",
         "diagnostics:sync",
