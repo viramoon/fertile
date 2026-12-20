@@ -625,6 +625,73 @@ class TrialTests(unittest.TestCase):
         f.samples()
         self.assertEqual(f.build()["result"], "passed")
 
+    def test_short_window_does_not_replace_a_first_check_with_a_later_retry(self):
+        f = self.blocked_buy(2)
+        opened, _ = analysis.window(*next(iter(f.cal.items())))
+        cut = opened + timedelta(seconds=63)
+        f.change(f.orders, """INSERT INTO trial_attempts
+                 SELECT at_ns+3000000000,replay_offset,plan_sha256,result,0,targets,policy
+                 FROM trial_attempts WHERE replay_offset=1""")
+        f.change(f.orders, """UPDATE executions SET created_ns=CAST(created_ns AS INTEGER)+2000000000
+                 WHERE replay_offset=1""")
+        for start, checks in ((f.start, 211), (cut, 210)):
+            failed = set()
+            data, _ = analysis.ledger_summary(f.data, start, f.end, f.conf, [], f.cal, failed, set())
+            self.assertIn("order_time", failed)
+            self.assertEqual(data["orders"]["risk_blocked"], 1)
+            self.assertEqual(data["attempts"]["checked"], checks)
+
+    def test_block_after_cut_checks_original_target_count_and_submission(self):
+        f = self.blocked_buy(2)
+        opened, _ = analysis.window(*next(iter(f.cal.items())))
+        cut = opened + timedelta(seconds=63)
+        f.change(f.orders, "UPDATE trial_attempts SET at_ns=at_ns+3000000000 WHERE replay_offset=1")
+        f.change(f.orders, """UPDATE executions SET created_ns=CAST(created_ns AS INTEGER)+2000000000
+                 WHERE replay_offset=1""")
+        for targets, submitted in ((0, 0), (2, 0), (1, 1), (1, 0)):
+            with self.subTest(targets=targets, submitted=submitted):
+                f.change(f.orders, "UPDATE trial_attempts SET targets=?,submitted=? WHERE replay_offset=1",
+                         (targets, submitted))
+                failed = set()
+                data, _ = analysis.ledger_summary(f.data, cut, f.end, f.conf, [], f.cal, failed, set())
+                self.assertEqual(data["orders"]["risk_blocked"], 1)
+                self.assertEqual(failed, set() if (targets, submitted) == (1, 0) else {"target_mismatch"})
+        f.change(f.decisions, "UPDATE trial_frames SET targets=2 WHERE replay_offset=1")
+        f.change(f.orders, "UPDATE trial_attempts SET targets=2 WHERE replay_offset=1")
+        failed = set()
+        analysis.ledger_summary(f.data, cut, f.end, f.conf, [], f.cal, failed, set())
+        self.assertIn("target_mismatch", failed)
+
+    def test_previous_block_must_have_a_valid_clock_and_a_matching_decision(self):
+        f = self.blocked_buy(2)
+        opened, _ = analysis.window(*next(iter(f.cal.items())))
+        cut = opened + timedelta(seconds=90)
+        f.change(f.orders, "UPDATE executions SET created_ns='1' WHERE replay_offset=1")
+        failed = set()
+        analysis.ledger_summary(f.data, cut, f.end, f.conf, [], f.cal, failed, set())
+        self.assertIn("order_time", failed)
+        f.change(f.orders, """UPDATE executions SET created_ns=CAST(signal_ns AS INTEGER)+2000000001
+                 WHERE replay_offset=1""")
+        f.change(f.decisions, "UPDATE execution_targets SET shares='2' WHERE replay_offset=1")
+        failed = set()
+        analysis.ledger_summary(f.data, cut, f.end, f.conf, [], f.cal, failed, set())
+        self.assertIn("target_mismatch", failed)
+
+    def test_previous_block_cannot_borrow_a_future_or_other_plan_check(self):
+        f = self.blocked_buy(2)
+        opened, _ = analysis.window(*next(iter(f.cal.items())))
+        cut = opened + timedelta(seconds=90)
+        f.change(f.orders, """INSERT INTO trial_attempts
+                 SELECT ?,replay_offset,plan_sha256,result,0,targets,policy
+                 FROM trial_attempts WHERE replay_offset=1""", (analysis.epoch_ns(f.end) + 1,))
+        f.change(f.orders, """UPDATE trial_attempts SET plan_sha256=?
+                 WHERE replay_offset=1 AND at_ns<?""", ("e" * 64, analysis.epoch_ns(cut)))
+        missing = set()
+        data, _ = analysis.ledger_summary(f.data, cut, f.end, f.conf, [], f.cal, set(), missing)
+        self.assertIn("missing_execution_receipt", missing)
+        self.assertEqual(data["orders"]["risk_blocked"], 0)
+        self.assertEqual(data["attempts"]["checked"], 209)
+
     def test_new_signal_after_a_block_is_not_an_already_satisfied_repeat(self):
         f = self.blocked_buy(3)
         f.change(f.orders, "DELETE FROM trial_attempts WHERE replay_offset=2")
