@@ -643,6 +643,67 @@ class TrialTests(unittest.TestCase):
             row = orders.execute("SELECT * FROM executions WHERE replay_offset=1").fetchone()
             self.assertEqual(analysis.outcome(row), "invalid")
 
+    def test_blocked_position_carries_over_the_report_boundary(self):
+        f = self.blocked_buy(2)
+        day, close = next(iter(f.cal.items()))
+        opened, _ = analysis.window(day, close)
+
+        def read(start):
+            failed = set()
+            data, _ = analysis.ledger_summary(f.data, start, f.end, f.conf, [], f.cal, failed, set())
+            return failed, data["orders"]
+
+        cut = opened + timedelta(seconds=90)
+        failed, orders = read(cut)
+        self.assertNotIn("holding_changed", failed)
+        self.assertEqual(orders["risk_blocked"], 0)
+        # The first in-window check falsely claims that the blocked buy
+        # reached its target. A shorter report must still catch this.
+        f.change(f.orders, """UPDATE executions SET previous=1,delta=0,status='unchanged',
+                     filled=0,price=NULL WHERE replay_offset=2""")
+        f.change(f.orders, "UPDATE trial_attempts SET submitted=0 WHERE replay_offset=2")
+        for start in (f.start, cut):
+            with self.subTest(start=start):
+                failed, orders = read(start)
+                self.assertIn("holding_changed", failed)
+                self.assertEqual(orders["position_changes"], 1)
+
+    def test_first_block_in_window_must_match_a_fill_before_the_window(self):
+        f = self.f
+        day, close = next(iter(f.cal.items()))
+        opened, _ = analysis.window(day, close)
+        cut = opened + timedelta(seconds=90)
+        f.change(f.decisions, "UPDATE trial_frames SET input_kind='ib_strategy'")
+        f.change(f.decisions, "UPDATE execution_targets SET shares='2' WHERE replay_offset=2")
+        f.change(f.orders, """UPDATE executions SET status='position_value_limit',price='15.25',
+                 previous=1,target=2,delta=1,filled=0 WHERE replay_offset=2""")
+        failed = set()
+        analysis.ledger_summary(f.data, cut, f.end, f.conf, [], f.cal, failed, set())
+        self.assertEqual(failed, set())
+        f.change(f.orders, "UPDATE executions SET previous=0,delta=2 WHERE replay_offset=2")
+        f.change(f.orders, """UPDATE executions SET previous=0,delta=1,price='15.25',
+                 status='Filled',filled=1 WHERE replay_offset=3""")
+        f.change(f.orders, "UPDATE trial_attempts SET submitted=1 WHERE replay_offset=3")
+        data, _ = analysis.ledger_summary(f.data, cut, f.end, f.conf, [], f.cal, failed, set())
+        self.assertIn("holding_changed", failed)
+        self.assertEqual(data["orders"]["position_changes"], 1)
+
+    def test_blocked_buys_require_an_exact_positive_limit(self):
+        f = self.blocked_buy(2)
+        for price in (None, "", "0", "0.000", "-1.23", "+1", "02.25", "1e1",
+                      "NaN", "Infinity", "1" * 29, "0." + "1" * 28, "invalid"):
+            with self.subTest(price=price):
+                f.change(f.orders, "UPDATE executions SET price=? WHERE replay_offset=1", (price,))
+                failed = set()
+                analysis.ledger_summary(f.data, f.start, f.end, f.conf, [], f.cal, failed, set())
+                self.assertIn("order_outcome", failed)
+        for price in ("15.2500", "0." + "1" * 27, "1", "1" * 28):
+            with self.subTest(valid=price):
+                f.change(f.orders, "UPDATE executions SET price=? WHERE replay_offset=1", (price,))
+                failed = set()
+                analysis.ledger_summary(f.data, f.start, f.end, f.conf, [], f.cal, failed, set())
+                self.assertEqual(failed, set())
+
     def test_structural_coherence_pending_from_before_window_partial_and_cancel(self):
         f = self.f
         f.samples()

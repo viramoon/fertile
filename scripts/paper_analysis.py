@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 import hashlib
 import json
 import re
@@ -372,11 +373,20 @@ def outcome(row):
     if status == "pending" and filled is None:
         return "pending"
     if status in BUY_BLOCKS:
-        return (
-            "risk_blocked"
-            if row["delta"] > 0 and type(filled) is int and filled == 0
-            else "invalid"
-        )
+        # The executor journals the checked limit even when it sends nothing.
+        # Match the producer's positive, plain DecimalText without exposing it.
+        price = row["price"]
+        if (
+            row["delta"] > 0
+            and type(filled) is int
+            and filled == 0
+            and isinstance(price, str)
+            and len(price) - ("." in price) <= 28
+            and re.fullmatch(r"(0|[1-9][0-9]*)(\.[0-9]+)?", price)
+            and Decimal(price) > 0
+        ):
+            return "risk_blocked"
+        return "invalid"
     if status == "not_sent" and filled == 0:
         return "not_sent"
     if (
@@ -389,6 +399,15 @@ def outcome(row):
         if status != "Filled":
             return "partial" if filled else "cancelled"
     return "invalid"
+
+
+def confirmed_holding(row, kind):
+    if kind in ("full", "unchanged"):
+        return row["con_id"], row["target"]
+    if kind == "risk_blocked":
+        # A terminal no-send preserves the actual pre-check inventory.
+        return row["con_id"], row["previous"]
+    return None
 
 
 def ledger_summary(data, start, end, conf, days, calendar, failed, unknown):
@@ -678,15 +697,28 @@ def ledger_summary(data, start, end, conf, days, calendar, failed, unknown):
             orders[kind] += 1
             # A dedicated Paper account should show the previous confirmed
             # target as inventory on the next observation of this instrument.
-            prior_holding = positions.pop(row["instrument"], None)
+            symbol = row["instrument"]
+            if symbol not in positions:
+                # A shorter window must not make a previously blocked buy
+                # look like a fill. Use creation time for the same cutoff
+                # as this report, including orders for earlier signals.
+                before = broker.execute(
+                    """SELECT * FROM executions WHERE instrument=?
+                    AND CAST(created_ns AS INTEGER) < ?
+                    ORDER BY CAST(created_ns AS INTEGER) DESC, replay_offset DESC LIMIT 1""",
+                    (symbol, start_ns),
+                ).fetchone()
+                if before and before["plan"] == plan:
+                    before_kind = outcome(before)
+                    if before["status"] in BUY_BLOCKS and before_kind != "risk_blocked":
+                        failed.add("order_outcome")
+                    positions[symbol] = confirmed_holding(before, before_kind)
+            prior_holding = positions.get(symbol)
             if prior_holding is not None and prior_holding != (row["con_id"], row["previous"]):
                 orders["position_changes"] += 1
                 failed.add("holding_changed")
-            if kind in ("full", "unchanged"):
-                positions[row["instrument"]] = (row["con_id"], row["target"])
-            elif kind == "risk_blocked":
-                # A terminal no-send uses the actual pre-check inventory.
-                positions[row["instrument"]] = (row["con_id"], row["previous"])
+            positions[symbol] = confirmed_holding(row, kind)
+            if kind == "risk_blocked":
                 orders[row["status"]] += 1
             if row["plan"] != plan:
                 failed.add("plan_mismatch")
