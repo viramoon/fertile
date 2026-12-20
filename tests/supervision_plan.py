@@ -861,6 +861,47 @@ class RuntimePlan(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 ctl.local_environment(web)
 
+    def test_old_strategy_worker_restarts_through_current_isolation_guard(self):
+        release, _ = self.releases()
+        name = "finance-strategy-sync"
+        scripts = release / "fertile/scripts"
+        shutil.copytree(ctl.SCRIPTS, scripts, dirs_exist_ok=True)
+        (scripts / "supervision.py").write_text("print('old launcher')\n")
+        manifest = release / "fertile/deploy/services.yaml"
+        doc = json.loads(manifest.read_text())
+        row = next(row for row in doc["services"] if row["name"] == name)
+        row.pop("auto_pull")
+        row["command"] = ["/bin/echo", "worker", "--pull-only"]
+        manifest.write_text(json.dumps(doc))
+        secrets = self.root / "secrets"
+        secrets.mkdir(mode=0o700)
+        config = secrets / "paper-strategies.conf"
+        config.touch(mode=0o600)
+        database = secrets / "web-database.env"
+        database.touch(mode=0o600)
+        url = "DATABASE_URL=postgresql://app:private-test@localhost/"
+        database.write_text(url + "web\n")
+        env = {"PATH": os.defpath, "FERTILE_ROOT": str(self.root), "FERTILE_MARKET_SOURCE": "replay",
+               "FERTILE_ENABLE_STRATEGY_SYNC": "1", "FERTILE_ENABLE_STRATEGY_PUBLISH": "1"}
+        with patch.dict(os.environ, env, clear=True), patch.object(ctl.shutil, "which", return_value="/bin/true"):
+            programs = self.rendered_programs(ctl.build_plan(names={name}))
+        command = shlex.split(programs["program:" + name]["command"])
+        self.assertNotIn("private-test", ctl.SNAPSHOT.read_text())
+        self.assertEqual(Path(command[1]).read_bytes(), (ctl.SCRIPTS / "supervision.py").read_bytes())
+
+        def launch():
+            return subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
+
+        first = launch()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(first.stdout, "worker\n")
+        database.write_text(url + "web_rollback_" + "c" * 40 + "\n")
+        retry = launch()
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertEqual(retry.stdout, "")
+        self.assertIn("strategy sync settings changed", retry.stderr)
+        self.assertNotIn("private-test", retry.stderr)
+
     def test_automatic_backup_selects_web_target_without_rendering_credentials(self):
         self.releases()
         url = "postgresql://fixture:synthetic@example.invalid:55444/external_web?sslmode=verify-full"

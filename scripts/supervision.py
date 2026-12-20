@@ -914,8 +914,7 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         skip = "" if row.get("enabled", True) else "disabled"
         setting = row.get("enable_setting")
         if name == "finance-strategy-sync":
-            # Older bundles launch their own controller, whose restart guard
-            # requires the original explicit sync setting.
+            # Preserve the original opt-in policy of older deployment manifests.
             if strategy == "auto_pull" and not (
                 rows[name].get("auto_pull") is True and row.get("auto_pull") is True
             ):
@@ -1249,8 +1248,10 @@ def render(plan, *, reuse=False):
     for idx, (name, svc) in enumerate(plan["services"].items(), 1):
         if svc["skip"]:
             continue
-        # Only processes using the external rollback URL need the validating launcher.
-        controller = SCRIPTS if svc.get("rollback_external_database") else runtime / "scripts"
+        # Use the controller's isolation checks even when restarting an older bundle.
+        # The actual worker and its dependencies still come from the release.
+        validate = svc.get("rollback_external_database") or name == "finance-strategy-sync"
+        controller = SCRIPTS if validate else runtime / "scripts"
         if controller not in launchers:
             code = (controller / "supervision.py").read_text()
             child_script = (
