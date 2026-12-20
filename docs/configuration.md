@@ -157,6 +157,8 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 
 ### 期权历史与热力图
 
+底层可用 IBKR 独立建库，期权可按根单独启用 1 分钟 OHLC。重点根、实时池、数据授权和网页核验见[分钟历史与空洞图](../ops/minute-coverage.md)。
+
 `finance-options` 仅经本机已登录的 Terminal HTTP 取数。配置、初始建库、收盘补录、低盘保护和验收见[操作手册](../ops/option-history.md)。监管启动时锁定两份私有文件的版本，校验授权标识、端口、现有数据库和已选发布，变更后须重新生成服务计划。雷达的实收连接由 finance-api 独占。历史采集不占 IBKR 行情线，不接触交易凭据。
 
 ### IBKR 市场扫描
