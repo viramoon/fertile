@@ -15,17 +15,18 @@ from zipfile import ZipFile
 
 import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import admin_transaction as trx
 import approved_wheels as wheels
 import release_approval as approval
+import release_bundle as bundle
 from release_control import REPOSITORY, archive_name
 from release_identity import digest
 from release_observe import summarize
 import verify_candidate as candidate
 
+ROOT = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
 SUM = "c" * 64
 WHEEL = "b" * 64
@@ -67,6 +68,10 @@ class Approval(unittest.TestCase):
                     "checked_at": datetime.now(UTC).isoformat(),
                     "advisories": [{"id": "RUSTSEC-TEST"}],
                     "python": [{"id": "PYSEC-TEST"}],
+                    "registry": {
+                        "finance": {"registry_packages": 1, "yanked": []},
+                        "nautilus": {"registry_packages": 1, "yanked": []},
+                    },
                 },
             },
         }
@@ -90,6 +95,62 @@ class Approval(unittest.TestCase):
                 for key in ("RUSTSEC-TEST", "PYSEC-TEST")
             },
         }
+
+    def test_withdrawals_need_decisions_even_if_advisories_were_resolved(self):
+        scan = self.metadata["review"]["security"]["registry"]
+        for project in ("nautilus", "finance"):
+            scan[project]["yanked"].append({"name": "example", "version": "1.0"})
+            self.decision.update(approval.intent(self.metadata, SUM))
+            with self.assertRaisesRegex(ValueError, "missing or unrelated"):
+                approval.decision(self.metadata, SUM, self.decision)
+            self.decision["advisories"][f"yanked:{project}:example@1.0"] = {
+                "decision": "mitigated",
+                "reason": "test only",
+            }
+            approval.decision(self.metadata, SUM, self.decision)
+        del scan["finance"]
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            approval.expected_issues(self.metadata["review"])
+
+    def test_registry_coverage_is_bound_to_each_real_package_version_and_lock(self):
+        with TemporaryDirectory() as temp, patch.object(bundle, "REPO", Path(temp)):
+            security = {
+                "registry": {},
+                "locks": {},
+                "warnings": {},
+                "finance_warnings": {},
+            }
+            for project, name in bundle.RUST_LOCKS.items():
+                lock = Path(temp, "finance", name)
+                lock.parent.mkdir(parents=True, exist_ok=True)
+                lock.write_text(
+                    '[[package]]\nname="local"\nversion="1.0.0"\n'
+                    f'[[package]]\nname="{project}-dep"\nversion="2.0.0"\n'
+                    'source="registry+https://github.com/rust-lang/crates.io-index"\n'
+                )
+                security["locks"][name] = digest(lock)
+                security["registry"][project] = {"registry_packages": 1, "yanked": []}
+            bundle.registry_coverage(security)
+            scan = security["registry"]["finance"]
+            for key, value in (
+                ("registry_packages", 0),
+                ("registry_packages", 2),
+                ("yanked", [{"name": "finance-dep", "version": "2.0.0"}]),
+            ):
+                with (
+                    patch.dict(scan, {key: value}),
+                    self.assertRaisesRegex(ValueError, "coverage"),
+                ):
+                    bundle.registry_coverage(security)
+            security["finance_warnings"]["yanked"] = 1
+            scan["yanked"] = [{"name": "nautilus-dep", "version": "2.0.0"}]
+            with self.assertRaisesRegex(ValueError, "coverage"):
+                bundle.registry_coverage(security)
+            scan["yanked"][0]["name"] = "finance-dep"
+            bundle.registry_coverage(security)
+            security["locks"]["Cargo.lock"] = SUM
+            with self.assertRaisesRegex(ValueError, "coverage"):
+                bundle.registry_coverage(security)
 
     def test_draft_requires_fresh_audit_and_each_disposition(self):
         approval.decision(self.metadata, SUM, self.decision)
@@ -249,7 +310,9 @@ class Transport(unittest.TestCase):
         self.assertEqual(set(inventory), {*names, "SHA256SUMS"})
         for name, row in inventory.items():
             asset = self.base / name
-            self.assertEqual(row, {"bytes": asset.stat().st_size, "sha256": digest(asset)})
+            self.assertEqual(
+                row, {"bytes": asset.stat().st_size, "sha256": digest(asset)}
+            )
         extra = self.base / "production.env"
         extra.touch()
         with self.assertRaisesRegex(ValueError, "unexpected assets"):
@@ -273,14 +336,23 @@ Name: GLIBC_2.36
         with patch.object(candidate.subprocess, "check_output", return_value=listing):
             candidate.service_linkage(binary)
         for old, new in [
-            ("RW 0", "RWE 0"), ("2.36", "2.37"), ("ELF64", "ELF32"),
-            ("X86-64", "AArch64"), ("BIND_NOW", ""), ("GNU_RELRO", ""),
-            ("lib64", "opt"), ("BIND_NOW", "BIND_NOW\n(RUNPATH) [/build]"),
+            ("RW 0", "RWE 0"),
+            ("2.36", "2.37"),
+            ("ELF64", "ELF32"),
+            ("X86-64", "AArch64"),
+            ("BIND_NOW", ""),
+            ("GNU_RELRO", ""),
+            ("lib64", "opt"),
+            ("BIND_NOW", "BIND_NOW\n(RUNPATH) [/build]"),
             ("BIND_NOW", "BIND_NOW\n(NEEDED) Shared library: [liblocal.so]"),
         ]:
             with (
                 self.subTest(new=new),
-                patch.object(candidate.subprocess, "check_output", return_value=listing.replace(old, new)),
+                patch.object(
+                    candidate.subprocess,
+                    "check_output",
+                    return_value=listing.replace(old, new),
+                ),
                 self.assertRaisesRegex(ValueError, "incompatible service ELF"),
             ):
                 candidate.service_linkage(binary)
@@ -290,13 +362,17 @@ Name: GLIBC_2.36
         with self.assertRaisesRegex(ValueError, "build path"):
             candidate.inspect_stream(stream, "binary")
 
-    def test_interrupted_action_download_restarts_without_appending_or_logging_urls(self):
+    def test_interrupted_action_download_restarts_without_appending_or_logging_urls(
+        self,
+    ):
         path = self.base / "download"
         writes = [b"a longer partial body", b"valid"]
 
         def interrupted(command, *, stdout, stderr, timeout):
             stdout.write(writes.pop(0))
-            return wheels.subprocess.CompletedProcess(command, int(bool(writes)), stderr=b"private")
+            return wheels.subprocess.CompletedProcess(
+                command, int(bool(writes)), stderr=b"private"
+            )
 
         with (
             patch.object(wheels.time, "sleep"),
@@ -306,9 +382,13 @@ Name: GLIBC_2.36
         self.assertEqual(path.read_bytes(), b"valid")
         with (
             patch.object(wheels.time, "sleep"),
-            patch.object(wheels.subprocess, "run", side_effect=wheels.subprocess.TimeoutExpired(
-                ["gh"], 900, stderr=b"temporary-signed-url"
-            )) as fetch,
+            patch.object(
+                wheels.subprocess,
+                "run",
+                side_effect=wheels.subprocess.TimeoutExpired(
+                    ["gh"], 900, stderr=b"temporary-signed-url"
+                ),
+            ) as fetch,
             self.assertRaisesRegex(ValueError, "Actions download failed") as failure,
         ):
             wheels.archive_file("artifacts/24/zip", self.base / "failed")
@@ -358,9 +438,14 @@ class WheelReuse(unittest.TestCase):
         self.service = "crates/finance-ib/src/lib.rs"
         self.manual = "docs/history.md"
         self.protected = [
-            "uv.lock", "patches/index.json", "toolchain.env", "vendor/upstream",
-            "scripts/build.sh", ".github/workflows/nautilus-wheel.yml",
-            "tests/golden.json", "crates/finance-ib/Cargo.toml",
+            "uv.lock",
+            "patches/index.json",
+            "toolchain.env",
+            "vendor/upstream",
+            "scripts/build.sh",
+            ".github/workflows/nautilus-wheel.yml",
+            "tests/golden.json",
+            "crates/finance-ib/Cargo.toml",
         ]
         for name in [*self.protected, self.service, self.manual]:
             path = self.repo / name
@@ -373,7 +458,16 @@ class WheelReuse(unittest.TestCase):
 
     def git(self, *args):
         return subprocess.check_output(
-            ["git", "-C", self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+            [
+                "git",
+                "-C",
+                self.repo,
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                *args,
+            ],
             text=True,
         ).strip()
 
@@ -393,7 +487,11 @@ class WheelReuse(unittest.TestCase):
         self.assertEqual(pin["reuse"]["changed"], [self.service, self.manual])
         self.assertEqual(approval["finance"], self.first)
         self.assertEqual(pin["run"], approval["run"])
-        for diff in ({"changed": []}, {"unchanged_tree_sha256": SUM}, {"producer": self.second}):
+        for diff in (
+            {"changed": []},
+            {"unchanged_tree_sha256": SUM},
+            {"producer": self.second},
+        ):
             with self.subTest(diff=diff), self.assertRaises(ValueError):
                 wheels.wheel_producer(pin | {"reuse": pin["reuse"] | diff}, self.second)
         with self.assertRaisesRegex(ValueError, "ancestor"):
@@ -405,7 +503,10 @@ class WheelReuse(unittest.TestCase):
         for name in self.protected:
             path = self.repo / name
             path.write_text("other")
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "new Wheel"):
+            with (
+                self.subTest(name=name),
+                self.assertRaisesRegex(ValueError, "new Wheel"),
+            ):
                 wheels.service_change(self.first, self.commit())
             path.write_text("baseline")
         (self.repo / self.service).chmod(0o755)
@@ -471,6 +572,35 @@ class Readiness(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
+    def test_lightweight_review_cannot_replace_the_complete_artifact(self):
+        work = ROOT / ".github/workflows"
+        validation = yaml.safe_load((work / "release-validation.yml").read_text())
+        publish = yaml.safe_load((work / "release.yml").read_text())
+        steps = validation["jobs"]["candidate"]["steps"]
+        uploads = [
+            step["with"]
+            for step in steps
+            if step.get("uses", "").startswith("actions/upload-artifact@")
+        ]
+        full, review = uploads
+        self.assertEqual(full["name"], "fertile-candidate")
+        self.assertEqual(review["name"], "fertile-candidate-review")
+        self.assertEqual(
+            review["path"].splitlines(),
+            [
+                full["path"] + key
+                for key in ("manifest.json", "SHA256SUMS", "RELEASE-NOTES.md")
+            ],
+        )
+        for job in ("authorization", "promote"):
+            inputs = [
+                step["with"]
+                for step in publish["jobs"][job]["steps"]
+                if step.get("uses", "").startswith("actions/download-artifact@")
+            ]
+            self.assertEqual([item["name"] for item in inputs], [full["name"]])
+            self.assertEqual(inputs[0]["run-id"], "${{ inputs.validation_run }}")
+
     def test_every_sensitive_input_requires_validation_and_only_dispatch_can_publish(
         self,
     ):

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_control as protocol
@@ -112,11 +113,48 @@ def require_sources(identity):
         subprocess.run(["git", "-C", path, "diff", "--exit-code", "HEAD", "--"], check=True)
 
 
+RUST_LOCKS = {"nautilus": "vendor/nautilus_trader/Cargo.lock", "finance": "Cargo.lock"}
+
+
+def registry_coverage(security):
+    """Reconcile both registry scans with the actual locks in the validation checkout."""
+    registry = security.get("registry", {})
+    require(registry.keys() == RUST_LOCKS.keys(), "missing registry coverage")
+    for project, name in RUST_LOCKS.items():
+        path = REPO / "finance" / name
+        packages = tomllib.loads(path.read_text(encoding="utf-8"))["package"]
+        versions = {
+            (row["name"], row["version"])
+            for row in packages
+            if row.get("source") == "registry+https://github.com/rust-lang/crates.io-index"
+        }
+        check = registry[project]
+        withdrawn = [(row["name"], row["version"]) for row in check["yanked"]]
+        warnings = security["warnings" if project == "nautilus" else "finance_warnings"]
+        require(
+            digest(path) == security["locks"][name]
+            and 0 < len(versions) == check["registry_packages"]
+            and len(withdrawn) == len(set(withdrawn)) == warnings.get("yanked", 0)
+            and set(withdrawn) <= versions,
+            f"inconsistent registry coverage: {project}",
+        )
+
+
 def audit_summary(folder, identity):
     def report(name):
         return json.loads((folder / (name + ".json")).read_bytes())
 
     security = report("security")
+    registry_coverage(security)
+    for project in RUST_LOCKS:
+        raw = report(project + "-rustsec")["warnings"].get("yanked", [])
+        require(
+            sorted((item["package"]["name"], item["package"]["version"]) for item in raw)
+            == sorted(
+                (item["name"], item["version"]) for item in security["registry"][project]["yanked"]
+            ),
+            "withdrawals differ from scanner output",
+        )
     upstream = report("upstream")
     finance = report("finance-rustsec")["vulnerabilities"]["list"]
     require(

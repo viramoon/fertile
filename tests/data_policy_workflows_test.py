@@ -75,6 +75,12 @@ class WorkflowPolicy(unittest.TestCase):
             'steps[-1]["continue-on-error"] = True',
             'steps[-2]["if"] = "false"',
             'steps[-2]["run"] = "true"',
+            'steps[-2]["with"]["path"] = "/home/runner/work"',
+            'steps[-2]["continue-on-error"] = True',
+            'steps[-2]["with"]["name"] = "other"',
+            'steps[-1]["with"]["path"] += "secrets/*"',
+            'steps[-3]["if"] = "false"',
+            'steps[-3]["run"] = "true"',
         ):
             with self.subTest(mutation=mutation):
                 prefix = (

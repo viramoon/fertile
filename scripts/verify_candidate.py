@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import approved_wheels
 import release_control as protocol
 import release_notices
-from release_bundle import REPO, require_sources
+from release_bundle import REPO, registry_coverage, require_sources
 from release_identity import digest, require, tree_digest
 
 PATH_MARKERS = (
@@ -219,6 +219,7 @@ def verify(folder, commit, run):
     metadata = protocol.verify_release(folder, sums, version, commit)
     identity = metadata["release"]
     require_sources(identity)
+    registry_coverage(metadata["review"]["security"])
     pin = json.loads((REPO / "deploy/nautilus-wheel.json").read_bytes())
     require(
         run.isdecimal() and identity["build_source"]["github_run_id"] == run, "wrong validation run"
@@ -291,6 +292,14 @@ if __name__ == "__main__":
         "result_sha256": report["acceptance"]["result_sha256"],
     }
     print("VERIFIED_BUILD", json.dumps(summary, sort_keys=True))
+    security = report["review"]["security"]
+    print(
+        "VERIFIED_AUDIT",
+        json.dumps(
+            {key: security[key] for key in ("checked_at", "database", "status", "registry")},
+            sort_keys=True,
+        ),
+    )
     for mode in ("ci-pr", "release"):
         metrics = report["acceptance"]["modes"][mode]["metrics"]
         print("VERIFIED_REPLAY", mode, json.dumps(metrics, sort_keys=True))

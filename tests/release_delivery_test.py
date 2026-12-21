@@ -188,6 +188,22 @@ class Provenance(Workspace):
         with self.assertRaisesRegex(ValueError, "protected"):
             protocol.authenticate(self.path, VERSION, public)
 
+    def test_signature_verifier_preserves_only_https_routing(self):
+        route = {"HTTPS_PROXY": "http://proxy.invalid", "no_proxy": "localhost"}
+        untrusted = {
+            "PATH": "/arbitrary",
+            "HOME": "/untrusted",
+            "SSL_CERT_FILE": "test-only",
+            "COSIGN_REPOSITORY": "foreign",
+            "TUF_ROOT": "external",
+            "OTHER": "for-child-only",
+        }
+        with patch.dict(os.environ, {**route, **untrusted}, clear=True):
+            self.assertEqual(
+                protocol.verifier_env(self.path),
+                {"HOME": str(self.path), "PATH": os.defpath, **route},
+            )
+
     def test_no_unsigned_version_or_ambiguous_source(self):
         for args in (
             ["--commit", REV],

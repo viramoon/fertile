@@ -11,6 +11,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from admin_transaction import CORE
+from release_bundle import RUST_LOCKS
 from release_control import REPOSITORY, VERSION, archive_name
 from release_identity import DIGEST, digest, fingerprint, require
 from verify_candidate import verify
@@ -24,9 +25,16 @@ def api(endpoint):
 
 def expected_issues(review):
     security = review["security"]
+    registry = security.get("registry", {})
+    require(registry.keys() == RUST_LOCKS.keys(), "missing registry coverage")
     return sorted(
         set(review["finance_advisories"])
         | {item["id"] for item in security["advisories"] + security["python"]}
+        | {
+            f"yanked:{project}:{item['name']}@{item['version']}"
+            for project, check in registry.items()
+            for item in check["yanked"]
+        }
     )
 
 

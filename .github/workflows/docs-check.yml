@@ -103,8 +103,21 @@ jobs:
                               if not step.get("uses", "").lower().startswith("actions/upload-artifact@"):
                                   continue
                               upload = step.get("with", {})
+                              if (name, upload.get("name")) == (".github/workflows/release-validation.yml", "fertile-candidate-review"):
+                                  assert i > 1 and set(step) == {"name", "uses", "with"}, name
+                                  # The preceding upload is checked separately, including its mandatory verification.
+                                  full = steps[i - 1]
+                                  assert full.get("uses") == step["uses"] and full.get("with", {}).get("name") == "fertile-candidate", name
+                                  assert upload == {
+                                      "name": "fertile-candidate-review",
+                                      "path": "".join(runner_temp_expression + "/output/candidate/" + file + "\n"
+                                                      for file in ("manifest.json", "SHA256SUMS", "RELEASE-NOTES.md")),
+                                      "retention-days": 90,
+                                      "if-no-files-found": "error",
+                                  }, "审阅副本只允许完整校验后的三份公开文件"
+                                  continue
                               if (name, upload.get("name")) == (".github/workflows/release-validation.yml", "fertile-candidate"):
-                                  assert i > 0 and "if" not in step and "continue-on-error" not in step, name
+                                  assert i > 0 and set(step) == {"uses", "with"}, name
                                   assert upload == {
                                       "name": "fertile-candidate",
                                       "path": runner_temp_expression + "/output/candidate/",

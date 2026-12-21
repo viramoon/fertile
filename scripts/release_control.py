@@ -144,6 +144,16 @@ def _download_https(url, path, checksum):
         part.replace(path)
 
 
+def verifier_env(folder):
+    # A private HOME keeps the trust cache independent of the caller. The
+    # public Sigstore TUF repository may require the same HTTPS egress as GitHub.
+    env = {"HOME": str(folder), "PATH": os.defpath}
+    for key in ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    return env
+
+
 def authenticate(folder, version, local_key=None):
     sums = folder / "SHA256SUMS"
     if local_key is not None:
@@ -206,7 +216,7 @@ def authenticate(folder, version, local_key=None):
                 sums,
             ],
             check=True,
-            env={"HOME": str(folder), "PATH": os.defpath},
+            env=verifier_env(folder),
         )
     return checksums(sums)
 

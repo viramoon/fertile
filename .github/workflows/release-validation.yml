@@ -70,6 +70,16 @@ jobs:
           compression-level: 0
           retention-days: 90
           if-no-files-found: error
+      - name: 提供同一候选的轻量审阅副本
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: fertile-candidate-review
+          path: |
+            ${{ runner.temp }}/output/candidate/manifest.json
+            ${{ runner.temp }}/output/candidate/SHA256SUMS
+            ${{ runner.temp }}/output/candidate/RELEASE-NOTES.md
+          retention-days: 90
+          if-no-files-found: error
 
   source-install:
     runs-on: ubuntu-24.04
