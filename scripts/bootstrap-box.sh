@@ -181,7 +181,7 @@ if [[ -n "$python_path" ]] && [[ "$("$python_path" --version)" = "Python $PYTHON
   log "SKIP python $PYTHON_VERSION"
 else
   log "INSTALL python $PYTHON_VERSION"
-  "$bin/uv" python install "$PYTHON_VERSION"
+  "$bin/uv" python install --no-bin "$PYTHON_VERSION"
   python_path=$("$bin/uv" python find --no-project --system "$PYTHON_VERSION")
 fi
 ln -sfn "$python_path" "$bin/python"

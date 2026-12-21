@@ -22,7 +22,7 @@ bootstrap 可重入，系统包按需重装，锁定工具与 PostgreSQL 安装�
 
 ## 重启后恢复工具链
 
-在已加载 `env.sh` 的终端也可重跑安装。引导脚本在 `$FERTILE_ROOT/tools/python` 中查找锁定版本的受管解释器，忽略当前虚拟环境，已安装时显示 `SKIP python`。重跑后可用 `scripts/check-toolchain.sh` 核验各工具的路径和版本。
+在已加载 `env.sh` 的终端也可重跑安装。引导脚本在 `$FERTILE_ROOT/tools/python` 中查找锁定版本的受管解释器，忽略当前虚拟环境，已安装时显示 `SKIP python`。Python 命令入口只写入实例的 `bin/`，不会在用户的全局命令目录新建链接。重跑后可用 `scripts/check-toolchain.sh` 核验各工具的路径和版本。
 
 重启后若系统依赖丢失，只重新执行 `scripts/bootstrap-box.sh` 恢复工具链并加载 `env.sh`，保留已有发布选择。启动服务和定期巡检统一使用 [Ruler 重启检查](../ops/ruler-runbook.md#重启与外部入口)。存在 `migration-rollback.sha` 时，按记录从隔离数据根和库启动旧发布。没有记录时，只有 `current` 匹配部署记录中核准使用现网目标的新版才可启动。检查失败时保持停机。回退期间停用直接调用 `up`、`ensure` 或 `ensure-up` 的启动任务。
 

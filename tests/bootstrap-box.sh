@@ -6,8 +6,10 @@ export FERTILE_BOX_HOME=${FERTILE_BOX_HOME:-/tmp/fertile-bootstrap-test}
 export FERTILE_POSTGRES_PORT=${FERTILE_POSTGRES_PORT:-55432}
 logs=${FERTILE_TEST_LOGS:-$FERTILE_BOX_HOME/test-logs}
 mkdir -p "$logs"
+export UV_PYTHON_BIN_DIR="$logs/user-bin"
 start=$SECONDS
 bash "$repo/scripts/bootstrap-box.sh" | tee "$logs/first.log"
+[[ -z $(compgen -G "$UV_PYTHON_BIN_DIR/python*") ]]
 printf 'cold_seconds=%s\n' "$((SECONDS-start))" | tee "$logs/timing.env"
 start=$SECONDS
 bash "$repo/scripts/bootstrap-box.sh" | tee "$logs/second.log"
