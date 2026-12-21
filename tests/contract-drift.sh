@@ -97,6 +97,7 @@ expect_failure 'finance ancestor differs in checked protocol' 'differ in protoco
 checkout_gitlink finance "$finance_pin"
 
 if [[ ${1:-} == --pins-only ]]; then exit 0; fi
+bash "$target/tests/client-export-cache.sh"
 [[ -d $root/frontend/node_modules ]] || { echo 'Install frontend dependencies with pnpm first' >&2; exit 1; }
 ln -s "$root/frontend/node_modules" "$target/frontend/node_modules"
 
