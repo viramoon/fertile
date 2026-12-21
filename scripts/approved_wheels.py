@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -60,7 +61,7 @@ def run_identity(run, commit):
         and COMMIT.fullmatch(commit)
         and run["status"] == "completed"
         and run["conclusion"] == "success",
-        "expected a successful Finance main Wheel workflow at the gitlink",
+        "expected a successful Finance main Wheel workflow at the recorded producer commit",
     )
     return {
         "repository": PROJECT,
@@ -209,11 +210,71 @@ def stage(directory, approval, *, draft=False, archives=None):
     return proposal(approval, directory) if draft else bind_reports(approval, directory)
 
 
+def service_change(producer, consumer):
+    """Prove a narrow exception using both complete Git trees, not path filters from a PR."""
+    require(COMMIT.fullmatch(producer) and COMMIT.fullmatch(consumer), "invalid Finance commit")
+    git = ["git", "--no-replace-objects", "-C", REPO / "finance"]
+    require(
+        producer != consumer
+        and subprocess.run(
+            [*git, "merge-base", "--is-ancestor", producer, consumer], check=False
+        ).returncode
+        == 0,
+        "reuse requires a verified Finance ancestor and a complete checkout",
+    )
+
+    def tree(sha):
+        records = subprocess.check_output([*git, "ls-tree", "-rz", "--full-tree", sha])
+        files = {}
+        for entry in records.split(b"\0"):
+            if entry:
+                info, path = entry.split(b"\t", 1)
+                files[path.decode("utf-8")] = info.decode("ascii")
+        return files
+
+    old = tree(producer)
+    new = tree(consumer)
+    require(old.keys() == new.keys(), "file set changed, require new Wheel validation")
+    changed = sorted(name for name in old if old[name] != new[name])
+    for name in changed:
+        require(
+            old[name].startswith("100644 blob ")
+            and new[name].startswith("100644 blob ")
+            and re.fullmatch(r"(crates/[^/]+/src/.*\.rs|docs/.*\.md)", name),
+            f"require new Wheel validation for {name}",
+        )
+    return {
+        "producer": producer,
+        "changed": changed,
+        "unchanged_tree_sha256": fingerprint({k: v for k, v in old.items() if new[k] == v}),
+    }
+
+
+def for_consumer(approval, sha):
+    require("reuse" not in approval, "expected original Finance approval")
+    if approval["finance"] == sha:
+        return approval
+    return {**approval, "finance": sha, "reuse": service_change(approval["finance"], sha)}
+
+
+def wheel_producer(pin, sha):
+    require(pin["finance"] == sha and pin["repository"] == PROJECT, "stale wheel pin")
+    if "reuse" not in pin:
+        return sha
+    origin = pin["reuse"]["producer"]
+    require(pin["reuse"] == service_change(origin, sha), "different Finance reuse proof")
+    return origin
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     draft = commands.add_parser("propose", help="Generate an external pin for manual review")
     draft.add_argument("--run", type=int, required=True)
+    draft.add_argument(
+        "--reuse-from",
+        help="Explicit producer SHA if only existing service Rust files or docs changed",
+    )
     draft.add_argument("--archives", type=Path, help="GitHub archive files named <artifact-id>.zip")
     for child in (draft, commands.add_parser("fetch"), commands.add_parser("verify")):
         child.add_argument("--directory", type=Path, required=True)
@@ -224,7 +285,9 @@ def main():
         ["git", "-C", REPO / "finance", "rev-parse", "HEAD"], text=True
     ).strip()
     if args.action == "propose":
-        review = stage(directory, artifacts(args.run, sha), archives=args.archives, draft=True)
+        origin = sha if args.reuse_from is None else args.reuse_from
+        reports = stage(directory, artifacts(args.run, origin), archives=args.archives, draft=True)
+        review = for_consumer(reports, sha)
         out = directory / PIN.name
         with out.open("x") as stream:
             stream.write(json.dumps(review, indent=2, sort_keys=True) + "\n")
@@ -240,16 +303,17 @@ def main():
         "Finance differs from the committed gitlink",
     )
     expected = json.loads(PIN.read_bytes())
-    require(expected["finance"] == sha and expected["repository"] == PROJECT, "stale wheel pin")
-    base = {k: expected[k] for k in ("repository", "run", "attempt", "finance", "artifacts")}
+    origin = wheel_producer(expected, sha)
+    base = {k: expected[k] for k in ("repository", "run", "attempt", "artifacts")}
+    base["finance"] = origin
     if args.action == "fetch":
-        current = artifacts(base["run"], sha)
+        current = artifacts(base["run"], origin)
         require(current == base, "reviewed workflow metadata changed")
         actual = stage(directory, current)
     else:
         actual = bind_reports(base, directory)
-    require(expected == actual, "Wheel evidence differs from approval")
-    print(f"Verified {PROJECT} run {base['run']} at {sha}")
+    require(expected == for_consumer(actual, sha), "Wheel evidence differs from approval")
+    print(f"Verified {PROJECT} run {base['run']} at {origin} for {sha}")
 
 
 if __name__ == "__main__":

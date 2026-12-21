@@ -6,6 +6,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -258,6 +259,32 @@ class Transport(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checksum"):
             candidate.files(self.base, version)
 
+    def test_service_linkage_does_not_require_builder_libraries(self):
+        listing = """Class: ELF64
+Machine: Advanced Micro Devices X86-64
+[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]
+GNU_STACK 0 0 0 0 0 RW 0
+GNU_RELRO
+BIND_NOW
+(NEEDED) Shared library: [libc.so.6]
+Name: GLIBC_2.36
+"""
+        binary = self.base / "web"
+        with patch.object(candidate.subprocess, "check_output", return_value=listing):
+            candidate.service_linkage(binary)
+        for old, new in [
+            ("RW 0", "RWE 0"), ("2.36", "2.37"), ("ELF64", "ELF32"),
+            ("X86-64", "AArch64"), ("BIND_NOW", ""), ("GNU_RELRO", ""),
+            ("lib64", "opt"), ("BIND_NOW", "BIND_NOW\n(RUNPATH) [/build]"),
+            ("BIND_NOW", "BIND_NOW\n(NEEDED) Shared library: [liblocal.so]"),
+        ]:
+            with (
+                self.subTest(new=new),
+                patch.object(candidate.subprocess, "check_output", return_value=listing.replace(old, new)),
+                self.assertRaisesRegex(ValueError, "incompatible service ELF"),
+            ):
+                candidate.service_linkage(binary)
+
     def test_path_marker_split_across_blocks(self):
         stream = BytesIO(b"x" * (1024**2 - 3) + b"/home/runner/checkout/src")
         with self.assertRaisesRegex(ValueError, "build path"):
@@ -315,6 +342,83 @@ class Transport(unittest.TestCase):
             self.assertRaises(ValueError),
         ):
             wheels.bind_reports({}, self.base)
+
+
+class WheelReuse(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name)
+        self.repo = base / "finance"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        override = patch.object(wheels, "REPO", base)
+        override.start()
+        self.addCleanup(override.stop)
+        self.service = "crates/finance-ib/src/lib.rs"
+        self.manual = "docs/history.md"
+        self.protected = [
+            "uv.lock", "patches/index.json", "toolchain.env", "vendor/upstream",
+            "scripts/build.sh", ".github/workflows/nautilus-wheel.yml",
+            "tests/golden.json", "crates/finance-ib/Cargo.toml",
+        ]
+        for name in [*self.protected, self.service, self.manual]:
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("baseline")
+        self.first = self.commit()
+        (self.repo / self.service).write_text("new service")
+        (self.repo / self.manual).write_text("new manual")
+        self.second = self.commit()
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-C", self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+            text=True,
+        ).strip()
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-qm", "synthetic fixture")
+        return self.git("rev-parse", "HEAD")
+
+    def test_original_receipt_and_exact_consumer_are_both_required(self):
+        approval = {"finance": self.first, "repository": wheels.PROJECT, "run": 7}
+        self.assertEqual(wheels.for_consumer(approval, self.first), approval)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            wheels.wheel_producer(approval, self.second)
+        pin = wheels.for_consumer(approval, self.second)
+        self.assertEqual(wheels.wheel_producer(pin, self.second), self.first)
+        self.assertEqual(pin["finance"], self.second)
+        self.assertEqual(pin["reuse"]["changed"], [self.service, self.manual])
+        self.assertEqual(approval["finance"], self.first)
+        self.assertEqual(pin["run"], approval["run"])
+        for diff in ({"changed": []}, {"unchanged_tree_sha256": SUM}, {"producer": self.second}):
+            with self.subTest(diff=diff), self.assertRaises(ValueError):
+                wheels.wheel_producer(pin | {"reuse": pin["reuse"] | diff}, self.second)
+        with self.assertRaisesRegex(ValueError, "ancestor"):
+            wheels.service_change(self.second, self.first)
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            wheels.service_change("HEAD", self.second)
+
+    def test_no_reuse_for_new_paths_modes_or_native_inputs(self):
+        for name in self.protected:
+            path = self.repo / name
+            path.write_text("other")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "new Wheel"):
+                wheels.service_change(self.first, self.commit())
+            path.write_text("baseline")
+        (self.repo / self.service).chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "new Wheel"):
+            wheels.service_change(self.first, self.commit())
+        (self.repo / self.service).chmod(0o644)
+        (self.repo / "docs/extra.md").touch()
+        with self.assertRaisesRegex(ValueError, "file set"):
+            wheels.service_change(self.first, self.commit())
+        (self.repo / "docs/extra.md").unlink()
+        (self.repo / self.service).unlink()
+        with self.assertRaisesRegex(ValueError, "file set"):
+            wheels.service_change(self.first, self.commit())
 
 
 class Readiness(unittest.TestCase):

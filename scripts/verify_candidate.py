@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
@@ -12,6 +13,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import approved_wheels
 import release_control as protocol
 import release_notices
 from release_bundle import REPO, require_sources
@@ -40,6 +42,45 @@ def inspect_stream(source, name, *, service=False):
         require(not any(marker in window for marker in markers), f"build path in {name}")
         previous = window[-64:]
     return sha.hexdigest()
+
+
+# The common Debian 12 / Ubuntu 24.04 distribution relies only on these SONAMEs.
+SYSTEM_LIBRARIES = {
+    "ld-linux-x86-64.so.2",
+    "libc.so.6",
+    "libcrypto.so.3",
+    "libgcc_s.so.1",
+    "libm.so.6",
+    "libssl.so.3",
+}
+
+
+def service_linkage(path):
+    """Inspect, but never execute, programs from the candidate."""
+    listing = subprocess.check_output(
+        ["readelf", "-hldWV", path], env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"}, text=True
+    )
+    needed = set(re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", listing))
+    versions = [
+        tuple(map(int, item.split("."))) for item in re.findall(r"Name: GLIBC_([0-9.]+)", listing)
+    ]
+    stacks = [line.split()[-2] for line in listing.splitlines() if "GNU_STACK" in line]
+    require(
+        re.search(r"Class:\s+ELF64\b", listing)
+        and re.search(r"Machine:\s+Advanced Micro Devices X86-64\b", listing)
+        and "[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]" in listing
+        and "(RPATH)" not in listing
+        and "(RUNPATH)" not in listing
+        and "GLIBC_PRIVATE" not in listing
+        and "libc.so.6" in needed
+        and needed <= SYSTEM_LIBRARIES
+        and versions
+        and max(versions) <= (2, 36)
+        and stacks == ["RW"]
+        and "GNU_RELRO" in listing
+        and "BIND_NOW" in listing,
+        f"unsafe or incompatible service ELF: {path.name}",
+    )
 
 
 def files(folder, version):
@@ -110,6 +151,7 @@ def payload(directory, metadata):
     for file in (root / "bin").iterdir():
         with file.open("rb") as binary:
             inspect_stream(binary, file.name, service=True)
+        service_linkage(file)
     csv = (
         root
         / "finance/vendor/nautilus_trader/examples/backtest/example_01_load_bars_from_custom_csv/6EH4.XCME_1min_bars.csv"
@@ -125,6 +167,14 @@ def payload(directory, metadata):
     proof = root / "runtime/nautilus.json"
     require(digest(proof) == identity["nautilus"]["manifest_sha256"], "unexpected native receipt")
     native = json.loads(proof.read_bytes())
+    pin = json.loads((REPO / "deploy/nautilus-wheel.json").read_bytes())
+    origin = approved_wheels.wheel_producer(pin, identity["finance_commit"])
+    require(
+        native["github_repository"] == approved_wheels.PROJECT
+        and native["github_sha"] == origin
+        and native["github_run_id"] == str(pin["run"]),
+        "wrong native build provenance",
+    )
     expected = set()
     for row in metadata["wheelhouse"]:
         require(
@@ -226,7 +276,21 @@ if __name__ == "__main__":
     # The Actions log is usable without downloading the large binary archive.
     # Keep the file allowlist and do not print configuration, paths, or the environment.
     print("VERIFIED_ASSETS", json.dumps(inventory(options.candidate), sort_keys=True))
-    print("VERIFIED_PAYLOAD", json.dumps(report["release"]["sha256"], sort_keys=True))
+    identity = report["release"]
+    print("VERIFIED_PAYLOAD", json.dumps(identity["sha256"], sort_keys=True))
+    summary = {
+        "commit": identity["fertile_commit"],
+        "release_id": identity["release_id"],
+        "mode": identity["build_mode"],
+        "high_precision": identity["high_precision"],
+        "files": len(report["files"]),
+        "installed_files_bytes": report["installed_files_bytes"],
+        "wheels": len(report["wheelhouse"]),
+        "wheel_sha256": identity["nautilus"]["sha256"],
+        "controller_sha256": report["controller_sha256"],
+        "result_sha256": report["acceptance"]["result_sha256"],
+    }
+    print("VERIFIED_BUILD", json.dumps(summary, sort_keys=True))
     for mode in ("ci-pr", "release"):
         metrics = report["acceptance"]["modes"][mode]["metrics"]
         print("VERIFIED_REPLAY", mode, json.dumps(metrics, sort_keys=True))

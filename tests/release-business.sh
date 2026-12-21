@@ -53,7 +53,22 @@ with (root/"secrets/web.env").open("x") as out:
     out.write("WEB_ADMIN_TOKEN="+secrets.token_hex(32)+"\n")
 PY
 trap 'scripts/fertile down' EXIT
-scripts/fertile up
+# Measure a fresh database and a real readiness response, not just the supervisor fork.
+python3 -I -B - "$BUILD_MODE" <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path("tests/chaos").resolve()))
+from services import drill, healthy
+
+core = ("postgres", "finance-api", "finance-collector", "finance-backtest-worker", "web")
+started = time.monotonic()
+subprocess.run([drill.CLI, "up"], check=True, timeout=240)
+drill.wait_status(started + 240, lambda row: all(healthy(row["services"][name]) for name in core))
+drill.report("first startup", mode=sys.argv[1], elapsed_seconds=round(time.monotonic() - started, 3))
+PY
 export FINANCE_BUILD_ROOT="$release/runtime" FERTILE_DATA_ROOT="$FERTILE_ROOT/data/replay"
 (cd "$release/finance" && bash scripts/backtest-sample.sh)
 export FERTILE_RESEARCH_ROOT="$FERTILE_ROOT/data/research"

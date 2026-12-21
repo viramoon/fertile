@@ -29,11 +29,20 @@ python3 -I -B scripts/approved_wheels.py propose --run "$RUN" --directory "$revi
 
 核对来源、run/attempt、五个 artifact ID 与归档摘要、两份 build_id、Wheel 和 manifest SHA256、独立预期与业务结果。经人工审查，将生成的 `nautilus-wheel.json` 随 gitlink 提交到 `deploy/`，不手改。提案只使用三个报告。提交后 `python3 -I -B scripts/approved_wheels.py fetch --directory "$review/actual"` 才会取回两份二进制并交叉核验。生产验收在宿主机下载，再在只读挂载上执行 `verify`。无权访问、过期、缺失或摘要漂移均停止。过期时在相同 main 提交重新验收、复审新摘要并走总仓 PR。即使 build_id 相同，也不把另一次编译的文件当成已验收字节。
 
-生产包内含同一份 release Wheel 和已验证离线 Python 依赖，到目标机才创建 venv。升级复用对应包，回退从本机已登记旧目录取回原 Wheel 与运行时。`--from-source` 明确走独立的本机构建和双模式验证，不具有官方签名制品的身份。库的对应源码、重编和替换见 [LGPL 说明](rebuild-nautilus.md)。
+若 Finance 只改了已有的 Rust 服务实现或说明文档，允许显式申请复用。把 `RUN` 和 `PRODUCER` 分别设为原已验收运行号和该次 Finance main 的完整提交 SHA。检出新的 Finance main 提交，保留原提交及其祖先历史，在外部目录生成新提案。
+
+~~~sh
+review=$(mktemp -d)
+python3 -I -B scripts/approved_wheels.py propose --run "$RUN" --reuse-from "$PRODUCER" --directory "$review"
+~~~
+
+`finance` 必须精确匹配新 gitlink，`reuse.producer` 标识原始构建。脚本核对祖先关系和两个完整 Git 树。仅允许原有非可执行文件 `crates/*/src/**/*.rs` 及 `docs/**/*.md` 内容变化。新增、删除、改名、模式、子模块、补丁、测试基准、构建脚本、配置、工具链和依赖锁变化都需要重新走独立 Wheel 验收。浅克隆缺历史时补取完整的 Finance 历史，不能跳过核验。复核 `reuse.changed` 和 `reuse.unchanged_tree_sha256` 后提交提案。下载、容器内验收和发布前均重算绑定，并核对原始收据。新提交仍须重新构建服务，执行匹配两份原始 Wheel 的双模式回放、安装、升级及恢复。不得把更换构建字节记作复用。
+
+生产包内含同一份 release Wheel 和已验证离线 Python 依赖，到目标机才创建 venv。升级复用对应包，回退从本机已登记旧目录取回原 Wheel 与运行时。集成验收的 `first startup` 时间从启动全新 Supervisor 实例开始，包含数据库初始化，直到 PostgreSQL、Finance API、collector、回测 worker 和 Web 全部运行且已有健康探针均为 200。引擎导入、回放及故障恢复另行计时。`--from-source` 明确走独立的本机构建和双模式验证，不具有官方签名制品的身份。库的对应源码、重编和替换见 [LGPL 说明](rebuild-nautilus.md)。
 
 ## 缓存与制品
 
-服务编译在隔离的子进程里固定两条 `--remap-path-prefix`，将 Cargo 注册表和输出目录映射为相对路径 `cargo` 和 `target`。清单以占位符记录规则，避免写入构建机路径。候选打包后再检查实际二进制中的路径残留。不得从外部注入 `RUSTFLAGS`、`CARGO_ENCODED_RUSTFLAGS` 或 profile 覆盖。该规则只作用于 Fertile 的 Rust 服务，不会重编已验收的 Nautilus Wheel。
+服务编译在隔离的子进程里固定两条 `--remap-path-prefix`，将 Cargo 注册表和输出目录映射为相对路径 `cargo` 和 `target`。清单以占位符记录规则，避免写入构建机路径。候选打包后再检查实际二进制中的路径残留。验收与提升运行器用 binutils 的 `readelf` 检查每个服务的 x86_64 解释器、glibc 符号版本（最高 2.36）、动态库、不可执行栈、RELRO 和立即绑定。拒绝私有搜索路径和未经双平台确认的库。目标机不需要 binutils 来复验打包流程。不得从外部注入 `RUSTFLAGS`、`CARGO_ENCODED_RUSTFLAGS` 或 profile 覆盖。该规则只作用于 Fertile 的 Rust 服务，不会重编已验收的 Nautilus Wheel。
 
 生产候选的 Debian 12 构建器启用 `FERTILE_PORTABLE_POSTGRES=1`。PostgreSQL 工具通过相对的 ELF RUNPATH `$ORIGIN/../lib` 加载随包的 libpq。bootstrap 对新建和复用目录都检查实际链接标记，并在清空环境后启动客户端。这样在没有系统 libpq、没有加载 env.sh 的隔离进程中也可运行。发现旧便携缓存不符合条件时换新的构建根重试，保留运行实例和旧工具目录。
 
