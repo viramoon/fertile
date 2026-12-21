@@ -174,6 +174,14 @@ build_payload() {
     (
       cd "$scratch/$component"
       if [[ $component == web ]]; then export FERTILE_BUILD_VERSION="$version"; fi
+      # Rust panic locations can embed the builder's registry and output paths.
+      # Restrict this policy to the service build, never the accepted Wheel.
+      cargo_home=${CARGO_HOME:-$HOME/.cargo}
+      if [[ $cargo_home != /* || $cargo_home == *$'\x1f'* || $target == *$'\x1f'* ]]; then
+        echo 'Cannot remap the Cargo directories safely' >&2
+        exit 1
+      fi
+      export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$cargo_home=cargo"$'\x1f'"--remap-path-prefix=$target=target"
       CARGO_INCREMENTAL=0 SQLX_OFFLINE=true cargo build --release --locked --bins --target-dir "$target"
     )
   done

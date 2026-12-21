@@ -14,7 +14,11 @@ const [, port] = settings.match(/^WEB_PORT=(\d+)$/m);
 const origin = 'http://127.0.0.1:' + port;
 const browser = await chromium.launch({
   executablePath: process.env.CHROME_BIN,
-  args: ['--host-resolver-rules=MAP * ~NOTFOUND', '--no-proxy-server', '--disable-background-networking'],
+  args: [
+    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+    '--no-proxy-server',
+    '--disable-background-networking',
+  ],
 });
 try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -29,18 +33,23 @@ try {
     }
     return route.continue();
   });
-  const capabilities = page.waitForResponse(origin + '/api/v1/me/capabilities');
-  const response = await page.goto(origin + '/dashboard');
+  const [capabilities, response] = await Promise.all([
+    page.waitForResponse(origin + '/api/v1/me/capabilities'),
+    page.goto(origin + '/dashboard'),
+  ]);
   assert.equal(response.status(), 200);
-  assert.equal((await (await capabilities).json()).subject, 'anonymous');
+  assert.equal(capabilities.status(), 200);
+  assert.equal((await capabilities.json()).subject, 'anonymous');
   await page.getByRole('heading', { name: '仪表盘', level: 1 }).waitFor();
   await page.getByRole('button', { name: '建立管理员会话' }).waitFor();
   const nav = page.getByRole('navigation', { name: '主导航' });
   await nav.getByRole('button', { name: '系统运维' }).click();
-  const posts = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v1/blog/posts');
-  await nav.getByRole('link', { name: '博客' }).click();
+  const [posts] = await Promise.all([
+    page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v1/blog/posts'),
+    nav.getByRole('link', { name: '博客' }).click(),
+  ]);
   await page.getByRole('heading', { name: '博客' }).waitFor();
-  assert.equal((await posts).status(), 200);
+  assert.equal(posts.status(), 200);
   await page.reload();
   await page.getByRole('heading', { name: '博客' }).waitFor();
   const status = await page.evaluate(async () => {

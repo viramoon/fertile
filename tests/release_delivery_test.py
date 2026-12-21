@@ -361,6 +361,28 @@ class Provenance(Workspace):
                         with self.assertRaises(ValueError):
                             protocol.unpack(stream, out, {name: attrs})
 
+    def test_service_paths_are_checked_across_read_boundaries(self):
+        import verify_candidate
+
+        valid = b"cargo/registry/src/example/src/lib.rs"
+        self.assertEqual(
+            verify_candidate.inspect_stream(BytesIO(valid), "web", service=True),
+            hashlib.sha256(valid).hexdigest(),
+        )
+        for leak in (
+            b"/tools/cargo/registry/src/example",
+            b"/.cargo/registry/src/example",
+            b"/cache/build/.work-abcd/web",
+        ):
+            with (
+                self.subTest(leak=leak),
+                self.assertRaisesRegex(ValueError, "build path"),
+            ):
+                prefix = b"x" * (1024**2 - 10) + b"/build"
+                verify_candidate.inspect_stream(
+                    BytesIO(prefix + leak), "finance-api", service=True
+                )
+
     def test_source_and_runtime_cache_reject_profile_downgrade(self):
         for bad in (
             {"BUILD_MODE": "ci-pr", "FERTILE_PROFILE": "stable"},
@@ -368,6 +390,8 @@ class Provenance(Workspace):
             {"BUILD_MODE": ""},
             {"HIGH_PRECISION": "false"},
             {"CARGO_PROFILE_RELEASE_OPT_LEVEL": "0"},
+            {"CARGO_ENCODED_RUSTFLAGS": "--remap-path-prefix=/=other"},
+            {"RUSTFLAGS": "-Copt-level=0"},
         ):
             with self.subTest(bad=bad):
                 result = subprocess.run(

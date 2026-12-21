@@ -354,6 +354,8 @@ jobs:
           fi
           if [[ -n ${FERTILE_TEST_DEMO_CSV_TARGET:-} ]] && mountpoint -q -- "$FERTILE_TEST_DEMO_CSV_TARGET"; then
             sudo umount -- "$FERTILE_TEST_DEMO_CSV_TARGET"
-            python3 scripts/release-manifest.py verify "$FERTILE_ROOT/current" "$GITHUB_SHA" \
+            # Each step starts with the runner's default Python. Check the recorded ABI with the pinned interpreter.
+            source "$FERTILE_ROOT/env.sh"
+            python3 -B scripts/release-manifest.py verify "$FERTILE_ROOT/current" "$GITHUB_SHA" \
               "$(git rev-parse HEAD:finance)" "$(git rev-parse HEAD:web)" "$(git rev-parse HEAD:frontend)"
           fi

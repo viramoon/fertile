@@ -168,7 +168,9 @@ class IntegrationReplayPolicy(unittest.TestCase):
         cleanup = steps[-1]
         self.assertEqual(cleanup["if"], "always()")
         self.assertLess(cleanup["run"].index("scripts/fertile down"), cleanup["run"].index("sudo umount"))
-        self.assertLess(cleanup["run"].index("sudo umount"), cleanup["run"].index("release-manifest.py verify"))
+        pin = cleanup["run"].index('source "$FERTILE_ROOT/env.sh"')
+        self.assertLess(cleanup["run"].index("sudo umount"), pin)
+        self.assertLess(pin, cleanup["run"].index("release-manifest.py verify"))
 
     def test_shutdown_failure_leaves_the_synthetic_overlay_in_place(self):
         script = step_script("integration", "integration", "Shut down the private test instance")

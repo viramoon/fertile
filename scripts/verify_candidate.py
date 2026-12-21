@@ -27,15 +27,18 @@ PATH_MARKERS = (
 )
 
 
-def inspect_stream(source, name):
+def inspect_stream(source, name, *, service=False):
     # Native Rust builds can contain absolute crate paths even after strip.
+    markers = PATH_MARKERS
+    if service:
+        markers += (b"/tools/cargo/registry/", b"/.cargo/registry/", b"/cache/build/.work-")
     previous = b""
     sha = hashlib.sha256()
     while block := source.read(1024**2):
         sha.update(block)
         window = previous + block
-        require(not any(marker in window for marker in PATH_MARKERS), f"build path in {name}")
-        previous = block[-64:]
+        require(not any(marker in window for marker in markers), f"build path in {name}")
+        previous = window[-64:]
     return sha.hexdigest()
 
 
@@ -106,7 +109,7 @@ def payload(directory, metadata):
         require(tree_digest(root / name) == identity["sha256"][name], f"incorrect tree {name}")
     for file in (root / "bin").iterdir():
         with file.open("rb") as binary:
-            inspect_stream(binary, file.name)
+            inspect_stream(binary, file.name, service=True)
     csv = (
         root
         / "finance/vendor/nautilus_trader/examples/backtest/example_01_load_bars_from_custom_csv/6EH4.XCME_1min_bars.csv"

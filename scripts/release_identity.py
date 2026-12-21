@@ -143,6 +143,10 @@ def compiler(root, recipe):
         "rust": rust,
         "postgres": tools["POSTGRES_VERSION"],
         "services": ["cargo", "build", "--release", "--locked", "--bins"],
+        "service_rustflags": [
+            "--remap-path-prefix=<CARGO_HOME>=cargo",
+            "--remap-path-prefix=<target-dir>=target",
+        ],
         "frontend": ["pnpm install --frozen-lockfile", "pnpm run build"],
     }
 
