@@ -2,6 +2,52 @@
 
 系统版本由总仓标签确定。v1.0.0 唯一的版本标签位于 fertile，三个子仓由 gitlink 锁定。部署与回滚使用同一总仓提交构建的服务、前端和运行环境。
 
+## 候选、整机观察与授权
+
+**当前没有新版本授权。** v1.0.0 保留历史标签，不能走新工作流补发。维护 PR 可改代码、受审查的 Wheel pin 和三个 gitlink，不改版本号、历史记录或发布标签。候选由总仓完整提交、工作流运行与尝试编号、release_id 和清单 SHA256 共同识别。[ADR-005](adr/ADR-005-verified-production-artifacts.md) 记录取舍。
+
+维护候选用 `scripts/check-submodules.sh` 和 `scripts/contract-diff.sh --check-pins` 核对已提交的指针，用 `scripts/contract-diff.sh --check` 重新导出契约。`scripts/release.sh --dry-run` 只预览自上一标签以来的变更。`scripts/release.sh --check` 针对未来的发版记录，若当前版本号已属于另一个提交，应拒绝通过。不得为了通过这项检查改写历史发布记录或移动旧标签。
+
+1. Finance 只读检查上游。版本、工具或补丁变化都需独立审查。Finance 通过全部 PR 检查并合入后，Web 和前端依次从已合入的上游提交重新生成契约，逐仓等待最新提交全部 CI 通过再合入。三个子仓都合入，且 Finance 对应的 main 提交通过双模式 Wheel 验收后，才在总仓 PR 更新 gitlink 和[制品 pin](../deploy/build.md#独立-wheel-的验收与复用)。任何源码变更均须重新核对生成链。
+2. 普通集成仍用 `ci-pr`。触及版本、依赖、脚本、部署、工作流、客户端或 gitlink 的 PR 以及相应 main 推送自动触发[生产验收](../.github/workflows/release-validation.yml)。它要求匿名可取的完整递归源码和来源核验，下载 Finance 已通过独立预期的两份 Wheel。Debian 12 构建机以隔离实例执行双模式、契约与客户端、T3、完整 T7、F 系列、合成 Paper、PostgreSQL 迁移、进程/数据库恢复和真实浏览器。金融字段逐项精确对比，黄金结果见 Finance 的构建文档。此路径不依赖手动启用 T7。
+3. 同一 release 运行目录只打包一次。仅在两种系统的预编译安装、升级、回退、故障恢复及重启均成功，且来源、许可、归档成员、二进制和 Wheel 复核通过后上传 `fertile-candidate`。两种系统的全新源码安装各用一台独立 runner，同样为必需作业。先打印可用 CPU、内存和磁盘，清理一次性托管机无关 SDK 后至少要求 2 CPU、14,000,000 KiB 内存，候选 30 GiB、源码作业 42 GiB 可用空间。资源不足时失败，不回退编译模式。失败须审阅阶段统计，扩容或调整隔离步骤后重验。
+4. 未来发版 PR 按下文维护 VERSION 与 RELEASES.md。合入产生新 SHA 后必须重新验收该 main 提交，不能提升合并前的 PR 包。下载该次完整成功运行的 `fertile-candidate`，核对 Actions 记录的归档摘要并在对应的干净递归 checkout 复核以下六份文件。验收日志中的 `VERIFIED_ASSETS` 提供六个文件的字节数和摘要，`VERIFIED_PAYLOAD` 记录组件目录摘要，`VERIFIED_REPLAY` 按模式列出实测指标。`VERIFIED_BUILD` 与 `VERIFIED_AUDIT` 记录实际制品和安全扫描覆盖。审阅时可下载同次运行的 `fertile-candidate-review`，其中的 `manifest.json`、`SHA256SUMS` 和 `RELEASE-NOTES.md` 直接取自已验收目录。先复核该 ZIP 的 Actions 归档摘要，再核对三个文件与 `VERIFIED_ASSETS` 的摘要。该副本不能安装，也不能用于授权或替换完整候选。它们便于检索，正式提升仍要下载并核验实际文件。候选的临时演练签名另存，生产只增加 `SHA256SUMS.sigstore.json`，不重编、不重新打包。
+
+| 文件 | 核对内容 |
+| --- | --- |
+| `fertile-vX.Y.Z-linux-amd64.tar.zst` | Rust 服务、静态前端、迁移、配置模板、控制器、可迁移运行工具、离线 Wheel 与第三方声明 |
+| `nautilus-source.tar.zst` | 对应库源码、锁文件、重编脚本和 LGPL/GPL 许可。见[替换与再分发](../deploy/rebuild-nautilus.md) |
+| `manifest.json` | 来源、工具链、两种构建凭据、目录和逐文件摘要、风险评估与兼容边界 |
+| `install.sh` | 含固定控制器的独立入口 |
+| `RELEASE-NOTES.md` | 目标身份、精度、许可证和安装说明 |
+| `SHA256SUMS` | 以上五项的精确摘要 |
+
+### 24 小时观察
+
+在隔离 systemd 主机用[演练入口](../deploy/installation.md#隔离候选)安装已核验的同一候选，不启用券商和可选写入者。以运行用户写入全新的私有目录。
+
+~~~bash
+root=/var/lib/fertile
+sudo -u fertile /usr/bin/python3 -I -B "$root/current/fertile/scripts/release_observe.py" \
+  --root "$root" --seconds 86400 --interval 60 --output "$root/logs/observation"
+~~~
+
+保留 `samples.jsonl` 与 `summary.json`，逐样核查服务 PID、启动时钟、CPU ticks、RSS、健康探测耗时和合成回放含重启结果，检查样本摘要与时延分位。PID 变化、错误、恢复、业务摘要漂移、间断超过两个周期或少于整日均阻止通过。短时 smoke 与 Finance 的长时间进程内回测不计作整机验收。失败先保留证据、定位故障再从头观察。
+
+### 正式提升
+
+以下步骤只在仓库所有者另行明确授权创建新 tag 和公开发布时执行。验收、观察和依赖审查均完成后，在受控验证机设置 `CANDIDATE` 指向未添加演练签名的六文件目录、`SUMMARY` 指向同一制品的观察汇总，然后生成待审草稿。
+
+~~~bash
+python3 -I -B scripts/release_approval.py "$CANDIDATE" --draft "$SUMMARY"
+~~~
+
+候选打包时核对扫描原件、两个 Cargo 锁和撤回版本清单。提升时再从同一检出重算锁摘要、注册表包数、精确包名及版本。缺少任何一个工作区的撤回核查记录，必须重新验收。
+
+逐条核实 RustSec、Python 及 Finance 通告的适用性。`advisories` 还按 `yanked:<工作区>:<包名>@<版本>` 列出撤回项，即使两个工作区涉及同一个包，也要结合各自的依赖路径分别处置。记录撤回原因、适用性、替代计划和缓解证据。每项须有可复查的依据，处置仅可为 `not_applicable` 或 `mitigated`，未解决时不得签发。审查第三方许可、对应源码、签名与 LGPL 替换条件后填写 `license_review` 和 `security_review`。存在不利包状态、审计超过七天或结论不完整时重新评估并重验。仓库所有者本人在最终合入 PR 上以一条未经编辑的新评论提交完整 JSON，只保留公开摘要和处置依据，不贴原始日志或密钥。
+
+按批准的合入提交建立全新附注标签。管理员应限制标签写入并为 `production` 环境配置独立审批。仅在该标签手动派发 [release.yml](../.github/workflows/release.yml)，输入 main 验收运行号、所有者审批评论号和 `publish vX.Y.Z <完整提交>`。只读作业校验标签、合入 PR、工作流来源、所有作业结论与每项制品。受限发布作业再次校验摘要，用 GitHub OIDC 和固定版本的 cosign 签署索引。仅创建全新草稿，逐项核对远端七份摘要及标签对象后公开。失败时保留草稿排查，禁止覆盖既有发布、自动重打标签或选择相似版本。发布后按[生产命令](../deploy/installation.md)在受控主机分批安装，升级与生产切换另行授权。
+
 ## 还原发布版本
 
 在已有检出中先保存总仓及所有子模块的本地修改，确认工作树干净，再执行以下命令。新检出可直接使用 [README 的递归克隆命令](../README.md#部署与启动)。

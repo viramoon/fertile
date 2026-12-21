@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: 获取文档
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
           submodules: false
@@ -25,7 +25,7 @@ jobs:
           source deploy/toolchain.env
           echo "python=$PYTHON_VERSION" >> "$GITHUB_OUTPUT"
       - name: 准备 Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ steps.versions.outputs.python }}
       - name: 准备 YAML 解析器
@@ -103,6 +103,33 @@ jobs:
                               if not step.get("uses", "").lower().startswith("actions/upload-artifact@"):
                                   continue
                               upload = step.get("with", {})
+                              if (name, upload.get("name")) == (".github/workflows/release-validation.yml", "fertile-candidate-review"):
+                                  assert i > 1 and set(step) == {"name", "uses", "with"}, name
+                                  # The preceding upload is checked separately, including its mandatory verification.
+                                  full = steps[i - 1]
+                                  assert full.get("uses") == step["uses"] and full.get("with", {}).get("name") == "fertile-candidate", name
+                                  assert upload == {
+                                      "name": "fertile-candidate-review",
+                                      "path": "".join(runner_temp_expression + "/output/candidate/" + file + "\n"
+                                                      for file in ("manifest.json", "SHA256SUMS", "RELEASE-NOTES.md")),
+                                      "retention-days": 90,
+                                      "if-no-files-found": "error",
+                                  }, "审阅副本只允许完整校验后的三份公开文件"
+                                  continue
+                              if (name, upload.get("name")) == (".github/workflows/release-validation.yml", "fertile-candidate"):
+                                  assert i > 0 and set(step) == {"uses", "with"}, name
+                                  assert upload == {
+                                      "name": "fertile-candidate",
+                                      "path": runner_temp_expression + "/output/candidate/",
+                                      "compression-level": 0,
+                                      "retention-days": 90,
+                                      "if-no-files-found": "error",
+                                  }, "正式制品只允许上传已校验的独立目录"
+                                  previous = steps[i - 1]
+                                  assert set(previous) == {"name", "run"} and previous["run"] == (
+                                      'python3 -I -B scripts/verify_candidate.py "$RUNNER_TEMP/output/candidate"'
+                                  ), "必须无条件逐项复核公开制品"
+                                  continue
                               gate = artifact_gates.get((name, upload.get("name")))
                               assert gate and i > 0 and "if" not in step, f"制品未经过公开报告检查: {name}"
                               profile, timing = gate

@@ -30,6 +30,16 @@ if [[ -f $root/env.sh ]]; then
   source "$root/env.sh"
 fi
 export FERTILE_ROOT=$root
+default_mode=ci-pr
+[[ ${FERTILE_PROFILE:-} != stable ]] || default_mode=release
+export BUILD_MODE=${BUILD_MODE-"$default_mode"} HIGH_PRECISION=${HIGH_PRECISION-true}
+case "$BUILD_MODE" in release|ci-pr) ;; *) echo 'Expected BUILD_MODE=release or ci-pr' >&2; exit 2 ;; esac
+[[ $HIGH_PRECISION == true ]] || { echo 'HIGH_PRECISION=true required' >&2; exit 2; }
+[[ $default_mode != release || $BUILD_MODE == release ]] ||
+  { echo 'Stable deployments require BUILD_MODE=release' >&2; exit 2; }
+for option in RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER ${!CARGO_PROFILE_@}; do
+  [[ -z ${!option:-} ]] || { echo "Unsupported compiler override $option" >&2; exit 2; }
+done
 mkdir -p "$root"/{run,releases,cache/build}
 exec 9>"$root/run/control.lock"
 flock -x 9
@@ -44,6 +54,13 @@ except (OSError, ValueError, RuntimeError) as error:
     sys.exit(f"fertile: {error}")' "$script_dir" "$root"
 fi
 sha=$(git -C "$repo" rev-parse --verify --end-of-options "$ref^{commit}")
+format=1
+if git -C "$repo" cat-file -e "$sha:scripts/release_identity.py" 2>/dev/null; then
+  format=2
+elif [[ $BUILD_MODE != ci-pr || -v FINANCE_WHEEL_DIR || -v FINANCE_WHEEL_MANIFEST_SHA256 ]]; then
+  echo 'Legacy release cannot prove an optimized build. Use a verified rollback target.' >&2
+  exit 1
+fi
 release="$root/releases/$sha"
 [[ ! -e $root/current || -L $root/current ]] || { echo 'current must be a symbolic link' >&2; exit 1; }
 [[ ! -L $release ]] || { echo 'release cannot be a symbolic link' >&2; exit 1; }
@@ -102,12 +119,25 @@ build_payload() {
     checkout_at "$vendor_tmp" "$repo/finance/$vendor" "$vendor_sha" "$url"
     mv -T -- "$vendor_tmp" "$vendor_cache"
   fi
-  [[ $(git -C "$vendor_cache" rev-parse HEAD) == "$vendor_sha" ]]
+  [[ ! -L $vendor_cache && $(git -C "$vendor_cache" rev-parse HEAD) == "$vendor_sha" ]]
   rmdir "$finance/$vendor"
   ln -s -- "$vendor_cache" "$finance/$vendor"
 
   mkdir -p "$output"/{bin,static,web,finance,runtime,fertile}
-  git -C "$repo" archive "$sha" scripts deploy VERSION | tar -x -C "$output/fertile"
+  local -a application=(scripts deploy VERSION)
+  if [[ $format == 2 ]]; then
+    application+=(
+      ':!scripts/README.md' ':!scripts/*static*' ':!scripts/requirements-colab*'
+      ':!scripts/colab-tools.sh' ':!scripts/pyrightconfig.json' ':!scripts/ruff.toml'
+      ':!scripts/dev*.sh' ':!scripts/data-guard.py' ':!scripts/contract-diff.sh'
+      ':!scripts/fetch-openapi-generator.sh' ':!scripts/release-preview.py' ':!scripts/release.sh'
+      ':!scripts/release_bundle.py' ':!scripts/release_wheels.py' ':!scripts/release_notices.py'
+      ':!scripts/validate-candidate.sh' ':!scripts/approved_wheels.py'
+      ':!scripts/verify_candidate.py' ':!scripts/rebuild-nautilus.sh' ':!scripts/release_approval.py'
+      ':!deploy/*.md'
+    )
+  fi
+  git -C "$repo" archive "$sha" "${application[@]}" | tar -x -C "$output/fertile"
   # --ref may select an older commit than the controller's checkout.
   version=$(<"$output/fertile/VERSION")
   if [[ ! $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
@@ -124,6 +154,9 @@ build_payload() {
   FINANCE_TOOLCHAIN_ENV=${FINANCE_TOOLCHAIN_ENV:-/dev/null} \
     bash "$finance/scripts/build.sh" | tee "$scratch/finance-build.log"
   wheel=$("$FINANCE_BUILD_ROOT/venv/bin/python" "$script_dir/release-manifest.py" wheel "$vendor_sha")
+  if [[ $format == 2 ]]; then
+    cp -- "$(dirname "$wheel")/build.json" "$output/runtime/nautilus.json"
+  fi
   # The release gets its own relocatable environment, populated from uv's content-addressed
   # cache, including the exact local wheel. No venv is shared between running releases.
   (
@@ -131,8 +164,8 @@ build_payload() {
     export UV_LINK_MODE=hardlink UV_VENV_RELOCATABLE=true
     cd "$finance"
     uv venv --relocatable --python "$PYTHON_VERSION" "$UV_PROJECT_ENVIRONMENT"
-    uv sync --frozen --no-default-groups --no-install-package nautilus-trader --python "$PYTHON_VERSION"
-    uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python" --no-deps "$wheel"
+    uv sync --locked --no-default-groups --no-install-package nautilus-trader --python "$PYTHON_VERSION"
+    uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python" --no-index --no-deps "$wheel"
   )
 
   target=${CARGO_TARGET_DIR:-$root/cache/cargo-target}
@@ -141,6 +174,14 @@ build_payload() {
     (
       cd "$scratch/$component"
       if [[ $component == web ]]; then export FERTILE_BUILD_VERSION="$version"; fi
+      # Rust panic locations can embed the builder's registry and output paths.
+      # Restrict this policy to the service build, never the accepted Wheel.
+      cargo_home=${CARGO_HOME:-$HOME/.cargo}
+      if [[ $cargo_home != /* || $cargo_home == *$'\x1f'* || $target == *$'\x1f'* ]]; then
+        echo 'Cannot remap the Cargo directories safely' >&2
+        exit 1
+      fi
+      export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$cargo_home=cargo"$'\x1f'"--remap-path-prefix=$target=target"
       CARGO_INCREMENTAL=0 SQLX_OFFLINE=true cargo build --release --locked --bins --target-dir "$target"
     )
   done
@@ -157,16 +198,40 @@ build_payload() {
   (cd "$scratch/frontend" && pnpm install --frozen-lockfile && pnpm run build)
   cp -a "$scratch/frontend/dist/." "$output/static/"
   cp -a "$scratch/web/config" "$output/web/"
-  git -C "$finance" archive HEAD config scripts python sql pyproject.toml toolchain.env | tar -x -C "$output/finance"
+  local -a runtime_scripts=(scripts)
+  if [[ $format == 2 ]]; then
+    runtime_scripts=(
+      'scripts/finance-*' scripts/backtest-sample.sh scripts/verify-source.py
+      scripts/requirements-paper.txt scripts/nautilus_{replay,acceptance,wheel,inputs}.py
+    )
+  fi
+  git -C "$finance" archive HEAD config python sql pyproject.toml toolchain.env "${runtime_scripts[@]}" |
+    tar -x -C "$output/finance"
   example=examples/backtest/example_01_load_bars_from_custom_csv
   mkdir -p "$output/finance/$vendor"
-  git -C "$vendor_cache" archive "$vendor_sha" pyproject.toml "$example" | tar -x -C "$output/finance/$vendor"
-  PYTHONDONTWRITEBYTECODE=1 "$output/runtime/venv/bin/python" "$output/finance/scripts/verify-source.py"
-  python3 "$script_dir/release-manifest.py" create "$output" "${manifest_args[@]}" "$vendor_sha" "$wheel"
+  local -a identity=()
+  if [[ $format == 2 ]]; then
+    cp -a "$scratch/web/migrations" "$output/web/"
+    git -C "$vendor_cache" archive "$vendor_sha" LICENSE pyproject.toml | tar -x -C "$output/finance/$vendor"
+    # Ship only the two example entry points and nine generated bars.
+    python3 -I -B - "$finance" "$output/finance" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(sys.argv[1]) / "tests"))
+from backtest_sample_fixture import prepare_sample_fixture
+prepare_sample_fixture(Path(sys.argv[1]), Path(sys.argv[2]))
+PY
+    identity=("$scratch")
+  else
+    git -C "$vendor_cache" archive "$vendor_sha" pyproject.toml "$example" | tar -x -C "$output/finance/$vendor"
+  fi
+  python3 "$script_dir/release-manifest.py" create "$output" "${manifest_args[@]}" "$vendor_sha" "$wheel" "${identity[@]}"
 }
 
 if [[ -d $release ]]; then
-  python3 "$script_dir/release-manifest.py" verify "$release" "${manifest_args[@]}"
+  check=verify
+  if [[ $format == 2 ]]; then check=reuse; fi
+  python3 "$script_dir/release-manifest.py" "$check" "$release" "${manifest_args[@]}"
   echo "Reusing verified release $sha"
 else
   stage=$(mktemp -d "$root/releases/.build-XXXXXXXX")

@@ -66,6 +66,36 @@ class WorkflowPolicy(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result)
         self.assertIn("制品上传入口", result.stdout)
 
+    def test_production_upload_rejects_broad_paths_or_conditional_verification(self):
+        script = step_script("docs-check", "docs", "检查文档与 PR 描述")
+        marker = '        if name.startswith(".github/workflows/"):'
+        self.assertEqual(script.count(marker), 1)
+        for mutation in (
+            'steps[-1]["with"]["path"] = "/home/runner/work"',
+            'steps[-1]["continue-on-error"] = True',
+            'steps[-2]["if"] = "false"',
+            'steps[-2]["run"] = "true"',
+            'steps[-2]["with"]["path"] = "/home/runner/work"',
+            'steps[-2]["continue-on-error"] = True',
+            'steps[-2]["with"]["name"] = "other"',
+            'steps[-1]["with"]["path"] += "secrets/*"',
+            'steps[-3]["if"] = "false"',
+            'steps[-3]["run"] = "true"',
+        ):
+            with self.subTest(mutation=mutation):
+                prefix = (
+                    '        if name == ".github/workflows/release-validation.yml":\n'
+                    '            steps = document["jobs"]["candidate"]["steps"]\n'
+                    f'            {mutation}\n'
+                )
+                result = self.shell(
+                    script.replace(marker, prefix + marker),
+                    PR_BODY="Closes #134\n\n## 测试结果\n合成检查。",
+                    HEAD_REF="issue-134-production-delivery",
+                )
+                self.assertNotEqual(result.returncode, 0, result)
+                self.assertIn("AssertionError", result.stderr)
+
     def test_bootstrap_output_stays_in_runner_log_on_success_and_failure(self):
         script = step_script("bootstrap-box", "bootstrap", "首次安装、二次跳过、版本与 Postgres")
         workspace = self.root / "workspace"
@@ -144,7 +174,9 @@ class IntegrationReplayPolicy(unittest.TestCase):
         cleanup = steps[-1]
         self.assertEqual(cleanup["if"], "always()")
         self.assertLess(cleanup["run"].index("scripts/fertile down"), cleanup["run"].index("sudo umount"))
-        self.assertLess(cleanup["run"].index("sudo umount"), cleanup["run"].index("release-manifest.py verify"))
+        pin = cleanup["run"].index('source "$FERTILE_ROOT/env.sh"')
+        self.assertLess(cleanup["run"].index("sudo umount"), pin)
+        self.assertLess(pin, cleanup["run"].index("release-manifest.py verify"))
 
     def test_shutdown_failure_leaves_the_synthetic_overlay_in_place(self):
         script = step_script("integration", "integration", "Shut down the private test instance")
@@ -294,7 +326,7 @@ sys.exit(int(status))
             "path": jar,
             "key": "fertile-openapi-generator-${{ steps.openapi-pin.outputs.version }}-${{ steps.openapi-pin.outputs.sha256 }}",
         }
-        self.assertEqual(restore["uses"], "actions/cache/restore@v4")
+        self.assertEqual(restore["uses"], "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
         self.assertEqual(restore.get("id"), "restore-openapi")
         self.assertEqual(restore["with"], cache_inputs)
         self.assertEqual(verify["env"], {
@@ -305,7 +337,7 @@ sys.exit(int(status))
         })
         self.assertNotIn("if", verify)
         self.assertFalse(verify.get("continue-on-error"))
-        self.assertEqual(save["uses"], "actions/cache/save@v4")
+        self.assertEqual(save["uses"], "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
         self.assertEqual(save["with"], cache_inputs)
         self.assertEqual(save["if"], "steps.restore-openapi.outputs.cache-hit != 'true'")
         self.assertEqual(contract["env"]["OPENAPI_GENERATOR_JAR"], jar)

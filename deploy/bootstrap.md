@@ -1,5 +1,7 @@
 # 工具链引导与云盒子恢复
 
+普通 systemd 服务器从[统一安装器](installation.md)开始。只有选择源码模式时才需要准备构建工具。总仓 [toolchain.env](toolchain.env) 记录精确版本，[bootstrap.sha256](bootstrap.sha256) 约束引导下载。即使缓存存在也先核对预置摘要，下载到临时文件并验证成功后再替换。缺少 pin 时停止。变更工具链需一并复核上游校验值、应用/原生构建和 [Wheel 凭据](build.md)。发布作业使用 `FERTILE_PORTABLE_POSTGRES=1` 准备兼容两种目标系统的 PostgreSQL；每个系统仍须真实启动、迁移、升级和回滚。
+
 支持 Debian 12 和 Ubuntu 24.04（x86_64），从公开的 fertile 仓库检出源码，以实际运行账户操作。源码目录与运行根分开。bootstrap 按 `FERTILE_ROOT`、`$FERTILE_BOX_HOME/fertile`、profile 默认值的顺序选根。普通 Linux 服务器使用 `stable`，默认 `/var/lib/fertile`，安装与启动见 [普通服务器部署指南](linux-server.md)。云盒子使用 `cloudbox`，默认 `/home/box/fertile`。
 
 以下命令用于云盒子首次部署，从源码目录执行。已有实例重启时，按下方[恢复工具链](#重启后恢复工具链)步骤处理。未设置 `FERTILE_ROOT` 时，bootstrap 会在最后一行报告 `env.sh` 的实际路径。

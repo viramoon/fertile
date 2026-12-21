@@ -1,0 +1,274 @@
+"""Format 2 deployment identity. Integrity checks here do not replace release signatures."""
+
+from datetime import UTC, datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sysconfig
+
+COMPONENT_LOCKS = (
+    "finance/Cargo.lock",
+    "finance/uv.lock",
+    "finance/pyproject.toml",
+    "finance/toolchain.env",
+    "web/Cargo.lock",
+    "frontend/pnpm-lock.yaml",
+    "frontend/package.json",
+)
+DEPLOY_LOCKS = (
+    "fertile/deploy/toolchain.env",
+    "fertile/deploy/bootstrap.sha256",
+    "fertile/deploy/nautilus-wheel.json",
+    "fertile/deploy/supervisor-requirements.txt",
+    "fertile/deploy/pylock.supervisor.toml",
+)
+DIGEST = re.compile(r"[0-9a-f]{64}")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def tree_digest(directory):
+    result = hashlib.sha256()
+    for path in sorted(directory.rglob("*")):
+        # A Python invocation may compile tracked modules into a local bytecode cache.
+        if "__pycache__" in path.relative_to(directory).parts:
+            continue
+        if path.is_symlink():
+            raise ValueError(f"unexpected symbolic link in deployment assets: {path}")
+        if path.is_file():
+            result.update(os.fsencode(path.relative_to(directory)) + b"\0")
+            result.update(bytes.fromhex(digest(path)))
+    return result.hexdigest()
+
+
+def fingerprint(data):
+    return hashlib.sha256(
+        json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def versions(root):
+    return dict(
+        line.split("=", 1)
+        for line in (root / "fertile/deploy/toolchain.env").read_text().splitlines()
+        if line and not line.startswith("#")
+    )
+
+
+def check_target(recipe, *, building):
+    target = recipe["target"]
+    os_release = platform.freedesktop_os_release()
+    require(
+        target["arch"] == platform.machine() == "x86_64"
+        and target["os"] == platform.system() == "Linux"
+        and target["python"] == platform.python_version()
+        and target["abi"] == sysconfig.get_config_var("SOABI"),
+        "wrong target architecture, Python version or ABI",
+    )
+    current = os.confstr("CS_GNU_LIBC_VERSION")
+    if building:
+        require(
+            target["distribution"] == os_release["ID"]
+            and target["release"] == os_release["VERSION_ID"]
+            and target["libc"] == current,
+            "build platform changed, use another installation root",
+        )
+    else:
+
+        def glibc(version):
+            require(re.fullmatch(r"glibc \d+\.\d+", version), "expected glibc")
+            return tuple(map(int, version.split()[1].split(".")))
+
+        require(glibc(current) >= glibc(target["libc"]), "host glibc is too old")
+
+
+def runtime_digest(venv):
+    """Compare application files across fresh, relocatable offline installations."""
+    site = venv / "lib/python3.12/site-packages"
+    require(site.is_dir() and not site.is_symlink(), "missing Python runtime")
+    result = hashlib.sha256()
+    for path in sorted(site.rglob("*")):
+        rel = path.relative_to(site)
+        require(not path.is_symlink(), f"unexpected site symlink {rel}")
+        if path.is_dir() or ("__pycache__" in rel.parts and path.suffix == ".pyc"):
+            continue
+        require(path.is_file(), f"unexpected runtime file {rel}")
+        # Installers regenerate these metadata files, including absolute file:// URLs
+        # and the hashes of local launchers. Check the native origin separately.
+        if path.parent.name.endswith(".dist-info") and path.name in (
+            "RECORD",
+            "direct_url.json",
+            "uv_cache.json",
+            "REQUESTED",
+        ):
+            continue
+        result.update(os.fsencode(rel) + b"\0")
+        result.update(bytes.fromhex(digest(path)))
+    return result.hexdigest()
+
+
+def compiler(root, recipe):
+    tools = versions(root)
+    node = output("node", "--version")
+    pnpm = output("pnpm", "--version")
+    rust = output("rustc", "-Vv")
+    require(
+        node == "v" + tools["NODE_VERSION"]
+        and pnpm == tools["PNPM_VERSION"]
+        and rust == recipe["toolchain"]["rust"]
+        and rust.startswith("rustc " + tools["RUST_VERSION"] + " ")
+        and output("pg_ctl", "--version") == "pg_ctl (PostgreSQL) " + tools["POSTGRES_VERSION"],
+        "service build toolchain mismatch",
+    )
+    return {
+        "node": node,
+        "pnpm": pnpm,
+        "rust": rust,
+        "postgres": tools["POSTGRES_VERSION"],
+        "services": ["cargo", "build", "--release", "--locked", "--bins"],
+        "service_rustflags": [
+            "--remap-path-prefix=<CARGO_HOME>=cargo",
+            "--remap-path-prefix=<target-dir>=target",
+        ],
+        "frontend": ["pnpm install --frozen-lockfile", "pnpm run build"],
+    }
+
+
+def provenance(root, common, proof):
+    recipe = proof["inputs"]
+    target = recipe["target"]
+    tools = versions(root)
+    require(
+        proof["build_id"] == fingerprint(recipe)
+        and recipe["source"] == tools["NAUTILUS_COMMIT"]
+        and recipe["mode"] in ("release", "ci-pr")
+        and recipe["profile"] == ("release" if recipe["mode"] == "release" else "ci-pr-wheel")
+        and recipe["high_precision"] is True
+        and recipe["target"]["python"] == tools["PYTHON_VERSION"]
+        and DIGEST.fullmatch(proof["sha256"])
+        and proof["extensions"],
+        "unverified Nautilus build",
+    )
+    version = (root / "fertile/VERSION").read_text().strip()
+    require(re.fullmatch(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}", version), "invalid version")
+    components = common["components"]
+    require(
+        all(COMMIT.fullmatch(s) for s in (common["fertile"], *components.values())),
+        "invalid release revision",
+    )
+    return {
+        "format": 2,
+        "fertile_version": version,
+        "fertile_commit": common["fertile"],
+        **{f"{k}_commit": v for k, v in components.items()},
+        "nautilus_commit": recipe["source"],
+        "nautilus": {
+            "commit": recipe["source"],
+            "build_id": proof["build_id"],
+            "manifest_sha256": digest(root / "runtime/nautilus.json"),
+            "wheel": proof["wheel"],
+            "sha256": proof["sha256"],
+        },
+        "build_mode": recipe["mode"],
+        "high_precision": True,
+        "target_os": target["os"],
+        "target_arch": target["arch"],
+        "target": target,
+        "python_binary_sha256": digest(root / "runtime/venv/bin/python"),
+        "python_site_sha256": runtime_digest(root / "runtime/venv"),
+    }
+
+
+def create(root, common, scratch, wheel):
+    proof = json.loads((root / "runtime/nautilus.json").read_bytes())
+    recipe = proof["inputs"]
+    check_target(recipe, building=True)
+    require(
+        recipe["mode"] == os.environ["BUILD_MODE"]
+        and proof["wheel"] == wheel.name
+        and proof["sha256"] == digest(wheel),
+        "wheel differs from requested build",
+    )
+    lock_digests = {path: digest(scratch / path) for path in COMPONENT_LOCKS}
+    lock_digests.update({path: digest(root / path) for path in DEPLOY_LOCKS})
+    for path, sha in recipe["sha256"].items():
+        name = "finance/" + path
+        require(digest(scratch / name) == sha, f"unexpected Wheel input {path}")
+        lock_digests[name] = sha
+    value = {
+        **common,
+        **provenance(root, common, proof),
+        "build_source": {
+            "repository": "https://github.com/viramoon/fertile",
+            "commit": common["fertile"],
+            "github_run_id": os.getenv("GITHUB_RUN_ID"),
+            "github_run_attempt": os.getenv("GITHUB_RUN_ATTEMPT"),
+        },
+        "built_at": datetime.now(UTC).isoformat(),
+        "toolchain": compiler(root, recipe),
+        "dependency_sha256": lock_digests,
+    }
+    return value | {"release_id": fingerprint(value)}
+
+
+def verify(root, common, manifest, *, reuse):
+    unsigned = dict(manifest)
+    seal = unsigned.pop("release_id")
+    require(seal == fingerprint(unsigned), "release manifest digest mismatch")
+    proof_path = root / "runtime/nautilus.json"
+    require(proof_path.is_file() and not proof_path.is_symlink(), "missing wheel evidence")
+    proof = json.loads(proof_path.read_bytes())
+    recipe = proof["inputs"]
+    expected = provenance(root, common, proof)
+    require(all(manifest[k] == v for k, v in expected.items()), "incompatible release identity")
+    require(manifest["build_source"]["commit"] == common["fertile"], "source commit mismatch")
+    locks = manifest["dependency_sha256"]
+    require(all(DIGEST.fullmatch(locks[name]) for name in COMPONENT_LOCKS), "missing lock digest")
+    for name, sha in recipe["sha256"].items():
+        require(locks["finance/" + name] == sha, f"recipe mismatch: {name}")
+    for path in ("finance/toolchain.env", "finance/pyproject.toml", *DEPLOY_LOCKS):
+        require(digest(root / path) == locks[path], f"changed toolchain: {path}")
+    check_target(recipe, building=reuse)
+    if reuse:
+        require(
+            os.environ["BUILD_MODE"] == manifest["build_mode"],
+            "same commit has a different BUILD_MODE, use a separate FERTILE_ROOT",
+        )
+        require(os.environ["HIGH_PRECISION"] == "true", "precision downgrade")
+        require(compiler(root, recipe) == manifest["toolchain"], "changed toolchain")
+        require(
+            output("cargo", "-V") == recipe["toolchain"]["cargo"]
+            and output("uv", "--version").split()[1] == recipe["toolchain"]["uv"]
+            and output("clang", "--version").splitlines()[0] == recipe["toolchain"]["clang"]
+            and output("ld.lld", "--version").splitlines()[0] == recipe["toolchain"]["lld"]
+            and output("ld", "--version").splitlines()[0] == recipe["toolchain"]["ld"]
+            and output(
+                "dpkg-query", "-W", "libc6", "libc6-dev", "libssl-dev", "zlib1g-dev"
+            ).splitlines()
+            == recipe["toolchain"]["native_packages"],
+            "native toolchain changed",
+        )
+        if "FINANCE_WHEEL_MANIFEST_SHA256" in os.environ or "FINANCE_WHEEL_DIR" in os.environ:
+            require(
+                os.path.isabs(os.environ.get("FINANCE_WHEEL_DIR", ""))
+                and digest(proof_path) == os.environ.get("FINANCE_WHEEL_MANIFEST_SHA256"),
+                "different approved Wheel requested",
+            )
+    return proof_path

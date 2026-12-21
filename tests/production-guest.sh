@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Run only in the disposable systemd guest. Never supply real data or credentials.
+set -Eeuo pipefail
+umask 077
+cd /opt/drill
+case=$1
+commit=$2
+[[ $EUID == 0 && $(cat /proc/1/comm) == systemd && $commit =~ ^[0-9a-f]{40}$ ]]
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+if [[ $case == reboot ]]; then
+  [[ -f /opt/drill/installed && $(cat /opt/drill/installed) == "$commit" ]]
+  systemctl is-enabled fertile.target
+  until (( SECONDS > 720 )); do
+    if fertile doctor > /opt/drill/reboot.log 2>&1; then
+      fertile version | grep -F "$commit release"
+      echo "PASS actual systemd boot"
+      exit 0
+    fi
+    sleep 2
+  done
+  cat /opt/drill/reboot.log
+  exit 1
+fi
+[[ -f /run/fertile-disposable-drill && ! -e /usr/local/lib/fertile/state && ! -e /var/lib/fertile ]]
+# shellcheck disable=SC1091
+source /etc/os-release
+root=/var/lib/fertile
+if [[ $ID == ubuntu ]]; then root=/srv/fertile-replay; fi
+[[ ! -e $root ]]
+if [[ $case == source ]]; then
+  bash ./install.sh --from-source --commit "$commit" --root "$root"
+  bash ./install.sh --from-source --commit "$commit" --root "$root"
+else
+  for executable in rustc cargo node pnpm git; do
+    if command -v "$executable"; then echo "dirty host, found $executable" >&2; exit 1; fi
+  done
+  candidate=$PWD/candidate
+  (cd candidate; sha256sum --check SHA256SUMS)
+  version=$(python3 -I -c 'import json; print("v"+json.load(open("candidate/manifest.json"))["release"]["fertile_version"])')
+  openssl genpkey -algorithm Ed25519 -out /root/drill-private.pem
+  openssl pkey -in /root/drill-private.pem -pubout -out /root/drill.pub
+  openssl pkeyutl -sign -rawin -inkey /root/drill-private.pem \
+    -in candidate/SHA256SUMS -out candidate/SHA256SUMS.sig
+  args=(--candidate-dir "$candidate" --trust-key /root/drill.pub --version "$version" --commit "$commit")
+  installer=(bash "$candidate/install.sh" --root "$root" "${args[@]}")
+  if [[ $case == fresh ]]; then
+    bash "$candidate/install.sh" --dry-run --root "$root"
+    test ! -e "$root"
+    # Real disk capacity and a live loopback listener, before the first write.
+    if bash "$candidate/install.sh" --dry-run --root /mnt/space-limit/fertile 2>error; then exit 1; fi
+    grep -Fq '磁盘不足' error
+    test ! -e /mnt/space-limit/fertile
+    python3 -I -B - "$candidate/install.sh" "$root" <<'PY'
+import socket
+import subprocess
+import sys
+with socket.socket() as busy:
+    busy.bind(("127.0.0.1", 8090))
+    busy.listen()
+    attempt = subprocess.run(["bash", sys.argv[1], "--dry-run", "--root", sys.argv[2]],
+                             capture_output=True, text=True)
+    if attempt.returncode != 1 or "请先释放端口 127.0.0.1:8090" not in attempt.stderr:
+        raise RuntimeError(attempt.stderr or "port collision not detected")
+PY
+    test ! -e "$root"
+    echo 'PASS capacity and occupied port rejected without installation'
+    # Failed transfer and invalid signature must not initialize the runtime.
+    mv candidate/manifest.json manifest.save
+    if "${installer[@]}" 2>error; then exit 1; fi
+    grep -Fq manifest.json error
+    mv manifest.save candidate/manifest.json
+    mv candidate/SHA256SUMS.sig signature.save
+    printf invalid >candidate/SHA256SUMS.sig
+    if "${installer[@]}" 2>error; then exit 1; fi
+    grep -Fq pkeyutl error
+    mv signature.save candidate/SHA256SUMS.sig
+    test ! -e "$root"
+    mkdir -p "$root/cache"
+    printf preserve > "$root/cache/sentinel"
+    "${installer[@]}"
+    test "$(cat "$root"/cache.held-*/sentinel)" == preserve
+    test "$(stat -c %U "$root/cache")" == fertile
+    runuser -u fertile -- touch "$root/secrets/drill-sentinel"
+    sha256sum "$root/config/runtime.env" >check
+    "${installer[@]}"
+    sha256sum -c check
+    test -f "$root/secrets/drill-sentinel"
+    pid=$(systemctl show -p MainPID --value fertile-web.service)
+    fertile upgrade --dry-run "${args[@]}"
+    for lock in /usr/local/lib/fertile/state/operation.lock "$root/run/control.lock"; do
+      (
+        exec 7<"$lock"
+        flock -xn 7
+        if fertile upgrade "${args[@]}" 2>error; then exit 1; fi
+        grep -Fq '已有安装、构建、升级或恢复操作' error
+      )
+      test "$pid" = "$(systemctl show -p MainPID --value fertile-web.service)"
+    done
+    echo 'PASS active service unchanged across dry run and both lock conflicts'
+    # Corrupt a transport copy only. The running processes must survive.
+    printf bad >>candidate/manifest.json
+    if fertile upgrade "${args[@]}" 2>error; then exit 1; fi
+    grep -Fq '摘要错误' error
+    test "$pid" = "$(systemctl show -p MainPID --value fertile-web.service)"
+    truncate -s -3 candidate/manifest.json
+    (cd candidate; sha256sum --check SHA256SUMS)
+    fertile restart
+    runuser -u fertile -- python3 -I -B "$root/current/fertile/scripts/release_observe.py" \
+      --root "$root" --seconds 4 --interval 2 --output "$root/logs/observation"
+  else
+    [[ $case == legacy ]]
+    python3 -I -B upgrade.py "$root" "$commit" "$version"
+  fi
+fi
+fertile version | grep -F "$commit release"
+fertile status --json > /opt/drill/status.json
+fertile logs web >/dev/null
+fertile doctor
+fertile stop
+fertile start
+systemctl is-enabled fertile.target
+for service in postgres finance-api finance-collector finance-backtest-worker web; do
+  test "$(systemctl show --property User --value "fertile-$service.service")" = fertile
+done
+if runuser -u fertile -- /usr/local/bin/fertile stop 2>error; then exit 1; fi
+grep -Fq sudo error
+fertile doctor
+printf '%s\n' "$commit" >/opt/drill/installed
+echo "PASS $ID $VERSION_ID $case $root"

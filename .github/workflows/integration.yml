@@ -23,7 +23,7 @@ jobs:
       BUILD_MODE: ci-pr
     steps:
       - name: Check out the fertile candidate
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -121,7 +121,7 @@ jobs:
           } | sha256sum | awk '{print "key=fertile-native-wheel-v2-" $1}' >> "$GITHUB_OUTPUT"
       - name: Restore the pinned Nautilus wheel
         id: restore-wheel
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ env.FINANCE_BUILD_ROOT }}/wheels
           key: ${{ steps.wheel-key.outputs.key }}
@@ -146,11 +146,11 @@ jobs:
           df -h "$RUNNER_TEMP"
       - name: Save the verified Nautilus wheel
         if: steps.restore-wheel.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ env.FINANCE_BUILD_ROOT }}/wheels
           key: ${{ steps.wheel-key.outputs.key }}
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
@@ -173,7 +173,7 @@ jobs:
             "$version" "$sha256" "$url" "$RUNNER_TEMP" "$version" >> "$GITHUB_OUTPUT"
       - name: Restore the pinned OpenAPI Generator JAR
         id: restore-openapi
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ steps.openapi-pin.outputs.jar }}
           key: fertile-openapi-generator-${{ steps.openapi-pin.outputs.version }}-${{ steps.openapi-pin.outputs.sha256 }}
@@ -188,7 +188,7 @@ jobs:
             "$OPENAPI_GENERATOR_URL" "$OPENAPI_GENERATOR_SHA256" "$OPENAPI_GENERATOR_JAR"
       - name: Save the verified OpenAPI Generator JAR
         if: steps.restore-openapi.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ steps.openapi-pin.outputs.jar }}
           key: fertile-openapi-generator-${{ steps.openapi-pin.outputs.version }}-${{ steps.openapi-pin.outputs.sha256 }}
@@ -354,6 +354,8 @@ jobs:
           fi
           if [[ -n ${FERTILE_TEST_DEMO_CSV_TARGET:-} ]] && mountpoint -q -- "$FERTILE_TEST_DEMO_CSV_TARGET"; then
             sudo umount -- "$FERTILE_TEST_DEMO_CSV_TARGET"
-            python3 scripts/release-manifest.py verify "$FERTILE_ROOT/current" "$GITHUB_SHA" \
+            # Each step starts with the runner's default Python. Check the recorded ABI with the pinned interpreter.
+            source "$FERTILE_ROOT/env.sh"
+            python3 -B scripts/release-manifest.py verify "$FERTILE_ROOT/current" "$GITHUB_SHA" \
               "$(git rev-parse HEAD:finance)" "$(git rev-parse HEAD:web)" "$(git rev-parse HEAD:frontend)"
           fi

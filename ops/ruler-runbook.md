@@ -1,5 +1,7 @@
 # Maas · Ruler 云盒子操作手册
 
+本手册针对原有云盒子。单机 systemd 的[新安装与旧版接管](../deploy/installation.md)使用独立运维入口并复用相同的服务和数据布局。在受管实例上避免手工覆盖发布目录、复用其他模式的 Wheel 或并行操作 `current`。保留实际运行的提交、Wheel 摘要、已验收的包与升级前备份。遇到外置 PostgreSQL、独立挂载或在途 Paper 任务，先按本手册停写、对账并隔离恢复。未经授权不切换券商会话。
+
 常规发布依据已验证的 fertile tag。当前压测使用指定的 fertile 集成提交，其 gitlink 锁定 finance、web 和 frontend。所有命令从总仓库根目录运行。保留上一次可用的构建和备份，再切换代码或数据格式。本文的生命周期和灾备命令适用于 supervisord。Ubuntu 24.04 或 Debian 12 服务器的 systemd 安装、启动、卸载和 HTTPS 配置见 [普通服务器部署指南](../deploy/linux-server.md)。
 
 本机只做本地压力测试。fertile 的入口为 `http://127.0.0.1:8090`，现有网站使用 `127.0.0.1:8080`。本机原有的 fertile 公网入口已移除，部署复验和巡检只走本地。Ruler 负责目标盒子部署、现有网站、Cloudflare 隧道、DNS 和线上恢复。fertile 的脚本只管理本项目进程和持久目录。部署不安装开机钩子、shell 启动项或主机定时任务。

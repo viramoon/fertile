@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - name: 准备 just 并验证发布包
@@ -40,7 +40,7 @@ jobs:
           useradd --create-home --shell /bin/bash box
           echo 'box ALL=(ALL) NOPASSWD: SETENV: /usr/bin/apt-get' > /etc/sudoers.d/box-bootstrap
           chmod 0440 /etc/sudoers.d/box-bootstrap
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - name: 离线验证系统包选择
@@ -55,7 +55,7 @@ jobs:
       - name: 生成可公开的安装耗时报告
         run: python3 -B scripts/data-guard.py artifact bootstrap "$RUNNER_TEMP/bootstrap-timing.json" --timing /home/box/test-logs/timing.env
       - name: 保存安装耗时报告
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: bootstrap-timing
           path: ${{ runner.temp }}/bootstrap-timing.json
@@ -69,7 +69,7 @@ jobs:
         run: |
           apt-get -o Acquire::Retries=5 update
           apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates git
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
       - name: 解析 bootstrap 包名并模拟安装

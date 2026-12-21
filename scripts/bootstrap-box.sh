@@ -99,11 +99,19 @@ trap 'bootstrap_failed "$?"' ERR
 
 log() { printf '%s\n' "$*"; }
 download() {
-  local url=$1 path=$2
-  if [[ -s "$path" ]]; then return; fi
-  curl --fail --location --retry 5 --retry-all-errors --retry-delay 2 \
-    --connect-timeout 20 --max-time 1800 "$url" -o "$path.part"
-  mv -- "$path.part" "$path"
+  local url=$1 path=$2 digest file
+  file=${path#"$cache/downloads/"}
+  digest=$(awk -v name="$file" '$2==name {print $1}' "$repo/deploy/bootstrap.sha256")
+  [[ $digest =~ ^[a-f0-9]{64}$ ]] || { echo "未锁定下载摘要 $file" >&2; return 1; }
+  if [[ -s $path && ! -L $path ]] && echo "$digest  $path" | sha256sum --check --status -; then
+    return
+  fi
+  local part
+  part=$(mktemp "$path.XXXXXXXX")
+  curl --proto '=https' --proto-redir '=https' --fail --location --retry 5 --retry-all-errors --retry-delay 2 \
+    --connect-timeout 20 --max-time 1800 "$url" -o "$part"
+  echo "$digest  $part" | sha256sum --check -
+  mv -T -- "$part" "$path"
 }
 
 node_dir="$tools/node-$NODE_VERSION"
@@ -149,7 +157,7 @@ if $frontend_only; then
   exit 0
 fi
 
-mkdir -p "$root/logs" "$root/run" "$root/data"
+fertile_prepare_runtime_dirs "$root"
 system_deps
 
 export RUSTUP_HOME="$tools/rustup" CARGO_HOME="$tools/cargo" RUSTUP_TOOLCHAIN="$RUST_VERSION"
@@ -205,6 +213,9 @@ else
 fi
 
 pg_dir="$tools/postgresql-$POSTGRES_VERSION"
+if [[ ${FERTILE_PORTABLE_POSTGRES:-0} == 1 ]]; then
+  pg_dir="$tools/portable/postgresql-$POSTGRES_VERSION"
+fi
 # env.sh 不包含密钥；source 时保留调用者的 PATH 和库目录。
 env_tmp=$(mktemp "$root/.env.XXXXXX")
 {
@@ -218,7 +229,7 @@ env_tmp=$(mktemp "$root/.env.XXXXXX")
   printf 'export PNPM_HOME=%q\nexport npm_config_cache=%q\n' "$tools/pnpm-home" "$cache/npm"
   printf 'export UV_PYTHON_PREFERENCE=only-managed\n'
   printf "export PATH=%q:\"\$PATH\"\n" "$bin:$CARGO_HOME/bin:$node_dir/bin:$llvm_dir/bin:$pg_dir/bin"
-  printf "export LD_LIBRARY_PATH=%q\"\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"\n" "$llvm_dir/lib:$(dirname "$(dirname "$python_path")")/lib"
+  printf "export LD_LIBRARY_PATH=%q\"\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}\"\n" "$pg_dir/lib:$llvm_dir/lib:$(dirname "$(dirname "$python_path")")/lib"
 } > "$env_tmp"
 if cmp -s "$env_tmp" "$root/env.sh"; then rm "$env_tmp"; else mv "$env_tmp" "$root/env.sh"; fi
 # shellcheck source=/dev/null
@@ -232,12 +243,43 @@ else
   if [[ ! -d "$cache/sources/postgresql-$POSTGRES_VERSION" ]]; then
     tar -xjf "$cache/downloads/postgresql-$POSTGRES_VERSION.tar.bz2" -C "$cache/sources"
   fi
+  if [[ ${FERTILE_PORTABLE_POSTGRES:-0} == 1 ]]; then
+    # Build with a neutral prefix. PostgreSQL discovers its relocated share/
+    # via its executable. CLI clients must also work with an empty environment.
+    pg_work=$(mktemp -d "$cache/sources/portable.XXXXXXXX")
+    trap 'rm -rf -- "$pg_work"' EXIT
+    tar -xjf "$cache/downloads/postgresql-$POSTGRES_VERSION.tar.bz2" -C "$pg_work"
+    (
+      cd "$pg_work/postgresql-$POSTGRES_VERSION"
+      ./configure --prefix="/opt/fertile/postgresql-$POSTGRES_VERSION" --disable-rpath \
+        --with-openssl --without-icu --without-readline
+      # Only the programs need a relative search path. Make consumes one dollar
+      # and the shell passes the other literally to the ELF dynamic loader.
+      pg_flags="LDFLAGS_EX=-Wl,--enable-new-dtags,-z,origin,-rpath,'\$\$ORIGIN/../lib'"
+      make -j"${FERTILE_BUILD_JOBS:-2}" "$pg_flags"
+      make install "$pg_flags" DESTDIR="$pg_work/stage"
+      cp COPYRIGHT "$pg_work/stage/opt/fertile/postgresql-$POSTGRES_VERSION/"
+    )
+    mkdir -p "$tools/portable"
+    mv -T "$pg_work/stage/opt/fertile/postgresql-$POSTGRES_VERSION" "$pg_dir"
+  else
   (
     cd "$cache/sources/postgresql-$POSTGRES_VERSION"
     ./configure --prefix="$pg_dir" --with-openssl --without-icu --without-readline
     make -j"${FERTILE_BUILD_JOBS:-2}"
     make install
   )
+  fi
+fi
+if [[ ${FERTILE_PORTABLE_POSTGRES:-0} == 1 ]]; then
+  for client in initdb psql pg_ctl pg_dump pg_restore; do
+    # A host libpq can mask a broken package. Check the actual ELF tag as well.
+    if ! LC_ALL=C readelf -d "$pg_dir/bin/$client" | grep -F '(RUNPATH)' | grep -F "[\$ORIGIN/../lib]" >/dev/null ||
+       ! env -i PATH=/usr/bin:/bin "$pg_dir/bin/$client" --version >/dev/null; then
+      echo "便携 PostgreSQL 的 $client 无法独立加载库。请在新构建根重建，保留旧目录。" >&2
+      exit 1
+    fi
+  done
 fi
 "$repo/scripts/check-toolchain.sh"
 log "READY source $root/env.sh"

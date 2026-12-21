@@ -1,0 +1,672 @@
+"""Isolated negative and recovery cases complement the real systemd installations."""
+
+from contextlib import ExitStack, nullcontext, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO, StringIO
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import sqlite3
+import ssl
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "scripts"))
+
+import admin_host as host
+import admin_transaction as trx
+import fertile_admin as cli
+import install_runtime as runtime
+import release_control as protocol
+import release_identity as identity
+
+REV = "a" * 40
+OLD = "b" * 40
+VERSION = "v1.0.0"
+
+
+class Workspace(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.path = Path(
+            self.stack.enter_context(tempfile.TemporaryDirectory())
+        ).resolve()
+
+    def replace(self, module, **fields):
+        self.stack.enter_context(patch.multiple(module, **fields))
+
+
+class Provenance(Workspace):
+    def test_real_tls_transfer_interruption_and_checksum_failure_keep_previous_file(
+        self,
+    ):
+        cert = self.path / "server-cert"
+        key = self.path / "ephemeral-key"
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "ed25519",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=IP:127.0.0.1",
+                "-keyout",
+                key,
+                "-out",
+                cert,
+            ],
+            check=True,
+            capture_output=True,
+        )
+        target = self.path / "package"
+        target.write_bytes(b"previous")
+        complete = b"synthetic archive body"
+        before = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                before.append(target.read_bytes())
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(complete)))
+                self.end_headers()
+                self.wfile.write(complete[:4] if len(before) == 1 else complete)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        url = f"https://127.0.0.1:{server.server_port}/archive"
+        expected = hashlib.sha256(complete).hexdigest()
+        with self.assertRaisesRegex(ValueError, "GitHub"):
+            protocol.fetch(url, target, expected)
+        with patch.dict(
+            os.environ,
+            CURL_CA_BUNDLE=str(cert),
+            NO_PROXY="127.0.0.1",
+            no_proxy="127.0.0.1",
+        ):
+            protocol._download_https(url, target, expected)
+            self.assertEqual(before, [b"previous", b"previous"])
+            self.assertEqual(target.read_bytes(), complete)
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                protocol._download_https(url, target, "0" * 64)
+            self.assertEqual(target.read_bytes(), complete)
+
+    def test_standalone_installer_recovers_only_reviewed_controller(self):
+        source = self.path / "install.sh"
+        source.write_bytes(protocol.installer(REPO))
+        folder = self.path / "controller"
+        protocol.write_control(source, folder)
+        self.assertEqual(protocol.controller_id(folder), protocol.controller_id(REPO))
+        self.assertEqual(
+            {str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file()},
+            set(protocol.CONTROL),
+        )
+        result = subprocess.run(
+            ["bash", source, "--help"], capture_output=True, text=True, check=True
+        )
+        self.assertIn("--from-source", result.stdout)
+        self.assertFalse((self.path / "state").exists())
+        (folder / "scripts/runtime_root.py").write_text("changed")
+        self.assertNotEqual(
+            protocol.controller_id(folder), protocol.controller_id(REPO)
+        )
+
+    def test_inconsistent_or_unsigned_checksums_rejected(self):
+        checks = self.path / "SHA256SUMS"
+        entries = "".join(
+            "a" * 64 + "  " + n + "\n"
+            for n in (
+                "install.sh",
+                "manifest.json",
+                "RELEASE-NOTES.md",
+            )
+        )
+        for extra in ("../outside", "/tmp/file", "install.sh", "file name", "-o"):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                checks.write_text(entries + "b" * 64 + "  " + extra + "\n")
+                protocol.checksums(checks)
+        checks.write_text(entries)
+        key = self.path / "test.pem"
+        public = self.path / "public.pem"
+        subprocess.run(
+            ["openssl", "genpkey", "-algorithm", "ED25519", "-out", key], check=True
+        )
+        subprocess.run(
+            ["openssl", "pkey", "-in", key, "-pubout", "-out", public], check=True
+        )
+        subprocess.run(
+            [
+                "openssl",
+                "pkeyutl",
+                "-sign",
+                "-rawin",
+                "-in",
+                checks,
+                "-inkey",
+                key,
+                "-out",
+                self.path / "SHA256SUMS.sig",
+            ],
+            check=True,
+        )
+        public.chmod(0o644)
+        if os.getuid() == 0:
+            # A root installer must also reject a replaceable /tmp ancestor.
+            with self.assertRaisesRegex(ValueError, "protected"):
+                protocol.authenticate(self.path, VERSION, public)
+        else:
+            self.assertEqual(len(protocol.authenticate(self.path, VERSION, public)), 3)
+            checks.write_text(entries.replace("aa", "bb"))
+            with self.assertRaises(subprocess.CalledProcessError):
+                protocol.authenticate(self.path, VERSION, public)
+        public.chmod(0o666)
+        with self.assertRaisesRegex(ValueError, "protected"):
+            protocol.authenticate(self.path, VERSION, public)
+
+    def test_signature_verifier_preserves_only_https_routing(self):
+        route = {"HTTPS_PROXY": "http://proxy.invalid", "no_proxy": "localhost"}
+        untrusted = {
+            "PATH": "/arbitrary",
+            "HOME": "/untrusted",
+            "SSL_CERT_FILE": "test-only",
+            "COSIGN_REPOSITORY": "foreign",
+            "TUF_ROOT": "external",
+            "OTHER": "for-child-only",
+        }
+        with patch.dict(os.environ, {**route, **untrusted}, clear=True):
+            self.assertEqual(
+                protocol.verifier_env(self.path),
+                {"HOME": str(self.path), "PATH": os.defpath, **route},
+            )
+
+    def test_no_unsigned_version_or_ambiguous_source(self):
+        for args in (
+            ["--commit", REV],
+            ["--from-source"],
+            ["--version", "main"],
+            ["--from-source", "--version", VERSION, "--commit", REV],
+            ["--candidate-dir", str(self.path), "--version", VERSION, "--commit", REV],
+            ["--from-source", "--commit", "b" * 7],
+            ["--version", "v01.0.1"],
+        ):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                cli.identifier(cli.parser().parse_args(["install", *args]))
+        for ref, option in ((REV, "--commit"), (VERSION, "--version")):
+            args = cli.parser().parse_args(["install", "--from-source", option, ref])
+            self.assertEqual(cli.identifier(args), ref)
+
+    def test_online_preflight_requires_published_assets_and_available_sources(self):
+        args = cli.parser().parse_args(["install", "--version", "v2.0.0", "--dry-run"])
+        assets = [
+            {"name": name, "state": "uploaded", "size": 1024}
+            for name in (
+                protocol.archive_name(args.version),
+                "manifest.json",
+                "install.sh",
+                "SHA256SUMS",
+                "SHA256SUMS.sigstore.json",
+                "RELEASE-NOTES.md",
+                "nautilus-source.tar.zst",
+            )
+        ]
+        record = {"tag_name": args.version, "draft": False, "prerelease": False, "assets": assets}
+        with patch.object(cli, "github", return_value=record) as api:
+            cli.check_remote(args, args.version)
+            api.assert_called_once_with("releases/tags/v2.0.0")
+            for key, value in (("draft", True), ("prerelease", True), ("tag_name", VERSION)):
+                api.return_value = {**record, key: value}
+                with self.assertRaises(ValueError):
+                    cli.check_remote(args, args.version)
+            api.return_value = record
+            for key, value in (("state", "processing"), ("size", 0), ("size", protocol.MAX_BYTES)):
+                with patch.dict(assets[0], {key: value}), self.assertRaises(ValueError):
+                    cli.check_remote(args, args.version)
+            api.return_value = None
+            self.assertIsNone(cli.latest())
+            args = cli.parser().parse_args(["install", "--from-source", "--commit", REV, "--dry-run"])
+            with self.assertRaises(ValueError):
+                cli.check_remote(args, REV)
+            api.return_value = {"type": "file", "path": "scripts/release_identity.py", "size": 1}
+            cli.check_remote(args, REV)
+            api.assert_called_with("contents/scripts/release_identity.py?ref=" + REV)
+
+    def test_verified_bundle_binds_candidate_and_profile(self):
+        archive = protocol.archive_name(VERSION)
+        for filename in (archive, "install.sh"):
+            (self.path / filename).write_bytes(b"candidate")
+        wheel = {"sha256": "f" * 64, "manifest_sha256": "e" * 64}
+        modes = {"ci-pr": {"sha256": "d" * 64}, "release": wheel}
+        accepted = {
+            "modes": modes,
+            "exact_match": True,
+            "golden_match": True,
+            "finance": OLD,
+            "fertile": REV,
+        }
+        build = {
+            "fertile": REV,
+            "fertile_commit": REV,
+            "finance_commit": OLD,
+            "fertile_version": VERSION[1:],
+            "format": 2,
+            "high_precision": True,
+            "build_mode": "release",
+            "target_os": "Linux",
+            "target_arch": "x86_64",
+            "nautilus": wheel,
+        }
+
+        def verify(changes, report, commit=REV):
+            changed = build | changes
+            manifest = {
+                "schema": 1,
+                "asset": archive,
+                "sha256": identity.digest(self.path / archive),
+                "release": changed | {"release_id": identity.fingerprint(changed)},
+                "acceptance": accepted | report,
+            }
+            (self.path / "manifest.json").write_text(json.dumps(manifest))
+            sums = {p.name: identity.digest(p) for p in self.path.iterdir()}
+            return protocol.verify_release(self.path, sums, VERSION, commit)
+
+        self.assertEqual(verify({}, {})["asset"], archive)
+        for change in (
+            {"build_mode": "ci-pr"},
+            {"high_precision": False},
+            {"format": 1},
+            {"target_arch": "arm64"},
+            {"fertile_commit": OLD},
+            {"nautilus": wheel | {"sha256": "c" * 64}},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify(change, {})
+        for evidence in (
+            {"golden_match": False},
+            {"exact_match": False},
+            {"finance": REV},
+            {"modes": {"release": wheel, "ci-pr": wheel}},
+        ):
+            with self.subTest(evidence=evidence), self.assertRaises(ValueError):
+                verify({}, evidence)
+        with self.assertRaises(ValueError):
+            verify({}, {}, OLD)
+
+    def test_no_unsafe_payload(self):
+        for path in (
+            "../x",
+            "/x",
+            "release/../cfg",
+            "release//bin/web",
+            "release/x.db",
+            "release/.git/refs",
+            "release/.ssh/known_hosts",
+            "release/x.pem",
+            "release/secrets/a",
+            "release/data.csv",
+            "release/data.parquet",
+            "platform/test.pyc",
+            "cache/x",
+            "release/key.env",
+            "release/b\nc",
+        ):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                protocol.safe_member(path)
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd required to exercise the stream")
+    def test_stream_checks_type_mode_digest_duplicates_and_missing_files(self):
+        name = "release/bin/web"
+        attrs = {"mode": 0o755, "size": 1, "sha256": hashlib.sha256(b"x").hexdigest()}
+        for index, case in enumerate(
+            ("ok", "link", "mode", "digest", "duplicate", "missing")
+        ):
+            with self.subTest(case=case):
+                raw = BytesIO()
+                with tarfile.open(fileobj=raw, mode="w") as archive:
+                    member = tarfile.TarInfo(name)
+                    member.mode = 0o644 if case == "mode" else 0o755
+                    member.size = 1
+                    if case == "link":
+                        member.type = tarfile.SYMTYPE
+                        member.linkname = "/etc/passwd"
+                        member.size = 0
+                    if case != "missing":
+                        archive.addfile(
+                            member, BytesIO(b"a" if case == "digest" else b"x")
+                        )
+                    if case == "duplicate":
+                        archive.addfile(member, BytesIO(b"x"))
+                with tempfile.TemporaryFile() as stream:
+                    subprocess.run(
+                        ["zstd", "-q", "-c"],
+                        input=raw.getvalue(),
+                        stdout=stream,
+                        check=True,
+                    )
+                    stream.seek(0)
+                    out = self.path / str(index)
+                    if case == "ok":
+                        protocol.unpack(stream, out, {name: attrs})
+                        self.assertEqual((out / name).read_bytes(), b"x")
+                        self.assertEqual((out / name).stat().st_mode & 0o777, 0o750)
+                    else:
+                        with self.assertRaises(ValueError):
+                            protocol.unpack(stream, out, {name: attrs})
+
+    def test_service_paths_are_checked_across_read_boundaries(self):
+        import verify_candidate
+
+        valid = b"cargo/registry/src/example/src/lib.rs"
+        self.assertEqual(
+            verify_candidate.inspect_stream(BytesIO(valid), "web", service=True),
+            hashlib.sha256(valid).hexdigest(),
+        )
+        for leak in (
+            b"/tools/cargo/registry/src/example",
+            b"/.cargo/registry/src/example",
+            b"/cache/build/.work-abcd/web",
+        ):
+            with (
+                self.subTest(leak=leak),
+                self.assertRaisesRegex(ValueError, "build path"),
+            ):
+                prefix = b"x" * (1024**2 - 10) + b"/build"
+                verify_candidate.inspect_stream(
+                    BytesIO(prefix + leak), "finance-api", service=True
+                )
+
+    def test_source_and_runtime_cache_reject_profile_downgrade(self):
+        for bad in (
+            {"BUILD_MODE": "ci-pr", "FERTILE_PROFILE": "stable"},
+            {"BUILD_MODE": "unknown"},
+            {"BUILD_MODE": ""},
+            {"HIGH_PRECISION": "false"},
+            {"CARGO_PROFILE_RELEASE_OPT_LEVEL": "0"},
+            {"CARGO_ENCODED_RUSTFLAGS": "--remap-path-prefix=/=other"},
+            {"RUSTFLAGS": "-Copt-level=0"},
+        ):
+            with self.subTest(bad=bad):
+                result = subprocess.run(
+                    ["bash", "scripts/build-release.sh"],
+                    cwd=REPO,
+                    env={**os.environ, "FERTILE_ROOT": str(self.path), **bad},
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse((self.path / "current").exists())
+        site = self.path / "lib/python3.12/site-packages"
+        site.mkdir(parents=True)
+        (site / "library.so").write_bytes(b"native")
+        seal = identity.runtime_digest(self.path)
+        record = site / "package.dist-info"
+        record.mkdir()
+        (record / "direct_url.json").write_text("{}")
+        self.assertEqual(identity.runtime_digest(self.path), seal)
+        (site / "library.so").write_bytes(b"different")
+        self.assertNotEqual(identity.runtime_digest(self.path), seal)
+        (site / "foreign").symlink_to("/tmp")
+        with self.assertRaises(ValueError):
+            identity.runtime_digest(self.path)
+
+
+class PlatformAndState(Workspace):
+    def setUp(self):
+        super().setUp()
+        self.replace(
+            runtime,
+            ROOT=self.path,
+            CONFIG=self.path / "config/runtime.env",
+            RELEASES=self.path / "releases",
+            PLATFORM=self.path / "tools/production",
+            ACTIVE=self.path / "current",
+        )
+        self.replace(host, ROOT=self.path)
+        runtime.init()
+
+    def test_supported_arch_and_resources(self):
+        for pair in protocol.SUPPORTED:
+            self.assertEqual(
+                host.check_os({"ID": pair[0], "VERSION_ID": pair[1]}, "x86_64"), pair
+            )
+        for name, version, arch in (
+            ("debian", "13", "x86_64"),
+            ("ubuntu", "24.04", "aarch64"),
+            ("ubuntu", "22.04", "x86_64"),
+            ("fedora", "42", "x86_64"),
+        ):
+            with self.assertRaises(ValueError):
+                host.check_os({"ID": name, "VERSION_ID": version}, arch)
+        with (
+            patch.object(host.os, "cpu_count", return_value=4),
+            patch.object(host.os, "sysconf", side_effect=[4_000_000, 4096]),
+            patch.object(host.shutil, "disk_usage") as space,
+        ):
+            space.return_value.free = 1024
+            with self.assertRaisesRegex(ValueError, "磁盘不足"):
+                host.resources(self.path, False)
+
+    def test_local_ports_and_symlinks(self):
+        self.assertEqual(host.ports({}), [8090, 8081, 8082])
+        for port in (0, 1, 8080, 8081, 8082, 99999):
+            with self.assertRaises(ValueError):
+                host.ports({"WEB_PORT": port})
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            with self.assertRaisesRegex(ValueError, "释放端口"):
+                host.free_ports([sock.getsockname()[1]])
+        lock = self.path / "run/control.lock"
+        lock.unlink()
+        lock.symlink_to(runtime.CONFIG)
+        with self.assertRaises(OSError):
+            runtime.init()
+        self.assertEqual(runtime.CONFIG.read_text(), runtime.ENV)
+        with self.assertRaises(ValueError):
+            host.safe_root(self.path / "run/control.lock")
+
+    def test_no_config_overwrite_or_automatic_trading(self):
+        settings = runtime.CONFIG
+        private = self.path / "secrets/opaque"
+        private.write_text("synthetic")
+        for risk in (
+            "FERTILE_MARKET_SOURCE=ib",
+            "FERTILE_DATA_ROOT=/other",
+            "FERTILE_ENABLE_ACCOUNTS=1",
+            "FERTILE_PROFILE=cloudbox",
+            "FERTILE_ENABLE_OPTION_HISTORY=1",
+            "FERTILE_ENABLE_FINANCE_HYPERLIQUID=1",
+            "FERTILE_ENABLE_FINANCE_PROJECTOR=1",
+            "FINANCE_COLLECTOR_CONFIG=/custom/config.yaml",
+            "FERTILE_RESEARCH_ROOT=/external",
+        ):
+            expected = runtime.ENV + risk + "\n"
+            settings.write_text(expected)
+            runtime.init()
+            self.assertEqual(settings.read_text(), expected)
+            with self.assertRaises(ValueError):
+                runtime.settings()
+        self.assertEqual(private.read_text(), "synthetic")
+        settings.write_text(runtime.ENV)
+        self.assertEqual(runtime.settings()["FERTILE_MARKET_SOURCE"], "replay")
+
+    def test_real_sqlite_drain_and_checked_restore(self):
+        base = self.path / "data/replay/finance-state/backtests"
+        base.mkdir(parents=True)
+        with sqlite3.connect(base / "jobs.sqlite3") as db:
+            db.executescript(
+                "CREATE TABLE jobs(status TEXT); CREATE TABLE job_leases(id INT);"
+                "INSERT INTO jobs VALUES ('running');"
+            )
+            self.assertFalse(runtime.quiescent())
+            db.executescript(
+                "UPDATE jobs SET status='succeeded'; INSERT INTO job_leases VALUES(1);"
+            )
+            self.assertFalse(runtime.quiescent())
+            db.executescript("DELETE FROM job_leases;")
+        self.assertTrue(runtime.quiescent())
+        file = self.path / "data/business"
+        file.write_bytes(b"historical")
+        tx = "d" * 32
+        with patch.object(runtime.os, "sync"), redirect_stdout(StringIO()) as out:
+            runtime.backup(tx)
+            expected = out.getvalue().strip()
+            file.write_bytes(b"new incompatible history")
+            runtime.restore(tx, expected)
+            runtime.restore(tx, expected)
+        self.assertEqual(file.read_bytes(), b"historical")
+        self.assertEqual(
+            (runtime.snapshot(tx) / "failed-data/business").read_bytes(),
+            b"new incompatible history",
+        )
+        (runtime.snapshot(tx) / "data/business").write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "backup changed"):
+            runtime.restore(tx, expected)
+
+    def test_incomplete_migration_and_runtime_mutation(self):
+        folder = runtime.RELEASES / REV
+        migration = folder / "web/migrations"
+        migration.mkdir(parents=True)
+        service = folder / "fertile/deploy/service.yaml"
+        service.parent.mkdir(parents=True)
+        names = ["20260101000000", "20260201000000"]
+        service.write_text(f'migration_head: "{names[-1]}"\n')
+        for key in names:
+            (migration / (key + "_business.sql")).write_text(f"SELECT {key};")
+        head, rows = trx.schema(REV)
+        self.assertEqual(head, names[-1])
+        self.assertTrue(trx.validate_schema(REV, rows[:1], allow_new=True))
+        self.assertFalse(trx.validate_schema(REV, rows))
+        with self.assertRaises(ValueError):
+            trx.validate_schema(REV, rows[:1])
+        with self.assertRaises(ValueError):
+            trx.validate_schema(REV, [(head, "f" * 96)])
+        tool = runtime.PLATFORM / REV / "bin/uv"
+        tool.parent.mkdir(parents=True)
+        tool.write_bytes(b"tool")
+        (folder / "runtime").mkdir()
+        before = runtime.runtime_seal(folder)
+        tool.write_bytes(b"changed")
+        self.assertNotEqual(before, runtime.runtime_seal(folder))
+        runtime.switch(REV)
+        self.assertEqual(trx.current(), REV)
+        with self.assertRaises(ValueError):
+            runtime.switch("../unsafe")
+        self.assertEqual(trx.current(), REV)
+
+    def test_recovery_does_not_replay_writes(self):
+        self.replace(trx, PENDING=self.path / "pending.json", STATE=self.path)
+        events = []
+        for name in (
+            "verify",
+            "barrier",
+            "systemctl",
+            "ready",
+            "install_units",
+            "finish",
+            "record",
+        ):
+            self.stack.enter_context(
+                patch.object(
+                    trx,
+                    name,
+                    side_effect=lambda *args, method=name: events.append(
+                        (method, *args)
+                    ),
+                )
+            )
+        self.replace(host, helper=lambda *args: events.append(args))
+        self.replace(trx, current=lambda: OLD)
+        change = {
+            "id": "e" * 32,
+            "previous": OLD,
+            "target": REV,
+            "new_schema": True,
+            "backup": "f" * 64,
+        }
+        for phase in ("checking", "switching", "restoring"):
+            events.clear()
+            trx.recover(change | {"phase": phase})
+            self.assertLess(
+                events.index(("restore", change["id"], change["backup"])),
+                events.index(("switch", OLD)),
+            )
+            self.assertNotIn(("switch", REV), events)
+        events.clear()
+        trx.recover(change | {"phase": "draining"})
+        self.assertFalse(
+            any(e[0] in ("restore", "switch") or e[1] == "stop" for e in events)
+        )
+        events.clear()
+        trx.recover(change | {"phase": "accepted"})
+        self.assertIn(("ready", REV), events)
+        self.assertNotIn(("switch", OLD), events)
+
+    def test_interrupted_rollback_resumes_before_selecting_a_new_target(self):
+        state = self.path / "system-state"
+        state.mkdir()
+        record = state / "installation.json"
+        record.write_text(json.dumps({"root": str(self.path)}))
+        pending = state / "pending.json"
+        original = {"id": "a" * 32, "previous": REV, "target": OLD, "phase": "accepted"}
+        pending.write_text(json.dumps(original))
+        recovered = []
+        self.replace(
+            host,
+            STATE=state,
+            protected=lambda folder: None,
+            safe_root=Path,
+            lock=lambda *a, **kw: nullcontext(),
+            deploy_control=lambda path: path,
+            account=lambda: None,
+            check_os=lambda *a: ("debian", "12"),
+        )
+        self.replace(
+            cli,
+            ROOT_RECORD=record,
+            report=lambda sha: self.assertEqual(sha, OLD),
+            identifier=lambda args: self.fail("must not select another target"),
+        )
+        self.replace(
+            trx, PENDING=pending, recover=recovered.append, current=lambda: OLD
+        )
+        with (
+            patch.object(os, "geteuid", return_value=0),
+            patch.object(sys, "argv", ["fertile", "rollback", "--commit", OLD]),
+            patch.object(os, "umask"),
+            redirect_stdout(StringIO()),
+        ):
+            cli.main()
+            self.assertEqual(recovered, [original])
+            sys.argv.append("--dry-run")
+            with self.assertRaisesRegex(ValueError, "中断事务"):
+                cli.main()
+            self.assertEqual(recovered, [original])
+
+
+if __name__ == "__main__":
+    unittest.main()

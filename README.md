@@ -10,6 +10,20 @@ fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部�
 
 [分钟历史与空洞图](ops/minute-coverage.md) 支持从空库使用 IBKR 补录底层，以 ThetaData 获取期权分钟柱。用 `/market/coverage?market=replay` 查看合成缺口，按日期和分钟定位。
 
+## 普通服务器快速安装
+
+新实例使用安装入口 `install.sh`，支持 Debian 12 和 Ubuntu 24.04 的 x86_64、systemd 主机。默认根为 `/var/lib/fertile`，默认只在本机开放 `http://127.0.0.1:8090/`，使用合成 replay 行情。安装器分开处理系统权限与普通账户，完成 PostgreSQL 初始化、迁移、服务自启和行情就绪检查。
+
+**当前仍为 v1.0.0。** 历史标签没有签名二进制包。本次变更以完整提交识别候选，不移动标签。拿到经核对的总仓源码后，在仓库根目录可先执行以下检查。最后一行仅供隔离验收，使用当前获批、已推送的完整提交，首次源码构建会花较长时间。
+
+~~~bash
+./install.sh --help
+sudo ./install.sh --dry-run
+sudo ./install.sh --from-source --commit "$(git rev-parse HEAD)"
+~~~
+
+首个签名 Release 获批后，用受信的独立安装器执行 `sudo ./install.sh --version "$TAG"`。已接管的实例用 `sudo fertile upgrade --version "$TAG"`，按需执行 `sudo fertile rollback`。`TAG` 必须是实际已发布的标签。生产服务器使用通过双模式验收的 release Wheel，安装无需 Rust、Node 或应用源码。具体资源、来源核对、现有 v1.0.0 接管和回滚边界见[生产安装与升级](deploy/installation.md)。开发机和无 systemd 的云盒子继续使用原有入口。
+
 ## 开发机快速安装
 
 在总仓根目录按任务选择一条命令。新机器没有 `just` 时可直接使用 Bash，安装会按需初始化缺失的子模块。
