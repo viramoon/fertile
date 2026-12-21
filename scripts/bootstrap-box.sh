@@ -245,7 +245,7 @@ else
   fi
   if [[ ${FERTILE_PORTABLE_POSTGRES:-0} == 1 ]]; then
     # Build with a neutral prefix. PostgreSQL discovers its relocated share/
-    # via its executable, and the launcher supplies the colocated libpq.
+    # via its executable. CLI clients must also work with an empty environment.
     pg_work=$(mktemp -d "$cache/sources/portable.XXXXXXXX")
     trap 'rm -rf -- "$pg_work"' EXIT
     tar -xjf "$cache/downloads/postgresql-$POSTGRES_VERSION.tar.bz2" -C "$pg_work"
@@ -253,8 +253,11 @@ else
       cd "$pg_work/postgresql-$POSTGRES_VERSION"
       ./configure --prefix="/opt/fertile/postgresql-$POSTGRES_VERSION" --disable-rpath \
         --with-openssl --without-icu --without-readline
-      make -j"${FERTILE_BUILD_JOBS:-2}"
-      make install DESTDIR="$pg_work/stage"
+      # Only the programs need a relative search path. Make consumes one dollar
+      # and the shell passes the other literally to the ELF dynamic loader.
+      pg_flags="LDFLAGS_EX=-Wl,--enable-new-dtags,-z,origin,-rpath,'\$\$ORIGIN/../lib'"
+      make -j"${FERTILE_BUILD_JOBS:-2}" "$pg_flags"
+      make install "$pg_flags" DESTDIR="$pg_work/stage"
       cp COPYRIGHT "$pg_work/stage/opt/fertile/postgresql-$POSTGRES_VERSION/"
     )
     mkdir -p "$tools/portable"
@@ -267,6 +270,16 @@ else
     make install
   )
   fi
+fi
+if [[ ${FERTILE_PORTABLE_POSTGRES:-0} == 1 ]]; then
+  for client in initdb psql pg_ctl pg_dump pg_restore; do
+    # A host libpq can mask a broken package. Check the actual ELF tag as well.
+    if ! LC_ALL=C readelf -d "$pg_dir/bin/$client" | grep -F '(RUNPATH)' | grep -F "[\$ORIGIN/../lib]" >/dev/null ||
+       ! env -i PATH=/usr/bin:/bin "$pg_dir/bin/$client" --version >/dev/null; then
+      echo "便携 PostgreSQL 的 $client 无法独立加载库。请在新构建根重建，保留旧目录。" >&2
+      exit 1
+    fi
+  done
 fi
 "$repo/scripts/check-toolchain.sh"
 log "READY source $root/env.sh"

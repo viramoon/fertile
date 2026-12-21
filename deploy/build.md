@@ -33,6 +33,8 @@ python3 -I -B scripts/approved_wheels.py propose --run "$RUN" --directory "$revi
 
 ## 缓存与制品
 
+生产候选的 Debian 12 构建器启用 `FERTILE_PORTABLE_POSTGRES=1`。PostgreSQL 工具通过相对的 ELF RUNPATH `$ORIGIN/../lib` 加载随包的 libpq。bootstrap 对新建和复用目录都检查实际链接标记，并在清空环境后启动客户端。这样在没有系统 libpq、没有加载 env.sh 的隔离进程中也可运行。发现旧便携缓存不符合条件时换新的构建根重试，保留运行实例和旧工具目录。
+
 finance 的源码 wheel 缓存键包含 `uv.lock` 与构建脚本。缓存键变化且无可用缓存时，为源码构建预留时间。fertile 使用盒子 bootstrap 提供的工具链，发布 venv 按冻结锁文件安装服务所需依赖。
 
 独立运行因子分析时，可使用 finance 的 `scripts/bootstrap-research.sh` 准备工具链。它生成的 `FINANCE_TOOLCHAIN_ENV` 用于选择 finance 构建工具链。源码构建完成后，按上游步骤在独立构建 venv 中同步 `research` 组的 SciPy 和 statsmodels，保留已安装的 Nautilus 源码 wheel。[finance 研究环境](https://github.com/viramoon/finance/blob/eb6596152db18b64c957a06754924daf77ce4687/python/README.md#研究环境)
