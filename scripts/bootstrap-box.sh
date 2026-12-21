@@ -157,7 +157,7 @@ if $frontend_only; then
   exit 0
 fi
 
-mkdir -p "$root/logs" "$root/run" "$root/data"
+fertile_prepare_runtime_dirs "$root"
 system_deps
 
 export RUSTUP_HOME="$tools/rustup" CARGO_HOME="$tools/cargo" RUSTUP_TOOLCHAIN="$RUST_VERSION"

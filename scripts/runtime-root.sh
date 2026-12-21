@@ -11,3 +11,14 @@ fertile_root() {
     printf '%s\n' /home/box/fertile
   fi
 }
+
+# A root may share a toolchain with another instance, never its runtime data.
+# Supervisor creates the default replay subdirectory only under an existing data root.
+fertile_prepare_runtime_dirs() {
+  local root=${1:?expected an initialized runtime root}
+  [[ "$root" == /* && "$root" != / && -d "$root" ]] || {
+    printf 'Invalid runtime root: %s\n' "$root" >&2
+    return 1
+  }
+  mkdir -p -- "$root"/{logs,run,data}
+}

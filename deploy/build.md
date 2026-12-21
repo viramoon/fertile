@@ -16,6 +16,8 @@ FERTILE_PROFILE=stable BUILD_MODE=release HIGH_PRECISION=true scripts/fertile bu
 
 格式 2 复用前核对总仓与四个源码提交、模式、精度、编译参数、OS、架构、Python/ABI、工具链、锁文件、Wheel 和原生扩展摘要、服务与静态目录的内容。清单记录构建时间和来源，`release_id` 标识实际交付内容。同一根下保持 `releases/<commit>` 以兼容现有选择器，任一输入不匹配即停止。双模式对照使用两个根。禁止原地替换活动目录、跨模式复用或把旧格式补写成已验收的新格式。
 
+双模式验收只共用锁定工具链。常规初始化和对照实例分别在自己的运行根中准备 `logs`、`run` 和 `data`。Supervisor 在已有的 `data` 下创建默认 `replay` 目录。显式配置的数据源不可用时仍拒绝启动。两个实例的数据库、行情目录、配置及发布指针保持独立。
+
 ## 独立 Wheel 的验收与复用
 
 Finance 的 `nautilus-wheel.yml` 从未改写的 vendor gitlink 出发，使用锁定的 Rust、LLVM、Python 和 uv，分别在 Debian 12 生成两份 Wheel、实际 rustc/clang 参数、冷暖测量与回放证据。维护细节见 [Nautilus 治理](https://github.com/viramoon/finance/blob/main/docs/nautilus.md) 和 [构建实测](https://github.com/viramoon/finance/blob/main/docs/build.md)。上游巡检报告只触发评估，不改生产 pin。优先配置和上游修复，不维护隐性 vendor 修改。

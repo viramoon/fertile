@@ -522,6 +522,40 @@ class WheelReuse(unittest.TestCase):
             wheels.service_change(self.first, self.commit())
 
 
+class RuntimeLayout(unittest.TestCase):
+    def test_comparison_has_its_own_replay_parent_before_first_start(self):
+        with TemporaryDirectory() as tmp:
+            toolchain = Path(tmp) / "candidate"
+            compare = Path(tmp) / "comparison"
+            toolchain.mkdir()
+            compare.mkdir()
+
+            def prepare():
+                subprocess.run(
+                    [
+                        "bash",
+                        "-euc",
+                        'source scripts/runtime-root.sh; fertile_prepare_runtime_dirs "$1"',
+                        "layout",
+                        compare,
+                    ],
+                    cwd=ROOT,
+                    env={**os.environ, "FERTILE_ROOT": str(toolchain)},
+                    check=True,
+                )
+
+            prepare()
+            for name in ("logs", "run", "data"):
+                self.assertTrue((compare / name).is_dir())
+                self.assertFalse((toolchain / name).exists())
+            replay = compare / "data/replay"
+            self.assertFalse(replay.exists())
+            replay.mkdir()
+            (replay / "fixture").write_text("retained")
+            prepare()
+            self.assertEqual((replay / "fixture").read_text(), "retained")
+
+
 class Readiness(unittest.TestCase):
     def test_replay_requires_fresh_non_empty_market_and_matching_binary(self):
         info = {

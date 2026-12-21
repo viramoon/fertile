@@ -43,9 +43,11 @@ bash tests/contract-drift.sh
 bash tests/finance-f12.sh
 "$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/f12_gitlink_test.py
 df -h .
+source scripts/runtime-root.sh
 common=$FERTILE_ROOT
 compare="$HOME/comparison"
 mkdir "$compare"
+fertile_prepare_runtime_dirs "$compare"
 printf 'source %q\nexport FERTILE_ROOT=%q\n' "$common/env.sh" "$compare" > "$compare/env.sh"
 for mode in ci-pr release; do
   (
