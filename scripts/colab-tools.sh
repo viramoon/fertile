@@ -76,6 +76,7 @@ install_colab() (
   umask 077
   unset PYTHONHOME PYTHONPATH VIRTUAL_ENV CONDA_PREFIX
   export UV_PYTHON_INSTALL_DIR="$colab_base/python" UV_CACHE_DIR="$FERTILE_ROOT/cache/colab"
+  export UV_PYTHON_PREFERENCE=only-managed
   mkdir -p -- "$colab_base" "$UV_CACHE_DIR"
   exec 8>"$colab_base/install.lock"
   flock -x 8
@@ -93,7 +94,7 @@ install_colab() (
   [[ "$("$colab_uv" --version) " == "uv $UV_VERSION "* ]] ||
     { echo "需要 uv $UV_VERSION" >&2; exit 1; }
   "$colab_uv" python install --no-config --no-bin "$PYTHON_VERSION"
-  python_path=$("$colab_uv" python find --no-config --managed-python "$PYTHON_VERSION")
+  python_path=$("$colab_uv" python find --no-config --no-project --system "$PYTHON_VERSION")
   [[ $("$python_path" --version) == "Python $PYTHON_VERSION" ]] ||
     { echo "需要 Python $PYTHON_VERSION" >&2; exit 1; }
 

@@ -4,6 +4,20 @@
 
 构建脚本在独立目录检出 finance、web、frontend 的 gitlink 和 finance 声明的 Nautilus 提交。finance 按其构建脚本检查工具版本、源码 wheel、SHA256 和本地原生扩展。Rust 二进制以 Cargo.release 和锁文件构建，前端使用冻结的 pnpm 锁文件。每个版本有独立的可移动 Python 运行环境；同一文件系统上的 uv 缓存通过硬链接复用包文件。运行中的版本不会引用下一次构建使用的可写 venv。
 
+构建 v1.0.0 可用 `scripts/fertile build --ref v1.0.0 --stage-only`。脚本从所选总仓提交的 `VERSION` 读取一行 `主版本.次版本.修订号`，通过 `FERTILE_BUILD_VERSION` 在编译时传给 Web。切换到这个版本后，`/api/v1/system/status` 的 `web.version` 应为 `1.0.0`，`web.commit` 应与 `manifest.json` 的 `components.web` 一致。运行时设置同名环境变量不会改变已编译的身份。发布目录需要整套二进制、静态资源、原生 Python 包和配置。单独复制 Web 可执行文件无法完成部署。
+
+## 选择原生扩展构建模式
+
+总仓的 Rust 服务始终使用 `cargo build --release --locked`。Nautilus 原生扩展另有构建模式。默认的 `BUILD_MODE=ci-pr` 与集成 CI 一致，使用高精度源码 wheel。需要上游优化配置时，先在目标平台准备新的独立实例，首次构建该提交时运行以下命令。
+
+~~~sh
+BUILD_MODE=release scripts/fertile build --ref v1.0.0 --stage-only
+~~~
+
+原生扩展依赖处理器架构、Python ABI 和系统运行库。请在兼容的目标环境构建并复测，保留构建模式、日志和 `manifest.json`。同一实例的发布目录按总仓提交复用。已经构建过该提交时，即使更改 `BUILD_MODE`，再次运行也只会验证并复用现有完整目录。需要对比两种模式时使用不同的实例根目录，不要覆盖正在使用的制品。
+
+## 缓存与制品
+
 finance 的源码 wheel 缓存键包含 `uv.lock` 与构建脚本。缓存键变化且无可用缓存时，为源码构建预留时间。fertile 使用盒子 bootstrap 提供的工具链，发布 venv 按冻结锁文件安装服务所需依赖。
 
 独立运行因子分析时，可使用 finance 的 `scripts/bootstrap-research.sh` 准备工具链。它生成的 `FINANCE_TOOLCHAIN_ENV` 用于选择 finance 构建工具链。源码构建完成后，按上游步骤在独立构建 venv 中同步 `research` 组的 SciPy 和 statsmodels，保留已安装的 Nautilus 源码 wheel。[finance 研究环境](https://github.com/viramoon/finance/blob/eb6596152db18b64c957a06754924daf77ce4687/python/README.md#研究环境)

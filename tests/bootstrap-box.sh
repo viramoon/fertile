@@ -6,8 +6,10 @@ export FERTILE_BOX_HOME=${FERTILE_BOX_HOME:-/tmp/fertile-bootstrap-test}
 export FERTILE_POSTGRES_PORT=${FERTILE_POSTGRES_PORT:-55432}
 logs=${FERTILE_TEST_LOGS:-$FERTILE_BOX_HOME/test-logs}
 mkdir -p "$logs"
+export UV_PYTHON_BIN_DIR="$logs/user-bin"
 start=$SECONDS
 bash "$repo/scripts/bootstrap-box.sh" | tee "$logs/first.log"
+[[ -z $(compgen -G "$UV_PYTHON_BIN_DIR/python*") ]]
 printf 'cold_seconds=%s\n' "$((SECONDS-start))" | tee "$logs/timing.env"
 start=$SECONDS
 bash "$repo/scripts/bootstrap-box.sh" | tee "$logs/second.log"
@@ -16,6 +18,14 @@ if grep -q '^INSTALL ' "$logs/second.log"; then echo "第二次仍安装工具" 
 for item in system-deps rust uv python node pnpm llvm postgres; do
   grep -q "^SKIP $item" "$logs/second.log"
 done
+# Re-run in the environment a developer has already activated.
+(
+  source "$FERTILE_BOX_HOME/fertile/env.sh"
+  "$FERTILE_ROOT/bin/python" -m venv --without-pip "$logs/other"
+  VIRTUAL_ENV="$logs/other" UV_OFFLINE=1 bash "$repo/scripts/bootstrap-box.sh" | tee "$logs/activated.log"
+  grep -q '^SKIP python ' "$logs/activated.log"
+  [[ $(readlink "$FERTILE_ROOT/bin/python3") == "$FERTILE_ROOT/tools/python/"* ]]
+)
 bash "$repo/scripts/check-toolchain.sh"
 bash "$repo/scripts/postgres.sh" init
 bash "$repo/scripts/postgres.sh" init

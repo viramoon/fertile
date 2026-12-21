@@ -27,18 +27,15 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify private repository access and hydrate the committed gitlinks
+      - name: Verify public component commits and initialize recursive submodules
         env:
-          GH_TOKEN: ${{ secrets.FERTILE_SUBMODULES_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
         run: |
-          if [[ -z "$GH_TOKEN" ]]; then
-            echo "::error::Set FERTILE_SUBMODULES_TOKEN in fertile Actions secrets with Contents read access to the three private component repositories."
-            exit 1
-          fi
           for module in finance web frontend; do
             repo="viramoon/$module"
             if ! gh api --silent "repos/$repo"; then
-              echo "::error::Cannot read $repo with FERTILE_SUBMODULES_TOKEN. Check repository selection and authorization."
+              echo "::error::Cannot read public component repository $repo."
               exit 1
             fi
             pin=$(git rev-parse "HEAD:$module")
@@ -47,7 +44,6 @@ jobs:
               exit 1
             fi
           done
-          gh auth setup-git --hostname github.com
           git submodule sync --recursive
           git submodule update --init --recursive
           fetch_contract_source() {
@@ -66,19 +62,18 @@ jobs:
           }
           fetch_contract_source finance web
           fetch_contract_source web frontend
-          git config --global --remove-section credential.https://github.com
       - name: Verify published gitlinks and their working trees
-        env:
-          GH_TOKEN: ${{ secrets.FERTILE_SUBMODULES_TOKEN }}
         run: |
-          gh auth setup-git --hostname github.com
           scripts/check-submodules.sh
           bash scripts/contract-diff.sh --check-integration-pins
+          if ! git diff --quiet HEAD^1 HEAD -- VERSION RELEASES.md; then
+            bash scripts/contract-diff.sh --check-pins
+            python3 -B scripts/release-preview.py --check-record
+          fi
           python3 -B tests/t3c_contract_test.py
           python3 -B tests/component_guard_test.py
           source deploy/toolchain.env
           test "$(git -C finance/vendor/nautilus_trader rev-parse HEAD)" = "$NAUTILUS_COMMIT"
-          git config --global --remove-section credential.https://github.com
       - name: Verify isolated Colab tools and synthetic research without Google access
         run: bash tests/colab-setup.sh
       - name: Prepare disposable runner
@@ -344,7 +339,8 @@ jobs:
           WEB_DATABASE_TEST_BIN="$FERTILE_ROOT/current/bin/web" WEB_DATABASE_TEST_CONFIG="$FERTILE_ROOT/current/web/config" \
             "$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/web-database.py
           python3 tests/test_e2e_smoke.py
-          tests/e2e-smoke.sh local --replay-nine --research-instrument FIXTURE.XNYS --research-kind fixture
+          tests/e2e-smoke.sh local --replay-nine --expect-release "$FERTILE_ROOT/current" \
+            --research-instrument FIXTURE.XNYS --research-kind fixture
           "$FINANCE_BUILD_ROOT/venv/bin/python" -B tests/replay_fixture.py --verify-catalog "$FERTILE_DATA_ROOT"
           python3 tests/chaos/services.py postgres
           scripts/fertile stop finance-collector

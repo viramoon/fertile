@@ -174,14 +174,15 @@ else
   tar -xzf "$cache/downloads/uv-$UV_VERSION.tar.gz" --strip-components=1 -C "$uv_dir"
 fi
 ln -sfn "$uv_dir/uv" "$bin/uv"
-export UV_PYTHON_INSTALL_DIR="$tools/python" UV_CACHE_DIR="$cache/uv"
-python_path=$("$bin/uv" python find --managed-python "$PYTHON_VERSION" 2>/dev/null || true)
+export UV_PYTHON_INSTALL_DIR="$tools/python" UV_CACHE_DIR="$cache/uv" UV_PYTHON_PREFERENCE=only-managed
+# The generated env.sh sets the same preference. uv rejects a duplicate --managed-python.
+python_path=$("$bin/uv" python find --no-project --system "$PYTHON_VERSION" 2>/dev/null || true)
 if [[ -n "$python_path" ]] && [[ "$("$python_path" --version)" = "Python $PYTHON_VERSION" ]]; then
   log "SKIP python $PYTHON_VERSION"
 else
   log "INSTALL python $PYTHON_VERSION"
-  "$bin/uv" python install "$PYTHON_VERSION"
-  python_path=$("$bin/uv" python find --managed-python "$PYTHON_VERSION")
+  "$bin/uv" python install --no-bin "$PYTHON_VERSION"
+  python_path=$("$bin/uv" python find --no-project --system "$PYTHON_VERSION")
 fi
 ln -sfn "$python_path" "$bin/python"
 ln -sfn "$python_path" "$bin/python3"

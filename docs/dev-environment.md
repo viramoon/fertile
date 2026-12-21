@@ -48,7 +48,7 @@ source "$FERTILE_ROOT/colab-env.sh"
 
 没有 just 时，改用 `bash scripts/dev.sh setup-colab` 和 `bash scripts/dev.sh doctor colab`。安装只初始化缺失的 finance。若本地已有旧版、缺少 `research_runner.py`，先检查 `git -C finance status`，保存本地工作，确认可以切换检出后用 `git submodule update --init --checkout -- finance` 对齐总仓。无需递归拉取 Nautilus。
 
-默认的 `setup`、`setup-finance` 和 `doctor` 不包含 Colab。控制端使用独立的 `tools/colab` 和 `cache/colab`，沿用总仓 Python 和 uv 版本。安装校验 uv 和 rclone 的发布包摘要，按[独立锁文件](../scripts/requirements-colab.txt)校验并同步官方 CLI 的虚拟环境。重复运行可修复缺失的入口或依赖。加载环境文件只设置当前 Shell 的安装根和工具路径。切换回全栈开发时可在新终端加载原开发环境。
+默认的 `setup`、`setup-finance` 和 `doctor` 不包含 Colab。控制端使用独立的 `tools/colab` 和 `cache/colab`，沿用总仓 Python 和 uv 版本。即使已加载全栈环境，也会在控制端自身的目录查找受管解释器。安装校验 uv 和 rclone 的发布包摘要，按[独立锁文件](../scripts/requirements-colab.txt)校验并同步官方 CLI 的虚拟环境。重复运行可修复缺失的入口或依赖。加载环境文件只设置当前 Shell 的安装根和工具路径。切换回全栈开发时可在新终端加载原开发环境。
 
 `doctor colab` 可在加载环境前执行。它检查 finance 检出和研究入口、Python、uv、CLI 及其依赖、rclone 的 Drive `copyid` 能力和环境文件。CLI 版本检查使用临时空主目录，rclone 忽略个人配置。检查通过只说明本机工具就绪。安装与诊断均不登录、不读取用户 Drive、不创建托管会话，也不检查额度。
 
@@ -136,7 +136,7 @@ finance 的 rust-toolchain.toml、.python-version、.uv-version、toolchain.env 
 
 finance CI 从上游源码构建 wheel，缓存以 source commit + 工具链 / lock / 构建脚本为依据，并运行上游离线最小示例。缓存只能加速，不能跳过来源校验与回测。部署与 CI 相互独立：CI 不访问 IBKR 账户、不登录 Gateway、不执行生产迁移。密钥与配置见 [configuration.md](configuration.md)，Gateway 方案见 [ibkr-gateway.md](ibkr-gateway.md)。
 
-总仓 Actions 先使用内置令牌检出 fertile。管理员在 fertile 的 Settings → Secrets and variables → Actions 新增仓库级 FERTILE_SUBMODULES_TOKEN，选择能够读取 finance、web、frontend 的细粒度凭据，三个仓库仅授予 Contents: Read 并按所属组织规则审批。重跑集成作业。诊断依次检查 secret 配置、仓库可读性和锁定提交可达性；Nautilus 源码来自公开上游。验证远端祖先、从源构建三组件、重导出两份契约及重跑两个客户端生成器后，在专用运行根启动 PostgreSQL、回放行情、finance 与 web，执行真实队列和页面冒烟。备份恢复、Gateway 离线保护、巡检与 supervisor 各自有独立作业；这些作业只需读取总仓。
+总仓 Actions 用内置只读令牌检出 fertile，并通过 GitHub API 验证三个公开仓库及锁定提交可读。Git 按 .gitmodules 的公开 HTTPS 地址递归取回源码，无需另配跨仓令牌。工作流校验远端主线归属、从源构建三个组件、重导出两份契约并重跑两个客户端生成器。变更 VERSION 或 RELEASES.md 时还要验证契约来源与 gitlink 完全相同、发布条目匹配。集成作业用独立 PostgreSQL 和回放行情检查队列、页面以及 Web 版本与提交号。备份恢复、Gateway 离线保护、巡检与 supervisor 各有独立作业。
 
 集成作业在临时 PostgreSQL 中验证旧连接布局下的空库可由真实的 `web migrate` 初始化。作业另行恢复仅含 W1 前迁移记录的库，验证受管角色应用 `20261126000000`、保留既有数据并支持重复迁移。
 

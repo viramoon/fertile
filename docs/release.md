@@ -1,6 +1,21 @@
 # fertile 发版与集成规则
 
-只有 fertile 对外带版本。总仓库 gitlink、同一次构建的静态文件和两个后端产物共同决定一次部署。发布部署与回滚由 Maas · Ruler 按已验证的 fertile tag 操作。集成联调使用明确提交，当前版本维持 0.0.0。
+系统版本由总仓标签确定。v1.0.0 唯一的版本标签位于 fertile，三个子仓由 gitlink 锁定。部署与回滚使用同一总仓提交构建的服务、前端和运行环境。
+
+## 还原发布版本
+
+在已有检出中先保存总仓及所有子模块的本地修改，确认工作树干净，再执行以下命令。新检出可直接使用 [README 的递归克隆命令](../README.md#部署与启动)。
+
+~~~sh
+git fetch origin --tags
+git switch --detach v1.0.0
+git submodule sync --recursive
+git submodule update --init --recursive
+scripts/check-submodules.sh
+scripts/contract-diff.sh --check-pins
+~~~
+
+避免使用 `git submodule update --remote`。它会跟随分支移动，使工作树偏离发布提交。按[构建流程](../deploy/build.md)准备整套制品。启用该版本后，仪表盘应显示 `1.0.0` 与 Web 提交的前 12 位。在隔离回放实例中运行 `tests/e2e-smoke.sh local --expect-release "$FERTILE_ROOT/current"` 会先核对版本和完整 Web 提交号，匹配后才提交测试任务。该冒烟需要可用的回测样本和管理令牌。
 
 ## 验证固定提交
 
@@ -9,11 +24,12 @@
 ~~~sh
 git submodule update --init --recursive
 scripts/check-submodules.sh
+scripts/contract-diff.sh --check-pins
 scripts/contract-diff.sh
 scripts/release.sh --dry-run
 ~~~
 
-默认运行 `scripts/check-submodules.sh` 会从 GitHub 查询各 main，验证锁定的提交属于该分支历史。脚本也会检查嵌套 Nautilus checkout 与子模块工作树。托管 CI 的集成作业仍要求提供 Actions secret `FERTILE_SUBMODULES_TOKEN`，最小权限为四仓库 Contents 只读。CI 使用同一权限补取本地缺失的契约来源提交，供[契约检查](../contracts/README.md)核对。
+`scripts/check-submodules.sh` 核实各 gitlink 位于对应远端 main 的历史中，并检查嵌套 Nautilus 及各工作树。公开仓库可直接用 HTTPS 取回。正式发布时，Web 的 Finance 来源和前端的 Web 来源都必须与总仓指针精确匹配。通过各消费仓的生成脚本更新来源，见[契约检查](../contracts/README.md)。
 
 ## 告警与回测组件升级
 
@@ -38,10 +54,22 @@ scripts/release.sh --dry-run
 
 投影和通知进程仍默认关闭，按运行配置单独启用。邮件回执复核只处理原投递尝试，恢复前仍须核对在途记录和外部投递结果。
 
-## 发布预览
+## 发布预览与正式记录
 
 在含有完整历史和发布 tag 的 checkout 运行 `scripts/release.sh --dry-run`。登录 `gh` 的账号需要能够读取三个子仓库的提交、PR 和关联 issue。预览读取 HEAD:VERSION、三个 gitlink 和最近可达的系统版本标签，列出新增提交关联的目标为本仓库 main 的 PR、合并状态和 GitHub 记录的关闭 issue。首次发布使用各锁定提交的全部祖先。
 
 每批查询最多 40 个提交或 PR，按 GitHub 返回的独立游标逐页读取，每页最多 100 条。按 PR 编号排序，同一个 issue 在一个 PR 下只显示一次，保留 GitHub 的返回顺序。单次 GitHub 请求超过 45 秒、返回部分错误、对象缺失或游标循环时，命令以非零状态退出。所有仓库查询完成后才写入标准输出。重定向到新文件时先检查退出状态，确认成功再替换已有预览。离线回归可运行 `python3 -B tests/release_preview_test.py`。
 
-正式发布另行授权。发布变更需在同一 PR 固定 VERSION、指针和脚本生成的 RELEASES.md，经集成验证再创建不可移动的系统标签 vX.Y.Z 和子模块内部标签 fertile-vX.Y.Z。当前命令仅接受 --dry-run。含新增迁移的发布，回退时将迁移前备份恢复到 `data-paper-rollback-<sha>` 和 `web_rollback_<sha>`，在这对目标上运行旧发布。[Ruler 回退步骤](../ops/ruler-runbook.md#从升级前快照回滚并切回新版)
+授权发布后，在同一分支先提交合入主线的子仓指针并验证集成，再提交根目录的 `VERSION`。版本文件只含一行数字版本，例如 `1.0.0`。使用锁定的 Python 和已登录的 gh 运行以下命令。
+
+~~~sh
+scripts/release.sh --write
+scripts/release.sh --check
+git diff --check
+git add RELEASES.md
+git commit -m "生成本版组件与关联变更记录"
+~~~
+
+生成器汇总已合入各子仓 main 的 PR 和 GitHub 记录的关闭 issue，保留上一版标签中的历史。所有查询成功后才替换文件。脚本不会创建标签或上传制品。发布 PR 的 CI 会离线核对版本、三个 gitlink 与精确契约来源。合入后，先复核合入提交的树和集成结果，再仅对总仓的合入提交创建不可移动的附注标签。检出该标签时仍可用 `scripts/release.sh --check` 复核本版记录。
+
+回退时切回上一版总仓标签及对应的整套制品。含新增迁移的发布，先将迁移前备份恢复到 `data-paper-rollback-<sha>` 和 `web_rollback_<sha>`，在这对目标上运行旧发布。见 [Ruler 回退步骤](../ops/ruler-runbook.md#从升级前快照回滚并切回新版)。

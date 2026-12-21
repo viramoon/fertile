@@ -51,6 +51,8 @@
 | scripts/check-submodules.sh [--ref BRANCH] | 检查三个 gitlink、干净的递归工作树、远端分支上已推送的提交，默认 main。 |
 | scripts/contract-diff.sh | 从两个生产者代码导出 OpenAPI，校验 finance 流契约，并重跑两端客户端生成检查。 |
 | scripts/release.sh --dry-run | 从 Git 和 GitHub 读取版本、包含的提交与 PR、关闭 issue，向标准输出写入预览。 |
+| scripts/release.sh --write | 从已提交的版本和组件 PR 历史原子生成 RELEASES.md，运行前须提交 gitlink 与 VERSION。 |
+| scripts/release.sh --check | 复核发布记录与 GitHub 合入记录、版本及精确契约来源，保持文件不变。 |
 
 服务使用 [部署清单](../deploy/service.yaml)。systemd 的安装和切换步骤见 [普通服务器部署指南](../deploy/linux-server.md)，压测盒子操作、备份与故障处理见 [Ruler 手册](../ops/ruler-runbook.md)，系统版本规则见 [发版文档](../docs/release.md)。
 

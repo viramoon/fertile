@@ -135,6 +135,26 @@ class SmokeTests(unittest.TestCase):
         self.assertIn(("/a.js", False), self.site.reads)
         self.assertIn(("/a.css", False), self.site.reads)
 
+    def test_release_identity_checked_before_submission(self):
+        release = self.secret.parent / "release"
+        (release / "fertile").mkdir(parents=True)
+        current = self.secret.parent / "current"
+        current.symlink_to(release, target_is_directory=True)
+
+        def verify(version, revision):
+            (release / "fertile/VERSION").write_text(version + "\n")
+            (release / "manifest.json").write_text(json.dumps({"components": {"web": revision}}))
+            with redirect_stdout(io.StringIO()):
+                check.smoke(self.http, self.secret, {}, expected_release=current)
+
+        with self.assertRaisesRegex(check.SmokeError, "web version differs"):
+            verify("1.0.0", "c" * 40)
+        with self.assertRaisesRegex(check.SmokeError, "web commit differs"):
+            verify("0.0.0", "c" * 39 + "d")
+        self.assertFalse(self.site.posts)
+        verify("0.0.0", "c" * 40)
+        self.assertEqual(len(self.site.posts), 1)
+
     def test_authenticated_redirect_is_not_followed(self):
         self.site.redirect = True
         with self.assertRaisesRegex(check.SmokeError, "HTTP 302"):

@@ -8,6 +8,8 @@ export HOME="$scratch/home" FERTILE_ROOT="$scratch/controller"
 mkdir "$HOME"
 bash scripts/dev.sh setup-colab
 UV_OFFLINE=1 bash scripts/dev.sh setup-colab
+# A developer may already have sourced the full-stack env.sh.
+UV_PYTHON_PREFERENCE=only-managed UV_OFFLINE=1 bash scripts/dev.sh setup-colab
 bash scripts/dev.sh doctor colab
 [[ ! -e $HOME/.config/colab-cli && ! -e $HOME/.config/rclone ]]
 [[ ! -e $FERTILE_ROOT/env.sh && ! -e $FERTILE_ROOT/data ]]
