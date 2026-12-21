@@ -99,7 +99,17 @@ checkout_gitlink finance "$finance_pin"
 if [[ ${1:-} == --pins-only ]]; then exit 0; fi
 bash "$target/tests/client-export-cache.sh"
 [[ -d $root/frontend/node_modules ]] || { echo 'Install frontend dependencies with pnpm first' >&2; exit 1; }
-ln -s "$root/frontend/node_modules" "$target/frontend/node_modules"
+# pnpm exec can re-link an installation for its current path. Sharing node_modules
+# would leave the caller's dependencies pointing into a deleted checkout.
+frontend_links() {
+    find "$root/frontend/node_modules/" -maxdepth 2 -type l -printf '%P\t%l\0' | LC_ALL=C sort -z
+}
+frontend_links > "$work/links.before"
+cp -a --reflink=auto -- "$root/frontend/node_modules/." "$target/frontend/node_modules"
+if [[ $target/frontend/node_modules -ef $root/frontend/node_modules ]]; then
+    echo 'Contract tests require an independent frontend installation' >&2
+    exit 1
+fi
 
 # Keep JSON valid: semantically identical reformatting still violates the byte-for-byte export.
 sed -i '1s/^/ /' "$target/contracts/finance.openapi.json"
@@ -147,3 +157,9 @@ git -C "$target/finance" rev-parse HEAD > "$target/web/openapi/finance.commit"
 sed -i '1s/^/ /' "$target/finance/$stream"
 commit_gitlink_fixture finance "$stream" 'Fixture with changed versioned stream schema'
 expect_failure 'finance ancestor differs in stream schema' 'differ in versioned protocol files'
+frontend_links > "$work/links.after"
+cmp "$work/links.before" "$work/links.after" || {
+    echo 'Contract tests changed frontend dependency links in the original checkout' >&2
+    exit 1
+}
+echo 'Original frontend dependency links are unchanged'
