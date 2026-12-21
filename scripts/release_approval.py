@@ -1,0 +1,222 @@
+"""Validate the owner's explicit release decision against one finished main run."""
+
+import argparse
+from datetime import UTC, datetime, timedelta
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from admin_transaction import CORE
+from release_control import REPOSITORY, VERSION, archive_name
+from release_identity import DIGEST, digest, fingerprint, require
+from verify_candidate import verify
+
+
+def api(endpoint):
+    return json.loads(
+        subprocess.check_output(["gh", "api", f"repos/{REPOSITORY}/{endpoint}"], timeout=90)
+    )
+
+
+def expected_issues(review):
+    security = review["security"]
+    return sorted(
+        set(review["finance_advisories"])
+        | {item["id"] for item in security["advisories"] + security["python"]}
+    )
+
+
+def observation(metadata, summary):
+    identity = metadata["release"]
+    interval = summary["interval"]
+    require(
+        summary["fertile"] == identity["fertile"]
+        and summary["release_id"] == identity["release_id"]
+        and summary["archive_sha256"] == metadata["sha256"]
+        and summary["wheel_sha256"] == identity["nautilus"]["sha256"]
+        and summary["result_sha256"] == metadata["acceptance"]["result_sha256"]
+        and DIGEST.fullmatch(summary["samples_sha256"])
+        and summary["seconds"] >= 86400
+        and summary["completed_24h"] is True
+        and summary["passed"] is True
+        and 1 <= interval <= 300
+        and 0 < summary["max_gap"] <= 2 * interval
+        and (summary["samples"] - 1) * 2 * interval >= summary["seconds"]
+        and summary["errors"] == summary["recoveries"] == 0
+        and summary["restarts"] == dict.fromkeys(CORE, 0)
+        and summary["ticks_per_second"] > 0
+        and set(summary["cpu_ticks"]) == set(CORE)
+        and all(value >= 0 for value in summary["cpu_ticks"].values())
+        and 0
+        < summary["probe_ns"]["p50"]
+        <= summary["probe_ns"]["p95"]
+        <= summary["probe_ns"]["p99"]
+        and 0 < summary["rss_kib"]["first"] <= summary["rss_kib"]["peak"]
+        and 0 < summary["rss_kib"]["last"] <= summary["rss_kib"]["peak"],
+        "missing complete 24h systemd observation on the same approved bytes",
+    )
+
+
+def intent(metadata, sums):
+    identity = metadata["release"]
+    return {
+        "publish": "v" + identity["fertile_version"],
+        "commit": identity["fertile"],
+        "validation_run": identity["build_source"]["github_run_id"],
+        "sha256sums": sums,
+        "review_sha256": fingerprint(metadata["review"]),
+    }
+
+
+def decision(metadata, sums, record):
+    expected = intent(metadata, sums)
+    require(
+        all(record[k] == v for k, v in expected.items()),
+        "release decision refers to different bytes",
+    )
+    review = metadata["review"]
+    require(not review["adverse"], "resolve adverse package statuses before publication")
+    checked = datetime.fromisoformat(review["security"]["checked_at"])
+    require(
+        timedelta(0) <= datetime.now(UTC) - checked < timedelta(days=7), "revalidate stale audit"
+    )
+    resolved = record["advisories"]
+    require(sorted(resolved) == expected_issues(review), "missing or unrelated advisory decisions")
+    for key, item in resolved.items():
+        require(
+            item["decision"] in ("not_applicable", "mitigated") and item["reason"].strip(),
+            f"unresolved advisory {key}",
+        )
+    require(
+        record["license_review"].strip() and record["security_review"].strip(),
+        "record the LGPL, bundled license and security review",
+    )
+    observation(metadata, record["observation"])
+
+
+def approved_run(run, sha, number):
+    require(
+        run["id"] == number
+        and run["path"] == ".github/workflows/release-validation.yml"
+        and run["head_repository"]["full_name"] == run["repository"]["full_name"] == REPOSITORY
+        and run["head_sha"] == sha
+        and run["head_branch"] == "main"
+        and run["event"] in ("push", "workflow_dispatch")
+        and run["status"] == "completed"
+        and run["conclusion"] == "success",
+        "a successful validation of the exact integrated commit is required",
+    )
+
+
+def approval_comment(comment, sha, completed):
+    require(
+        comment["user"]["type"] == "User"
+        and comment["user"]["login"] == REPOSITORY.split("/")[0]
+        and comment["author_association"] == "OWNER"
+        and comment["created_at"] == comment["updated_at"]
+        and comment["created_at"] > completed,
+        "expected a new, unedited decision from the repository owner after validation",
+    )
+    endpoint = comment["issue_url"]
+    require(
+        re.fullmatch(rf"https://api\.github\.com/repos/{REPOSITORY}/issues/[1-9]\d*", endpoint),
+        "unexpected approval origin",
+    )
+    pr = api("pulls/" + endpoint.rsplit("/", 1)[1])
+    require(
+        pr["merged"] is True and pr["merge_commit_sha"] == sha and pr["base"]["ref"] == "main",
+        "approval must be posted on the integrated release PR",
+    )
+    return json.loads(comment["body"])
+
+
+def authorize(folder, run_id, comment_id, confirmation):
+    require(run_id.isdecimal() and comment_id.isdecimal(), "invalid run or comment")
+    sha = os.environ["GITHUB_SHA"]
+    version = "v" + Path("VERSION").read_text().strip()
+    require(
+        VERSION.fullmatch(version)
+        and version != "v1.0.0"
+        and os.environ["GITHUB_REPOSITORY"] == REPOSITORY
+        and os.environ["GITHUB_REF"] == "refs/tags/" + version
+        and confirmation == f"publish {version} {sha}",
+        "refusing historical, untagged or unconfirmed release",
+    )
+    ref = "refs/tags/" + version
+    require(
+        subprocess.check_output(["git", "cat-file", "-t", ref], text=True).strip() == "tag"
+        and subprocess.check_output(["git", "rev-parse", ref + "^{commit}"], text=True).strip()
+        == sha,
+        "only an explicitly approved annotated tag is eligible",
+    )
+    subprocess.run(["git", "merge-base", "--is-ancestor", sha, "origin/main"], check=True)
+    run = api("actions/runs/" + run_id)
+    approved_run(run, sha, int(run_id))
+    jobs = api("actions/runs/" + run_id + "/jobs?filter=latest&per_page=100")["jobs"]
+    names = {"candidate", "source-install (debian)", "source-install (ubuntu)"}
+    require(
+        {job["name"] for job in jobs} >= names and all(j["conclusion"] == "success" for j in jobs),
+        "missing or skipped production acceptance",
+    )
+    artifacts = api("actions/runs/" + run_id + "/artifacts?per_page=100")["artifacts"]
+    (asset,) = [a for a in artifacts if a["name"] == "fertile-candidate"]
+    require(
+        not asset["expired"] and asset["workflow_run"]["head_sha"] == sha, "stale or unbound build"
+    )
+    metadata = verify(folder, sha, run_id)
+    require(
+        metadata["release"]["build_source"]["github_run_attempt"] == str(run["run_attempt"]),
+        "re-run all jobs to validate one complete attempt",
+    )
+    comment = api("issues/comments/" + comment_id)
+    require(comment["id"] == int(comment_id), "unexpected approval comment")
+    record = approval_comment(comment, sha, run["updated_at"])
+    checksum = digest(folder / "SHA256SUMS")
+    decision(metadata, checksum, record)
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as out:
+        print(f"checksum={checksum}", file=out)
+        print(f"tag={version}", file=out)
+        print(f"archive={archive_name(version)}", file=out)
+        print(
+            f"tag_object={subprocess.check_output(['git', 'rev-parse', ref], text=True).strip()}",
+            file=out,
+        )
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("candidate", type=Path)
+    cli.add_argument(
+        "--draft", type=Path, metavar="OBSERVATION", help="print unsigned review template"
+    )
+    options = cli.parse_args()
+    if options.draft:
+        folder = options.candidate
+        metadata = json.loads((folder / "manifest.json").read_bytes())
+        summary = json.loads(options.draft.read_bytes())
+        observation(metadata, summary)
+        record = intent(metadata, digest(folder / "SHA256SUMS"))
+        record.update(
+            observation=summary,
+            license_review="",
+            security_review="",
+            advisories={
+                i: {"decision": "", "reason": ""} for i in expected_issues(metadata["review"])
+            },
+        )
+        print(json.dumps(record, ensure_ascii=False, indent=2))
+    else:
+        authorize(
+            options.candidate,
+            os.environ["VALIDATION_RUN"],
+            os.environ["APPROVAL_COMMENT"],
+            os.environ["CONFIRM"],
+        )
+
+
+if __name__ == "__main__":
+    main()

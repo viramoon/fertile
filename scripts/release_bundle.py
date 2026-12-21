@@ -1,0 +1,230 @@
+"""Build once from the accepted deployment and native receipts, never from a mutable ref."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import release_control as protocol
+from release_identity import digest, require
+import release_notices
+import release_wheels
+
+REPO = Path(__file__).resolve().parents[1]
+PG_PROGRAMS = (
+    "createdb",
+    "createuser",
+    "dropdb",
+    "dropuser",
+    "initdb",
+    "pg_controldata",
+    "pg_ctl",
+    "pg_dump",
+    "pg_dumpall",
+    "pg_isready",
+    "pg_restore",
+    "postgres",
+    "psql",
+)
+
+
+def public_files(directory, prefix, skipped=()):
+    for path in sorted(directory.rglob("*")):
+        child = path.relative_to(directory)
+        if "__pycache__" in child.parts or child.parts[0] in skipped:
+            continue
+        require(not path.is_symlink(), f"unexpected link in {prefix}/{child}")
+        if path.is_file():
+            yield f"{prefix}/{child}", path
+
+
+def platform_files(root, pg, identity):
+    python = (root / "bin/python3").resolve()
+    require(digest(python) == identity["python_binary_sha256"], "interpreter digest mismatch")
+    yield "platform/python/bin/python3.12", python
+    lib = python.parents[1] / "lib"
+    yield "platform/python/lib/libpython3.12.so.1.0", lib / "libpython3.12.so.1.0"
+    yield from public_files(
+        lib / "python3.12",
+        "platform/python/lib/python3.12",
+        ("site-packages", "ensurepip", "test", "idlelib", "tkinter", "turtledemo"),
+    )
+    yield "platform/bin/uv", (root / "bin/uv").resolve()
+    for name in PG_PROGRAMS:
+        yield "platform/postgres/bin/" + name, pg / "bin" / name
+    for path in sorted((pg / "lib").glob("*.so")):
+        if not path.is_symlink():
+            yield "platform/postgres/lib/" + path.name, path
+    pq = (pg / "lib/libpq.so.5").resolve()
+    require(pq.parent == pg / "lib", "unexpected libpq location")
+    yield "platform/postgres/lib/libpq.so.5", pq
+    yield from public_files(pg / "share", "platform/postgres/share", ("doc", "man"))
+
+
+def entries(root, pg, release, scratch, identity):
+    yield "release/manifest.json", release / "manifest.json"
+    yield "release/runtime/nautilus.json", release / "runtime/nautilus.json"
+    for name in ("bin", "static", "web", "finance", "fertile"):
+        yield from public_files(release / name, "release/" + name)
+    for name in ("wheelhouse", "notices"):
+        yield from public_files(scratch / name, name)
+    yield from platform_files(root, pg, identity)
+
+
+def compress(target, files):
+    index = {}
+    with (
+        target.open("xb") as destination,
+        subprocess.Popen(
+            ["zstd", "-q", "-5", "-T2", "-c"], stdin=subprocess.PIPE, stdout=destination
+        ) as process,
+    ):
+        assert process.stdin is not None
+        with process.stdin, tarfile.open(fileobj=process.stdin, mode="w|") as archive:
+            for name, path in files:
+                protocol.safe_member(name)
+                require(name not in index, "duplicate payload entry")
+                mode = 0o755 if path.stat().st_mode & 0o111 else 0o644
+                index[name] = {"sha256": digest(path), "size": path.stat().st_size, "mode": mode}
+                protocol.add(archive, name, path)
+        require(process.wait() == 0, "zstd compression failed")
+    return index
+
+
+def require_sources(identity):
+    for name, path in (
+        ("fertile", REPO),
+        ("finance", REPO / "finance"),
+        ("web", REPO / "web"),
+        ("frontend", REPO / "frontend"),
+        ("nautilus", REPO / release_notices.UPSTREAM),
+    ):
+        actual = subprocess.check_output(
+            ["git", "-C", path, "rev-parse", "HEAD"], text=True
+        ).strip()
+        require(actual == identity[name + "_commit"], f"source mismatch {name}")
+        subprocess.run(["git", "-C", path, "diff", "--exit-code", "HEAD", "--"], check=True)
+
+
+def audit_summary(folder, identity):
+    def report(name):
+        return json.loads((folder / (name + ".json")).read_bytes())
+
+    security = report("security")
+    upstream = report("upstream")
+    finance = report("finance-rustsec")["vulnerabilities"]["list"]
+    require(
+        upstream["pinned"]["commit"] == identity["nautilus_commit"]
+        and upstream["auto_upgrade"] is False
+        and len(finance) == security["finance_vulnerabilities"],
+        "dependency review is for another checkout",
+    )
+    for name in ("Cargo.lock", "vendor/nautilus_trader/Cargo.lock", "uv.lock"):
+        require(
+            security["locks"][name] == identity["dependency_sha256"]["finance/" + name],
+            "reviewed lock mismatch",
+        )
+    return {
+        "security": security,
+        "finance_advisories": sorted({item["advisory"]["id"] for item in finance}),
+        "adverse": report("uv-audit")["adverse_statuses"],
+        "upstream": {k: upstream[k] for k in ("pinned", "stable", "preview", "auto_upgrade")},
+    }
+
+
+def build(args):
+    root = args.root.resolve()
+    release = (root / "current").resolve(strict=True)
+    identity = json.loads((release / "manifest.json").read_bytes())
+    require(
+        release.parent == root / "releases"
+        and release.name == identity["fertile"]
+        and identity["format"] == 2
+        and identity["build_mode"] == "release"
+        and identity["high_precision"] is True,
+        "expected activated release build",
+    )
+    require_sources(identity)
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            REPO / "scripts/release-manifest.py",
+            "verify",
+            release,
+            identity["fertile"],
+            *(identity["components"][name] for name in ("finance", "web", "frontend")),
+        ],
+        check=True,
+    )
+    pg = root / "tools/portable" / ("postgresql-" + identity["toolchain"]["postgres"])
+    require((pg / "COPYRIGHT").is_file(), "bootstrap with FERTILE_PORTABLE_POSTGRES=1")
+    version = "v" + identity["fertile_version"]
+    proof = json.loads((release / "runtime/nautilus.json").read_bytes())
+    report = json.loads(args.comparison.read_bytes())
+    target = args.output.absolute()
+    require(not target.exists(), "use a fresh output directory")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        scratch = Path(temp)
+        out = scratch / "output"
+        out.mkdir()
+        rows = release_wheels.gather(
+            release, scratch / "wheelhouse", root / "cache/wheelhouse", args.wheel_dir.absolute()
+        )
+        release_notices.build(scratch / "notices", pg, rows, proof, identity)
+        release_notices.library_source(
+            out / "nautilus-source.tar.zst", identity, scratch / "notices"
+        )
+        asset = out / protocol.archive_name(version)
+        files = compress(asset, entries(root, pg, release, scratch, identity))
+        manifest = {
+            "schema": 1,
+            "release": identity,
+            "acceptance": report,
+            "review": audit_summary(args.audit, identity),
+            "asset": asset.name,
+            "sha256": digest(asset),
+            "compressed_size": asset.stat().st_size,
+            "files": files,
+            "controller_sha256": protocol.controller_id(REPO),
+            "installed_files_bytes": sum(row["size"] for row in files.values()),
+            "wheelhouse": rows,
+        }
+        (out / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
+        (out / "install.sh").write_bytes(protocol.installer(REPO))
+        (out / "install.sh").chmod(0o755)
+        (out / "RELEASE-NOTES.md").write_text(
+            f"# Fertile {version}\n\n"
+            f"候选提交 {identity['fertile']}。以 SHA256SUMS、Sigstore 证明与 GitHub Release 标签核准正式发布。\n\n"
+            f"交易核心 {identity['nautilus_commit']}，优化构建，128 位高精度。"
+            f"Wheel SHA-256 为 {proof['sha256']}。\n\n"
+            "本包使用 NautilusTrader，适用 LGPL-3.0-or-later。对应源码见同页 nautilus-source.tar.zst。"
+            "安装前验证签名和摘要。首次启动为本机 replay。升级前按部署手册备份、排空并核对数据兼容性。\n\n"
+            f"[部署手册](https://github.com/viramoon/fertile/blob/{identity['fertile']}/deploy/linux-server.md)\n"
+        )
+        sums = {}
+        for file in sorted(out.iterdir()):
+            require(file.stat().st_size < protocol.MAX_BYTES, "exceeds asset size limit")
+            sums[file.name] = digest(file)
+        (out / "SHA256SUMS").write_text("".join(f"{sha}  {name}\n" for name, sha in sums.items()))
+        protocol.verify_release(out, sums, version, identity["fertile"])
+        out.rename(target)
+    print((target / "SHA256SUMS").read_text(), end="")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--wheel-dir", type=Path, required=True)
+    parser.add_argument("--comparison", type=Path, required=True)
+    parser.add_argument("--audit", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    build(parser.parse_args())

@@ -2,6 +2,10 @@
 
 本指南适用于 Ubuntu 24.04 和 Debian 12 的 x86_64 主机。首次部署可用随构建提供的 replay 行情验证看板，再接入已授权的 IBKR 只读行情。IBKR 默认使用 paper，可显式配置 live。部署需要能下载锁定的工具与构建依赖，以及足以容纳 Rust、Python wheel、前端构建和备份的持久磁盘。
 
+## 选择部署入口
+
+新建普通服务器与既有 v1.0.0 接管优先使用[统一安装与升级](installation.md)。先确认有对应的签名 Release，历史 v1.0.0 只有 Git 标签。安装器创建或校验专用 `fertile` 用户，生成默认 replay 配置并安装 systemd。已接管的实例用 `sudo fertile` 管理，避免手工改动 current 或 unit。下文保留手动安装、配置与排障流程，适用于独立手动实例。手动从源码部署时同样需要 `FERTILE_PROFILE=stable` 和 `HIGH_PRECISION=true`。
+
 ## 1. 准备运行账户、源码与工具
 
 使用一个普通 Linux 账户构建和运行服务。本例中的 `$USER` 和 `$(id -gn)` 分别是该账户和主组。拥有管理员权限的运维人员负责 apt、systemd 与反向代理操作。初始系统至少需要 Bash、Git、CA 证书和 curl。systemd 安装入口还需要发行版提供的 `python3`。

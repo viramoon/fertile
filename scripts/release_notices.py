@@ -1,0 +1,247 @@
+"""Produce a redistributable inventory and separate corresponding library source archive."""
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+
+from release_control import add
+from release_identity import digest, require
+
+UPSTREAM = "finance/vendor/nautilus_trader"
+REPO = Path(__file__).resolve().parents[1]
+PUBLIC_UV = {
+    "LICENSE-APACHE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "LICENSE-MIT": "860e3d7a86b84e6a7012c7a635fc64df475cebc6cce34dfeb73a5982ec58176c",
+}
+
+
+def command(cwd, *args):
+    return subprocess.check_output(args, cwd=cwd, text=True)
+
+
+def notices(directory, component, source):
+    names = []
+    directory = directory / component
+    directory.mkdir(parents=True, exist_ok=True)
+    for path in source.iterdir():
+        if (
+            not path.is_symlink()
+            and path.is_file()
+            and re.fullmatch(
+                r"(?i)(licen[cs]e|copying|notice|copyright|unlicense)([-._ ].+)?", path.name
+            )
+        ):
+            target = directory / path.name
+            shutil.copyfile(path, target)
+            names.append(path.name)
+    return sorted(names)
+
+
+def rust(directory, proof):
+    inventory = {}
+    flags = proof["compiler"]["cargo"].split()[3:]
+    flags = [f for f in flags if f not in ("--release", "--locked")]
+    registry = Path(os.environ["CARGO_HOME"]) / "registry/src"
+    for repo in ("finance", "web", UPSTREAM):
+        rows = command(
+            REPO / repo,
+            "cargo",
+            "tree",
+            "--locked",
+            "--prefix",
+            "none",
+            "-e",
+            "normal,build",
+            "--format",
+            "{p} {l}",
+            *(flags if repo == UPSTREAM else []),
+        )
+        for row in filter(None, rows.splitlines()):
+            match = re.fullmatch(r"([\w-]+) v([^ ]+) (.*)", row.removesuffix(" (*)"))
+            if not match:
+                raise ValueError("unrecognized Cargo tree row")
+            name, version, license_text = match.groups()
+            key = f"{name}-{version}"
+            license_text = license_text.removeprefix("(proc-macro) ")
+            if license_text.startswith("(/"):
+                continue  # local application and submodule crates
+            if key not in inventory:
+                (source,) = registry.glob(f"index.crates.io-*/{key}")
+                inventory[key] = {
+                    "name": name,
+                    "version": version,
+                    "license": license_text,
+                    "files": notices(directory, "cargo/" + key, source),
+                    "used_by": [],
+                }
+            if repo not in inventory[key]["used_by"]:
+                inventory[key]["used_by"].append(repo)
+    return list(inventory.values())
+
+
+def javascript(directory):
+    root = REPO / "frontend"
+    packages = json.loads(command(root, "pnpm", "licenses", "list", "--prod", "--json"))
+    inventory = []
+    for license_text, items in packages.items():
+        for item in items:
+            require(
+                re.fullmatch(r"[@a-zA-Z0-9_./-]+", item["name"]) and ".." not in item["name"],
+                "invalid npm package",
+            )
+            for path in item["paths"]:
+                source = Path(path).resolve()
+                require(source.is_relative_to(root / "node_modules"), "npm package outside lock")
+                meta = json.loads((source / "package.json").read_bytes())
+                require(
+                    meta["name"] == item["name"] and meta["version"] in item["versions"],
+                    "unexpected npm package version",
+                )
+                inventory.append(
+                    {
+                        "name": meta["name"],
+                        "version": meta["version"],
+                        "license": license_text,
+                        "files": notices(
+                            directory, "npm/" + meta["name"] + "/" + meta["version"], source
+                        ),
+                    }
+                )
+    require(inventory, "empty frontend dependency inventory")
+    return inventory
+
+
+def build(folder, pg, wheels, proof, identity):
+    folder.mkdir()
+    shutil.copyfile("/usr/share/common-licenses/GPL-3", folder / "GPL-3")
+    shutil.copyfile(REPO / UPSTREAM / "LICENSE", folder / "LGPL-3")
+    shutil.copyfile(pg / "COPYRIGHT", folder / "PostgreSQL")
+    for asset, checksum in PUBLIC_UV.items():
+        path = folder / ("uv-" + asset)
+        subprocess.run(
+            [
+                "curl",
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--retry",
+                "5",
+                f"https://raw.githubusercontent.com/astral-sh/uv/{proof['inputs']['toolchain']['uv']}/{asset}",
+                "-o",
+                path,
+            ],
+            check=True,
+        )
+        require(digest(path) == checksum, "uv license checksum mismatch")
+    data = {
+        "python_wheels": wheels,
+        "cargo": rust(folder, proof),
+        "npm": javascript(folder),
+        "postgresql": identity["toolchain"]["postgres"],
+        "python": identity["target"]["python"],
+        "uv": proof["inputs"]["toolchain"]["uv"],
+    }
+    (folder / "third-party.json").write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    (folder / "NOTICE").write_text(
+        "Fertile uses NautilusTrader, Copyright (C) 2015-2026 Nautech Systems Pty Ltd.\n"
+        "NautilusTrader is licensed under LGPL-3.0-or-later. See LGPL-3 and GPL-3.\n"
+        f"Source https://github.com/nautechsystems/nautilus_trader/tree/{identity['nautilus_commit']}\n"
+        "The corresponding library sources and build inputs accompany this download in "
+        "nautilus-source.tar.zst. Registry sources are identified by their locked digests.\n"
+        "You may replace or modify the library and reverse engineer for debugging modifications.\n"
+        "Rebuild the shared extensions using the included source and install your compatible wheel "
+        "in an independent environment. Official signatures identify only the official build.\n"
+        "Python licenses are included with the interpreter and installed distributions. "
+        "See third-party.json for all selected packages and their respective notices.\n"
+    )
+
+
+def source_files(identity, notices_dir):
+    repo = REPO / UPSTREAM
+    require(
+        command(repo, "git", "rev-parse", "HEAD").strip() == identity["nautilus_commit"]
+        and not command(repo, "git", "status", "--porcelain"),
+        "modified upstream checkout",
+    )
+    files = command(
+        repo,
+        "git",
+        "ls-files",
+        "-z",
+        "--",
+        ".cargo",
+        "Cargo.lock",
+        "Cargo.toml",
+        "crates",
+        "examples/tutorials",
+        "python",
+        "nautilus_trader",
+        "LICENSE",
+        "README.md",
+        "build.py",
+        "uv.lock",
+        "pyproject.toml",
+        "rust-toolchain.toml",
+        "schema",
+        "patches",
+    ).split("\0")
+    # Source is distributed separately. No fixture captures, caches or market data.
+    for name in sorted(filter(None, files)):
+        path = Path(name)
+        if set(path.parts).intersection(
+            {"test_data", "fixtures", "test-data"}
+        ) or path.suffix.lower() in {
+            ".csv",
+            ".parquet",
+            ".zst",
+            ".pcap",
+            ".gz",
+            ".dbn",
+            ".db",
+        }:
+            continue
+        source = (repo / name).resolve()
+        require(source.is_relative_to(repo), "unsafe source path")
+        yield (UPSTREAM + "/" + name, source)
+    for name in (
+        "scripts/rebuild-nautilus.sh",
+        "finance/scripts/build.sh",
+        "finance/scripts/setup-llvm.sh",
+        "finance/scripts/bootstrap-research.sh",
+        "finance/scripts/native-build.sh",
+        "finance/scripts/verify-source.py",
+        "finance/scripts/nautilus_wheel.py",
+        "finance/scripts/nautilus_inputs.py",
+        "finance/patches/nautilus.json",
+        "finance/toolchain.env",
+        "finance/uv.lock",
+        "finance/pyproject.toml",
+        "finance/rust-toolchain.toml",
+        "finance/.python-version",
+        "finance/docs/nautilus.md",
+        "finance/docs/build.md",
+    ):
+        yield (name, REPO / name)
+    for name in ("GPL-3", "LGPL-3", "NOTICE", "third-party.json"):
+        yield (name, notices_dir / name)
+    yield ("REBUILD.md", REPO / "deploy/rebuild-nautilus.md")
+
+
+def library_source(target, identity, notices_dir):
+    with (
+        target.open("xb") as stream,
+        subprocess.Popen(
+            ["zstd", "-q", "-5", "-T2", "-c"],
+            stdin=subprocess.PIPE,
+            stdout=stream,
+        ) as compressor,
+    ):
+        assert compressor.stdin is not None
+        with compressor.stdin, tarfile.open(fileobj=compressor.stdin, mode="w|") as archive:
+            for name, source in source_files(identity, notices_dir):
+                add(archive, name, source)
+        require(compressor.wait() == 0, "could not compress library sources")

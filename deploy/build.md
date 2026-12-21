@@ -4,17 +4,32 @@
 
 构建脚本在独立目录检出 finance、web、frontend 的 gitlink 和 finance 声明的 Nautilus 提交。finance 按其构建脚本检查工具版本、源码 wheel、SHA256 和本地原生扩展。Rust 二进制以 Cargo.release 和锁文件构建，前端使用冻结的 pnpm 锁文件。每个版本有独立的可移动 Python 运行环境；同一文件系统上的 uv 缓存通过硬链接复用包文件。运行中的版本不会引用下一次构建使用的可写 venv。
 
-构建 v1.0.0 可用 `scripts/fertile build --ref v1.0.0 --stage-only`。脚本从所选总仓提交的 `VERSION` 读取一行 `主版本.次版本.修订号`，通过 `FERTILE_BUILD_VERSION` 在编译时传给 Web。切换到这个版本后，`/api/v1/system/status` 的 `web.version` 应为 `1.0.0`，`web.commit` 应与 `manifest.json` 的 `components.web` 一致。运行时设置同名环境变量不会改变已编译的身份。发布目录需要整套二进制、静态资源、原生 Python 包和配置。单独复制 Web 可执行文件无法完成部署。
+旧版 v1.0.0 目录采用清单格式 1，只用于历史识别和经核验的回滚，新版 stable 构建拒绝用它证明 release 身份。脚本从所选总仓提交的 `VERSION` 读取一行 `主版本.次版本.修订号`，通过 `FERTILE_BUILD_VERSION` 在编译时传给 Web。切换到这个版本后，`/api/v1/system/status` 的 `web.version` 应为 `1.0.0`，`web.commit` 应与 `manifest.json` 的 `components.web` 一致。运行时设置同名环境变量不会改变已编译的身份。发布目录需要整套二进制、静态资源、原生 Python 包和配置。单独复制 Web 可执行文件无法完成部署。
 
 ## 选择原生扩展构建模式
 
-总仓的 Rust 服务始终使用 `cargo build --release --locked`。Nautilus 原生扩展另有构建模式。默认的 `BUILD_MODE=ci-pr` 与集成 CI 一致，使用高精度源码 wheel。需要上游优化配置时，先在目标平台准备新的独立实例，首次构建该提交时运行以下命令。
+总仓的 Rust 服务一律使用 `cargo build --release --locked --bins`，Web 注入 VERSION，前端使用 `pnpm install --frozen-lockfile` 与 Vite 生产构建。Nautilus 独立选择模式。本地开发、普通 PR 和 cloudbox 默认 `ci-pr`，`FERTILE_PROFILE=stable` 强制 `release`。两者都要求 `HIGH_PRECISION=true`，拒绝非法模式、显式降精度与未审查的 Rust 编译覆盖。使用空闲的独立构建根并先加载该根的 `env.sh`。
 
 ~~~sh
-BUILD_MODE=release scripts/fertile build --ref v1.0.0 --stage-only
+FERTILE_PROFILE=stable BUILD_MODE=release HIGH_PRECISION=true scripts/fertile build --ref HEAD --stage-only
 ~~~
 
-原生扩展依赖处理器架构、Python ABI 和系统运行库。请在兼容的目标环境构建并复测，保留构建模式、日志和 `manifest.json`。同一实例的发布目录按总仓提交复用。已经构建过该提交时，即使更改 `BUILD_MODE`，再次运行也只会验证并复用现有完整目录。需要对比两种模式时使用不同的实例根目录，不要覆盖正在使用的制品。
+格式 2 复用前核对总仓与四个源码提交、模式、精度、编译参数、OS、架构、Python/ABI、工具链、锁文件、Wheel 和原生扩展摘要、服务与静态目录的内容。清单记录构建时间和来源，`release_id` 标识实际交付内容。同一根下保持 `releases/<commit>` 以兼容现有选择器，任一输入不匹配即停止。双模式对照使用两个根。禁止原地替换活动目录、跨模式复用或把旧格式补写成已验收的新格式。
+
+## 独立 Wheel 的验收与复用
+
+Finance 的 `nautilus-wheel.yml` 从未改写的 vendor gitlink 出发，使用锁定的 Rust、LLVM、Python 和 uv，分别在 Debian 12 生成两份 Wheel、实际 rustc/clang 参数、冷暖测量与回放证据。维护细节见 [Nautilus 治理](https://github.com/viramoon/finance/blob/main/docs/nautilus.md) 和 [构建实测](https://github.com/viramoon/finance/blob/main/docs/build.md)。上游巡检报告只触发评估，不改生产 pin。优先配置和上游修复，不维护隐性 vendor 修改。
+
+Finance 合入后取得同一提交在 main 上成功的运行号 `RUN`。总仓检出目标 finance gitlink 后，在有 Actions 读取权限的终端执行提案命令。外部目录必须为空。
+
+~~~sh
+review=$(mktemp -d)
+python3 -I -B scripts/approved_wheels.py propose --run "$RUN" --directory "$review"
+~~~
+
+核对来源、run/attempt、五个 artifact ID 与归档摘要、两份 build_id、Wheel 和 manifest SHA256、独立预期与业务结果。经人工审查，将生成的 `nautilus-wheel.json` 随 gitlink 提交到 `deploy/`，不手改。提案只使用三个报告。提交后 `python3 -I -B scripts/approved_wheels.py fetch --directory "$review/actual"` 才会取回两份二进制并交叉核验。生产验收在宿主机下载，再在只读挂载上执行 `verify`。无权访问、过期、缺失或摘要漂移均停止。过期时在相同 main 提交重新验收、复审新摘要并走总仓 PR。即使 build_id 相同，也不把另一次编译的文件当成已验收字节。
+
+生产包内含同一份 release Wheel 和已验证离线 Python 依赖，到目标机才创建 venv。升级复用对应包，回退从本机已登记旧目录取回原 Wheel 与运行时。`--from-source` 明确走独立的本机构建和双模式验证，不具有官方签名制品的身份。库的对应源码、重编和替换见 [LGPL 说明](rebuild-nautilus.md)。
 
 ## 缓存与制品
 
@@ -22,7 +37,7 @@ finance 的源码 wheel 缓存键包含 `uv.lock` 与构建脚本。缓存键变
 
 独立运行因子分析时，可使用 finance 的 `scripts/bootstrap-research.sh` 准备工具链。它生成的 `FINANCE_TOOLCHAIN_ENV` 用于选择 finance 构建工具链。源码构建完成后，按上游步骤在独立构建 venv 中同步 `research` 组的 SciPy 和 statsmodels，保留已安装的 Nautilus 源码 wheel。[finance 研究环境](https://github.com/viramoon/finance/blob/eb6596152db18b64c957a06754924daf77ce4687/python/README.md#研究环境)
 
-`$FERTILE_ROOT/releases/<fertile-commit>/` 下包括 bin、finance（配置、队列 SQL、Python、真实上游 CSV 示例）、web/config、static、runtime/venv 和 fertile/scripts、fertile/deploy、fertile/VERSION。healthwatch 从发布目录的 VERSION 读取 HTTP User-Agent 版本。manifest.json 记录三个组件的 SHA、Nautilus 源码与 wheel 摘要，以及各目录的 SHA256。相同提交再次 build 时验证安装目录和 Python 原生包，确认通过后复用。日常数据、日志和密钥保存在版本目录之外。
+`$FERTILE_ROOT/releases/<fertile-commit>/` 下包括 bin、finance（配置、队列 SQL、Python、两项回放入口及 9 条合成行情）、web/config、static、runtime/venv 和 fertile/scripts、fertile/deploy、fertile/VERSION。healthwatch 从发布目录的 VERSION 读取 HTTP User-Agent 版本。manifest.json 记录三个组件的 SHA、Nautilus 源码与 wheel 摘要，以及各目录的 SHA256。相同提交再次 build 时验证安装目录和 Python 原生包，确认通过后复用。日常数据、日志和密钥保存在版本目录之外。
 
 可选 Rust 制品按所选子仓的 Cargo 目标清单加入发布目录。T3a 的 F4 CLI 为 `bin/finance-binance`，F13 配置策略求值器为 `bin/finance-strategy`。F13 的决策 launcher 随 finance 源码脚本打包为 `finance/scripts/finance-decision`。启用条件见 [运行时核对](../ops/ruler-runbook.md#v1-t3a-首批运行时核对)。
 

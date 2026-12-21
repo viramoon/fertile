@@ -1,0 +1,47 @@
+{
+  "artifacts": {
+    "evidence-ci-pr": {
+      "digest": "sha256:6b834edd88dbcfd21a0c160c0a5d8c53152ebd92bd77a9c4861130080faa5a30",
+      "id": 17459875168,
+      "size_in_bytes": 11435
+    },
+    "evidence-release": {
+      "digest": "sha256:62bb3d377fe70de3291d14cde20591567b22ccbac13d50b0797949cf33020c54",
+      "id": 17461121561,
+      "size_in_bytes": 11380
+    },
+    "nautilus-ci-pr": {
+      "digest": "sha256:3faad99dc1b3491d889ac9f6f45c9e9187ecc111cecdb41acfe4d726f2c0f121",
+      "id": 17459726516,
+      "size_in_bytes": 689685930
+    },
+    "nautilus-comparison": {
+      "digest": "sha256:c3b1eee27a37d9413bea786fc7e57842d8f188ffafe3450f0f807c26aefd891c",
+      "id": 17462055024,
+      "size_in_bytes": 1411
+    },
+    "nautilus-release": {
+      "digest": "sha256:1305ccfa07f9205677e861df8daea07562e72b17989a9aafb45f07de53ab5c80",
+      "id": 17460953413,
+      "size_in_bytes": 188990698
+    }
+  },
+  "attempt": 1,
+  "comparison_sha256": "43bf5380804165276c10873d770079c18024c9f180e7e040d5a912b3d160de65",
+  "finance": "5aa147800f4caad066ca646cab88acfdaa246f3b",
+  "repository": "viramoon/finance",
+  "result_sha256": "3f6cb3dbfb7c92e89cb99157e9f973cfbe4555265107115d3aa8bbeb0bdd93bd",
+  "run": 50845770210,
+  "wheels": {
+    "ci-pr": {
+      "build_id": "2bab70ce5c52ad57c3bb83e7da6fa8038b7ddc7e3f480f1dec5e6e5a8249e8b6",
+      "manifest_sha256": "4a744087bf158cd9dab837925d84a70c973b688859ef7037baf9b25cc5eed231",
+      "sha256": "54ee929bb8d276439fda54fde5e78009de2a7de42c5adf1af15e7e402a8d3cb6"
+    },
+    "release": {
+      "build_id": "ed008b3db882342c40bb50ab951ac9424e015ec96ae33aa93d79588125d556ba",
+      "manifest_sha256": "e72e95b7e9479dabe0f9f1213d6d5c74a9c09c9aad838b2da4f07876e5af7860",
+      "sha256": "228443c07330dca02a0b724a02db9134e4072aff0ececc22692ad8aa53d013da"
+    }
+  }
+}

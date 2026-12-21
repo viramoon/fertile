@@ -4,7 +4,10 @@ scripts=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
 # shellcheck source=/dev/null
 source "$scripts/runtime-root.sh"
 root=$(fertile_root)
-if [[ -f "$root/env.sh" ]]; then
+if [[ -f "$scripts/../../runtime/env.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "$scripts/../../runtime/env.sh"
+elif [[ -f "$root/env.sh" ]]; then
   # shellcheck disable=SC1091
   source "$root/env.sh"
 fi

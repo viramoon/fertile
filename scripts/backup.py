@@ -893,7 +893,7 @@ def deployed_revision(root):
     names = ("finance", "web", "frontend")
     components = {name: manifest["components"][name] for name in names}
     require(
-        manifest["format"] == 1
+        manifest["format"] in (1, 2)
         and manifest["fertile"] == release.name
         and all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (release.name, *components.values())),
         "invalid installed release revisions",

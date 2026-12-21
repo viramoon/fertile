@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Only disposable, isolated systemd guests. No host mounts, sockets, registry or Git credentials.
+set -Eeuo pipefail
+cd -- "$(dirname -- "$0")/.."
+host=$1
+mode=$2
+case $host in
+  debian) base=debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6 ;;
+  ubuntu) base=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 ;;
+  *) exit 2 ;;
+esac
+case $mode in
+  source) network=bridge; cases=(source) ;;
+  offline) network=none; cases=(fresh legacy) ;;
+  *) exit 2 ;;
+esac
+[[ $GITHUB_SHA =~ ^[a-f0-9]{40}$ ]]
+image="fertile-$host-$mode"
+docker build --build-arg base="$base" --build-arg mode="$mode" -t "$image" - < tests/production-host.Dockerfile
+cleanup() {
+  if [[ -n ${guest:-} ]]; then docker rm -f "$guest" >/dev/null; fi
+}
+trap cleanup EXIT
+wait_manager() {
+  for _ in {1..45}; do
+    if docker exec "$guest" systemctl is-active --quiet multi-user.target; then return; fi
+    sleep 1
+  done
+  docker logs --tail=40 "$guest"
+  return 1
+}
+for test in "${cases[@]}"; do
+  guest=$(docker run --detach --pull=never --network="$network" --privileged --init=false \
+    --cgroupns=private --tmpfs=/run:mode=0755 --tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777 \
+    --tmpfs=/mnt/space-limit:rw,nosuid,nodev,mode=0755,size=16m \
+    "$image" /usr/lib/systemd/systemd --unit=multi-user.target --log-target=console)
+  wait_manager
+  docker exec "$guest" touch /run/fertile-disposable-drill
+  docker cp tests/production-guest.sh "$guest:/opt/drill/guest.sh"
+  if [[ $mode == offline ]]; then
+    docker cp "$RUNNER_TEMP/output/candidate" "$guest:/opt/drill/candidate"
+    if [[ $test == legacy ]]; then
+      docker cp "$RUNNER_TEMP/drill/legacy.tar.zst" "$guest:/opt/drill/legacy.tar.zst"
+      docker cp tests/upgrade-drill.py "$guest:/opt/drill/upgrade.py"
+    fi
+  else
+    # Only the trusted bootstrap controller. It must fetch all application sources itself.
+    python3 -I -B - <<'PY' | docker exec -i "$guest" tar -xf - -C /opt/drill
+import sys,tarfile
+sys.path.insert(0, "scripts")
+from release_control import CONTROL
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tar:
+    for file in ("install.sh",*CONTROL):
+        tar.add(file)
+PY
+  fi
+  docker exec "$guest" bash /opt/drill/guest.sh "$test" "$GITHUB_SHA"
+  docker restart --time 90 "$guest" >/dev/null
+  wait_manager
+  docker exec "$guest" bash /opt/drill/guest.sh reboot "$GITHUB_SHA"
+  cleanup
+  guest=
+done

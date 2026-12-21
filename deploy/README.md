@@ -1,5 +1,7 @@
 # 部署
 
+普通服务器从[统一安装与升级](installation.md)开始。当前历史 v1.0.0 没有签名安装包，新流程按完整提交验收，不改标签。编译与 Wheel 选择见[构建说明](build.md)，对应源码与替换见[重编说明](rebuild-nautilus.md)，发布门禁见[发版规则](../docs/release.md)。
+
 [系统清单](service.yaml) 记录部署契约、健康端点和持久路径。[服务配置](services.yaml) 同时为 systemd 与 supervisord 提供进程、启用条件、依赖、就绪、卷和运行限额。[普通服务器部署指南](linux-server.md) 包含 Ubuntu 24.04 和 Debian 12 的构建、systemd、tini 与 supervisord 及 HTTPS 反代步骤。Ruler 按[操作手册](../ops/ruler-runbook.md)管理本地压测盒子。
 
 finance API 和采集器分别在本机环回的 8081、8082 端口提供健康检查。回测由独立 worker 消费持久队列。web 默认监听 `127.0.0.1:8090`，连接 PostgreSQL，调用 finance API 并托管同版本的 frontend dist。普通服务器由运维显式配置其 HTTPS 入口及公网检查。Gateway 默认使用已授权的 paper 只读会话，live 需要显式配置专用用户名和白名单。[Gateway 运维](../ops/ibgateway.md)

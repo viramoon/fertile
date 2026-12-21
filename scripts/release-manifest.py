@@ -10,6 +10,9 @@ from pathlib import Path
 import sys
 from urllib.parse import urlparse, unquote
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import release_identity
+
 
 def digest(path):
     with path.open("rb") as file:
@@ -17,7 +20,9 @@ def digest(path):
 
 
 def installed_wheel():
-    direct = json.loads(metadata.distribution("nautilus_trader").read_text("direct_url.json"))
+    direct = json.loads(
+        metadata.distribution("nautilus_trader").read_text("direct_url.json") or "{}"
+    )
     uri = urlparse(direct["url"])
     if uri.scheme != "file" or uri.netloc:
         raise ValueError("Nautilus must be installed from the local source wheel")
@@ -36,20 +41,6 @@ def wheel_for(commit):
     ):
         raise ValueError("wheel filename or SHA256 differs from the source build")
     return wheel
-
-
-def tree_digest(directory):
-    result = hashlib.sha256()
-    for path in sorted(directory.rglob("*")):
-        # A Python invocation may compile tracked modules into a local bytecode cache.
-        if "__pycache__" in path.relative_to(directory).parts:
-            continue
-        if path.is_symlink():
-            raise ValueError(f"unexpected symbolic link in deployment assets: {path}")
-        if path.is_file():
-            result.update(os.fsencode(path.relative_to(directory)) + b"\0")
-            result.update(bytes.fromhex(digest(path)))
-    return result.hexdigest()
 
 
 def check_strategy_artifacts(root):
@@ -150,18 +141,18 @@ def main():
         if not (root / name).is_file():
             raise ValueError(f"missing deployment file: {name}")
     common = {
-        "format": 1,
         "fertile": ref,
         "components": {"finance": finance, "web": web, "frontend": frontend},
         "sha256": {
-            part: tree_digest(root / part)
+            part: release_identity.tree_digest(root / part)
             for part in ("bin", "static", "web", "finance", "fertile")
         },
     }
     manifest = root / "manifest.json"
     if command == "create":
-        commit, wheel = extra
+        commit, wheel, *source = extra
         value = {
+            "format": 1,
             **common,
             "nautilus": {
                 "commit": commit,
@@ -169,11 +160,28 @@ def main():
                 "sha256": digest(Path(wheel)),
             },
         }
+        if source:
+            value = release_identity.create(root, common, Path(source[0]), Path(wheel))
+            if value["nautilus_commit"] != commit:
+                raise ValueError("Nautilus gitlink differs from the wheel")
+        elif (root / "runtime/nautilus.json").exists():
+            raise ValueError("cannot downgrade a verified release to format 1")
         manifest.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
-    elif command == "verify":
+    elif command in ("verify", "reuse"):
         recorded = json.loads(manifest.read_text())
         if any(recorded.get(key) != value for key, value in common.items()):
             raise ValueError("installed payload or its locked revisions differ from manifest.json")
+        proof_args = []
+        if recorded["format"] == 2:
+            proof_args.append(
+                str(release_identity.verify(root, common, recorded, reuse=command == "reuse"))
+            )
+        elif (
+            recorded["format"] != 1
+            or (root / "runtime/nautilus.json").exists()
+            or command == "reuse"
+        ):
+            raise ValueError("unverified build profile, keep legacy releases for rollback only")
         python = root / "runtime/venv/bin/python"
         installed = json.loads(subprocess.check_output([str(python), __file__, "distribution"]))
         if installed["wheel"] != recorded["nautilus"]["wheel"] or (
@@ -181,7 +189,7 @@ def main():
         ):
             raise ValueError("installed Nautilus distribution differs from the recorded wheel")
         subprocess.run(
-            [str(python), str(root / "finance/scripts/verify-source.py")],
+            [str(python), str(root / "finance/scripts/verify-source.py"), *proof_args],
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
             check=True,
         )

@@ -1,0 +1,90 @@
+name: 生产发布验收
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: &release-inputs
+      - .github/workflows/**
+      - .gitmodules
+      - VERSION
+      - RELEASES.md
+      - finance
+      - frontend
+      - web
+      - deploy/**
+      - install.sh
+      - scripts/**
+      - tests/**
+      - contracts/**
+  push:
+    branches: [main]
+    paths: *release-inputs
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - name: 检查数据边界、全量 gitlink 和可用资源
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ -n $BASE_SHA ]]; then python3 -B scripts/data-guard.py range "$BASE_SHA" HEAD; fi
+          bash scripts/check-submodules.sh
+          bash tests/runner-resources.sh 30720
+      - name: 获取 Finance 已批准的两份 Wheel 及独立对比凭据
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/approved_wheels.py fetch --directory "$RUNNER_TEMP/native"
+      - name: 在 Debian 12 执行完整双模式构建、契约、T7、Paper、浏览器及恢复验收
+        run: |
+          mkdir "$RUNNER_TEMP/output" "$RUNNER_TEMP/drill"
+          docker run --rm --init --shm-size=1g \
+            -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP/native:/native:ro" \
+            -v "$RUNNER_TEMP/output:/output" -v "$RUNNER_TEMP/drill:/drill" \
+            -w /src -e GITHUB_SHA -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
+            debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6 \
+            bash scripts/validate-candidate.sh
+          cd "$RUNNER_TEMP/output/candidate"
+          sha256sum --check SHA256SUMS
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - name: 在两个隔离的 systemd 主机安装同一份候选、升级、故障恢复及回滚
+        run: |
+          for host in debian ubuntu; do
+            bash tests/production-host.sh "$host" offline
+          done
+      - name: 按清单复核每个二进制、源码及许可证，拒绝额外文件
+        run: python3 -I -B scripts/verify_candidate.py "$RUNNER_TEMP/output/candidate"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: fertile-candidate
+          path: ${{ runner.temp }}/output/candidate/
+          compression-level: 0
+          retention-days: 90
+          if-no-files-found: error
+
+  source-install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [debian, ubuntu]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 检查独立源码构建资源并在全新系统中递归拉取、安装和重启
+        env:
+          HOST: ${{ matrix.host }}
+        run: |
+          bash tests/runner-resources.sh 43008
+          bash tests/production-host.sh "$HOST" source

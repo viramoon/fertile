@@ -1,0 +1,128 @@
+name: 核准并发布已验收制品
+on:
+  workflow_dispatch:
+    inputs:
+      validation_run:
+        required: true
+        description: 同一 main 提交的全部生产验收作业成功后的运行编号
+        type: string
+      approval_comment:
+        required: true
+        description: 对应发布 PR 上仓库所有者的审批评论编号
+        type: string
+      confirm:
+        required: true
+        description: 输入 publish vX.Y.Z 和完整提交号，以空格分隔
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: promote-fertile-release
+  cancel-in-progress: false
+
+jobs:
+  authorization:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      issues: read
+      pull-requests: read
+    outputs:
+      tag: ${{ steps.proof.outputs.tag }}
+      tag_object: ${{ steps.proof.outputs.tag_object }}
+      checksum: ${{ steps.proof.outputs.checksum }}
+      archive: ${{ steps.proof.outputs.archive }}
+    steps:
+      - name: 仅接受已授权的主仓新标签
+        env:
+          RUN: ${{ inputs.validation_run }}
+          COMMENT: ${{ inputs.approval_comment }}
+        run: |
+          test "$GITHUB_REPOSITORY" = viramoon/fertile
+          [[ $GITHUB_REF =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ && $GITHUB_REF != refs/tags/v1.0.0 ]]
+          [[ $RUN =~ ^[1-9][0-9]+$ && $COMMENT =~ ^[1-9][0-9]+$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - run: bash scripts/release.sh --check
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          run-id: ${{ inputs.validation_run }}
+          github-token: ${{ github.token }}
+          name: fertile-candidate
+          path: ${{ runner.temp }}/candidate
+          digest-mismatch: error
+      - name: 复核已合入 PR、提交、签名输入、依赖处置、许可及整机观察
+        id: proof
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VALIDATION_RUN: ${{ inputs.validation_run }}
+          APPROVAL_COMMENT: ${{ inputs.approval_comment }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: python3 -I -B scripts/release_approval.py "$RUNNER_TEMP/candidate"
+
+  promote:
+    needs: authorization
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+    env:
+      GH_REPO: viramoon/fertile
+      TAG: ${{ needs.authorization.outputs.tag }}
+      TAG_OBJECT: ${{ needs.authorization.outputs.tag_object }}
+      ASSET: ${{ needs.authorization.outputs.archive }}
+      PIN: ${{ needs.authorization.outputs.checksum }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          run-id: ${{ inputs.validation_run }}
+          github-token: ${{ github.token }}
+          name: fertile-candidate
+          path: ${{ runner.temp }}/candidate
+          digest-mismatch: error
+      - name: 核对受信清单并用 GitHub OIDC 签名
+        run: |
+          cd "$RUNNER_TEMP/candidate"
+          printf '%s  SHA256SUMS\n' "$PIN" | sha256sum --check --strict -
+          sha256sum --check --strict SHA256SUMS
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 5 \
+            https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64 -o "$RUNNER_TEMP/cosign"
+          printf '51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  %s\n' \
+            "$RUNNER_TEMP/cosign" | sha256sum --check --strict -
+          chmod 700 "$RUNNER_TEMP/cosign"
+          "$RUNNER_TEMP/cosign" sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          "$RUNNER_TEMP/cosign" verify-blob --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity "https://github.com/$GH_REPO/.github/workflows/release.yml@refs/tags/$TAG" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
+      - name: 上传到全新草稿，核对 GitHub 记录的七份摘要后公开
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP/candidate"
+          check_ref() {
+            test "$TAG" != v1.0.0
+            test "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" = "$TAG_OBJECT"
+            test "$(gh api "repos/$GH_REPO/git/tags/$TAG_OBJECT" --jq .object.sha)" = "$GITHUB_SHA"
+          }
+          check_ref
+          files=("$ASSET" manifest.json SHA256SUMS SHA256SUMS.sigstore.json install.sh RELEASE-NOTES.md nautilus-source.tar.zst)
+          gh release create "$TAG" --verify-tag --draft --title "Fertile $TAG" \
+            --notes-file RELEASE-NOTES.md "${files[@]}"
+          id=$(gh release view "$TAG" --json apiUrl --jq '.apiUrl | split("/") | last')
+          [[ $id =~ ^[1-9][0-9]+$ ]]
+          test "$(gh api "repos/$GH_REPO/releases/$id" --jq .draft)" = true
+          gh api "repos/$GH_REPO/releases/$id/assets" --jq '.[] | [.digest, .name] | @tsv' \
+            | LC_ALL=C sort > "$RUNNER_TEMP/uploaded"
+          sha256sum "${files[@]}" | awk '{printf "sha256:%s\t%s\n", $1, $2}' \
+            | LC_ALL=C sort | diff -u - "$RUNNER_TEMP/uploaded"
+          check_ref
+          gh release edit "$TAG" --draft=false

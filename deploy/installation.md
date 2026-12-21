@@ -1,0 +1,129 @@
+# 单机安装、升级与回滚
+
+适用于普通 systemd 主机。开发、研究和云盒子继续使用 [dev.sh](../docs/dev-environment.md)、[bootstrap](bootstrap.md) 及原有 [scripts/fertile](../scripts/README.md)。同一台机器只允许一个受管生产根，已有手动部署先读下方迁移步骤。
+
+## 发布状态与最低条件
+
+当前版本号仍是 **1.0.0**。`v1.0.0` 的标签和旧清单保持原样，未提供签名的 GitHub Release。新流程产出以完整提交、验收运行、release_id 及摘要识别的候选。本文中 `TAG` 仅指日后真正发布、已获准部署的签名版本。没有这种版本时直接执行默认二进制安装会安全停止。
+
+| 项目 | 预编译 | 显式源码安装 |
+| --- | --- | --- |
+| 主机 | Debian 12 或 Ubuntu 24.04，x86_64，systemd，Bash，管理员可运行 apt | 同左，还需允许访问递归子模块和工具链源 |
+| 安装检查下限 | 2 CPU、2400 MiB RAM、6 GiB 可用空间 | 2 CPU、13500 MiB RAM、持久根和 `/opt` 所在文件系统各检查 40 GiB 可用 |
+| 网络 | 首次依赖使用发行版镜像，签名制品使用 GitHub、Sigstore 与 HTTPS CA | GitHub、Rust、Python/uv、LLVM、Node/pnpm、npm、PostgreSQL 等锁定来源 |
+| 运行 | 安装前无需 Git、Rust 和 Node。离线轮子在目标机建立 Python 环境 | 锁定 Rust、Clang/lld、Python、uv、Node、pnpm 和 PostgreSQL，首次独立构建两种 Wheel |
+
+升级另需至少两倍当前 data、config 与 secrets 文件总量的空间，另留增长和归档余量。资源门槛用于预检，不能代替对实际数据量的容量规划。其他系统、架构、同机多实例、跨 PostgreSQL 主版本升级、外置数据库/数据挂载和活跃交易不在一键维护范围。
+
+## 安装入口
+
+首次执行的安装器自身必须来自已核对的总仓提交，或已经独立验签的 Release。仓库里的 `install.sh` 需要旁边的 `scripts/` 和 `deploy/`，正式发布的同名文件内置控制器，可单独复制。不要把网络返回内容直接交给 root shell。先看帮助和预检。
+
+~~~bash
+./install.sh --help
+sudo ./install.sh --dry-run
+~~~
+
+系统有 Python 时预检报告平台、资源、端口和缺失包。缺少 Python 时只给出引导提示，正式运行由 apt 补齐。预检不创建服务、不切换指针。指定在线目标时，预检通过 GitHub API 确认正式资产齐全或源码包含构建清单，不下载完整在线制品。安装时仍须逐项验签。指定离线候选时，预检会在临时目录读取实际文件并校验签名和摘要。升级与回退预检另查当前进程、迁移记录、维护条件及备份空间，回退还要复核旧版身份与迁移兼容性。
+
+### 使用已发布制品
+
+从同一 Release 取得 `SHA256SUMS`、`SHA256SUMS.sigstore.json` 与 `install.sh`。在受信的验证机使用已校验的 cosign，核对签名绑定的仓库、发布工作流、精确标签及 GitHub 身份签发方。再核对安装器 SHA256。以下是首个签名版发布后才适用的命令，须先设置 `TAG`。
+
+~~~bash
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity "https://github.com/viramoon/fertile/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
+grep -E '^[0-9a-f]{64}  install\.sh$' SHA256SUMS | sha256sum --check --strict -
+chmod 0755 install.sh
+sudo ./install.sh --version "$TAG"
+~~~
+
+可追加 `--root /srv/fertile-replay`。若省略版本，显式执行安装时只选择 GitHub Latest 稳定发布。安装器在受保护的临时目录使用固定摘要的 cosign 再次验证索引，下载本平台包、清单和控制器并核对摘要。下载失败保留原实例，网络恢复后重跑原命令。没有匹配的签名制品时直接停止，源码模式须明确选择。
+
+### 源码构建
+
+已经发布的新版可用 `sudo ./install.sh --from-source --version "$TAG"`。当前可从已审核且已推送的候选总仓提交进行隔离验收，在对应源码根运行以下命令。
+
+~~~bash
+sudo ./install.sh --from-source --commit "$(git rev-parse HEAD)" --root /var/lib/fertile
+~~~
+
+安装器在 `/opt/fertile-src/build` 创建临时 checkout，按指定 tag 或 40 位小写提交检出，检查总仓与所有嵌套 gitlink。临时 checkout 用后清理。工具和缓存依锁定输入隔离，编译使用普通账户。只有本机 release 与 ci-pr 的独立回放均通过固定预期、逐项相等且交付清单与 release 摘要相符，才允许切换。历史标签没有格式 2 的控制脚本，不能用它补造新式签名包。
+
+### 隔离候选
+
+生产授权前仅在无真实数据的实验主机演练。CI 在校验同一验收目录之后生成一次性 Ed25519 密钥，用 `openssl pkeyutl -sign -rawin` 签署 `SHA256SUMS` 为 `SHA256SUMS.sig`。私钥不得进入包，公钥单独放在全路径均由 root 控制的目录。不得从待验证目录取信任根。若已独立验证候选和来源，使用与签名目录相符的版本及完整 SHA。
+
+~~~bash
+sudo ./install.sh --root /var/lib/fertile --version "$VERSION_TAG" --commit "$SHA" \
+  --candidate-dir /opt/drill/candidate --trust-key /root/drill.pub
+~~~
+
+此入口只供演练。相同版本号的候选依提交区分。独立签名验证、审批与回放观察见[发布流程](../docs/release.md)。
+
+## 首次启动和日常操作
+
+root 只管理依赖、账户、系统状态、签名验证和 unit。专用无特权用户和同名组 `fertile` 负责编译、解包应用、数据库与业务进程。无需给运行账户 sudo。首次默认 `stable`、`replay`，策略同步关闭。PostgreSQL 走本地 Unix socket，Web、Finance API、collector 默认监听本地 8090、8081、8082。8080 保留。就绪检查核对进程、实际可执行文件、Web 版本与提交、SQLx 迁移历史、数据库、Finance 熔断和新鲜的非空回放行情。目标 unit 提前 active 时仍会等待，最长约 12 分钟。
+
+| 位置 | 用途 |
+| --- | --- |
+| `/var/lib/fertile/releases/<sha>`、`current` | 各版本完整目录与原子指针，历史目录用于回滚 |
+| `config/runtime.env`、`secrets/` | 非敏感配置与受限凭据，重装保留 |
+| `data/`、`backups/` | PostgreSQL、回放、任务及研究数据与停写快照 |
+| `tools/`、`cache/`、`logs/`、`run/` | 按版本隔离的运行工具、缓存、日志和锁 |
+| `/usr/local/bin/fertile`、`/usr/local/lib/fertile/` | 管理入口、按内容部署的控制器和受保护的安装记录 |
+
+无需进入源码工作区或加载 env.sh。启动后在本机访问 `http://127.0.0.1:8090/`，远程使用受控 SSH 转发。仅在维护窗口执行影响可用性的命令。
+
+~~~bash
+sudo fertile version
+sudo fertile status --json
+sudo fertile doctor
+sudo fertile logs web
+sudo fertile stop
+sudo fertile start
+sudo fertile restart
+~~~
+
+默认无管理令牌，不自动启用 IBKR、Paper、Live、通知或公网访问。按 [账户与管理令牌](linux-server.md#2-配置行情与管理令牌) 的格式以运行账户单独生成 `secrets/web.env`，文件 0600，轮换后重启。切换至已授权的只读 IBKR 前必须退出自动维护路径，依照 [Gateway 运维](../ops/ibgateway.md) 核对账户、权限、端口和白名单。交易或执行有未完成任务时先按 [Paper 安全流程](../ops/paper-trial.md) 停机对账。自动升级、自动启停和本流程的 doctor 只覆盖受控 replay 基线，其他配置按[手动 runbook](../ops/ruler-runbook.md)操作。
+
+## 升级、故障恢复和回滚
+
+~~~bash
+sudo fertile check-update
+sudo fertile upgrade --dry-run --version "$TAG"
+sudo fertile upgrade --version "$TAG"
+sudo fertile doctor
+~~~
+
+`check-update` 只查询，不修改指针。升级由运维显式执行。切换前先在外部保留经验证的灾备副本。全局操作锁与实例控制锁拒绝并发，签名、摘要、平台、服务身份与 PostgreSQL 迁移校验不通过时不切换。HTTP 写入口暂停后最多等待 90 秒排空排队和执行中的回测。超时恢复入口，不主动重投任务。正常路径停止整组服务，校验停机后的 `data`、`config`、`secrets` 拷贝并保存在 `backups/upgrade-<id>`，原子更新 current，重装与该提交对应的 unit，启动并验证后才记录成功。快照含机密，须限制访问与保留周期。
+
+~~~bash
+sudo fertile recover
+sudo fertile rollback --dry-run
+sudo fertile rollback
+sudo fertile doctor
+~~~
+
+中断后先查看 `/usr/local/lib/fertile/state/pending.json` 和日志，再用 `recover` 或重跑原命令。首次安装尚无管理命令时重跑同一安装器。恢复会优先处理原事务，恢复到旧版后须查清原因再重试目标。遇到迁移失败，恢复经核验的旧数据副本，保留失败数据供核对。不要删除未完成事务或通过手改 current 绕过校验。成功记录在同目录 `history.json`。
+
+回退只从已登记的兼容目录选择，可用 `sudo fertile rollback --commit "$OLD_SHA"` 或 `sudo fertile rollback --version "$OLD_TAG"` 指定目标。不同提交使用同一版本号时优先用 SHA。若新版本已接受写入且数据库头或迁移校验与旧版不一致，禁止直接降级。先隔离恢复、对账和确认新写入的处置，见 [Ruler 回退](../ops/ruler-runbook.md#从升级前快照回滚并切回新版)。
+
+## 现有 v1.0.0 接管
+
+1. 保留旧标签 `953f5032a37ac2c108bd0d21737a8b66312855e4` 与旧 release、工具、环境文件及完整停写备份。旧版清单不证明 Wheel 优化级别，只作为已核对的回退目标。
+2. 检查既有部署使用专用 `fertile` 账户、同名组、同一规范根和系统级 systemd，服务与目录均对应旧提交，`current` 指向本机 `releases/<sha>`。确认无热升级固定选择、外置存储、自定义采集器、额外写入者、挂单或待对账任务。不同用户、云盒子或外挂数据库先按原部署流程迁移到隔离实例，禁止直接递归更改权限。
+3. 取得受信新版安装器，指定原 `--root` 按上文的正式版命令执行。首次接管会验证格式 1 和既有 gitlink、运行环境、迁移历史及服务。随后的更新只用 `sudo fertile upgrade`。在同版号的候选演练中始终写明 `--commit` 与独立信任根。
+4. 用 `doctor`、业务历史、队列状态和本地 API 复核。旧版回退时指定完整旧 SHA。不要用旧二进制覆盖新目录。
+
+## 常见故障
+
+| 现象 | 处理 |
+| --- | --- |
+| `dpkg` 权限不足或无法创建持久根 | 由管理员执行统一入口。不要以 root 运行 build 或授予服务用户永久 sudo |
+| `node: command not found`、工具链不完整 | 预编译路径不使用 Node。源码路径会引导工具链并加载该根 env.sh。手动实例先执行[引导检查](bootstrap.md) |
+| cache 属于 root | 安装器仅将已识别的 root 缓存保留为 `cache.held-<id>` 并重建。符号链接、不明所有者、非空敏感目录须先审查，不使用 chmod 777 或递归 chown |
+| 端口、磁盘或平台校验失败 | 检查监听进程、`config/runtime.env`、挂载点和备份空间，修复后再次预检 |
+| 网络中断、验签或校验失败 | 查看版本、CA、下载来源与签名身份，从受信入口重试。不可跳过签名、改写清单或自动降级 |
+| systemd active 但未就绪 | 查看 `sudo journalctl -u 'fertile-*'`，核对 PostgreSQL、迁移和首条行情。先恢复原事务再处理后续更新 |

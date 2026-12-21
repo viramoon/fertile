@@ -1,5 +1,11 @@
 # 部署与校验命令
 
+## 生产部署
+
+总仓 [install.sh](../install.sh) 使用 `fertile_admin.py` 处理显式请求，`admin_host.py` 管理系统权限和锁，`install_runtime.py` 在普通账户中准备运行时与备份，`admin_transaction.py` 记录切换和恢复阶段。受管服务器调用 `/usr/local/bin/fertile`。仓库内的 `scripts/fertile` 继续服务于开发、云盒子和手工管理的部署，两个入口共用实例布局及服务定义。见[安装、迁移与回滚](../deploy/installation.md)。
+
+[构建说明](../deploy/build.md)覆盖 `approved_wheels.py` 和版本化清单。`validate-candidate.sh` 由只读凭据隔离的测试环境运行，`release_bundle.py` 收集离线依赖、许可与对应源码，`verify_candidate.py` 逐项校验实际上传目录。`release_observe.py` 记录系统与合成回放证据，`release_approval.py` 核对发布决策。具体边界见[发版规则](../docs/release.md)。
+
 ## Python 静态检查
 
 使用 `just check-scripts` 或 `python -B scripts/check_python_static.py`。安装时使用 [开发检查依赖](requirements-python-static.txt) 和 [开发环境说明](../docs/dev-environment.md#在开发机运行分仓检查)。

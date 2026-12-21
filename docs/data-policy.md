@@ -58,7 +58,9 @@ CI 使用 PR 基准与合并候选的唯一合并基批准白名单，整段候�
 
 ### CI 制品
 
-总仓只上传通过检查后生成的两种报告。`bootstrap-timing.json` 包含检查名、成功状态和两次安装耗时的整数秒数。`supervisor-drill.json` 包含检查名和成功状态。两者均有整数 `schema_version`。工作流在成功的检查之后运行 `data-guard.py artifact`，通过时生成单个固定路径文件，下一步仅上传该文件。bootstrap 安装测试和 supervisor 演练的 stdout、stderr 重定向到 runner 上仅属主可读写的日志文件，测试失败会使对应步骤失败。文档 CI 核对每个直接上传步骤的名称、路径和前置报告命令，并以合成命令复测日志隔离。新增上传入口须同步更新上传范围、报告字段与测试，评审同时覆盖间接上传和手动 PR 附件。
+总仓日常检查仅上传通过检查后生成的两种报告。`bootstrap-timing.json` 包含检查名、成功状态和两次安装耗时的整数秒数。`supervisor-drill.json` 包含检查名和成功状态。两者均有整数 `schema_version`。工作流在成功的检查之后运行 `data-guard.py artifact`，通过时生成单个固定路径文件，下一步仅上传该文件。bootstrap 安装测试和 supervisor 演练的 stdout、stderr 重定向到 runner 上仅属主可读写的日志文件，测试失败会使对应步骤失败。文档 CI 核对每个直接上传步骤的名称、路径和前置报告命令，并以合成命令复测日志隔离。新增上传入口须同步更新上传范围、报告字段与测试，评审同时覆盖间接上传和手动 PR 附件。
+
+[生产验收](../.github/workflows/release-validation.yml)另有一个固定上传入口 `fertile-candidate`，仅限 runner 临时目录中的六份制品。内容和边界见[发版规则](release.md)。上传前的 [verify_candidate.py](../scripts/verify_candidate.py) 同时复核目录集合、源提交、压缩流成员、逐项摘要、原生扩展、固定合成样例和库对应源码。禁止用任意归档、构建缓存、临时 Git checkout、运行日志、数据库、真实样本与签名私钥代替候选。工作流检查对该路径、前置命令和失败行为单独约束。对应源码与上游许可证须能随库独立获取。公开发布在另一条受限工作流中为相同清单增加 Sigstore 签名包。
 
 报告命令在列出 Git 工作树时，仅为该次 Git 调用信任脚本所在的检出路径，以支持容器执行用户与检出目录属主不同的情况。报告路径仍须位于当前工作树及关联工作树外。
 

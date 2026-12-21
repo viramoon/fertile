@@ -1,0 +1,229 @@
+"""Public artifact gate. Read the exact tarballs, never execute their contents."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import release_control as protocol
+import release_notices
+from release_bundle import REPO, require_sources
+from release_identity import digest, require, tree_digest
+
+PATH_MARKERS = (
+    b"/home/runner/",
+    b"/github/workspace/",
+    b"/workspace/",
+    b"/root/.cargo/",
+    b"/home/builder/",
+    b"/work/scratch/",
+)
+
+
+def inspect_stream(source, name):
+    # Native Rust builds can contain absolute crate paths even after strip.
+    previous = b""
+    sha = hashlib.sha256()
+    while block := source.read(1024**2):
+        sha.update(block)
+        window = previous + block
+        require(not any(marker in window for marker in PATH_MARKERS), f"build path in {name}")
+        previous = block[-64:]
+    return sha.hexdigest()
+
+
+def files(folder, version):
+    expected = {
+        "RELEASE-NOTES.md",
+        "install.sh",
+        "manifest.json",
+        "nautilus-source.tar.zst",
+        protocol.archive_name(version),
+    }
+    require(folder.is_dir() and not folder.is_symlink(), "invalid candidate directory")
+    require(
+        {item.name for item in folder.iterdir()} == expected | {"SHA256SUMS"}, "unexpected assets"
+    )
+    for item in folder.iterdir():
+        require(
+            not item.is_symlink()
+            and item.is_file()
+            and item.stat().st_nlink == 1
+            and 0 < item.stat().st_size < protocol.MAX_BYTES,
+            f"invalid candidate file {item.name}",
+        )
+    sums = protocol.checksums(folder / "SHA256SUMS")
+    require(sums.keys() == expected, "unexpected or missing checksum")
+    for name in expected:
+        require(digest(folder / name) == sums[name], f"checksum mismatch {name}")
+    return sums
+
+
+def inventory(folder):
+    """Only call after verification. Include the digest of the checksum file itself."""
+    checksums = folder / "SHA256SUMS"
+    sums = protocol.checksums(checksums)
+    sums["SHA256SUMS"] = digest(checksums)
+    return {
+        name: {"bytes": (folder / name).stat().st_size, "sha256": sha}
+        for name, sha in sorted(sums.items())
+    }
+
+
+def source_archive(path, release, notices):
+    pending = dict(release_notices.source_files(release, notices))
+    with subprocess.Popen(["zstd", "-qdc", path], stdout=subprocess.PIPE) as process:
+        assert process.stdout is not None
+        with process.stdout, tarfile.open(fileobj=process.stdout, mode="r|") as archive:
+            for member in archive:
+                require(member.name in pending and member.isreg(), "unexpected library source")
+                original = pending.pop(member.name)
+                stream = archive.extractfile(member)
+                if stream is None:
+                    raise ValueError("missing library source")
+                actual = hashlib.sha256()
+                while block := stream.read(1024**2):
+                    actual.update(block)
+                require(actual.hexdigest() == digest(original), f"different source {member.name}")
+            require(not process.stdout.read().strip(b"\0"), "unexpected trailing data")
+        require(process.wait() == 0 and not pending, "truncated library source")
+
+
+def payload(directory, metadata):
+    root = directory / "release"
+    identity = metadata["release"]
+    require(
+        json.loads((root / "manifest.json").read_bytes()) == identity, "mixed release identities"
+    )
+    for name in ("bin", "static", "finance", "web", "fertile"):
+        require(tree_digest(root / name) == identity["sha256"][name], f"incorrect tree {name}")
+    for file in (root / "bin").iterdir():
+        with file.open("rb") as binary:
+            inspect_stream(binary, file.name)
+    csv = (
+        root
+        / "finance/vendor/nautilus_trader/examples/backtest/example_01_load_bars_from_custom_csv/6EH4.XCME_1min_bars.csv"
+    )
+    require(
+        csv.read_text()
+        == "timestamp_utc;open;high;low;close;volume;pricetype\n"
+        + "".join(f"2024-01-01 23:{n:02}:00;1.1;1.2;1.0;1.1;10;Last\n" for n in range(1, 10))
+        and digest(root / "finance/config/collector/replay.csv")
+        == digest(REPO / "finance/config/collector/replay.csv"),
+        "unexpected replay data",
+    )
+    proof = root / "runtime/nautilus.json"
+    require(digest(proof) == identity["nautilus"]["manifest_sha256"], "unexpected native receipt")
+    native = json.loads(proof.read_bytes())
+    expected = set()
+    for row in metadata["wheelhouse"]:
+        require(
+            row["group"] in ("supervisor", "venv")
+            and Path(row["file"]).name == row["file"]
+            and row["file"].endswith(".whl"),
+            "invalid wheel row",
+        )
+        path = directory / "wheelhouse" / row["group"] / row["file"]
+        require(digest(path) == row["sha256"] and path not in expected, "invalid wheel inventory")
+        expected.add(path)
+    require(
+        expected == {p for p in (directory / "wheelhouse").rglob("*") if p.is_file()},
+        "unexpected wheel",
+    )
+    wheel = directory / "wheelhouse/venv" / native["wheel"]
+    require(
+        wheel in expected and digest(wheel) == native["sha256"] == identity["nautilus"]["sha256"],
+        "different wheel",
+    )
+    with ZipFile(wheel) as archive:
+        extensions = {}
+        for name in archive.namelist():
+            if name.endswith(".so"):
+                with archive.open(name) as lib:
+                    extensions[name] = inspect_stream(lib, name)
+        require(extensions and extensions == native["extensions"], "different extensions")
+    notices = directory / "notices"
+    require(
+        digest(notices / "LGPL-3") == digest(REPO / release_notices.UPSTREAM / "LICENSE")
+        and "LGPL-3.0-or-later" in (notices / "NOTICE").read_text()
+        and "GNU GENERAL PUBLIC LICENSE" in (notices / "GPL-3").read_text()
+        and json.loads((notices / "third-party.json").read_bytes())["python_wheels"]
+        == metadata["wheelhouse"],
+        "broken license inventory",
+    )
+
+
+def verify(folder, commit, run):
+    version = "v" + (REPO / "VERSION").read_text().strip()
+    sums = files(folder, version)
+    metadata = protocol.verify_release(folder, sums, version, commit)
+    identity = metadata["release"]
+    require_sources(identity)
+    pin = json.loads((REPO / "deploy/nautilus-wheel.json").read_bytes())
+    require(
+        run.isdecimal() and identity["build_source"]["github_run_id"] == run, "wrong validation run"
+    )
+    require(
+        pin["finance"] == identity["finance_commit"]
+        and pin["result_sha256"] == metadata["acceptance"]["result_sha256"],
+        "mismatched Finance approval",
+    )
+    for mode in ("release", "ci-pr"):
+        receipt = metadata["acceptance"]["modes"][mode]
+        require(
+            all(
+                pin["wheels"][mode][k] == receipt[k]
+                for k in ("manifest_sha256", "sha256", "build_id")
+            ),
+            "unapproved wheel",
+        )
+    for name, sha in identity["dependency_sha256"].items():
+        path = REPO / name.removeprefix("fertile/")
+        require(
+            path.resolve().is_relative_to(REPO) and digest(path) == sha, f"changed input {name}"
+        )
+    installer = folder / "install.sh"
+    require(
+        protocol.EMBED.sub(b"embedded=''", installer.read_bytes())
+        == (REPO / "install.sh").read_bytes(),
+        "installer mismatch",
+    )
+    with TemporaryDirectory() as tmp:
+        temp = Path(tmp)
+        protocol.write_control(installer, temp / "controller")
+        require(
+            protocol.controller_id(temp / "controller")
+            == metadata["controller_sha256"]
+            == protocol.controller_id(REPO),
+            "control mismatch",
+        )
+        with (folder / metadata["asset"]).open("rb") as stream:
+            protocol.unpack(stream, temp, metadata["files"])
+        payload(temp, metadata)
+        source_archive(folder / "nautilus-source.tar.zst", identity, temp / "notices")
+    print("Verified", commit, identity["release_id"], metadata["sha256"])
+    return metadata
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("candidate", type=Path)
+    parser.add_argument(
+        "--run", default=os.getenv("GITHUB_RUN_ID"), required="GITHUB_RUN_ID" not in os.environ
+    )
+    options = parser.parse_args()
+    report = verify(options.candidate, os.environ["GITHUB_SHA"], options.run)
+    # The Actions log is usable without downloading the large binary archive.
+    # Keep the file allowlist and do not print configuration, paths, or the environment.
+    print("VERIFIED_ASSETS", json.dumps(inventory(options.candidate), sort_keys=True))
+    print("VERIFIED_PAYLOAD", json.dumps(report["release"]["sha256"], sort_keys=True))
+    for mode in ("ci-pr", "release"):
+        metrics = report["acceptance"]["modes"][mode]["metrics"]
+        print("VERIFIED_REPLAY", mode, json.dumps(metrics, sort_keys=True))
