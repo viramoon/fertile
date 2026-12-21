@@ -16,6 +16,14 @@ if grep -q '^INSTALL ' "$logs/second.log"; then echo "第二次仍安装工具" 
 for item in system-deps rust uv python node pnpm llvm postgres; do
   grep -q "^SKIP $item" "$logs/second.log"
 done
+# Re-run in the environment a developer has already activated.
+(
+  source "$FERTILE_BOX_HOME/fertile/env.sh"
+  "$FERTILE_ROOT/bin/python" -m venv --without-pip "$logs/other"
+  VIRTUAL_ENV="$logs/other" UV_OFFLINE=1 bash "$repo/scripts/bootstrap-box.sh" | tee "$logs/activated.log"
+  grep -q '^SKIP python ' "$logs/activated.log"
+  [[ $(readlink "$FERTILE_ROOT/bin/python3") == "$FERTILE_ROOT/tools/python/"* ]]
+)
 bash "$repo/scripts/check-toolchain.sh"
 bash "$repo/scripts/postgres.sh" init
 bash "$repo/scripts/postgres.sh" init

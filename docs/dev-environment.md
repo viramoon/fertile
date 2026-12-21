@@ -48,7 +48,7 @@ source "$FERTILE_ROOT/colab-env.sh"
 
 没有 just 时，改用 `bash scripts/dev.sh setup-colab` 和 `bash scripts/dev.sh doctor colab`。安装只初始化缺失的 finance。若本地已有旧版、缺少 `research_runner.py`，先检查 `git -C finance status`，保存本地工作，确认可以切换检出后用 `git submodule update --init --checkout -- finance` 对齐总仓。无需递归拉取 Nautilus。
 
-默认的 `setup`、`setup-finance` 和 `doctor` 不包含 Colab。控制端使用独立的 `tools/colab` 和 `cache/colab`，沿用总仓 Python 和 uv 版本。安装校验 uv 和 rclone 的发布包摘要，按[独立锁文件](../scripts/requirements-colab.txt)校验并同步官方 CLI 的虚拟环境。重复运行可修复缺失的入口或依赖。加载环境文件只设置当前 Shell 的安装根和工具路径。切换回全栈开发时可在新终端加载原开发环境。
+默认的 `setup`、`setup-finance` 和 `doctor` 不包含 Colab。控制端使用独立的 `tools/colab` 和 `cache/colab`，沿用总仓 Python 和 uv 版本。即使已加载全栈环境，也会在控制端自身的目录查找受管解释器。安装校验 uv 和 rclone 的发布包摘要，按[独立锁文件](../scripts/requirements-colab.txt)校验并同步官方 CLI 的虚拟环境。重复运行可修复缺失的入口或依赖。加载环境文件只设置当前 Shell 的安装根和工具路径。切换回全栈开发时可在新终端加载原开发环境。
 
 `doctor colab` 可在加载环境前执行。它检查 finance 检出和研究入口、Python、uv、CLI 及其依赖、rclone 的 Drive `copyid` 能力和环境文件。CLI 版本检查使用临时空主目录，rclone 忽略个人配置。检查通过只说明本机工具就绪。安装与诊断均不登录、不读取用户 Drive、不创建托管会话，也不检查额度。
 
