@@ -136,7 +136,7 @@ finance 的 rust-toolchain.toml、.python-version、.uv-version、toolchain.env 
 
 finance CI 从上游源码构建 wheel，缓存以 source commit + 工具链 / lock / 构建脚本为依据，并运行上游离线最小示例。缓存只能加速，不能跳过来源校验与回测。部署与 CI 相互独立：CI 不访问 IBKR 账户、不登录 Gateway、不执行生产迁移。密钥与配置见 [configuration.md](configuration.md)，Gateway 方案见 [ibkr-gateway.md](ibkr-gateway.md)。
 
-总仓 Actions 先使用内置令牌检出 fertile。管理员在 fertile 的 Settings → Secrets and variables → Actions 新增仓库级 FERTILE_SUBMODULES_TOKEN，选择能够读取 finance、web、frontend 的细粒度凭据，三个仓库仅授予 Contents: Read 并按所属组织规则审批。重跑集成作业。诊断依次检查 secret 配置、仓库可读性和锁定提交可达性；Nautilus 源码来自公开上游。验证远端祖先、从源构建三组件、重导出两份契约及重跑两个客户端生成器后，在专用运行根启动 PostgreSQL、回放行情、finance 与 web，执行真实队列和页面冒烟。备份恢复、Gateway 离线保护、巡检与 supervisor 各自有独立作业；这些作业只需读取总仓。
+总仓 Actions 用内置只读令牌检出 fertile，并通过 GitHub API 验证三个公开仓库及锁定提交可读。Git 按 .gitmodules 的公开 HTTPS 地址递归取回源码，无需另配跨仓令牌。工作流校验远端主线归属、从源构建三个组件、重导出两份契约并重跑两个客户端生成器。变更 VERSION 或 RELEASES.md 时还要验证契约来源与 gitlink 完全相同、发布条目匹配。集成作业用独立 PostgreSQL 和回放行情检查队列、页面以及 Web 版本与提交号。备份恢复、Gateway 离线保护、巡检与 supervisor 各有独立作业。
 
 集成作业在临时 PostgreSQL 中验证旧连接布局下的空库可由真实的 `web migrate` 初始化。作业另行恢复仅含 W1 前迁移记录的库，验证受管角色应用 `20261126000000`、保留既有数据并支持重复迁移。
 

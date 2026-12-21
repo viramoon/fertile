@@ -1,9 +1,10 @@
-"""Render a read-only release preview with the closing issues recorded by GitHub."""
+"""Preview or generate release notes using committed pins and GitHub's closing issues."""
 
 import json
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -180,22 +181,81 @@ def closing_issues(component, numbers):
     return issues
 
 
-def preview():
+VERSION = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
+HEADER = "# 发布记录\n\n由 `scripts/release.sh --write` 生成。版本标签只在总仓创建，组件由完整提交号锁定。\n\n"
+COMPONENTS = ("finance", "web", "frontend")
+
+
+def checked_version():
+    version = run("git", "show", "HEAD:VERSION")
+    if (
+        not re.fullmatch(VERSION, version)
+        or version == "0.0.0"
+        or Path("VERSION").read_bytes() != f"{version}\n".encode()
+    ):
+        raise ValueError("expected one committed release version in VERSION")
+    return version
+
+
+def check_record():
+    """Check release PRs offline without giving the job cross-repository API credentials."""
+    version = checked_version()
+    notes = Path("RELEASES.md").read_text(encoding="utf-8")
+    if not notes.startswith(f"{HEADER}## v{version}\n"):
+        raise ValueError("missing release entry for VERSION")
+    entry = notes[len(HEADER) :].split("\n## ", 1)[0]
+    expected = [f"### {name} · `{gitlink('HEAD', name)}`" for name in COMPONENTS]
+    if re.findall(r"^### .*", entry, re.M) != expected:
+        raise ValueError("release entry does not match committed gitlinks")
+
+
+def previous_notes(baseline):
+    if baseline is None:
+        return ""
+    previous = run("git", "show", f"refs/tags/{baseline}:RELEASES.md")
+    if not previous.startswith(f"{HEADER}## {baseline}\n"):
+        raise ValueError("previous tag does not contain its generated release notes")
+    return previous.removeprefix(HEADER) + "\n"
+
+
+def render(*, record=False):
     if run("git", "rev-parse", "--is-shallow-repository") != "false":
         raise ValueError("fetch the full fertile history and release tags before preview")
     version = run("git", "show", "HEAD:VERSION")
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    if not re.fullmatch(VERSION, version):
         raise ValueError("invalid committed VERSION")
     tags = run("git", "tag", "--merged", "HEAD", "--sort=-version:refname").splitlines()
-    baseline = next((tag for tag in tags if re.fullmatch(r"v\d+\.\d+\.\d+", tag)), None)
-    lines = [
-        f"## fertile {version}（预览）",
-        "",
-        f"总仓库提交 `{run('git', 'rev-parse', 'HEAD')}`",
-        f"比较基线 {baseline or '首次版本，包含所锁定组件的完整历史'}",
-        "",
-    ]
-    for component in ("finance", "web", "frontend"):
+    tag = f"v{version}"
+    releases = [name for name in tags if re.fullmatch("v" + VERSION, name)]
+    if record and tag in releases:
+        if run("git", "rev-parse", f"refs/tags/{tag}^{{commit}}") != run(
+            "git", "rev-parse", "HEAD"
+        ):
+            raise ValueError("VERSION already belongs to another commit")
+        # Checking out the finished release must reproduce the pre-merge document.
+        releases.remove(tag)
+    baseline = next(iter(releases), None)
+    if record:
+        if version == "0.0.0" or (
+            baseline
+            and tuple(map(int, version.split("."))) <= tuple(map(int, baseline[1:].split(".")))
+        ):
+            raise ValueError("release VERSION must advance beyond the previous tag")
+        # A pre-merge commit hash would become stale after a squash merge.
+        lines = [
+            f"## {tag}",
+            "",
+            f"[总仓源码](https://github.com/viramoon/fertile/tree/{tag}) · "
+            "[构建](deploy/build.md) · [兼容性与回退](docs/release.md)",
+        ]
+    else:
+        lines = [
+            f"## fertile {version}（预览）",
+            "",
+            f"总仓库提交 `{run('git', 'rev-parse', 'HEAD')}`",
+        ]
+    lines.extend([f"比较基线 {baseline or '首次版本，包含所锁定组件的完整历史'}", ""])
+    for component in COMPONENTS:
         target = gitlink("HEAD", component)
         if not target:
             raise ValueError(f"missing gitlink: {component}")
@@ -216,6 +276,10 @@ def preview():
         lines.append(f"### {component} · `{target}`")
         lines.append("")
         pulls = associated_pulls(component, commits)
+        if record:
+            pulls = [pr for pr in pulls if pr["state"] == "MERGED"]
+            if commits and not pulls:
+                raise ValueError(f"{component}: no merged PR found for the release range")
         references = closing_issues(component, [pr["number"] for pr in pulls])
         for pr in pulls:
             issues = references[pr["number"]]
@@ -225,13 +289,65 @@ def preview():
                 + (", ".join(issues) if issues else "无关联关闭 issue")
             )
         if not pulls:
-            lines.append(f"- {len(commits)} 个新增提交，GitHub 未返回关联 PR。")
+            lines.append(
+                "与上一版相同。"
+                if record
+                else f"- {len(commits)} 个新增提交，GitHub 未返回关联 PR。"
+            )
         lines.append("")
-    print("\n".join(lines))
+    entry = "\n".join(lines)
+    if not record:
+        return entry
+    history = previous_notes(baseline)
+    return HEADER + entry + ("\n" + history if history else "")
+
+
+def preview():
+    print(render())
+
+
+def release_notes(*, write):
+    path = Path("RELEASES.md")
+    head = run("git", "rev-parse", "HEAD")
+    version = checked_version()
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("expected a regular RELEASES.md")
+    original = path.read_bytes()
+    generated = render(record=True).encode()
+    if (
+        run("git", "rev-parse", "HEAD") != head
+        or checked_version() != version
+        or path.read_bytes() != original
+    ):
+        raise ValueError("release inputs changed while fetching GitHub metadata")
+    if original == generated:
+        return
+    if not write:
+        raise ValueError("RELEASES.md differs from the committed version, pins or PR history")
+    subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "VERSION", "RELEASES.md"], check=True)
+    if run("git", "tag", "--list", f"v{version}"):
+        raise ValueError("refusing to rewrite notes for an existing release tag")
+    if not set(re.findall(rb"^## v[0-9.]+$", original, re.M)).issubset(
+        re.findall(rb"^## v[0-9.]+$", generated, re.M)
+    ):
+        raise ValueError("fetch previous release tags before replacing RELEASES.md")
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete_on_close=False) as output:
+        output.write(generated)
+        output.close()
+        temporary = Path(output.name)
+        temporary.chmod(path.stat().st_mode & 0o777)
+        temporary.replace(path)
 
 
 if __name__ == "__main__":
     try:
-        preview()
+        if sys.argv[1:] in ([], ["--dry-run"]):
+            preview()
+        elif sys.argv[1:] == ["--check-record"]:
+            check_record()
+        elif sys.argv[1:] in (["--write"], ["--check"]):
+            release_notes(write=sys.argv[1] == "--write")
+        else:
+            raise ValueError("expected --dry-run, --write, --check or --check-record")
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         sys.exit(str(exc))

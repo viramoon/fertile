@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# Preview the release entry using committed Git history and GitHub's PR associations.
+# Prepare release notes from committed inputs. Tagging is a separate post-merge action.
 set -euo pipefail
-if [[ $# != 1 || $1 != --dry-run ]]; then
-  echo 'Usage: scripts/release.sh --dry-run' >&2
+if [[ $# != 1 || ! $1 =~ ^--(dry-run|write|check)$ ]]; then
+  echo 'Usage: scripts/release.sh --dry-run | --write | --check' >&2
   exit 2
 fi
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-exec python3 scripts/release-preview.py
+if [[ $1 != --dry-run ]]; then
+  scripts/check-submodules.sh
+  scripts/contract-diff.sh --check-pins
+fi
+exec python3 scripts/release-preview.py "$1"

@@ -32,18 +32,20 @@ Colab 工具仅在显式选择 `setup-colab` 时安装。安装和诊断都不�
 
 Ubuntu 24.04 和 Debian 12（x86_64）的普通服务器按[部署指南](deploy/linux-server.md)准备运行账户、构建并安装 systemd 服务。无 systemd 的主机可使用 supervisord，容器以 tini 包装前台 supervisord。两种守护器共用一份进程清单，本地压测盒子的部署与恢复由 Ruler 管理。
 
-总仓库 `fertile` 及其子模块 `finance`、`web`、`frontend` 均为公开仓库。开发联调可在初始化子模块前检出指定提交。以下命令适用于新建的独立开发实例。
+首次安装 v1.0.0 时，递归克隆总仓标签即可取得匹配的 finance、web、frontend 和嵌套 Nautilus 源码。这些仓库均可公开读取。以下命令适用于新建的独立开发实例。
 
 ~~~sh
-git clone https://github.com/viramoon/fertile.git
+git clone --branch v1.0.0 --recurse-submodules https://github.com/viramoon/fertile.git
 cd fertile
-# 如需固定版本，在初始化子模块前 checkout 所选提交或发布 tag。
-git submodule update --init --recursive
+scripts/check-submodules.sh
+scripts/contract-diff.sh --check-pins
 export FERTILE_ROOT="$HOME/fertile-dev"
 scripts/bootstrap-box.sh
 source "$FERTILE_ROOT/env.sh"
-scripts/fertile build
+scripts/fertile build --ref v1.0.0
 ~~~
+
+已有检出切换版本时，先保存各仓的本地改动，再按[发版说明](docs/release.md#还原发布版本)同步子模块。
 
 以下示例选择 replay 行情并由 supervisord 启动。接入 IBKR 行情时，按 [Gateway 操作说明](docs/ibkr-gateway.md) 安装并配置只读登录，使用与 replay 独立的数据目录。
 
@@ -76,4 +78,4 @@ curl -fsS http://127.0.0.1:8090/api/v1/system/status
 | 版本、子模块指针与脚本 | [发版规则](docs/release.md) · [脚本](scripts/README.md) |
 | 架构、部署边界与协作 | [架构](docs/architecture.md) · [ADR-001](docs/adr/ADR-001-cloud-box-network-constraints.md) · [AGENTS.md](AGENTS.md) |
 
-三个服务仓库的精确版本由总仓库 gitlink 锁定。agent 独立分发知识；服务部署定义统一维护在 deploy/。本次联调使用 0.0.0，正式发版另行决定。
+每次发布只在 fertile 创建版本标签。总仓的三个 gitlink 锁定各组件的完整提交号。部署定义统一维护在 deploy/。

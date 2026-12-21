@@ -307,7 +307,20 @@ def check_replay_nine(market):
     log("nine equities ready", source="replay", count=len(EQUITIES))
 
 
-def smoke(http, secret, skipped, protocol_fixture=False, *, paper_only=False, replay_nine=False):
+def check_web_release(web, release):
+    # Resolve the active symlink once so a concurrent switch cannot mix two releases.
+    directory = release.resolve(strict=True)
+    version = (directory / "fertile/VERSION").read_text(encoding="utf-8").removesuffix("\n")
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    commit = manifest["components"]["web"]
+    require(re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version)
+            and web.get("version") == version, "web version differs from the expected release")
+    require(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)
+            and web.get("commit") == commit, "web commit differs from the expected release")
+
+
+def smoke(http, secret, skipped, protocol_fixture=False, *, paper_only=False, replay_nine=False,
+          expected_release=None):
     if replay_nine:
         require(http.local and not (protocol_fixture or paper_only), "nine-equity replay requires local replay mode")
     require(http.read("/healthz/live").get("status") == "ok", "web is not live")
@@ -318,6 +331,8 @@ def smoke(http, secret, skipped, protocol_fixture=False, *, paper_only=False, re
     require(state["database"]["ok"] is True and state["finance"]["ok"] is True and state["finance"]["circuit"] == "closed",
             "database/finance/circuit unhealthy in web system status")
     require(state["web"].get("version") and state["web"].get("commit") not in (None,"","unknown"), "missing web build identity")
+    if expected_release is not None:
+        check_web_release(state["web"], expected_release)
     system_market = state["market"]
     if replay_nine:
         require(system_market["source"] == "replay", "nine-equity replay requires the replay source")
@@ -451,6 +466,8 @@ def main():
         profile.add_argument("--paper-only", action="store_true",
                              help="allow an IB market in recovery; locally skip Gateway, xvfb and healthwatch readiness")
     for mode in (local, public):
+        mode.add_argument("--expect-release", type=Path, metavar="DIR",
+                          help="check Web version and commit against a local release before submitting a job")
         mode.add_argument("--timeout-seconds", type=int, default=240, metavar="N", help="total wall-clock deadline (1..1800)")
         mode.add_argument("--research-instrument", help="also submit a historical job for this exact imported instrument")
         mode.add_argument("--research-kind", choices=("historical", "fixture"))
@@ -475,7 +492,7 @@ def main():
         log("smoke", mode=args.mode, origin=origin, paper_only=args.paper_only, timeout_seconds=args.timeout_seconds)
         http = HTTP(origin, args.mode == "local")
         smoke(http, secret, skipped, fixture, paper_only=args.paper_only,
-              replay_nine=args.mode == "local" and args.replay_nine)
+              replay_nine=args.mode == "local" and args.replay_nine, expected_release=args.expect_release)
         if args.research_instrument:
             research_smoke(http, secret, args.research_instrument, args.research_kind)
     finally:

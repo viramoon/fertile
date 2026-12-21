@@ -29,5 +29,5 @@ issue #1 只写中文文档和仓库组织结构，允许最小文档检查 CI�
 
 - 更新 submodule 指针只能通过 PR；目标 commit 必须已推送且位于子模块 main 的历史中。先推子模块，再推总仓库。
 - 不许手改 RELEASES.md 的发版条目或 contracts/ 下的 OpenAPI 快照；只能通过发版脚本或代码导出流程更新。初始化只创建 RELEASES.md 的说明，不伪造条目或快照。
-- 只有 fertile 对外带版本号：更新指针 → 集成检查 → bump VERSION → 打 vX.Y.Z → 脚本生成 RELEASES.md（含 PR / issue），并给子模块打内部 tag fertile-vX.Y.Z。Maas · Ruler 只按 fertile tag 部署和回滚；详见 [发版规则](docs/release.md)。
+- 只有 fertile 对外带版本号。先更新指针并核对集成结果，再提交 VERSION 和脚本生成的 RELEASES.md。发布 PR 的 CI 通过并合入后，对获准的合入提交打 vX.Y.Z。v1.0.0 只给总仓打标签，子仓由 gitlink 锁定。Maas · Ruler 按 fertile tag 部署和回滚。详见 [发版规则](docs/release.md)。
 - 服务部署以本仓库 deploy/ 为唯一准绳；不创建 deploy/versions.yaml。子模块检查、契约比对和发版脚本本次只写设计。

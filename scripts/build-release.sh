@@ -87,7 +87,7 @@ checkout_at() {
 }
 
 build_payload() {
-  local output=$1 component url finance vendor vendor_sha vendor_cache vendor_tmp target example wheel optional binary
+  local output=$1 component url finance vendor vendor_sha vendor_cache vendor_tmp target example wheel optional binary version
   for component in "${components[@]}"; do
     url=$(git -C "$repo" config --blob "$sha:.gitmodules" --get "submodule.$component.url")
     checkout_at "$scratch/$component" "$repo/$component" "${revisions[$component]}" "$url"
@@ -108,6 +108,13 @@ build_payload() {
 
   mkdir -p "$output"/{bin,static,web,finance,runtime,fertile}
   git -C "$repo" archive "$sha" scripts deploy VERSION | tar -x -C "$output/fertile"
+  # --ref may select an older commit than the controller's checkout.
+  version=$(<"$output/fertile/VERSION")
+  if [[ ! $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+     ! printf '%s\n' "$version" | cmp -s - "$output/fertile/VERSION"; then
+    echo 'Expected a single numeric major.minor.patch line in the selected VERSION' >&2
+    return 1
+  fi
   # shellcheck source=/dev/null
   source "$output/fertile/deploy/toolchain.env"
   [[ $vendor_sha == "$NAUTILUS_COMMIT" && $(node --version) == "v$NODE_VERSION" && $(pnpm --version) == "$PNPM_VERSION" ]]
@@ -131,7 +138,11 @@ build_payload() {
   target=${CARGO_TARGET_DIR:-$root/cache/cargo-target}
   [[ $target == /* ]] || { echo 'CARGO_TARGET_DIR must be absolute' >&2; return 1; }
   for component in finance web; do
-    (cd "$scratch/$component" && CARGO_INCREMENTAL=0 SQLX_OFFLINE=true cargo build --release --locked --bins --target-dir "$target")
+    (
+      cd "$scratch/$component"
+      if [[ $component == web ]]; then export FERTILE_BUILD_VERSION="$version"; fi
+      CARGO_INCREMENTAL=0 SQLX_OFFLINE=true cargo build --release --locked --bins --target-dir "$target"
+    )
   done
   for component in finance-api finance-ib finance-collector web; do install -m 0755 "$target/release/$component" "$output/bin/$component"; done
   # This target directory is shared across pinned component revisions. Stage

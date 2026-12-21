@@ -1,11 +1,12 @@
 """Offline checks for batched release previews. No GitHub token or local tags needed."""
 
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 import importlib.util
 import io
 import json
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -305,6 +306,145 @@ class PreviewTests(unittest.TestCase):
             ],
         )
         self.assertEqual(lines.count("- 0 个新增提交，GitHub 未返回关联 PR。"), 2)
+
+
+class ReleaseNotesTests(unittest.TestCase):
+    """Use independent Git histories for the system and the three gitlinks."""
+
+    def git(self, *args, cwd="."):
+        return subprocess.check_output(
+            [
+                "git",
+                "-c",
+                "user.name=Release test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                *args,
+            ],
+            text=True,
+            cwd=cwd,
+        ).strip()
+
+    def commit(self, message):
+        self.git("add", "VERSION", "RELEASES.md", *preview.COMPONENTS)
+        self.git("commit", "-qm", message)
+
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(chdir(directory))
+        self.git("init", "-q")
+        for component in preview.COMPONENTS:
+            self.git("init", "-q", component)
+            self.git("commit", "--allow-empty", "-qm", component, cwd=component)
+            sha = self.git("rev-parse", "HEAD", cwd=component)
+            self.git("update-index", "--add", "--cacheinfo", f"160000,{sha},{component}")
+        self.version = Path("VERSION")
+        self.notes = Path("RELEASES.md")
+        self.version.write_text("1.0.0\n")
+        self.notes.write_text("# 发布记录\n")
+        self.commit("Candidate")
+        self.pulls = self.enterContext(
+            patch.object(
+                preview,
+                "associated_pulls",
+                side_effect=lambda name, commits: (
+                    [pull(2, f"viramoon/{name}"), pull(3, f"viramoon/{name}", state="OPEN")]
+                    if commits
+                    else []
+                ),
+            )
+        )
+        self.enterContext(
+            patch.object(
+                preview,
+                "closing_issues",
+                side_effect=lambda name, numbers: {
+                    number: [f"https://github.com/viramoon/{name}/issues/1"] for number in numbers
+                },
+            )
+        )
+
+    def test_record_survives_merge_and_tag_and_preserves_prior_entries(self):
+        candidate = self.git("rev-parse", "HEAD")
+        preview.release_notes(write=True)
+        first = self.notes.read_text()
+        self.assertTrue(first.startswith(preview.HEADER + "## v1.0.0\n"))
+        self.assertNotIn(candidate, first)
+        self.assertNotIn("预览", first)
+        self.assertNotIn("/pull/3", first)
+        for component in preview.COMPONENTS:
+            self.assertIn(self.git("rev-parse", f"HEAD:{component}"), first)
+            self.assertIn(f"{component}/pull/2 (merged)", first)
+            self.assertIn(f"{component}/issues/1", first)
+        preview.release_notes(write=True)
+        self.commit("Include generated record")
+        self.git("tag", "v1.0.0")
+        preview.release_notes(write=False)
+        preview.check_record()
+
+        self.git("commit", "--allow-empty", "-qm", "Next change", cwd="web")
+        self.commit("Component change")
+        with self.assertRaisesRegex(ValueError, "already belongs"):
+            preview.release_notes(write=True)
+        self.version.write_text("1.0.1\n")
+        self.commit("Advance version")
+        preview.release_notes(write=True)
+        second = self.notes.read_text()
+        self.assertIn("## v1.0.1\n", second)
+        self.assertIn("比较基线 v1.0.0", second)
+        self.assertEqual(second.count("与上一版相同。"), 2)
+        self.assertTrue(second.endswith(first.removeprefix(preview.HEADER)))
+        preview.check_record()
+
+    def test_failed_query_or_missing_associations_cannot_leave_partial_output(self):
+        before = self.notes.read_bytes()
+        self.pulls.side_effect = [[pull(2)], subprocess.TimeoutExpired("gh", 45)]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            preview.release_notes(write=True)
+        self.assertEqual(self.notes.read_bytes(), before)
+        self.pulls.side_effect = lambda *_: []
+        with self.assertRaisesRegex(ValueError, "no merged PR"):
+            preview.release_notes(write=True)
+        self.assertEqual(self.notes.read_bytes(), before)
+
+    def test_check_is_read_only_and_writing_respects_local_edits(self):
+        with self.assertRaisesRegex(ValueError, "differs"):
+            preview.release_notes(write=False)
+        self.assertEqual(self.notes.read_text(), "# 发布记录\n")
+        self.notes.write_text("Local work\n")
+        with self.assertRaises(subprocess.CalledProcessError):
+            preview.release_notes(write=True)
+        self.assertEqual(self.notes.read_text(), "Local work\n")
+        self.version.write_text("1.1.0\n")
+        with self.assertRaisesRegex(ValueError, "committed release version"):
+            preview.release_notes(write=True)
+
+    def test_missing_history_and_version_or_commit_drift_are_rejected(self):
+        preview.release_notes(write=True)
+        good = self.notes.read_text()
+        self.notes.write_text(good.replace("## v1.0.0", "## v1.0.1"))
+        with self.assertRaisesRegex(ValueError, "missing release entry"):
+            preview.check_record()
+        self.notes.write_text(good.replace(self.git("rev-parse", "HEAD:web"), OTHER))
+        with self.assertRaisesRegex(ValueError, "gitlinks"):
+            preview.check_record()
+        self.notes.write_text(good)
+        self.version.write_text("1.1.0\n")
+        self.commit("New release without fetching the earlier tag")
+        with self.assertRaisesRegex(ValueError, "fetch previous release tags"):
+            preview.release_notes(write=True)
+        self.assertEqual(self.notes.read_text(), good)
+
+    def test_pre_release_and_non_canonical_versions_are_rejected(self):
+        for version in ("0.0.0", "1.02.3", "1.0.1\n", "v1.2.3", "1.0.1-beta"):
+            with self.subTest(version=version):
+                self.version.write_text(version + "\n")
+                self.commit("Invalid release")
+                with self.assertRaisesRegex(ValueError, "committed release version"):
+                    preview.release_notes(write=True)
+        self.pulls.assert_not_called()
 
 
 if __name__ == "__main__":

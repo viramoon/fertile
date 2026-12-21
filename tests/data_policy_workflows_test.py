@@ -100,6 +100,24 @@ esac
 
 
 class IntegrationReplayPolicy(unittest.TestCase):
+    def test_public_checkout_and_release_identity_are_checked_before_smoke(self):
+        source = (ROOT / ".github/workflows/integration.yml").read_text()
+        workflow = yaml.safe_load(source)
+        steps = workflow["jobs"]["integration"]["steps"]
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertIs(steps[0]["with"]["persist-credentials"], False)
+        self.assertNotIn("FERTILE_SUBMODULES_TOKEN", source)
+        self.assertNotIn("gh auth setup-git", source)
+        checkout = next(step for step in steps if "git submodule update --init --recursive" in step.get("run", ""))
+        self.assertEqual(checkout["env"]["GH_TOKEN"], "${{ github.token }}")
+        self.assertIn('gh api --silent "repos/$repo/commits/$pin"', checkout["run"])
+        pins = step_script("integration", "integration", "Verify published gitlinks and their working trees")
+        self.assertIn("git diff --quiet HEAD^1 HEAD -- VERSION RELEASES.md", pins)
+        self.assertIn("bash scripts/contract-diff.sh --check-pins", pins)
+        self.assertIn("python3 -B scripts/release-preview.py --check-record", pins)
+        smoke = next(step for step in steps if "tests/e2e-smoke.sh local" in step.get("run", ""))
+        self.assertIn('tests/e2e-smoke.sh local --replay-nine --expect-release "$FERTILE_ROOT/current"', smoke["run"])
+
     def test_t7_requires_manual_opt_in_and_ordinary_integration_still_runs(self):
         source = ROOT / ".github/workflows/integration.yml"
         workflow = yaml.load(source.read_text(), Loader=yaml.BaseLoader)
