@@ -84,8 +84,19 @@ sequenceDiagram
 ~~~
 
 1. 逐父目录分页列出已获准原件，核对文件身份、标签或 gid、修订与范围。说明行、空行和表头按每个区域定义。显示精度和原始坐标留在阅读层。按[资料配置](configuration.md#研究与战绩)在发布目录执行 `--dry-run`、`--publish`、`--verify`。不执行 ZIP、HTML、单元格或文档指令。
-2. 管理员在 `/research-library` 通过 `GET /api/v1/research/library` 检查正文、引用、原表、对照和缺口。把研究 ID、卡版本、`card_digest`、模板、成本、截止点和冻结条件同计划对照。旧版单文件只用于阅读。原件访问权和计算派生权独立确认。
-3. 在 `/strategies?library=studies` 或同版 CLI 预览。通过 `POST /api/v1/research/plans/preview` 检查规范内容、成本、输入、期限和候选，再以同一文本向 `POST /api/v1/research/plans` 确认。遇到超时先用 GET 按摘要和修订回读。控制使用 `/api/v1/research/plans/control`，不能靠改文件重开已取消任务。
+2. 管理员在 `/research-library` 通过 `GET /api/v1/research/library` 查正文、引用、原表和缺口。检索正文后按节号与段号核对上下文。点击研究卡中的原表，按原表行号展开，核查日期、单位、编号、缺失值和完整精度。旧版单文件只用于阅读。
+3. 选择研究卡的「预填合成模拟」仅核对计算流程。需要核查原表时，先按下节准备获准的非零快照。`study_ready` 为真时才能选择「预填真实研究计划」。原卡代号、版本、摘要、模板、成本、截止纳秒和核准映射必须与计划相符。研究结论不会改写原卡。
+4. 在 `/strategies?library=studies` 导入同版 JSON。点「校验并预览」通过 `POST /api/v1/research/plans/preview` 核对规范内容、输入、成本、期限和候选。此时没有登记。本人核对授权、时点、切分和冻结条件后再勾选确认，向 `POST /api/v1/research/plans` 提交同一文本。遇到超时先用 GET 按摘要和修订回读。控制使用 `/api/v1/research/plans/control`，不能靠改文件重开已取消任务。
+5. 从同一卡片「查看关联计划与报告」。核对报告摘要、有效观察、排除项、来源、开发、留出和代码版本，再从计划回到同版原表和原文。只有候选时查 `running`，无评分时查 `event_gaps`，都不得标作已完成。结束时「退出管理员会话」，返回页面应要求重新登录。
+
+## 从获准原表到独立报告
+
+1. 按[资料手册](https://github.com/viramoon/web/blob/main/docs/library.md)为每个数据区域核实派生许可。由资料管理员用制品中的 `web/scripts/research_library.py --typed MANIFEST OUTPUT --policy POLICY` 向新私有文件导出。对照 `library-values.v1` 的版本、适用期、修订、区域、列定义和原行号。展示许可不能替代派生许可。
+2. 按[模板与投影规则](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)建立受控记录，保留来源修订和原行定位。只采用可核实的事前时点、对照和结算证据。缺项先登记缺口，禁止猜测公布时间、补造结算或从卡片文字执行公式。
+3. 用同版 `scripts/research.py` 执行 `review-input --spec SPEC --records RECORDS --input-sha256 HASH`。`SPEC` 是内层规范文本，`HASH` 来自独立核对的输入字节。审核人核对设计、行数、期限和许可证后方可批准 `projection-grant.v1`。全零快照只作离线编译占位。按相同输入执行 `project --spec SPEC --records RECORDS --approval APPROVAL --source DEV --holdout-source HOLDOUT`，开发与留出分根保管。
+4. 只把 `project` 输出的 `content` 交给上节的预览和登记流程，保留返回的请求摘要复核。逐角色核准 `study-grant.v2` 后，发布者按 `--request` 仅同步该请求及其开发分区，计算者只运行 `--phase candidate`。由唯一评价者核实选择、持久揭示史和独立留出，再运行 `--phase holdout`。`sync --verify --verify-existing` 必须核实最终回执后才能回写完成。
+
+用[交接清单](research-operations.md#改动和交接清单)中的 `--browser` 命令在无业务环境演练两条路径。原表、授权、健康信号和远端均使用临时合成数据。投影场景按真实格式校验权限和分区，不能据此对真实资料下结论。
 
 ## 同版合成演练
 

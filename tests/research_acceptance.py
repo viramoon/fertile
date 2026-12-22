@@ -38,7 +38,10 @@ def browser_step(work, http, token, **payload):
         timeout=150,
     )
     phase = "readback" if "report" in payload else "registration"
-    require(result.returncode == 0, f"isolated browser {phase} failed")
+    case = "daily"
+    if "card" in payload:
+        case = "projection" if payload["card"].get("study_ready") else "simulation"
+    require(result.returncode == 0, f"isolated {case} browser {phase} failed")
 
 
 def verify_search(study):
@@ -446,14 +449,19 @@ def main():
     args = parser.parse_args()
     release = args.release.resolve(strict=True)
     verify_release(release)
-    with tempfile.TemporaryDirectory(prefix="research-check.", dir="/tmp") as directory:
+    # Keep all study data outside source checkouts, including builds rooted in /tmp.
+    with tempfile.TemporaryDirectory(
+        prefix="research-check.", dir="/var/tmp"
+    ) as directory:
         exercise(release, Path(directory))
     if args.browser:
         with tempfile.TemporaryDirectory(
-            prefix="research-ui.", dir="/tmp"
+            prefix="research-ui.", dir="/var/tmp"
         ) as directory:
             exercise(release, Path(directory), browser=True)
-    with tempfile.TemporaryDirectory(prefix="research-card.") as directory:
+    with tempfile.TemporaryDirectory(
+        prefix="research-card.", dir="/var/tmp"
+    ) as directory:
         work = Path(directory).resolve()
         subprocess.run(
             [
@@ -468,7 +476,22 @@ def main():
             timeout=360,
             check=True,
         )
-        exercise_library(release, work, read_only_catalog)
+        exercise_library(
+            release,
+            work,
+            read_only_catalog,
+            browser_step=browser_step if args.browser else None,
+        )
+    with tempfile.TemporaryDirectory(
+        prefix="research-projection.", dir="/var/tmp"
+    ) as directory:
+        exercise_library(
+            release,
+            Path(directory).resolve(),
+            read_only_catalog,
+            projected=True,
+            browser_step=browser_step if args.browser else None,
+        )
 
 
 if __name__ == "__main__":

@@ -51,7 +51,9 @@ def fixture(work):
         {
             "schema": "library-access.v1",
             "valid_until": "2099-03-01T00:00:00Z",
-            "sources": [{**item, "display": True, "derive": False} for item in (doc, grid)],
+            "sources": [
+                {**item, "display": True, "derive": False} for item in (doc, grid)
+            ],
         },
     )
 
@@ -78,7 +80,9 @@ def fixture(work):
                         "table": {
                             "tableRows": [
                                 {
-                                    "tableCells": [{"content": [paragraph("合成反例")]}],
+                                    "tableCells": [
+                                        {"content": [paragraph("合成反例")]}
+                                    ],
                                 }
                             ]
                         }
@@ -190,6 +194,7 @@ def fixture(work):
 
 class Installed:
     def __init__(self, release, work):
+        self.release = release
         self.work = work
         self.python = [release / "runtime/venv/bin/python", "-I", "-B"]
         self.research = [
@@ -201,7 +206,7 @@ class Installed:
         self.library = [*self.python, release / "web/scripts/research_library.py"]
         self.registry = work / "registry"
 
-    def run(self, command, *, document=None, failure=None):
+    def run(self, command, *, document=None, failure=None, expected=0):
         result = subprocess.run(
             command,
             cwd=self.work,
@@ -214,17 +219,27 @@ class Installed:
             require(
                 result.returncode == 1
                 and not result.stdout
-                and json.loads(result.stderr) == {"state": "blocked", "reason": failure},
+                and json.loads(result.stderr)
+                == {"state": "blocked", "reason": failure},
                 "unexpected research catalog failure",
             )
             return None
-        prefix = self.library if command[: len(self.library)] == self.library else self.research
+        prefix = (
+            self.library
+            if command[: len(self.library)] == self.library
+            else self.research
+        )
         operation = command[len(prefix)]
-        require(result.returncode == 0, f"installed {operation} failed ({result.returncode})")
+        if operation == "--rclone":
+            operation = command[len(prefix) + 2]
+        require(
+            result.returncode == expected,
+            f"installed {operation} failed ({result.returncode})",
+        )
         return json.loads(result.stdout)
 
-    def study(self, *args, document=None):
-        return self.run([*self.research, *args], document=document)
+    def study(self, *args, document=None, expected=0):
+        return self.run([*self.research, *args], document=document, expected=expected)
 
 
 class Reading:
@@ -243,16 +258,16 @@ class Reading:
             options.extend(["--policy", self.policy])
         return self.tools.run(options, failure=failure)
 
-    def publish(self):
+    def publish(self, *, tables=1, rows=2):
         require(
             self.manage("--dry-run")
             == {
                 "state": "checked",
                 "documents": 1,
-                "tables": 1,
-                "rows": 2,
+                "tables": tables,
+                "rows": rows,
                 "cards": 1,
-                "added": 2,
+                "added": 1 + tables,
                 "changed": 0,
                 "removed": 0,
                 "known_version": False,
@@ -260,7 +275,10 @@ class Reading:
             and not list(self.dest.parent.iterdir()),
             "dry run changed the catalog or miscounted source regions",
         )
-        require(self.manage("--publish")["state"] == "published", "catalog was not published")
+        require(
+            self.manage("--publish")["state"] == "published",
+            "catalog was not published",
+        )
         reading = self.dest.read_bytes()
         require(
             self.permit.is_file()
@@ -276,7 +294,8 @@ class Reading:
                 require(
                     not path.is_symlink()
                     and info.st_uid == os.getuid()
-                    and stat.S_IMODE(info.st_mode) == (0o700 if path.is_dir() else 0o600),
+                    and stat.S_IMODE(info.st_mode)
+                    == (0o700 if path.is_dir() else 0o600),
                     "unexpected catalog permissions",
                 )
         data = json.loads(reading)
@@ -293,7 +312,7 @@ class Reading:
         )
         return data
 
-    def check_stale(self, expected, read=None):
+    def check_stale(self, expected, read=None, *, inspect_stale=None):
         valid = self.sheet.read_bytes()
         self.sheet.write_bytes(valid + b" ")
         try:
@@ -308,6 +327,8 @@ class Reading:
                     read() == {**expected, "stale_reason": "source_changed"},
                     "Web did not retain and mark the last valid publication",
                 )
+            if inspect_stale:
+                inspect_stale()
         finally:
             self.sheet.write_bytes(valid)
         require(
@@ -331,7 +352,9 @@ class Reading:
             denied()
         finally:
             self.dest.write_bytes(original)
-        require(self.manage("--verify")["state"] == "verified", "restore was incomplete")
+        require(
+            self.manage("--verify")["state"] == "verified", "restore was incomplete"
+        )
 
     def revoke(self):
         require(
@@ -345,7 +368,9 @@ class Reading:
 def preview(tools, card):
     examples = {}
     for template in TEMPLATES:
-        doc = tools.study("example", "--template", template, "--expires-at", "4102444800")
+        doc = tools.study(
+            "example", "--template", template, "--expires-at", "4102444800"
+        )
         plan = tools.study("preview", tools.registry, document=doc)
         require(
             doc["content"] == plan["canonical"]
@@ -354,7 +379,14 @@ def preview(tools, card):
         )
         examples[template] = json.loads(doc["content"])
     spec = examples[card["template"]]
-    for name in ("research_id", "version", "card_digest", "as_of_ns", "cost_bps", "baseline"):
+    for name in (
+        "research_id",
+        "version",
+        "card_digest",
+        "as_of_ns",
+        "cost_bps",
+        "baseline",
+    ):
         spec[name] = card[name]
     require(
         spec["schema"] == "research.v3" and spec["snapshot"] == "synthetic",
@@ -397,7 +429,10 @@ def evaluate(tools, plan, *, readback=None):
         require(item["plan"] == plan, "published plan changed")
         return item["progress"]
 
-    require(sync(tools.work / "publisher")["studies"] == {digest: "queued"}, "publish failed")
+    require(
+        sync(tools.work / "publisher")["studies"] == {digest: "queued"},
+        "publish failed",
+    )
     candidates = tools.study(
         "worker",
         *share,
@@ -430,7 +465,9 @@ def evaluate(tools, plan, *, readback=None):
     # explicit holdout authorization, vault isolation and the durable ledger.
     final = tools.study("worker", *share, "--root", reader, "--steps", "1")
     require(final["outcomes"] == {"accepted": 1}, "independent holdout failed")
-    require(sync(reader, *verify)["studies"] == {digest: "complete"}, "unverified holdout")
+    require(
+        sync(reader, *verify)["studies"] == {digest: "complete"}, "unverified holdout"
+    )
     result = progress()
     require(
         result["status"] == "complete"
@@ -463,7 +500,8 @@ def evaluate(tools, plan, *, readback=None):
         "independent reader lost the card, selection or final receipt",
     )
     require(
-        sync(reader, "--stops-only") == {"stops": "synchronized"} and progress() == result,
+        sync(reader, "--stops-only") == {"stops": "synchronized"}
+        and progress() == result,
         "stop propagation rewrote a verified summary",
     )
     return result
@@ -481,8 +519,14 @@ def private_read(http, path, *, status, token=None, method="GET", origin=None):
     except HTTPError as error:
         response = error
     with response:
-        require(response.status == status, f"{method} {path} returned HTTP {response.status}")
-        require(response.headers.get("Cache-Control") == "no-store", "private read is cacheable")
+        require(
+            response.status == status,
+            f"{method} {path} returned HTTP {response.status}",
+        )
+        require(
+            response.headers.get("Cache-Control") == "no-store",
+            "private read is cacheable",
+        )
         body = response.read(1024**2)
         if method == "HEAD":
             require(not body, "private HEAD included a response body")
@@ -490,16 +534,59 @@ def private_read(http, path, *, status, token=None, method="GET", origin=None):
         return json.loads(body)
 
 
-def exercise_library(release, work, catalog, *, browser_step=None):
+def check_default_quota(tools, library, database, origin):
+    """A fresh gateway uses the unmodified stable profile and the same isolated API."""
+    doc = tools.study(
+        "example", "--template", TEMPLATES[0], "--expires-at", "4070908800"
+    )
+    with gateway(tools.release, tools.work, database, origin, library=library) as (
+        http,
+        token,
+    ):
+        headers = {
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+        }
+        for i in range(11):
+            rejected = http.read(
+                PLANS + "/preview",
+                data=encode(doc),
+                headers=headers,
+                expected=403 if i < 10 else 429,
+            )
+            require(
+                rejected["error"]["code"]
+                == ("study_not_permitted" if i < 10 else "rate_limited"),
+                "stable gateway no longer enforces the default write quota",
+            )
+        require(
+            private_read(http, PLANS, status=200, token=token) == {"items": []},
+            "default limit test registered a request",
+        )
+    print("PASS unmodified stable Web profile rejects the eleventh study preview")
+
+
+def exercise_library(release, work, catalog, *, browser_step=None, projected=False):
     tools = Installed(release, work)
     data = work / "data"
     for directory in (tools.registry, data):
         directory.mkdir(mode=0o700)
     reading = Reading(tools)
-    expected = reading.publish()
+    if projected:
+        from research_projection import exercise_projection, mapped_reading
+
+        expected = mapped_reading(reading)
+    else:
+        expected = reading.publish()
     port = ephemeral_port()
     address = f"127.0.0.1:{port}"
-    api = [release / "bin/finance-api", "serve-isolated", data, tools.registry, str(port)]
+    api = [
+        release / "bin/finance-api",
+        "serve-isolated",
+        data,
+        tools.registry,
+        str(port),
+    ]
     with (
         catalog(tools.registry),
         postgres(work) as database,
@@ -510,7 +597,14 @@ def exercise_library(release, work, catalog, *, browser_step=None):
             "evidence-api",
             lambda log: address.encode() in log.splitlines(),
         ),
-        gateway(release, work, database, "http://" + address, library=reading.dest) as (
+        gateway(
+            release,
+            work,
+            database,
+            "http://" + address,
+            library=reading.dest,
+            study_matrix=projected,
+        ) as (
             http,
             token,
         ),
@@ -518,7 +612,9 @@ def exercise_library(release, work, catalog, *, browser_step=None):
         for path in (LIBRARY, PLANS):
             for method in ("GET", "HEAD"):
                 private_read(http, path, status=401, method=method)
-        private_read(http, LIBRARY, status=403, token=token, origin="https://other.example.test")
+        private_read(
+            http, LIBRARY, status=403, token=token, origin="https://other.example.test"
+        )
 
         def read():
             return private_read(http, LIBRARY, status=200, token=token)
@@ -534,6 +630,12 @@ def exercise_library(release, work, catalog, *, browser_step=None):
                 "incomplete or withdrawn catalog remained readable",
             )
 
+        if projected:
+            check_default_quota(tools, reading.dest, database, "http://" + address)
+            exercise_projection(
+                reading, expected, http, token, read, plans, unavailable, browser_step
+            )
+            return
         require(read() == expected, "Web lost the approved reading copy")
         reading.check_partial_restore(unavailable)
         reading.check_stale(expected, read)
@@ -541,14 +643,19 @@ def exercise_library(release, work, catalog, *, browser_step=None):
         require(catalog_copy == expected, "Web lost the repaired catalog")
         (card,) = catalog_copy["cards"]
         doc, plan = preview(tools, card)
-        headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+        headers = {
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+        }
         require(
             http.read(PLANS + "/preview", data=encode(doc), headers=headers) == plan
             and plans() == {"items": []},
             "Web preview diverged from the CLI or registered a request",
         )
         if browser_step:
-            browser_step(work, http, token, card=card, document=doc, digest=plan["digest"])
+            browser_step(
+                work, http, token, card=card, document=doc, digest=plan["digest"]
+            )
         else:
             registered = http.read(PLANS, data=encode(doc), headers=headers)
             require(registered["plan"] == plan, "Web registered a different card")
@@ -562,7 +669,13 @@ def exercise_library(release, work, catalog, *, browser_step=None):
         result = evaluate(tools, plan, readback=plans)
         if browser_step:
             browser_step(
-                work, http, token, card=card, report=result["report"], digest=plan["digest"]
+                work,
+                http,
+                token,
+                card=card,
+                report=result["report"],
+                finding=result["event_finding"],
+                digest=plan["digest"],
             )
         require(read() == expected, "simulation modified historical evidence")
         reading.revoke()

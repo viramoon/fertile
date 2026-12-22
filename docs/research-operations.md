@@ -20,7 +20,7 @@
 
 ## 证据能回答什么
 
-下表是[受限模板](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)的输入要求。使用 `example --template` 可独立检查合成请求。资料工具只接受其同版白名单，新闻和利率决定先从离线入口检查。历史阅读、等待数据、已复算、反证、样本不足和人工审核分别保留，页面可读不证明结论成立。
+下表是七个[受限模板](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)的输入要求。使用 `example --template` 可独立检查合成请求。资料工具和研究入口按同版白名单核对。历史阅读、等待数据、已复算、反证、样本不足和人工审核分别保留，页面可读不证明结论成立。
 
 | 任务 | 模板 | 独立复核和缺口 |
 | --- | --- | --- |
@@ -31,6 +31,10 @@
 | 宏观或盈利意外 | `event-surprise-v1` | 核对事前快照与同口径首报。发行人、财期、单位和拆股口径需一致。SEC 接收时刻只证明申报可得 |
 | 利率决定 | `decision-window-v1` | 核对共同公布指标及严格事前的前值，方向冲突、未变化、非点值和缺失均排除 |
 | 消息窗口 | `news-window-v1` | 核对来源、时区、发布、收录、修订、撤回和标的。正文不进入交换区 |
+
+`study_scope` 由资料维护者核准并随卡保存。十一项涵盖类型和核实级别（`category`、`verification`）、可见口径与来源（`visibility`、`source_id`）、标的（`instrument`）、窗口和延迟（`window_ns`、`latency_ns`）、时区（`timezone`）、基准（`baseline`）、训练和验证长度（`train`、`validation`）。不得根据自然语言推断映射。
+
+`study_ready` 由 Web 每次按当前授权计算，不写回快照。未映射的旧卡缺少该字段。真实投影要求 `historical`、无数据缺口、至少一个有值的数据区域、所涉原表都获准派生、阅读版本有效且未失效。`snapshot` 不能全零，`expires_at` 不得超过 `valid_until`。预览、登记、恢复或调优先级时重新核对。撤权后保留暂停、缩减预算和取消，按[原表投影流程](research-workflow.md#从获准原表到独立报告)复核既有证据。
 
 单资产结论最多支持相应事件报告。截面目录按 `research → out_of_sample_validation → observe_only → backtest_selectable` 逐级人工审批。依次核对冻结协议、同版样本外有效 IC、至少一期超过九个配对资产的有效截面及审核理由。退回观察后停止新选用。复算方法、精度与反例见[数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md)。回测、Paper 和 Live 分别审批。
 
@@ -97,6 +101,9 @@ python3 -I -B "$SERVICE" status --home "$ROLE_HOME"
 | 安装找不到签名资产 | 停止并核对目标、来源、签名和本机平台 | 按[安装](../deploy/installation.md)使用已审核来源。不得把普通源码包当签名制品 |
 | `library_unconfigured`、`library_unavailable` | 查 Web 独有路径、当前身份、锁、读取凭据、索引和期限 | 在原授权内整套验证，必要时隔离重发。匿名拒绝属于正常行为 |
 | `source_changed`、`published_pending_recovery`、`withdrawal_pending` | 停止分发，核对来源、事务与撤回标记。出现 `stop_service_required` 时先停读服务 | 按资料手册恢复或继续撤权。禁止手删标记或单拷快照 |
+| `derivation_denied`、`study_not_permitted` 或 `permission` | 依次核实原表派生权、当前卡和映射、资料期限、投影及角色授权 | 原授权不足时保持停止。重新核准后复查快照与请求，不能复制另一身份的许可 |
+| HTTP 429 `rate_limited` | 核对管理员共享写入限额和 `Retry-After` | 生产默认每分钟 10 次。先查登记状态，待窗口恢复后只执行必要步骤 |
+| CLI 有最终报告，Web 读计划报 502 | 核对同版 Finance 与 Web 契约、受限报告字段和三个 gitlink | 运行下列契约与同版回读测试。不要删除回执、放宽验证或再次揭示留出 |
 | `waiting`、`offline`、`warming` | 查资源信号、当日时段、配置归属、策略、余额及授权 | 等新鲜信号与实际额度，不能伪造时间、改离线模式或跳过日历 |
 | `running`、`unverified` 或无最终回执 | 核对实验和修订、冻结、候选、持久评价账本和待发记录 | 取回原回执并独立验算。`blocked/no_score` 查 `event_gaps` 的阶段和排除原因，禁止手改完成 |
 | `account_unsealed`、`checkpoint_mismatch`、`exposure_conflict`、`registry_missing` | 保持停机，保留数据库、见证、独立检查点与原卷 | 按最近有效授权核实最新支出、揭示史和控制修订。缺证据时交数据负责人，不建空账替代 |
@@ -119,5 +126,5 @@ python3 -B tests/research_acceptance.py --release "$CANDIDATE" --browser
 python3 -I -B tests/research_service_acceptance.py --release "$CANDIDATE"
 ~~~
 
-3. 按[验收说明](distributed-research.md)核对两条权限路径、同卡预览与登记、分根执行、失败接续、报告回读和撤权。另核对双模式构建及两系统安装、重启、升级与回退。各自留存同版任务链接、公开制品身份和缺口。
+3. 按[验收说明](distributed-research.md)核对两条权限路径、同卡预览与登记、分根执行、失败接续、报告回读和撤权。`tests/research_evidence.py` 保留待数据卡的合成模拟，另用未改配置的独立 Web 核实前 10 次错误卡返回 403、第 11 次为 429、收件箱仍为空。`tests/research_projection.py` 的密集权限反例单用临时配置（每秒 96 次）。`tests/research_browser.mjs` 点验两条路径和退出清理。另核对双模式构建及两系统安装、重启、升级与回退。各自留存同版任务链接、公开制品身份和缺口。
 4. 真实只读核账、专用交换区、交易、付费与正式发布授权互相独立。合成、私有环境、生产主机分别记录。缺授权时写明未测范围。遵守[发版规则](release.md)，提交版本准备不授予打标签或发布权限。

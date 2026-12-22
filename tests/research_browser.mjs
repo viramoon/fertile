@@ -11,6 +11,124 @@ const input = JSON.parse(readFileSync(0, "utf8"));
 assert.match(input.origin, /^http:\/\/127\.0\.0\.1:\d+$/);
 const plans = "/api/v1/research/plans";
 const session = "/api/v1/admin/session";
+const logout = "DELETE " + session;
+
+async function checkCard(page, writes, button, click) {
+  const card = input.card;
+  const projected = card.study_ready === true;
+  const current = page.getByRole("region", {
+    name: "研究卡 " + card.research_id,
+    exact: true,
+  });
+  const action = (name) => current.getByRole("button", { name });
+  const text = (scope, value) =>
+    scope.getByText(value, { exact: true }).waitFor();
+  const article = async () => {
+    await page.getByLabel("检索正文与文内表").fill("未结算");
+    await page.getByLabel("第 1 节第 1 段").waitFor();
+    await text(page, "合成观点仅用于验收。未结算的预测暂不计分。");
+    await text(current, card.hypothesis);
+    await text(current, card.cost_bps);
+    await current.getByText("公式、切分与核准映射").click();
+    await text(current, card.card_digest);
+    await text(current, card.as_of_ns);
+    assert.equal(await action("预填真实研究计划").count(), projected ? 1 : 0);
+  };
+  const row = async (number, ...values) => {
+    await page.getByLabel("原表行号").fill(String(number));
+    await click("展开原表第 " + number + " 行");
+    const detail = page.locator(".lib-detail");
+    for (const v of values) await text(detail, v);
+  };
+  const history = () => row(6, "7.500%", "9007199254740993", "=1+1");
+  const predictions = () => row(9, "1672758000000000001", "98.500", "99.500");
+  const study = async (name) => {
+    await action(name).click();
+    await page.waitForURL(input.origin + "/strategies?library=studies");
+  };
+  const linked = () => study("查看关联计划与报告");
+  await article();
+  if (!input.report) {
+    await action(/原表 · 合成核对表 · A6:D7@5/).click();
+    await history();
+    if (projected) {
+      await action(/原表 · 合成区间逐期核对 · A9:F38@8/).click();
+      await predictions();
+    }
+    await study(projected ? "预填真实研究计划" : "预填合成模拟");
+    await click("导入 JSON");
+    await page.getByLabel("计划原文").fill(input.document.content);
+    assert.deepEqual(writes, [session]);
+    await click("校验并预览");
+    await text(
+      page.getByRole("region", { name: "已校验的预览" }),
+      input.digest,
+    );
+    const consent = page.getByRole("checkbox", { name: /本人已核对/ });
+    assert(!(await consent.isChecked()));
+    assert(await button("确认登记此版本").isDisabled());
+    assert.deepEqual(writes, [session, plans + "/preview"]);
+    await consent.check();
+    await click("确认登记此版本");
+    await page.getByText(/已按摘要回读/).waitFor();
+    assert.deepEqual(writes, [session, plans + "/preview", plans]);
+  } else {
+    await linked();
+    const report = page.getByRole("region", { name: "事件验收报告" });
+    await text(report, input.report);
+    await report
+      .getByText(projected ? /独立复算已回读/ : /合成模拟只验证流程/)
+      .waitFor();
+    await report
+      .getByText("成本 " + card.cost_bps + " 基点", { exact: false })
+      .waitFor();
+    await report.getByText("核对输入、留出和代码").click();
+    for (const field of [
+      "source_sha256",
+      "development_sha256",
+      "holdout_sha256",
+      "code_sha256",
+    ]) {
+      await text(report, input.finding[field]);
+    }
+    await page
+      .getByRole("button", {
+        name: projected
+          ? /回到原表 · 合成区间逐期核对 · A9:F38@8/
+          : /回到原表 · 合成核对表 · A6:D7@5/,
+      })
+      .click();
+    if (projected) await predictions();
+    else await history();
+    await linked();
+    await page.getByRole("button", { name: /回到原文 · 合成观点/ }).click();
+    await article();
+    assert.deepEqual(writes, [session]);
+  }
+  await click("退出管理员会话");
+  await text(page, "管理员会话已退出。");
+  await page.goBack();
+  await text(page, "此页面需要 web 管理员会话。");
+  for (const v of [
+    card.hypothesis,
+    card.card_digest,
+    input.digest,
+    "9007199254740993",
+  ]) {
+    assert.equal(await page.getByText(v).count(), 0);
+  }
+  assert.equal(
+    await page.evaluate(() => sessionStorage.length + localStorage.length),
+    0,
+  );
+  assert.deepEqual(
+    writes,
+    input.report
+      ? [session, logout]
+      : [session, plans + "/preview", plans, logout],
+  );
+}
+
 const browser = await chromium.launch({
   executablePath: input.browser,
   args: [
@@ -36,11 +154,27 @@ try {
     if (url.origin === input.origin) {
       if (request.method() === "GET") return route.continue();
       if (
+        input.card &&
+        request.method() === "DELETE" &&
+        url.pathname === session
+      ) {
+        writes.push(logout);
+        return route.continue();
+      }
+      if (
         request.method() === "POST" &&
         [session, plans, plans + "/preview", plans + "/control"].includes(
           url.pathname,
         )
       ) {
+        if (
+          input.card &&
+          url.pathname !== session &&
+          request.postDataJSON()?.content !== input.document?.content
+        ) {
+          failed = true;
+          return route.abort();
+        }
         writes.push(url.pathname);
         return route.continue();
       }
@@ -55,10 +189,17 @@ try {
   });
   const button = (name) => page.getByRole("button", { name, exact: true });
   const click = (name) => button(name).click();
-  await page.goto(input.origin + "/strategies?library=studies");
+  await page.goto(
+    input.origin +
+      (input.card
+        ? "/research-library?view=opinion"
+        : "/strategies?library=studies"),
+  );
   await page.getByLabel("管理令牌", { exact: true }).fill(input.synthetic);
   await click("建立管理员会话");
-  if (input.report) {
+  if (input.card) {
+    await checkCard(page, writes, button, click);
+  } else if (input.report) {
     await page.getByText(input.report, { exact: true }).waitFor();
     await page.getByText(/仅用于核验合成链路/).waitFor();
     assert(
