@@ -7,6 +7,8 @@ release:
   tag_pattern: vX.Y.Z
   version_source: VERSION
   submodule_versions: gitlinks
+  # 受控离线入口与可选研究角色共用锁定的制品，不加入生产启动目标。
+  research_tools: {manifest: deploy/services.yaml, key: research_tools, default_enabled: false}
 profiles:
   cloudbox:
     persistent_root: /home/box/fertile
@@ -65,6 +67,10 @@ components:
     host: 127.0.0.1
     port: 8090
     health: {live: /healthz/live, ready: /healthz/ready, system: /api/v1/system/status}
+    research_library: {private_file_env: WEB_RESEARCH_LIBRARY_FILE, default_enabled: false}
+    external_calendar:
+      default_enabled: false
+      required_env: [WEB_OPENAI_CALENDAR_KEY_FILE, WEB_OPENAI_CALENDAR_MODEL, WEB_OPENAI_CALENDAR_RESERVE_MICROUSD]
     processes:
       # FERTILE_ENABLE_WEB_NOTIFIER=0 时守护器不启动该进程，复验见 Ruler 手册的「v1 T3c 第 3 批运行时核对」。
       web-notifier: {command: current/bin/web-notifier, enable_env: FERTILE_ENABLE_WEB_NOTIFIER, default_enabled: false}

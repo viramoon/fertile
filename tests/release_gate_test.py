@@ -21,6 +21,7 @@ import admin_transaction as trx
 import approved_wheels as wheels
 import release_approval as approval
 import release_bundle as bundle
+import release_identity as identity
 from release_control import REPOSITORY, archive_name
 from release_identity import digest
 from release_observe import summarize
@@ -290,6 +291,42 @@ class Transport(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
+
+    def test_research_tools_are_complete_executable_and_same_revision(self):
+        release = self.base / "release"
+        checkout = self.base / "checkout"
+        declared = "fertile/deploy/services.yaml"
+        contents = (ROOT / declared.removeprefix("fertile/")).read_bytes()
+        (release / declared).parent.mkdir(parents=True)
+        (release / declared).write_bytes(contents)
+        paths = [
+            *identity.RESEARCH_TOOLS.values(),
+            *(f"finance/python/fertile_finance/{module}" for module in identity.RESEARCH_MODULES),
+        ]
+        for name in paths:
+            for target in (release / name, checkout / name.removeprefix("fertile/")):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("fixture")
+        macro = release / "finance/scripts/finance-macro"
+        with self.assertRaisesRegex(ValueError, "not executable"):
+            identity.verify_research_tools(release)
+        macro.chmod(0o755)
+        identity.verify_research_tools(release, checkout=checkout)
+        for name in paths:
+            path = release / name
+            with self.subTest(component=name):
+                path.write_text("different")
+                with self.assertRaisesRegex(ValueError, "component mismatch"):
+                    identity.verify_research_tools(release, checkout=checkout)
+                path.unlink()
+                with self.assertRaisesRegex(ValueError, "missing research component"):
+                    identity.verify_research_tools(release)
+                path.write_text("fixture")
+                if path == macro:
+                    macro.chmod(0o755)
+        (release / declared).write_text('{"research_tools": {}}')
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            identity.verify_research_tools(release)
 
     def test_exact_assets_and_digests(self):
         version = "v1.0.0"

@@ -28,6 +28,26 @@ DEPLOY_LOCKS = (
 )
 DIGEST = re.compile(r"[0-9a-f]{64}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
+RESEARCH_TOOLS = {
+    "library": "web/scripts/research_library.py",
+    "macro": "finance/scripts/finance-macro",
+    "study": "fertile/scripts/research.py",
+    "service": "fertile/scripts/research_service.py",
+}
+RESEARCH_MODULES = (
+    "core/study_evidence.py",
+    "core/study_request.py",
+    "domain/macro_events.py",
+    "data_layer/macro_archive.py",
+    "data_layer/macro_partitions.py",
+    "data_layer/macro_seed.py",
+    "runtime/macro.py",
+    "runtime/research/distributed.py",
+    "runtime/research/event_inputs.py",
+    "runtime/research/factor_store.py",
+    "runtime/research/macro_projection.py",
+)
+RESEARCH_WHEELS = frozenset({"apsw", "exchange-calendars", "pyarrow", "tzdata"})
 
 
 def require(condition, message):
@@ -38,6 +58,23 @@ def require(condition, message):
 def digest(path):
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def verify_research_tools(root, *, checkout=None):
+    """Check public files only. Never import or execute a candidate here."""
+    declared = json.loads((root / "fertile/deploy/services.yaml").read_bytes())
+    require(declared.get("research_tools") == RESEARCH_TOOLS, "invalid research tool inventory")
+    modules = (f"finance/python/fertile_finance/{name}" for name in RESEARCH_MODULES)
+    for name in (*RESEARCH_TOOLS.values(), *modules):
+        path = root / name
+        require(
+            path.is_file() and not path.is_symlink() and path.stat().st_size > 0,
+            f"missing research component: {name}",
+        )
+        if checkout is not None:
+            original = checkout / name.removeprefix("fertile/")
+            require(digest(original) == digest(path), f"research component mismatch: {name}")
+    require(os.access(root / RESEARCH_TOOLS["macro"], os.X_OK), "finance-macro is not executable")
 
 
 def tree_digest(directory):

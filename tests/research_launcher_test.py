@@ -34,6 +34,11 @@ class Launcher(unittest.TestCase):
                 "HTTP_PROXY": "ignored",
                 "FINANCE_STRATEGY_BIN": "ignored",
                 "FERTILE_DATA_ROOT": "ignored",
+                "WEB_OPENAI_CALENDAR_KEY_FILE": "ignored",
+                "WEB_OPENAI_CALENDAR_MODEL": "ignored",
+                "WEB_OPENAI_CALENDAR_RESERVE_MICROUSD": "ignored",
+                "WEB_ADMIN_TOKEN": "ignored",
+                "WEB_RESEARCH_LIBRARY_FILE": "ignored",
                 "OTHER_CONFIG": "ignored",
             },
             clear=True,
@@ -110,6 +115,65 @@ class Launcher(unittest.TestCase):
         self.assertEqual(
             env["FINANCE_STRATEGY_BIN"], str(self.release / "bin/finance-strategy")
         )
+
+    def test_restricted_examples_and_opt_in_local_evidence_commands(self):
+        for template in (
+            "prediction-audit-v1",
+            "drawdown-audit-v1",
+            "expiry-pricing-v1",
+            "intraday-direction-v1",
+            "event-surprise-v1",
+            "decision-window-v1",
+            "news-window-v1",
+        ):
+            argv, env = self.packaged("example", "--template", template)
+            self.assertEqual(argv[-3:], ["example", "--template", template])
+            self.assertNotIn(self.config, env)
+        sha = "b" * 64
+        for op, options in (
+            ("macro-input", {
+                "spec": "/spec", "tape": "/tape", "config": "/catalog",
+                "output": "/records", "checkpoint": sha, "tape-sha256": sha,
+            }),
+            ("review-input", {"spec": "/spec", "records": "/records", "input-sha256": sha}),
+            ("project", {
+                "spec": "/spec", "records": "/records", "approval": "/approval",
+                "source": "/dev-vault", "holdout-source": "/final-vault",
+            }),
+            ("factors", {"root": "/research"}),
+            ("factors", {"root": "/research", "head": sha}),
+            ("factors", {"root": "/research", "data-root": "/read", "approval": "/approved"}),
+        ):
+            args = [op, *(f"--{k}={v}" for k, v in options.items())]
+            with self.subTest(operation=op):
+                argv, env = self.packaged(*args)
+                self.assertEqual(argv[0], str(self.release / "runtime/venv/bin/python"))
+                self.assertIn(str(self.release / "finance/python"), argv)
+                self.assertEqual(argv[-len(args):], args)
+                self.assertNotIn(self.config, env)
+                self.assertNotIn("FINANCE_STRATEGY_BIN", env)
+                with self.assertRaises(ValueError):
+                    research.command(args)
+                for extra in ("--drive-config=/untrusted", "--fixture=/untrusted", args[1]):
+                    with self.assertRaises(ValueError):
+                        self.packaged(*args, extra)
+
+    def test_local_evidence_rejects_duplicate_or_ambiguous_access(self):
+        for args in (
+            ["example", "--template=arbitrary"],
+            ["example", "--template=event-surprise-v1", "--template=news-window-v1"],
+            ["example", "--templ=event-surprise-v1"],
+            ["project", "--spec=/partial"],
+            ["review-input", "--spec=/doc", "--records=/r", "--input-sha256=bad"],
+            ["factors", "--root=/db", "--head=untrusted"],
+            ["factors", "--root=/db", "--data-root=/read"],
+            ["factors", "--root=/db", "--approval=/approval"],
+            ["factors", "--root=/db", "--data-root=/read", "--approval=/a", "--head=" + "a" * 64],
+            ["factors", "--root=relative"],
+            ["factors", "--root=/catalog/../other"],
+        ):
+            with self.subTest(operation=args[0]), self.assertRaises(ValueError):
+                self.packaged(*args)
 
     def test_benchmark_uses_the_frozen_synthetic_budget_without_transport(self):
         for flags in ([], ["--details"]):
@@ -223,6 +287,8 @@ class Launcher(unittest.TestCase):
             ["worker", "--fixture", "stage", "--grant", "other"],
             ["worker", "--fix", "stage", "--proof", "other"],
             ["worker", "--fixture=stage", "--sour=other"],
+            ["worker", "--fixture=stage", "--source=/private"],
+            ["sync", "--fixture=stage", "--source=/private"],
             ["worker", "--fixture=stage", "--drive-config=other"],
             ["worker", "--root=state", "--root", "other"],
             ["worker", "--root", "--fixture", "stage"],

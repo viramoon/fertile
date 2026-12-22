@@ -17,7 +17,7 @@ import approved_wheels
 import release_control as protocol
 import release_notices
 from release_bundle import REPO, registry_coverage, require_sources
-from release_identity import digest, require, tree_digest
+from release_identity import RESEARCH_WHEELS, digest, require, tree_digest, verify_research_tools
 
 PATH_MARKERS = (
     b"/home/runner/",
@@ -148,6 +148,9 @@ def payload(directory, metadata):
     )
     for name in ("bin", "static", "finance", "web", "fertile"):
         require(tree_digest(root / name) == identity["sha256"][name], f"incorrect tree {name}")
+    verify_research_tools(root, checkout=REPO)
+    runtime = {row["name"] for row in metadata["wheelhouse"] if row["group"] == "venv"}
+    require(RESEARCH_WHEELS <= runtime, "missing packaged research dependencies")
     for file in (root / "bin").iterdir():
         with file.open("rb") as binary:
             inspect_stream(binary, file.name, service=True)

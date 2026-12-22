@@ -106,6 +106,8 @@ def main():
     services = root / "fertile/deploy/services.yaml"
     # Releases predating the worker may use plain YAML rather than JSON.
     declared = services.read_bytes() if services.is_file() else b""
+    if b'"research_tools"' in declared:
+        release_identity.verify_research_tools(root)
     if b"finance-strategy-sync" in declared:
         check_strategy_artifacts(root)
     if b"host-setup" in declared:

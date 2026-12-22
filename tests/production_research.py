@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 from http.client import HTTPConnection
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import re
 import stat
 import subprocess
 import sys
+from zoneinfo import ZoneInfo
 
 PLANS = "/api/v1/research/plans"
 LIBRARY = "/api/v1/research/library"
@@ -60,6 +62,23 @@ def verify_web(root, entries):
         assert calendar["status"] == "disconnected" and not calendar["events"]
 
 
+def verify_tools(release):
+    # Imports exercise native module linkage and bundled zone data on both
+    # operating systems, including the network-disabled minimal guest.
+    for name in ("apsw", "exchange_calendars", "pyarrow.parquet", "tzdata"):
+        import_module(name)
+    assert ZoneInfo("America/New_York").key == "America/New_York"
+    python = release / "runtime/venv/bin/python"
+    env = {"PATH": os.defpath, "LANG": "C.UTF-8", "FINANCE_PYTHON": str(python)}
+    for command, marker in (
+        ([python, "-I", "-B", release / "web/scripts/research_library.py"], b"--revoke"),
+        ([release / "finance/scripts/finance-macro"], b"audit-seed"),
+        ([python, "-I", "-B", release / "fertile/scripts/research_service.py"], b"status"),
+    ):
+        help_text = subprocess.check_output([*command, "--help"], env=env, timeout=30)
+        assert marker in help_text
+
+
 def verify_registry(release, registry, seed):
     command = [
         release / "runtime/venv/bin/python",
@@ -87,6 +106,7 @@ def verify_registry(release, registry, seed):
     plan = study("preview", registry, document=document)
     assert sha256(plan["canonical"].encode()).hexdigest() == plan["digest"]
     if seed:
+        verify_tools(release)
         assert study("list", registry) == {"items": []}
         record = study("register", registry, document=document)
         assert record["plan"] == plan
@@ -115,6 +135,8 @@ def main():
     assert release == root / "releases" / commit
     assert Path(sys.prefix).resolve() == release / "runtime/venv"
     assert sys.version_info[:2] == (3, 12)
+    toolchain = (release / "fertile/deploy/toolchain.env").read_text().splitlines()
+    assert f"PYTHON_VERSION={sys.version.split()[0]}" in toolchain
     config = (root / "config/runtime.env").read_text().splitlines()
     assert "FERTILE_MARKET_SOURCE=replay" in config
     assert "FERTILE_ENABLE_STRATEGY_SYNC=0" in config

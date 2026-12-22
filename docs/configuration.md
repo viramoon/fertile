@@ -133,9 +133,22 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 
 研究管理员从「量化研究」打开 `/research-library`。Web 通过 `GET /api/v1/research/library` 读取本机快照，按资料截止日和生成时刻展示策略研究、预测核对与原始表格。文件与策略作业数据根互相独立。缺少文件只影响资料库读取。
 
-在私有目录准备经授权的单标签文档 JSON、工作表 CSV 和清单。按[配套 Web 的离线导入说明](https://github.com/viramoon/web/blob/9cde2131d61c1bbded64a75479cf59895984b922/RUNBOOK.md#私有研究资料库)检查目录及来源，在对应版本的 Web 源码检出中运行转换。将生成文件的实际绝对路径写入 `config/runtime.env` 的 `WEB_RESEARCH_LIBRARY_FILE`。输入与输出目录权限为 0700，快照为 0600。主机仅需提供 Web 可读的输出文件。
+**受管资料库 v2** 使用[Web 受控离线导入](https://github.com/viramoon/web/blob/main/docs/library.md)定义的 `library-sources.v2` 清单、结构化 Docs 与 Sheets 导出及独立 `library-access.v1` 许可。按资料身份核对父目录、文档标签或表格 gid、区域、表头、修订、摘要和截止时点。暂存、许可、发布、计算输入各用独立 0700 私有目录，文件 0600。按获准发行版的 Web 提交核对具体格式。下列命令以交付安装的专用运行用户执行，`SOURCE`、`POLICY`、`DEST` 分别为上述清单、许可、阅读快照的绝对路径。先确认输出目录已准备且为空。
 
-首次配置按上节刷新进程配置。后续可在原路径原子替换快照，在页面选择「重新读取」核对截止日、条目数和原件。浏览器不直接拉取或自动同步云端文件。原件另行授权。若要恢复上一批，用保留的上一批导出重新生成。撤下时移除该设置并刷新 Web 配置。
+~~~bash
+umask 077
+bundle=$(readlink -f "${FERTILE_ROOT:-/var/lib/fertile}/current")
+publisher=("$bundle/runtime/venv/bin/python" -I -B "$bundle/web/scripts/research_library.py")
+"${publisher[@]}" --dry-run "$SOURCE" "$DEST" --policy "$POLICY"
+"${publisher[@]}" --publish "$SOURCE" "$DEST" --policy "$POLICY"
+"${publisher[@]}" --verify "$DEST" --policy "$POLICY"
+~~~
+
+核对 `checked`、`published` 或 `unchanged`、`verified` 的计数。`--dry-run` 和 `--verify` 不更改许可状态。仅将 `DEST` 的绝对路径写入 `config/runtime.env` 的 `WEB_RESEARCH_LIBRARY_FILE`。Web 在共享锁内核对整个发布目录，包括 `DEST.readable`、`DEST.versions/index.json`、对应版本归档和状态标记。不得单独复制、替换、清理或恢复快照。原文查看与计算派生分别授权。`--typed` 只适用于已获派生许可的来源，结果另存至独立目录。
+
+首次配置按上节刷新进程配置。后续以同一工具发布并回读，再在页面核对截止日、条目、原件和卡片版本。更新失败时只有仍在许可内并经重新核验的旧版可读，检查 `stale_reason`。若出现 `published_pending_recovery`，先保留现场，使用同一授权输入重发。需要回退时在当前许可下执行 `"${publisher[@]}" --rollback "$VERSION" "$DEST" --policy "$POLICY"`，然后重新验证。撤权时立即停同步、关闭访问并执行 `"${publisher[@]}" --revoke "$DEST"`。收到 `stop_service_required` 时停止对外提供该实例，直至完成持久撤回并确认管理员不可读。原件、暂存、派生资料和备份各自按许可处理。禁止用历史许可恢复访问。
+
+旧版 v1 仍可在完全独立的目录按[单文件兼容步骤](https://github.com/viramoon/web/blob/main/RUNBOOK.md#v1-阅读包兼容入口)转换获准的单标签文档和 CSV。v1 与 v2 不得混用同一输出目录。浏览器不直接拉取或同步云端文件，原件另行授权。
 
 用合成样本验收时，确认未登录的 GET 与 HEAD 均被拒绝，已授权会话能分组阅读并查看未截断的字段，退出后私有内容消失。部署记录只保留验收结论。真实文件、私有地址及页面截图不得进入 Git、日志或 CI 制品。
 

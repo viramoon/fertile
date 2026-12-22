@@ -1,5 +1,11 @@
 {
   "manifest_version": 2,
+  "research_tools": {
+    "library": "web/scripts/research_library.py",
+    "macro": "finance/scripts/finance-macro",
+    "study": "fertile/scripts/research.py",
+    "service": "fertile/scripts/research_service.py"
+  },
   "services": [
     {
       "name": "postgres", "systemd": true, "role": "infrastructure", "startup": "postgres",
