@@ -15,8 +15,8 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from research_recovery import archive, reconcile
-from research_cycle import connected, connection, cycle, qualify, stored
+from research_recovery import archive, reconcile, resume
+from research_cycle import connected, connection, cycle, qualify, stored, wait_idle
 from research_service_config import (
     Blocked,
     ROLES,
@@ -70,6 +70,9 @@ def arguments():
                 "coordination",
             ):
                 sub.add_argument("--" + field, type=Path)
+            sub.add_argument(
+                "--signals-owner", type=int, help="approved exporter UID for the read-only feed"
+            )
             sub.add_argument("--replica", action="store_true", help="isolated evaluator projection")
             sub.add_argument(
                 "--observe-only", action="store_true", help="local verification, no summary upload"
@@ -195,26 +198,35 @@ def stop(role, *, remove=False):
         save(path, {**previous, **disabled})
         if previous.get("mode") == "timer":
             user_units(role, "uninstall" if remove else "stop")
+        wait_idle(role)
         if remove:
             save(path, disabled)
     return {"status": "uninstalled" if remove else "stopped", "history": "retained"}
 
 
-def enable(role, foreground):
+def enable(role, foreground, interrupted=lambda: False):
     with locked(role.home):
         check(not (role.home / "recovery.json").exists(), "reconciliation_required")
         mode = "foreground" if foreground else "timer"
         path = role.home / "enabled.json"
         previous = stored(path, {})
         check(not previous.get("enabled"), "already_enabled")
+        wait_idle(role)
+        resume(role)
         ids = role.transport()
-        qualify(role, online=True, write=True)
+        qualify(
+            role,
+            online=True,
+            write=True,
+            stop=lambda: interrupted() or stored(path, {}) != previous,
+        )
         check(ids == role.transport(), "drive_changed")
         with locked(role.home / "intent", wait=True):
-            check(stored(path, {}) == previous, "stopping")
+            check(not interrupted() and stored(path, {}) == previous, "stopping")
             check(foreground is False or previous.get("mode") != "timer", "uninstall_timer_first")
             if not foreground:
                 user_units(role, "install")
+            resume(role, commit=True)
             save(
                 path,
                 {
@@ -236,6 +248,11 @@ def report(role):
     state = stored(role.home / "status.json", {})
     observed = state.get("observed")
     enabled = connected(role)
+    if enabled:
+        try:
+            load(role.home)
+        except (Blocked, OSError, RuntimeError, ValueError):
+            state.update(status="blocked", reason="installation_changed", next_attempt=None)
     return {
         **state,
         "role": role.role,
@@ -252,7 +269,7 @@ def execute(args):
         initialize(args)
         return {"status": "configured", "role": args.role}
     op = args.operation
-    role = load(args.home, verify=op not in {"status", "stop", "uninstall"})
+    role = load(args.home, control_only=op in {"status", "stop", "uninstall"})
     if op == "status":
         return report(role)
     if op in {"stop", "uninstall"}:
@@ -267,7 +284,7 @@ def execute(args):
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: interrupted.set())
     if op == "start":
-        enable(role, args.foreground)
+        enable(role, args.foreground, interrupted.is_set)
         if not args.foreground:
             return {"status": "timer_enabled"}
     if op == "tick":

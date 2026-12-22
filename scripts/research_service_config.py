@@ -113,15 +113,16 @@ def save(path, value):
 
 
 @contextmanager
-def locked(path, *, wait=False):
+def locked(path, *, wait=False, shared=False):
     """Directory flock outside Finance's state lock. Never lock an SQLite inode."""
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(fd, mode | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError:
             raise Blocked("busy") from None
-        yield
+        yield fd
     finally:
         os.close(fd)
 
@@ -196,6 +197,7 @@ class Profile:
     replica: bool
     observe_only: bool
     offline_host: bool
+    signals_owner: int | None
 
     @property
     def library(self):
@@ -226,6 +228,15 @@ class Profile:
             and (self.source is not None) == sync
             and (self.registry is not None) == (sync and not self.replica)
             and (not sync or self.release is not None)
+            and (
+                self.signals_owner is None
+                or (
+                    self.signals
+                    and self.signals.name == "signals.json"
+                    and type(self.signals_owner) is int
+                    and 0 <= self.signals_owner < 2**32 - 1
+                )
+            )
             and (
                 (not self.signals and not self.offline_host)
                 if self.role == "observer"
@@ -326,13 +337,29 @@ class Profile:
                 private(path, directory=True)
         if self.projection:
             private(self.projection / "research-v2", directory=True)
-        if self.coordination:
+        if self.coordination and not stops:
             # A common, non-writable lock directory can be opened by separate UIDs.
             info = self.coordination.stat()
             check(stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o022, "coordination")
         if self.role != "observer" and not stops:
             private(self.policy)
         check(record(self.root / ".role-volume") == self.marker(), "volume_changed")
+        self.account()
+
+    def account(self, *, bind=False):
+        if self.role not in ("worker", "evaluator"):
+            return
+        marker = self.home / "account.json"
+        if not bind and not marker.exists():
+            return
+        ledger = self.root / "charges.sqlite"
+        check(ledger.is_file(), "account_missing")
+        info = private(ledger)
+        identity = {"inode": info.st_ino, "device": info.st_dev}
+        if marker.exists():
+            check(record(marker) == identity, "account_changed")
+        elif bind:
+            save(marker, identity)
 
     def marker(self):
         return {"role": self.role, "owner": digest(str(self.home).encode())}
@@ -455,6 +482,7 @@ def initialize(args):
         args.replica,
         args.observe_only,
         args.offline_host,
+        args.signals_owner,
     )
     role.validate()
     check(not args.release or args.release.is_absolute(), "unsafe_release")
@@ -489,7 +517,7 @@ def initialize(args):
             check(not any(role.root.iterdir()), "state_not_empty")
         if role.grants.parent != home:
             private(role.grants, directory=True)
-        for directory in (role.root, role.grants, home / "intent"):
+        for directory in (role.root, role.grants, home / "intent", home / "active"):
             if directory.parent == home:
                 directory.mkdir(mode=0o700)
         if not args.policy and role.role != "observer":
@@ -501,7 +529,7 @@ def initialize(args):
         save(profile, expected)
 
 
-def load(home, *, verify=True):
+def load(home, *, verify=True, control_only=False):
     home = external(home)
     private(home, directory=True)
     data = record(home / "profile.json")
@@ -515,6 +543,11 @@ def load(home, *, verify=True):
     }
     role = Profile(**values)
     check(role.home == home, "profile_home")
+    if control_only:
+        # Read and revoke the activation even when a pinned tool or volume was
+        # removed or replaced. These operations need only the private home.
+        check(role.role in ROLES, "role")
+        return role
     role.validate()
     if verify:
         check(role.identity() == data["installation"], "installation_changed")

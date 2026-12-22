@@ -57,6 +57,8 @@ def exercise(release, base, entry):
     coordination = Local(base / "shared-lock")
     roles = {
         "publisher": ["publish", "report"],
+        "worker-crash": ["research"],
+        "worker-spare": ["research"],
         "worker-one": ["research"],
         "worker-two": ["research"],
         "evaluator": ["publish", "report", "research", "holdout"],
@@ -95,7 +97,7 @@ def exercise(release, base, entry):
 
     def service(role, op, *options, expected=0):
         argv = [sys.executable, "-I", "-B", entry, op, "--home", base / role, *options]
-        if op == "start":
+        if op == "start" and expected == 0:
             return subprocess.Popen(
                 argv, cwd=base, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
             )
@@ -191,7 +193,8 @@ def exercise(release, base, entry):
         require(service(role, "status")["status"] == "disabled", "opt-in violated")
 
     for role in roles:
-        initialize(role)
+        if role != "worker-spare":
+            initialize(role)
     started = {}
 
     def start(role):
@@ -231,6 +234,23 @@ def exercise(release, base, entry):
             and not (inputs.root / hidden).exists(),
             "publication dependencies or holdout isolation",
         )
+        # Terminate only the synthetic scheduler while a claimed event is
+        # still in rclone. No transfer may outlive successful stop.
+        start("worker-crash")
+        paused = remote.root / "blocked-claim"
+        wait("worker-crash", paused.exists, 90, "worker claim")
+        daemon = started.pop("worker-crash")
+        daemon.kill()
+        daemon.communicate(timeout=10)
+        service("worker-crash", "stop")
+        (remote.root / "resume-claim").touch()
+        with closing(sqlite3.connect(base / "worker-crash/state/charges.sqlite")) as db:
+            require(
+                db.execute("SELECT count(*) FROM charges").fetchone()[0] == 1
+                and db.execute("SELECT count(*) FROM outbox WHERE sent=0").fetchone()[0] >= 1,
+                "interrupted operation lost its charge",
+            )
+        require(not list(outputs.root.glob("v2-event-*")), "orphaned transfer")
         start("worker-one")
         wait(
             "worker-one",
@@ -239,6 +259,10 @@ def exercise(release, base, entry):
             "first worker",
         )
         stop("worker-one")
+        worker_archive = Local(base / "archives").root / "worker-snapshot"
+        worker_anchor = Local(base / "anchors").root / "worker-latest"
+        worker_options = ["--snapshot", worker_archive, "--checkpoint", worker_anchor]
+        service("worker-one", "backup", *worker_options)
         start("worker-two")
         wait(
             "worker-two",
@@ -275,6 +299,21 @@ def exercise(release, base, entry):
             read(base / "observer/state" / f"inspection-{spec.key}.json")["report"] == report,
             "wrong brief",
         )
+        # A second, unrelated worker's accepted attempts are real but must
+        # not be attributed to the original local budget during recovery.
+        initialize("worker-spare")
+        service("worker-spare", "restore", *worker_options)
+        service("worker-spare", "reconcile")
+        with closing(sqlite3.connect(base / "worker-spare/state/charges.sqlite")) as db:
+            require(
+                db.execute("SELECT count(*) FROM charges").fetchone()[0] == 1,
+                "unrelated work consumed the restored local budget",
+            )
+        start("worker-spare")
+        wait("worker-spare", lambda: status("worker-spare").get("status") == "idle", 90, "resume")
+        stop("worker-spare")
+        refused = service("worker-one", "start", "--foreground", expected=2)
+        require(refused.get("reason") == "checkpoint_mismatch", "forked a cold checkpoint")
         # Take a cold snapshot. Simulate loss of the evaluator and require a
         # successful transport reconciliation before any new activation.
         stop("evaluator")
@@ -285,6 +324,16 @@ def exercise(release, base, entry):
         initialize("evaluator-restored")
         service("evaluator-restored", "restore", *options)
         require(service("evaluator-restored", "status")["reconciliation_required"], "restore guard")
+        ledger = base / "evaluator-restored/state/charges.sqlite"
+        saved = base / "interrupted-ledger"
+        ledger.rename(saved)
+        blocked = service("evaluator-restored", "reconcile", expected=2)
+        require(
+            blocked["reason"] == "restored_history_changed"
+            and service("evaluator-restored", "status")["reconciliation_required"],
+            "missing local ledger accepted",
+        )
+        saved.rename(ledger)
         service("evaluator-restored", "reconcile")
         require(not service("evaluator-restored", "status")["enabled"], "unexpected activation")
         with closing(sqlite3.connect(base / "evaluator-restored/state/charges.sqlite")) as db:
@@ -298,22 +347,25 @@ def exercise(release, base, entry):
         # Removal of ordinary approvals and a stale health source must not delay a stop.
         (base / "publisher/grants" / (spec.key + ".json")).unlink()
         (base / "publisher/signals.json").unlink()
-        registry(
-            "control", {"digest": spec.key, "expected_revision": 0, "action": "cancel", "value": 0}
-        )
-        wait(
-            "publisher",
-            lambda: bool(list(inputs.root.glob("v2-control-*"))),
-            90,
-            "cancel propagation",
-        )
+        # Hold the same lock as a slow evaluator summary throughout the stop.
+        with coordination.locked():
+            registry(
+                "control",
+                {"digest": spec.key, "expected_revision": 0, "action": "cancel", "value": 0},
+            )
+            wait(
+                "publisher",
+                lambda: bool(list(inputs.root.glob("v2-control-*"))),
+                90,
+                "cancel propagation",
+            )
         require((remote.root / "read-by-id").exists(), "no content-ID verification")
         with closing(sqlite3.connect(base / "evaluator/state/charges.sqlite")) as db:
             require(
                 db.execute("SELECT COUNT(*) FROM reveals").fetchone()[0] == 1, "disclosure history"
             )
         print(
-            "PASS synthetic isolated transfer, lost reply, empty workers, protected final, report and stop"
+            "PASS isolated transfer, lost reply, crash, cold workers, final, ledger recovery and stop"
         )
     finally:
         for role in list(started):

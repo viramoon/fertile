@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # 仅由 dev.sh 和 dev-doctor.sh 在 colab 或 research-node 范围内加载，调用方已读取 deploy/toolchain.env。
+: "${scope:?通过 dev.sh 或 dev-doctor.sh 选择环境}"
 colab_base="$FERTILE_ROOT/tools/$scope"
 colab_uv="$colab_base/uv-$UV_VERSION/uv"
 if [[ $scope == research-node ]]; then

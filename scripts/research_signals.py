@@ -4,11 +4,12 @@ import ctypes
 import os
 from pathlib import Path
 import platform
+import stat
 import subprocess
 import tempfile
 import time
 
-from research_service_config import Blocked, check, record, save
+from research_service_config import Blocked, check, decode, external, record, save
 
 
 def clock_error():
@@ -71,7 +72,63 @@ def delay(root):
     return (time.monotonic_ns() - start + 999999) // 1000000
 
 
-def observe(role, key, ids):
+def monitor_directory(path, owner):
+    info = external(path).lstat()
+    check(
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == owner
+        and stat.S_IMODE(info.st_mode) == 0o2750,
+        "monitor_permissions",
+    )
+    return info
+
+
+def signal_input(role, now):
+    if role.signals_owner is None:
+        supplied = record(role.signals)
+        check(supplied.pop("schema", None) == "research-signals.v1", "signals_schema")
+        return supplied
+    # This is the only supported group-readable input. Its directory and inode
+    # must be owned by the explicitly pinned producer and closed to group writes.
+    path = external(role.signals)
+    parent = monitor_directory(path.parent, role.signals_owner)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        check(
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1
+            and info.st_size <= 4096
+            and info.st_uid == parent.st_uid
+            and info.st_gid == parent.st_gid
+            and stat.S_IMODE(info.st_mode) == 0o640,
+            "monitor_permissions",
+        )
+        supplied = decode(stream.read(4097))
+    check(
+        type(supplied) is dict and supplied.pop("schema", None) == "research-signals.v2",
+        "signals_schema",
+    )
+    if supplied.get("authorized") is False:
+        reason = supplied.get("reason")
+        raise Blocked(
+            reason
+            if reason
+            in {
+                "protection",
+                "signals_stale",
+                "permission",
+                "data_stale",
+                "clock_unsynchronized",
+                "user_activity_unknown",
+            }
+            else "monitor_unavailable"
+        )
+    until = supplied.pop("valid_until", None)
+    check(type(until) is int and now < until <= now + 900, "signals_stale")
+    return supplied
+
+
+def sample(role, key, ids):
     """Refresh from an authorized supervisor feed or a dedicated offline compute host."""
     role.locations()
     _, grant = role.approve(key, ids)
@@ -95,12 +152,11 @@ def observe(role, key, ids):
         # The trusted writer is outside the request/transport boundary. Its original
         # timestamp and vetoes cannot be overwritten by a newer local OS sample.
         try:
-            supplied = record(role.signals)
+            supplied = signal_input(role, now)
         except FileNotFoundError:
             raise Blocked("signals_missing") from None
         check(
-            supplied.pop("schema", None) == "research-signals.v1"
-            and set(supplied)
+            set(supplied)
             == {
                 "observed",
                 "clock_error",
@@ -131,6 +187,24 @@ def observe(role, key, ids):
             "signals_schema",
         )
         supplied["feed_age_ms"] += 1000 * (now - observed)
+    return supplied
+
+
+def admission(role, current):
+    check(current["authorized"] is True, "permission")
+    for veto, code in (
+        (current["protected"], "protection"),
+        (current["user_active"], "user_active"),
+        (not current["fresh"], "data_stale"),
+        (current["clock_error"] > record(role.policy)["max_clock_error"], "clock_error"),
+    ):
+        if veto:
+            return code
+    return None
+
+
+def observe(role, key, ids):
+    supplied = sample(role, key, ids)
     supplied.update(
         io_ms=delay(role.root),
         mounted=True,

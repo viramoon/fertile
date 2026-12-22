@@ -4,13 +4,14 @@ from collections import Counter
 from configparser import Error as ConfigError
 from pathlib import Path
 import os
-import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 
 import research
+import research_process
 from research_service_config import (
     Blocked,
     KEY,
@@ -23,7 +24,7 @@ from research_service_config import (
     record,
     save,
 )
-from research_signals import observe
+from research_signals import admission, observe, sample
 
 
 def stored(path, fallback):
@@ -42,35 +43,37 @@ def connected(role):
     return value if value.get("enabled") is True else {}
 
 
-def terminate(child):
-    try:
-        os.killpg(child.pid, signal.SIGTERM)
+def wait_idle(role):
+    # The lock belongs to the guardian until the whole operation group has
+    # exited. Never announce a successful stop while a transfer remains alive.
+    deadline = time.monotonic() + 15
+    while True:
         try:
-            child.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            pass
-        # rclone or the isolated worker may still be in the process group.
-        os.killpg(child.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    child.wait(timeout=5)
+            with locked(role.home / "active"):
+                return
+        except Blocked:
+            check(time.monotonic() < deadline, "shutdown_pending")
+            time.sleep(0.1)
 
 
 def invoke(role, command, *, timeout, stop, heartbeat=None, interval=10):
     argv, env = command
     due = time.monotonic() + interval
     deadline = time.monotonic() + timeout
-    check(not stop(), "stopping")
     with tempfile.TemporaryFile(dir=role.home) as output:
-        child = subprocess.Popen(
-            argv,
-            env=env,
-            cwd=role.home,
-            stdin=subprocess.DEVNULL,
-            stdout=output,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        with locked(role.home / "active", shared=True) as activity:
+            expected = research_process.generation(role.home)
+            check(not stop(), "stopping")
+            child = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-S", research_process.__file__, expected, *argv],
+                env=env,
+                cwd=role.home,
+                stdin=subprocess.PIPE,
+                stdout=output,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                pass_fds=(activity,),
+            )
         try:
             while True:
                 remaining = deadline - time.monotonic()
@@ -84,8 +87,11 @@ def invoke(role, command, *, timeout, stop, heartbeat=None, interval=10):
                         heartbeat()
                         due = time.monotonic() + interval
         finally:
-            if child.poll() is None:
-                terminate(child)
+            # EOF is also delivered on SIGKILL or abrupt scheduler shutdown.
+            if child.stdin is not None:
+                child.stdin.close()
+            child.wait(timeout=8)
+        check(not stop(), "stopping")
         check(output.tell() <= 4 * 1024**2, "oversized_response")
         output.seek(0)
         raw = output.read()
@@ -101,6 +107,13 @@ def invoke(role, command, *, timeout, stop, heartbeat=None, interval=10):
                 "sample_cadence",
                 "rclone_copyid",
                 "drive_probe",
+                "permission",
+                "drive_changed",
+                "signals_missing",
+                "signals_stale",
+                "signals_schema",
+                "grant_expired",
+                "missing_grant",
                 "drive_root",
                 "registry_mismatch",
                 "publication_missing",
@@ -154,9 +167,9 @@ def finance(role, op, *args, stop, heartbeat=None):
     return invoke(role, cmd, timeout=timeout, stop=stop, heartbeat=heartbeat, interval=interval)
 
 
-def qualify(role, online=False, *, write=False):
+def qualify(role, online=False, *, write=False, stop=lambda: False):
     role.locations()
-    bridge(role, "runtime")
+    bridge(role, "runtime", stop=stop)
     ids = role.transport()
     approved = []
     blocked = Counter()
@@ -169,16 +182,19 @@ def qualify(role, online=False, *, write=False):
         except (ValueError, TypeError, OSError):
             blocked["grant_invalid"] += 1
     check(approved, next(iter(blocked), "missing_grant"))
+    veto = None
     if role.role != "observer":
-        # A stale or absent producer cannot be compensated for by a current OS sample.
-        observe(role, approved[0], ids)
+        # Authorization is required even for the remote write challenge. Other
+        # resource vetoes are reported separately and defer actual computation.
+        veto = admission(role, sample(role, approved[0], ids))
     if online:
-        bridge(role, "connect" if write else "read")
+        bridge(role, "connect" if write else "read", approved[0], stop)
         check(ids == role.transport(), "drive_changed")
     return {
         "status": "ready",
         "approved": len(approved),
         "blocked": dict(blocked),
+        "work_deferred": veto,
         "online": online,
     }
 
@@ -217,9 +233,9 @@ def waiting(root):
 
 
 def publication(role, key, options, stop, refresh):
+    if role.replica:
+        bridge(role, "projection", key, stop)
     with locked(role.coordination or role.projection / "research-v2"):
-        if role.replica:
-            bridge(role, "projection", key, stop)
         flags = []
         if role.role == "evaluator":
             flags = ["--verify", "--verify-existing"]
@@ -283,17 +299,26 @@ def turn(role, key, path, ids, stop):
             stop=stop,
         )
         current = record(role.root / "sample.json")
-        for veto, code in (
-            (not current["authorized"], "permission"),
-            (current["protected"], "protection"),
-            (current["user_active"], "user_active"),
-            (not current["fresh"], "data_stale"),
-            (current["clock_error"] > record(role.policy)["max_clock_error"], "clock_error"),
-        ):
-            check(not veto, code)
+        veto = admission(role, current)
+        if veto:
+            raise Blocked(veto)
 
     measure()
     decision = bridge(role, "gate", stop=stop)
+    policy = record(role.policy)
+    age = policy["max_sample_age"]
+    count = policy["healthy_samples"]
+    check(5 <= age <= 900 and 2 * (count - 1) < age, "sample_cadence")
+    # A short freshness window may not span enough timer turns. Gather further
+    # observations within this bounded turn. Finance rejects reused timestamps.
+    deadline = time.monotonic() + min(age, 2 * count)
+    while (
+        decision.get("reason") == "observing" and age < count * 20 and time.monotonic() < deadline
+    ):
+        check(not stop(), "stopping")
+        time.sleep(0.5)
+        measure()
+        decision = bridge(role, "gate", stop=stop)
     if decision["action"] != "accept":
         reason = decision.get("reason")
         if reason in {
@@ -364,8 +389,9 @@ def select(role, ids, state, stop):
         if not (inbox / "requests.sqlite").exists():
             check(not state.get("registered"), "registry_missing")
             return None
-        with locked(role.coordination or inbox):
-            receipt = finance(role, "sync", "--registry", role.registry, "--stops-only", stop=stop)
+        # Stop-only writes are serialized by this publisher's turn and Finance
+        # root. They never wait for another role's projection or summary lock.
+        receipt = finance(role, "sync", "--registry", role.registry, "--stops-only", stop=stop)
         check(receipt.get("stops") == "synchronized", "stop_unconfirmed")
         state["last_controls"] = int(time.time())
         view = finance(role, "list", role.registry, stop=stop)
@@ -398,7 +424,12 @@ def select(role, ids, state, stop):
     pending[key] = {"failures": failures, "next": now + min(900, 15 * 2 ** (failures - 1))}
     save(queue, {"cursor": key, "pending": pending})
     try:
-        result = turn(role, key, allowed[key], ids, stop)
+        try:
+            result = turn(role, key, allowed[key], ids, stop)
+        except Blocked as reason:
+            if str(reason) != "observing":
+                raise
+            result = "warming"
         delay = (
             60
             if result in {"idle", "observed", "complete", "expired", "paused", "cancelled"}
@@ -419,6 +450,7 @@ def cycle(role, interrupted=lambda: False):
         enabled = connected(role)
         if not enabled:
             return {"status": "disabled"}
+        wait_idle(role)
         state = stored(status, {})
         now = int(time.time())
 
@@ -440,6 +472,8 @@ def cycle(role, interrupted=lambda: False):
             state.update(failures=0, retry_after=0)
             if result == "waiting":
                 state["status"] = "waiting"
+            elif result == "warming":
+                state.update(status="warming", reason="observing")
             else:
                 state.update(status=result or "empty", reason=None, last_success=int(time.time()))
                 if not result:

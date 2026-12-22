@@ -14,6 +14,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from research_service_config import Blocked, DRIVES, check, digest, encode, load, private, record
+from research_signals import admission, sample
 
 
 def research(module):
@@ -45,7 +46,11 @@ def check_runtime(role):
         raise Blocked("incompatible_runtime") from None
     if role.role != "observer":
         policy = research("resources").Policy(**record(role.policy))
-        check(5 <= policy.max_sample_age <= 900, "sample_cadence")
+        check(
+            5 <= policy.max_sample_age <= 900
+            and (policy.healthy_samples - 1) * 2 < policy.max_sample_age,
+            "sample_cadence",
+        )
         if policy.protect_market:
             try:
                 import_module("exchange_calendars").get_calendar("XNYS")
@@ -61,10 +66,19 @@ def check_runtime(role):
     return {"status": "compatible"}
 
 
-def probe(role, state, *, write):
+def probe(role, state, key, *, write):
     """List both roots. Prove writes with fresh, read-by-ID challenges on approved roots only."""
+    ids = role.transport()
+
+    def authorized():
+        check(role.transport() == ids, "drive_changed")
+        role.approve(key, ids)
+        if role.role != "observer":
+            admission(role, sample(role, key, ids))
+
     for remote in DRIVES:
         area = research("storage").Drive(state, role.drive, remote)
+        area.check = authorized
         try:
             result = json.loads(area._call("lsjson", area.remote, "--stat", "--metadata"))
             # rclone StatJSON synthesizes the remote root after listing it. Its
@@ -205,9 +219,12 @@ def reconcile(role, ex):
                         "SELECT revision,action,value,created FROM controls WHERE digest=? ORDER BY revision",
                         (key,),
                     ).fetchall()
+                    changes = [(c.revision, c.action, c.value, c.created) for c in remote.changes]
+                    # A private replica may have stopped before a later pause.
+                    # It cannot write controls and must extend this exact prefix
+                    # before a future verification. The primary must match fully.
                     check(
-                        rows
-                        == [(c.revision, c.action, c.value, c.created) for c in remote.changes],
+                        rows == (changes[: len(rows)] if role.replica else changes),
                         "control_conflict",
                     )
     if role.role == "evaluator":
@@ -238,9 +255,16 @@ def launch(home, operation, key):
             monitor = research("resources").Monitor(
                 state, role.policy, role.root / "sample.json", isolated=False
             )
-            return asdict(monitor.check())
+            decision = monitor.check()
+            if decision.action == "accept" and role.role in ("worker", "evaluator"):
+                # Bind the local cost ledger before any worker can claim, even
+                # if the scheduler dies before it receives the worker's result.
+                ex = research("exchange").Exchange.connect(state, role.drive, None)
+                research("ledger").Ledger(ex, None).close()
+                role.account(bind=True)
+            return asdict(decision)
         if operation in {"read", "connect"}:
-            return probe(role, state, write=operation == "connect")
+            return probe(role, state, key, write=operation == "connect")
         ex = research("exchange").Exchange.connect(state, role.drive, None)
         if operation == "projection":
             return prepare_projection(role, ex, key)

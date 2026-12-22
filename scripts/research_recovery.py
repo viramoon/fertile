@@ -5,12 +5,13 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import sqlite3
 import tempfile
 import time
 
-from research_cycle import bridge, connected, connection, stored
+from research_cycle import bridge, connected, connection, stored, wait_idle
 from research_service_config import (
     Blocked,
     check,
@@ -135,12 +136,90 @@ def transfer(src, dest):
     dest.chmod(0o600)
 
 
+def linked(role, anchor, checkpoint, *, restored=None):
+    # Distinct local custodians of the same snapshot must not be able to
+    # resume independently, even before either one has uploaded an event.
+    binding = {
+        **checkpoint,
+        "anchor": str(anchor),
+        "custodian": secrets.token_hex(32),
+        "restored": str(restored) if restored else None,
+        "reconciled": restored is None,
+    }
+    # Losing the home-side link must not silently opt a previously sealed
+    # ledger out of the cold-recovery protocol.
+    save(role.root / ".checkpoint", {"bound": True})
+    save(role.home / "checkpoint.json", binding)
+
+
+def binding_for(role):
+    binding = stored(role.home / "checkpoint.json", {})
+    check(bool(binding) == (role.root / ".checkpoint").exists(), "checkpoint_mismatch")
+    if binding:
+        check(binding.get("reconciled") is True, "reconciliation_required")
+    return binding
+
+
+def check_seal(binding, anchor):
+    check(binding.get("anchor") == str(anchor), "checkpoint_mismatch")
+    current = record(anchor)
+    sealed = {"latest": binding["latest"]}
+    active = {**sealed, "active": binding["custodian"]}
+    check(current in (sealed, active), "checkpoint_mismatch")
+    return current, active
+
+
+def verify_restored(role, binding):
+    # Never rely on a successful restore from an earlier process. Locking,
+    # validating the trusted manifest again and checking SQLite sidecars guard
+    # against subsequent loss, replacement and partially committed writes.
+    target = Path(binding["restored"])
+    private(target, directory=True)
+    raw = read(target / "history.json", 32 * 1024**2)
+    check(digest(raw) == binding["latest"], "checkpoint_mismatch")
+    for name, identity in decode(raw)["files"].items():
+        dest = source(role, name)
+        check(dest.is_file() and fingerprint(dest) == identity, "restored_history_changed")
+        if dest.suffix == ".sqlite":
+            check(
+                not any(
+                    os.path.lexists(str(dest) + suffix) for suffix in ("-wal", "-shm", "-journal")
+                ),
+                "restored_history_changed",
+            )
+
+
+def resume(role, *, commit=False):
+    binding = binding_for(role)
+    if not binding:
+        return
+    anchor = external(Path(binding["anchor"]))
+    private(anchor.parent, directory=True)
+    with locked(anchor.parent):
+        current, active = check_seal(binding, anchor)
+        if current == active:
+            return
+        if binding["restored"]:
+            with locked(role.root):
+                verify_restored(role, binding)
+        # This cold point is unusable for any further restore as soon as the
+        # original or one recovered role can incur costs, including offline
+        # charges. Only that role may subsequently seal a fresh stopped backup.
+        if commit:
+            save(anchor, active)
+
+
 def backup(role, target, anchor):
     unchanged(role, target, anchor)
     check(not (role.home / "recovery.json").exists(), "reconciliation_required")
     check(not os.path.lexists(target), "archive_exists")
-    previous = stored(role.home / "checkpoint.json", {})
-    check(previous == stored(anchor, {}), "checkpoint_mismatch")
+    previous = binding_for(role)
+    if previous:
+        current, active = check_seal(previous, anchor)
+        if previous["restored"] and current != active:
+            verify_restored(role, previous)
+    else:
+        check(not os.path.lexists(anchor), "checkpoint_mismatch")
     with tempfile.TemporaryDirectory(dir=target.parent) as name:
         folder = Path(name) / "snapshot"
         folder.mkdir(mode=0o700)
@@ -175,8 +254,8 @@ def backup(role, target, anchor):
                 flush(child)
         folder.rename(target)
         flush(target.parent)
+        linked(role, anchor, checkpoint)
         save(anchor, checkpoint)
-        save(role.home / "checkpoint.json", checkpoint)
     return {"status": "backed_up", "files": len(files)}
 
 
@@ -202,14 +281,16 @@ def restore(role, target, anchor):
         check(fingerprint(target / name) == identity, "archive_integrity")
     # The pending marker precedes all writes and survives interruption. A repeated
     # restore may finish the same bytes, never replace known history.
+    progress = {"checkpoint": checkpoint, "anchor": str(anchor), "restored": str(target)}
     if waiting.exists():
-        check(record(waiting)["checkpoint"] == checkpoint, "restore_in_progress")
+        pending = record(waiting)
+        check(all(pending.get(k) == v for k, v in progress.items()), "restore_in_progress")
     else:
         check(
             not any(inventory(role)) and not (role.home / "checkpoint.json").exists(),
             "restore_requires_fresh_role",
         )
-        save(waiting, {"checkpoint": checkpoint, "ready": False})
+        save(waiting, {**progress, "ready": False})
     for name, identity in files.items():
         dest = source(role, name)
         dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -225,14 +306,17 @@ def restore(role, target, anchor):
                 temp.replace(dest)
                 flush(dest.parent)
         check(fingerprint(dest) == identity, "restore_conflict")
-    save(role.home / "checkpoint.json", checkpoint)
-    save(waiting, {"checkpoint": checkpoint, "ready": True})
+    linked(role, anchor, checkpoint, restored=target)
+    save(waiting, {**progress, "ready": True})
     return {"status": "reconciliation_required", "files": len(files)}
 
 
 def archive(role, operation, target, anchor):
     with ExitStack() as stack:
         stack.enter_context(locked(role.home))
+        wait_idle(role)
+        private(anchor.parent, directory=True)
+        stack.enter_context(locked(anchor.parent))
         stack.enter_context(locked(role.root))
         if role.projection:
             stack.enter_context(locked(role.coordination or role.projection / "research-v2"))
@@ -242,13 +326,36 @@ def archive(role, operation, target, anchor):
 
 
 def reconcile(role):
-    with locked(role.home):
+    with ExitStack() as stack:
+        stack.enter_context(locked(role.home))
+        wait_idle(role)
         pending = role.home / "recovery.json"
-        check(not connected(role) and record(pending)["ready"], "recovery_incomplete")
+        status = record(pending)
+        check(not connected(role) and status["ready"] is True, "recovery_incomplete")
+        marker = record(role.home / "checkpoint.json")
+        anchor = external(Path(marker["anchor"]))
+        private(anchor.parent, directory=True)
+        stack.enter_context(locked(anchor.parent))
+        if role.projection:
+            stack.enter_context(locked(role.coordination or role.projection / "research-v2"))
+        check(
+            status["anchor"] == marker["anchor"]
+            and status["restored"] == marker["restored"]
+            and status["checkpoint"] == {"latest": marker["latest"]} == record(anchor),
+            "checkpoint_mismatch",
+        )
         check(role.approvals(), "missing_grant")
+        with locked(role.root):
+            verify_restored(role, marker)
         bridge(role, "runtime")
         result = bridge(role, "reconcile")
         check(result["status"] == "reconciled", "reconciliation_required")
-        pending.unlink()
-        flush(role.home)
+        with locked(role.root):
+            verify_restored(role, marker)
+            check(status["checkpoint"] == record(anchor), "checkpoint_mismatch")
+            if (role.root / "charges.sqlite").exists():
+                role.account(bind=True)
+            save(role.home / "checkpoint.json", {**marker, "reconciled": True})
+            pending.unlink()
+            flush(role.home)
         return result

@@ -102,9 +102,10 @@ case $scope in
     source deploy/toolchain.env
     source scripts/colab-tools.sh
     if [[ $scope == research-node ]]; then
-      [[ $(git -C finance rev-parse HEAD) == "$(git rev-parse HEAD:finance)" ]] &&
-        git -C finance diff --quiet HEAD -- python pyproject.toml uv.lock .python-version ||
+      if [[ $(git -C finance rev-parse HEAD) != "$(git rev-parse HEAD:finance)" ]] ||
+          ! git -C finance diff --quiet HEAD -- python pyproject.toml uv.lock .python-version; then
         fail '请用已审核提交锁定的 Finance 源码准备计算节点'
+      fi
       install_research_tools
       printf '计算节点依赖已安装，尚未启用同步。请在当前终端执行\n  source %q\n' "$env_file"
       exit 0

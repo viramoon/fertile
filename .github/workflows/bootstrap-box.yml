@@ -26,7 +26,7 @@ jobs:
         run: |
           just --fmt --check
           just --list
-          shellcheck -x scripts/dev.sh scripts/dev-doctor.sh scripts/bootstrap-box.sh scripts/colab-tools.sh tests/colab-setup.sh
+          shellcheck -x scripts/dev.sh scripts/dev-doctor.sh scripts/bootstrap-box.sh scripts/colab-tools.sh tests/colab-setup.sh tests/research-node-setup.sh
           python3 -B tests/dev_setup_test.py -v
   bootstrap:
     runs-on: ubuntu-24.04

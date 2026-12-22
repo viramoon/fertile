@@ -44,14 +44,14 @@ SERVICE="$PWD/scripts/research_service.py"
 python3 -I -B "$SERVICE" init --home "$ROLE_HOME" --role worker --offline-host
 ```
 
-**开发机**先由部署方提供上述只读构建、私有输入与对应访问边界。发布身份运行下面的命令。此处 `SIGNALS` 是获准采样端独立维护的本机文件。
+**开发机**先由部署方提供上述只读构建、私有输入与对应访问边界。发布身份运行下面的命令。先[配置巡检导出器](#在共用开发机接入现有巡检)，按部署方提供的 `SIGNALS` 和 `MONITOR_UID` 接入。
 
 ```bash
 export ROLE_HOME="$HOME/study-publisher"
 SERVICE="$CANDIDATE/fertile/scripts/research_service.py"
 python3 -I -B "$SERVICE" init --home "$ROLE_HOME" --role publisher \
   --release "$CANDIDATE" --registry "$FERTILE_RESEARCH_ROOT" \
-  --source "$DEVELOPMENT" --signals "$SIGNALS" --coordination "$COORDINATION"
+  --source "$DEVELOPMENT" --signals "$SIGNALS" --signals-owner "$MONITOR_UID" --coordination "$COORDINATION"
 ```
 
 开发机的**独立评价身份**使用同版构建并执行以下命令。该身份没有主收件箱访问权。
@@ -60,7 +60,7 @@ python3 -I -B "$SERVICE" init --home "$ROLE_HOME" --role publisher \
 export ROLE_HOME="$HOME/study-evaluator"
 SERVICE="$CANDIDATE/fertile/scripts/research_service.py"
 python3 -I -B "$SERVICE" init --home "$ROLE_HOME" --role evaluator \
-  --release "$CANDIDATE" --source "$HOLDOUT" --signals "$SIGNALS" \
+  --release "$CANDIDATE" --source "$HOLDOUT" --signals "$SIGNALS" --signals-owner "$MONITOR_UID" \
   --replica --coordination "$COORDINATION"
 ```
 
@@ -70,7 +70,7 @@ python3 -I -B "$SERVICE" init --home "$ROLE_HOME" --role evaluator \
 
 `init` 创建 `research-service.v1` 配置、私有状态、默认 `policy.json` 与空的 `grants` 目录，相同参数可重复。也可在初始化时用 `--policy`、`--grants`、`--drive-config` 指向互不嵌套的专有路径。策略使用 Finance `Policy` 格式。默认保护美股时段及前后 30 分钟，至少保留 2 GiB 空盘、1 GiB 内存，要求两次健康样本，样本最多 60 秒，单次 600 秒，每请求本地上限 16 次并限制本地输入、存储与 CPU 消耗。保留 GPU 关闭。策略可以进一步收紧。全局严格排他 `exclusive` 无所有权证明时保持受阻。
 
-专用离线主机读取 Linux 内核 NTP 误差和 logind 整机空闲信号。授权及快照到期仍有约束。缺系统总线、未知空闲、时钟失步时不得假定可接单。共用主机需用 `--signals` 接入已批准、独立持续刷新的业务监视器，每次原子写入一个私有 `research-signals.v1` JSON 对象。
+专用离线主机读取 Linux 内核 NTP 误差和 logind 整机空闲信号。授权及快照到期仍有约束。缺系统总线、未知空闲、时钟失步时不得假定可接单。共用开发机推荐接入下节巡检导出器。已有独立批准的同身份生产者也可仅指定 `--signals`，每次原子写入一个私有 `research-signals.v1` JSON 对象。
 
 | 字段 | 来源与单位 |
 | --- | --- |
@@ -81,6 +81,58 @@ python3 -I -B "$SERVICE" init --home "$ROLE_HOME" --role evaluator \
 | backlog、decision_ms | 积压时延、决策延迟，非负整数毫秒 |
 
 服务独立检查路径、卷标和审批，实测本地落盘延迟，保留业务时间戳并累计数据时延。每轮和长操作中调用 Finance `measure` 更新 CPU、内存、交换和磁盘样本。监视器离线、信号过期、盘失联、时钟或负载异常就让出。手工续写健康时间会掩盖断流，禁止使用。没有可信业务生产者的共用机保持关闭。
+
+### 在共用开发机接入现有巡检
+
+在本机[巡检](../ops/monitoring.md)所在的运行身份下启动[只读导出器](../scripts/research_signal_export.py)。只支持已批准的开发机配置。巡检必须确认主管进程、Finance API、采集器和行情正常，明确报告实时决策、Gateway、账户进程均已禁用，且无 Paper 试验。未知状态一律拒绝。导出器不读交易数据库，不访问账户、Google 或外网。
+
+部署方准备单独的读取组和空目录 `SIGNAL_DIR`。目录属主为巡检身份，属组仅包含获准研究读取者，权限 2750。无须把研究身份加入业务服务组。选用可跨重启使用且位于源码、发布、运行数据与备份之外的绝对路径。巡检用户持有私有文件 `SIGNAL_APPROVAL`，权限 0600。审批方签发 `research-monitor.v1` JSON 对象，字段恰为下表各项。缺失、撤销和过期均拒绝。
+
+| 字段 | 含义 |
+| --- | --- |
+| schema、profile | 固定为 `research-monitor.v1`、`development` |
+| authorized、expires_at | 明确批准的布尔值和到期 UTC 秒。无默认授权 |
+| max_age | 允许的原始样本有效期，5 至 900 秒，必须覆盖采样周期。推荐 60 秒配 30 秒巡检 |
+| max_feed_age_ms | 可接受的行情年龄上限，1,000 至 86,400,000 毫秒。由业务负责人按来源批准 |
+
+使用经核验的实际发布路径。以下示例由巡检用户执行，`MONITOR_ROOT` 指向该用户现有的巡检实例。各变量只使用无空格及特殊字符的绝对路径。先验证单次导出，再运行同一命令加 `--follow`。
+
+```bash
+EXPORT="$CANDIDATE/fertile/scripts/research_signal_export.py"
+SAMPLES="$MONITOR_ROOT/logs/healthwatch/samples.jsonl"
+"$CANDIDATE/runtime/venv/bin/python" -I -B "$EXPORT" \
+  --samples "$SAMPLES" --approval "$SIGNAL_APPROVAL" --output "$SIGNAL_DIR"
+```
+
+显式启用开机接续时，在巡检身份的用户管理器安装以下单元。非 systemd 主机用独立 supervisord 进程管理相同的前台命令，停用时先撤销许可，再停导出器。
+
+```bash
+umask 077
+mkdir -p "$HOME/.config/systemd/user"
+(
+set -o noclobber
+cat > "$HOME/.config/systemd/user/fertile-research-signals.service" <<EOF
+[Unit]
+Description=Approved healthwatch signal export
+[Service]
+ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin $CANDIDATE/runtime/venv/bin/python -I -B $EXPORT --samples $SAMPLES --approval $SIGNAL_APPROVAL --output $SIGNAL_DIR --follow
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=15s
+StandardOutput=null
+StandardError=null
+[Install]
+WantedBy=default.target
+EOF
+)
+systemctl --user daemon-reload
+systemctl --user enable --now fertile-research-signals.service
+```
+
+每 5 秒读取一次最新完整巡检记录，保留原始时间，读取 logind 空闲信号和内核时钟误差，过期按审批、巡检、行情三个期限中最早的一个判定。积压按巡检超过应有周期的延迟计算，决策延迟只在明确没有执行队列的开发配置中为零。导出器原子写入 `$SIGNAL_DIR/signals.json`，模式 0640，仅含 `research-signals.v2` 准入字段及 `valid_until`。撤权或源出错只发禁止标志与原因。停止服务用 `systemctl --user disable --now fertile-research-signals.service`。异常断流后原有效期不会延长。
+
+各获准身份使用 `SIGNALS="$SIGNAL_DIR/signals.json"` 和部署方核定的导出者 UID `MONITOR_UID`。只有这一项显式指定生产者的信号允许组读，读者核对目录、文件的属主、属组和权限。不要把原始日志或审批文件交给读取者。
 
 ## 一次性批准、连接和启停
 
@@ -96,7 +148,7 @@ python3 -I -B "$SERVICE" start --home "$ROLE_HOME"
 python3 -I -B "$SERVICE" status --home "$ROLE_HOME"
 ```
 
-离线诊断检查运行时、日历、信号、授权与 Drive 能力。在线诊断列目录，有挑战记录时按文件 ID 核对内容。空目录只证明列举请求成功。仅在明确获准后执行 `start`。启动在允许写的根各写一个随机小型 `research-access.v1` 挑战并按 ID 回读，不在只读根试写，不修改 ACL。只读端应在写端启动后再次核对已有对象。保留挑战供后续核验，按独立留存规则处理。
+离线诊断检查运行时、日历、信号、授权与 Drive 能力。业务授权否决时不得接入或发出远端挑战。`work_deferred` 指示允许连接但因活动或保护而延期的工作。在线诊断列目录，有挑战记录时按文件 ID 核对内容。空目录只证明列举请求成功。仅在明确获准后执行 `start`。启动在允许写的根各写一个随机小型 `research-access.v1` 挑战并按 ID 回读，不在只读根试写，不修改 ACL。只读端应在写端启动后再次核对已有对象。保留挑战供后续核验，按独立留存规则处理。
 
 默认创建本用户的 systemd oneshot 和 timer。首次约 10 秒后运行，每轮退出后至少等 15 秒。重启后由用户管理器恢复。若需无人登录时运行，先让系统管理员为该专用账户批准并启用 linger，核对 `loginctl show-user "$USER" -p Linger`。非 systemd 环境将上述启动命令改为 `start --foreground`。首次成功启用后可在独立 supervisord 用户进程组中用绝对路径运行 `python3 -I -B "$SERVICE" run --home "$ROLE_HOME"` 开机接续。保护好守护器配置，不转交业务环境。进程异常可从原 `run` 恢复，显式 `stop` 则不会重新接单。
 
@@ -105,11 +157,11 @@ python3 -I -B "$SERVICE" stop --home "$ROLE_HOME"
 python3 -I -B "$SERVICE" uninstall --home "$ROLE_HOME"
 ```
 
-停用立即撤回本机接续意图，要求正在运行的子进程退出。卸载移除本工具生成且未被修改的用户单元。两者均保留审批、证据和私有状态，不替代取消研究或撤销服务端凭据。
+停用立即撤回本机接续意图，等待活动进程组结束。Linux 监护进程通过管道感知父进程退出，终止并回收尚未退出的计算和传输子进程。收到 `shutdown_pending` 时保持禁用并检查进程，不能据此认定已经停机。卸载移除本工具生成且未被修改的用户单元。两者均保留审批、证据和私有状态，不替代取消研究或撤销服务端凭据。
 
 ## 接续、复核和诊断
 
-获准后在 Web 或同版 CLI 确认并登记一次。无需反复运行 `sync` 或 `worker`。发布者先执行 `sync --stops-only`，即使普通审批或数据源已移除，仍向正确交换区传播暂停、取消及零预算。再轮转有效请求，发布获批的开发输入和清单、汇总进度及近七天周报。普通节点只执行 `worker --phase candidate --steps 1 --request`。每次执行由 Finance 记录支出和发件箱，上传后按 ID 回读。中断、租约过期或回执丢失后由下一轮对账。重复尝试计费，按实验身份去重，异文或重算分歧须人工复核。
+获准后在 Web 或同版 CLI 确认并登记一次。无需反复运行 `sync` 或 `worker`。发布者先执行 `sync --stops-only`，不等待评价投影或摘要锁。即使普通审批或数据源已移除，仍向正确交换区传播暂停、取消及零预算。再轮转有效请求，发布获批的开发输入和清单、汇总进度及近七天周报。普通节点只执行 `worker --phase candidate --steps 1 --request`。每次执行由 Finance 记录支出和发件箱，上传后按 ID 回读。中断、租约过期或回执丢失后由下一轮对账。重复尝试计费，按实验身份去重，异文或重算分歧须人工复核。
 
 独立评价者以 `--phase holdout --source` 对冻结选择独立 CPU 复算全部候选，通过后才在持久账本中保留揭示记录并产生最终回执。随后在同版下以 `sync --verify --verify-existing` 复核该请求，显式传 `--registry` 父目录、`--root`、`--source`、`--drive-config`、`--policy`、`--health`、`--grant` 和 `--request`。缺最终回执不得完成。
 
@@ -126,8 +178,9 @@ python3 -I -B "$SERVICE" uninstall --home "$ROLE_HOME"
 | drive_scope、drive_probe、drive_changed | 核对独立令牌和两处 ACL，修复后在原根验收，不得清空本地见证 |
 | signals_missing、signals_stale、clock_error、protection、user_active、pressure、load、disk | 检查可信来源、时钟、挂载与资源。等连续健康样本，禁止补造数据 |
 | blocked、conflict、review、budget | 检查额度、排他要求、租约、版本与证据。保留全部原件，不增加计算权限 |
+| warming、observing、sample_cadence | 健康预热独立于失败退避。窗口短于连续定时器采样需要时，在本轮补采有界样本。确保 `max_sample_age` 至少为 5 秒且大于两倍的额外样本数，生产者必须及时刷新原始时间 |
 | waiting、idle、offline、operation_timeout | 同一请求退避最长 900 秒，其他请求按队列轮换。发布者仍优先检查停止控制 |
-| reconciliation_required、control_conflict、exposure_conflict | 保持禁用，核对独立备份、远端修订和揭示历史 |
+| reconciliation_required、checkpoint_mismatch、restored_history_changed、account_missing、account_changed、control_conflict、exposure_conflict | 保持禁用，核对独立备份、远端修订和揭示历史 |
 
 ## 专用冷备、恢复和回退
 
@@ -140,6 +193,8 @@ python3 -I -B "$SERVICE" backup --home "$ROLE_HOME" \
 
 `research-history.v1` 使用 SQLite 自身备份接口、完整性检查以及文件摘要。包括收件箱、修订、进度、发件箱、审计、揭示、观测、交换见证及报告。排除凭据、授权、原始分区、锁和临时缓存。每次选择新快照路径，持续使用同一可信检查点。独立保存最新点，禁止用历史副本替换它。
 
+**重新启用会使上一次冷备失去恢复资格。** 可信检查点必须持续可用，原角色或恢复副本中只有一个可取得继续运行的资格。在产生新支出前将该资格写入检查点，防止隔离期间的本地尝试在恢复后被退还。若要再次允许冷恢复，先停用目前获准的角色，用同一个检查点和新目标重做冷备。已运行后遗失本机账本时，旧冷备仅可用于调查，须独立找回未计入的支出与揭示史，不能擅自清空检查点。
+
 在同角色的全新空目录重新执行 `init`，准备相同交换区和独立审批，不启动服务。旧评价账户必须已停机且不会自动重启，不能并行启用恢复副本。原收件箱仍存在时严禁覆盖。
 
 ```bash
@@ -149,7 +204,7 @@ python3 -I -B "$SERVICE" reconcile --home "$NEW_ROLE_HOME"
 python3 -I -B "$SERVICE" status --home "$NEW_ROLE_HOME"
 ```
 
-恢复中断可用同一最新快照继续，存在不一致时拒绝覆盖。对账会读取交换区核对授权、见证、控制、结果、发件与揭示，失败保留阻塞标记。缺失最新历史、过期授权或检测到别的修订时保留停机状态，交数据负责人复核并取回最新记录，禁止删除阻塞标记。对账成功仍需明确 `start`。回退先停止并卸载调度，再按原批准边界恢复同版本工具。没有匹配的引擎时保留历史和单次诊断，等待兼容版本。无热升级或自动改写旧账本。
+恢复中断可用同一最新快照继续，存在不一致时拒绝覆盖。对账前后持锁复验最新独立检查点、原始清单、文件身份和 SQLite 旁文件，读取交换区核对授权、见证、控制、结果、发件与揭示。丢失、替换或不一致时保留阻塞标记。对账完成前及恢复副本首次启用前，保留原快照与独立检查点可读。缺失最新历史、过期授权或检测到别的修订时保留停机状态，交数据负责人复核并取回最新记录，禁止删除阻塞标记。对账成功仍需明确 `start`。回退先停止并卸载调度，再按原批准边界恢复同版本工具。没有匹配的引擎时保留历史和单次诊断，等待兼容版本。无热升级或自动改写旧账本。
 
 ## 合成验收
 
@@ -159,4 +214,4 @@ python3 -I -B tests/research_service_test.py
 python3 -I -B tests/research_service_acceptance.py --release "$CANDIDATE"
 ```
 
-最后一项要求集成后具备上述能力的同版候选。使用一次登记、多进程、独立空根、真实 Rust 和 CPU、合成保护分区和本地 rclone 替身。核对丢回执后重试、候选接续、独立揭示、回写、只读回读、冷恢复及撤权后的取消。其他跨仓浏览器与 Finance 并发故障测试见[整体验收](../docs/distributed-research.md)。合成结果不证明真机 ACL、Google 可用性或真实输入有效。
+最后一项要求集成后具备上述能力的同版候选。使用一次登记、多进程、独立空根、真实 Rust 和 CPU、合成保护分区和本地 rclone 替身。核对丢回执后重试、父进程中断、候选接续、独立揭示、回写、只读回读、冷恢复、不同节点的支出归属及慢速汇总与撤权后的取消。其他跨仓浏览器与 Finance 并发故障测试见[整体验收](../docs/distributed-research.md)。合成结果不证明真机 ACL、Google 可用性或真实输入有效。

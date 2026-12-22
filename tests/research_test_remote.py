@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 root = Path(__file__).parent
 args = sys.argv[1:]
@@ -68,6 +69,14 @@ else:
         raise ValueError("unexpected writer")
     if name.startswith("v2-release-"):
         assert list(folder.glob("part-*")) and list(folder.glob("v2-input-*"))
+    if role == "worker-crash" and name.startswith("v2-event-"):
+        assert json.loads(Path(args[1]).read_bytes())["kind"] == "claimed"
+        (root / "blocked-claim").touch()
+        until = time.monotonic() + 40
+        while not (root / "resume-claim").exists():
+            if time.monotonic() >= until:
+                raise SystemExit(1)
+            time.sleep(0.05)
     target = folder / name
     if not target.exists():
         with target.open("xb") as out:
