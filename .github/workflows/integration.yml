@@ -71,6 +71,7 @@ jobs:
             python3 -B scripts/release-preview.py --check-record
           fi
           python3 -B tests/t3c_contract_test.py
+          python3 -B tests/research_launcher_test.py
           python3 -B tests/component_guard_test.py
           source deploy/toolchain.env
           test "$(git -C finance/vendor/nautilus_trader rev-parse HEAD)" = "$NAUTILUS_COMMIT"
@@ -277,6 +278,12 @@ jobs:
           source "$FERTILE_ROOT/env.sh"
           export CARGO_NET_OFFLINE=true
           python3 -B tests/t3b_integration.py --release "$FERTILE_ROOT/current"
+      - name: Verify the distributed research inbox, peer recovery and replay
+        run: |
+          source "$FERTILE_ROOT/env.sh"
+          export CARGO_NET_OFFLINE=true
+          python3 -B tests/research_acceptance.py --release "$FERTILE_ROOT/current" --browser
+          (cd frontend && pnpm exec vitest run src/testing/study-plans.test.tsx)
       - name: Exercise T3c budget, silences, subscription demand and resumable option flow
         run: |
           source "$FERTILE_ROOT/env.sh"

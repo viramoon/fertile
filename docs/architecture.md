@@ -23,3 +23,9 @@ web 使用 axum + sqlx + PostgreSQL，业务与博客 schema 归 web；调用 fi
 OpenAPI 从 finance / web 代码导出（utoipa），快照在 [contracts](../contracts/README.md)，生成客户端禁止手改；实时消息另外定义。所有交易数值使用精确类型，不能用浮点传输 / 计算造成精度损失。
 
 当前云电脑用于本地压力测试，使用 paper，部署复验与巡检均走本地。8090 为 web、8081 为 finance API、8082 为 collector、4002 为本机只读 paper Gateway。环境 profile 与运行模式独立，路径配置化，工具版本固定在 `deploy/toolchain.env`。未来生产服务器的公网入口、冒烟和巡检由运维按该服务器的 HTTPS origin 显式启用。迁移边界与网络证据见 [ADR-001](adr/ADR-001-cloud-box-network-constraints.md)。
+
+## 分布式研究
+
+[研究工作台](https://github.com/viramoon/frontend/blob/b945c03e313ce76b66ee3ac5a1a4326c9122c7ff/src/features/research/README.md#分布式研究计划)通过受保护的 Web 接口访问 Finance 收件箱。Agent 与本地工具使用同一编译器。获准的同步端发布不可变依赖和清单，空缓存节点只需兼容的计算环境、相应数据许可和交换访问。工作节点本地决定领取，任务不依赖收件箱进程在线。共享进度由事件和核验过的结果重建。
+
+[研究工具](distributed-research.md)与既有回测队列、单机控制端、Paper 和实际执行授权分开。导出报告是复核材料，不能启动交易。总仓只集成一次性工具、锁定组件和隔离验收，不引入常驻派单服务。

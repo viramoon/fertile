@@ -11,6 +11,21 @@
 
 接口示例、生成快照及客户端测试输入适用 [四仓数据发布政策](../docs/data-policy.md)。行情 fixture 可复现并登记合成来源，CI 报告只发布获准公开的摘要。
 
+## 分布式研究计划
+
+[研究工作台](../docs/distributed-research.md)复用 Web 管理员会话及 `strategy_research` 权限。客户端只访问同源 Web，Web 通过生成的 Rust 客户端调用 Finance。四个操作在两份快照中使用相同的操作名及文档结构。已有只读研究资料、日线回测与 Paper 分钟策略保留各自的接口。
+
+| 操作 | 输入 | 返回及确认方法 |
+| --- | --- | --- |
+| `POST /api/v1/research/plans/preview` | `StudyDocument` | `StudyPreview` 含规范内容与摘要，预览不登记 |
+| `POST /api/v1/research/plans` | `StudyDocument` | `StudyEntry` 绑定代号、版本和摘要。同版异文冲突 |
+| `GET /api/v1/research/plans` | 无正文 | `StudyIndex` 含版本、动作和同修订的进度。缺少进度不能推断任务已完成 |
+| `POST /api/v1/research/plans/control` | `StudyControl` | `StudyEntry` 含新修订。比较预期修订和登记的动作，冲突后先回读 |
+
+声明在 `content` 中保留原文。不要先用通用 JSON 对象往返再提交，否则可能吞掉重复键。数值报告保留精确十进制文本。写入应答丢失时按摘要和动作历史核对，不自动重发。收件箱登记与远端传播分别确认。旧组件缺少接口或授权失效时停止写入。
+
+Web 导出可以复用相同响应与标量约束。比对语义时展开 OpenAPI 引用，生成检查仍核对原始字节。[隔离验收](../tests/research_acceptance.py)把同一份文档交给命令行与 Web，再通过浏览器核对摘要、提交和报告回读。生产者提交号及快照按下方验证流程检查。
+
 ## Paper 分钟策略
 
 Finance 和 Web 各新增四个操作。浏览器经 Web 管理员会话和 `strategy_research` 权限访问，写请求遵循同源和 CSRF 检查。日线策略库及回测接口保持原契约。
