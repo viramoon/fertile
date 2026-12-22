@@ -172,6 +172,11 @@ def query(directory):
 
 
 def binding(directory, *, started=None):
+    # Keep the packaging modules out of the authenticated query process.
+    if str(ROOT / "scripts") not in sys.path:
+        sys.path.insert(0, str(ROOT / "scripts"))
+    from release_bundle import validate_upstream
+
     versions = pins()
     require(
         not directory.is_symlink() and {p.name for p in directory.iterdir()} == set(REPORTS),
@@ -185,6 +190,7 @@ def binding(directory, *, started=None):
         "invalid audit identity",
     )
     upstream = json.loads((directory / "upstream.json").read_bytes())
+    validate_upstream(upstream)
     security = json.loads((directory / "security.json").read_bytes())
     require(
         upstream["pinned"]["commit"] == versions["NAUTILUS_COMMIT"]

@@ -24,6 +24,17 @@ import release_approval
 import release_bundle
 
 MARKER = "synthetic-read-marker"
+STABLE = {
+    "tag_name": "v1.231.0",
+    "draft": False,
+    "prerelease": False,
+    "published_at": "2026-12-20T01:23:45Z",
+}
+PREVIEW = STABLE | {
+    "tag_name": "v1.232.0-rc.1",
+    "prerelease": True,
+    "published_at": "2024-02-29T00:12:34.123456789+08:00",
+}
 
 
 def offline(handler, request):
@@ -35,7 +46,7 @@ def offline(handler, request):
     status = int(os.environ["STATUS"])
     if status == 302:
         headers.add_header("Location", "https://example.invalid/redirect")
-    body = b'{"tag_name":"v1.231.0","draft":false,"prerelease":false,"published_at":"fixture"}'
+    body = os.environ.get("LATEST", json.dumps(STABLE)).encode()
     if request.full_url.endswith("?per_page=30"):
         status = int(os.environ.get("RECENT_STATUS", status))
         body = os.environ.get("RECENT", "[]").encode()
@@ -245,17 +256,101 @@ class CandidateAudit(unittest.TestCase):
                 self.package()
 
     def test_preview_survives_packaging_intact(self):
+        # A draft, a nonmatching tag and a later match aren't selected.
+        # Their timestamps can be absent or null.
         self.check_review(
             [
-                {
-                    "tag_name": "v1.232.0-rc.1",
-                    "draft": False,
-                    "prerelease": True,
-                    "published_at": "fixture",
-                }
+                PREVIEW | {"draft": True, "published_at": None},
+                {"tag_name": "experimental", "draft": False, "prerelease": True},
+                PREVIEW,
+                PREVIEW | {"tag_name": "v2.0.0rc11", "published_at": None},
             ],
             preview=True,
         )
+        review = self.package()["upstream"]
+        for name, fixture in (("stable", STABLE), ("preview", PREVIEW)):
+            self.assertEqual(review[name]["published_at"], fixture["published_at"])
+
+    def reject_review(self, key):
+        message = f"invalid upstream {key} snapshot"
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            self.assertRaisesRegex(ValueError, message),
+        ):
+            audit.binding(self.output)
+        with self.assertRaisesRegex(ValueError, message):
+            self.package()
+
+    def test_selected_stable_object_timestamp_never_reaches_approval(self):
+        self.assess(success=True, LATEST=json.dumps(STABLE | {"published_at": {}}))
+        self.reject_review("stable")
+
+    def test_selected_preview_array_timestamp_never_reaches_approval(self):
+        self.assess(success=True, RECENT=json.dumps([PREVIEW | {"published_at": []}]))
+        self.reject_review("preview")
+
+    def test_selected_publication_time_requires_real_date_time_and_offset(self):
+        self.assess(success=True, RECENT=json.dumps([PREVIEW]))
+        path = self.output / "upstream.json"
+        source = json.loads(path.read_bytes())
+        for key in ("stable", "preview"):
+            row = source[key].copy()
+            del row["published_at"]
+            path.write_text(json.dumps(source | {key: row}))
+            self.reject_review(key)
+            for value in (
+                None,
+                True,
+                1,
+                {},
+                [],
+                "",
+                "fixture",
+                "2026-01-01",
+                "2026-02-29T12:00:00Z",
+                "2026-03-01T24:00:00Z",
+                "2026-03-01T12:00:00",
+                "2026-03-01T12:00:00+00:60",
+                "2026-03-01T12:00:00+24:00",
+                "2026-03-01T12:00:00Z\n",
+            ):
+                with self.subTest(key=key, value=value):
+                    path.write_text(json.dumps(source | {key: row | {"published_at": value}}))
+                    self.reject_review(key)
+            for stamp in ("2025-01-01T00:00:00-03:30", "2024-02-29t11:30:00.1z"):
+                path.write_text(json.dumps(source | {key: row | {"published_at": stamp}}))
+                self.assertEqual(self.package()["upstream"][key]["published_at"], stamp)
+
+    def test_snapshot_tags_follow_the_pinned_finance_patterns(self):
+        self.assess(success=True, RECENT=json.dumps([PREVIEW]))
+        path = self.output / "upstream.json"
+        source = json.loads(path.read_bytes())
+        scripts = audit.FINANCE / "scripts"
+        with patch.object(sys, "path", [str(scripts), *sys.path]):
+            finance = runpy.run_path(str(scripts / "nautilus_upstream.py"))
+        for key in ("stable", "preview"):
+            for tag in (
+                "v",
+                "vgarbage",
+                "v1.232.0-xyz",
+                "v1.232.0",
+                "v01.2.0",
+                "v1.2.3rc11",
+                "v1.232.0-rc.1",
+                "v01.2.03alpha.4",
+                "v1.2.3-beta4",
+                "v1.2.3rc",
+                "v1.2.3-rc1\n",
+                "v1.2.3４",
+            ):
+                with self.subTest(key=key, tag=tag):
+                    row = source[key] | {"tag": tag}
+                    row["url"] = row["url"].rsplit("/", 1)[0] + "/" + tag
+                    path.write_text(json.dumps(source | {key: row}))
+                    if finance[key.upper()].fullmatch(tag):
+                        self.assertEqual(self.package()["upstream"][key]["tag"], tag)
+                    else:
+                        self.reject_review(key)
 
     def test_second_query_must_return_a_complete_list(self):
         for status, body in (("403", "[]"), ("206", "[]"), ("200", "{}"), ("200", "[{}]")):

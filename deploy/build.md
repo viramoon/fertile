@@ -26,6 +26,8 @@ FERTILE_PROFILE=stable BUILD_MODE=release HIGH_PRECISION=true scripts/fertile bu
 
 两次查询都必须成功并返回完整、格式正确的响应。近期列表为空或没有合格预发布时，Finance 原始报告省略 `preview`，候选 `manifest.json` 的 `review.upstream.preview` 明确写为 `null`。若有匹配则保留完整快照。打包不修改八份原始报告。缺少锁定版或稳定版、原始报告显式给出空值或畸形预发布、查询或扫描不完整时均停止验收。
 
+绑定和打包均按 Finance 的稳定版与预发布标签格式复核快照。选中的稳定版和预发布必须有合法的 RFC 3339 发布时间，含日期、时分秒和时区，保留原始字符串及小数精度。草稿和未选中的条目可以没有发布时间。锁定版本来自 Git 指针，无需发布时刻。
+
 Finance 的 `nautilus-wheel.yml` 从未改写的 vendor gitlink 出发，使用锁定的 Rust、LLVM、Python 和 uv，分别在 Debian 12 生成两份 Wheel、实际 rustc/clang 参数、冷暖测量与回放证据。维护细节见 [Nautilus 治理](https://github.com/viramoon/finance/blob/main/docs/nautilus.md) 和 [构建实测](https://github.com/viramoon/finance/blob/main/docs/build.md)。上游巡检报告只触发评估，不改生产 pin。优先配置和上游修复，不维护隐性 vendor 修改。
 
 Finance 合入后取得同一提交在 main 上成功的运行号 `RUN`。总仓检出目标 finance gitlink 后，在有 Actions 读取权限的终端执行提案命令。外部目录必须为空。
