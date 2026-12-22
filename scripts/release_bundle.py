@@ -13,7 +13,7 @@ import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_control as protocol
-from release_identity import digest, require
+from release_identity import COMMIT, digest, require
 import release_notices
 import release_wheels
 
@@ -156,6 +156,23 @@ def audit_summary(folder, identity):
             "withdrawals differ from scanner output",
         )
     upstream = report("upstream")
+    # The pinned Finance script always queries both endpoints. It omits
+    # preview only when the recent releases contain no matching prerelease.
+    for key in ("pinned", "stable", "preview"):
+        if key == "preview" and key not in upstream:
+            continue
+        snapshot = upstream.get(key)
+        require(
+            isinstance(snapshot, dict)
+            and isinstance(snapshot.get("tag"), str)
+            and snapshot["tag"].startswith("v")
+            and bool(protocol.VERSION.fullmatch(snapshot["tag"])) == (key != "preview")
+            and isinstance(snapshot.get("commit"), str)
+            and COMMIT.fullmatch(snapshot["commit"])
+            and (key == "pinned" or isinstance(snapshot.get("diff"), dict))
+            and (key != "preview" or snapshot.keys() == upstream["stable"].keys()),
+            f"invalid upstream {key} snapshot",
+        )
     finance = report("finance-rustsec")["vulnerabilities"]["list"]
     require(
         upstream["pinned"]["commit"] == identity["nautilus_commit"]
@@ -172,7 +189,12 @@ def audit_summary(folder, identity):
         "security": security,
         "finance_advisories": sorted({item["advisory"]["id"] for item in finance}),
         "adverse": report("uv-audit")["adverse_statuses"],
-        "upstream": {k: upstream[k] for k in ("pinned", "stable", "preview", "auto_upgrade")},
+        "upstream": {
+            "pinned": upstream["pinned"],
+            "stable": upstream["stable"],
+            "preview": upstream.get("preview"),
+            "auto_upgrade": upstream["auto_upgrade"],
+        },
     }
 
 

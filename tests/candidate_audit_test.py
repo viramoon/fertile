@@ -2,6 +2,7 @@
 
 from email.message import Message
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import runpy
@@ -18,6 +19,10 @@ from urllib.response import addinfourl
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import candidate_audit as audit
 
+sys.path.insert(0, str(audit.ROOT / "scripts"))
+import release_approval
+import release_bundle
+
 MARKER = "synthetic-read-marker"
 
 
@@ -32,7 +37,8 @@ def offline(handler, request):
         headers.add_header("Location", "https://example.invalid/redirect")
     body = b'{"tag_name":"v1.231.0","draft":false,"prerelease":false,"published_at":"fixture"}'
     if request.full_url.endswith("?per_page=30"):
-        body = b"[]"
+        status = int(os.environ.get("RECENT_STATUS", status))
+        body = os.environ.get("RECENT", "[]").encode()
     result = addinfourl(BytesIO(body), headers, request.full_url, status)
     result.msg = "fixture"
     return result
@@ -56,7 +62,7 @@ case "$name" in
     case "${3:-}" in
       config) echo https://github.com/nautechsystems/nautilus_trader.git ;;
       rev-parse) echo "$PIN" ;;
-      ls-remote) echo "$PIN refs/tags/v1.231.0" ;;
+      ls-remote) echo "$PIN refs/tags/v1.231.0"; echo "$PIN refs/tags/v1.232.0-rc.1" ;;
       ls-tree) echo pyproject.toml ;;
       show) printf '[project]\nversion="1.231.0"\n' ;;
     esac ;;
@@ -180,6 +186,85 @@ class CandidateAudit(unittest.TestCase):
                     (self.output / "compiled-tree.txt").unlink()
                     with self.assertRaisesRegex(ValueError, "incomplete"):
                         audit.main()
+
+    def package(self):
+        identity = {
+            "nautilus_commit": self.env["PIN"],
+            "dependency_sha256": {
+                "finance/" + name: audit.digest(self.root / "finance" / name)
+                for name in (*release_bundle.RUST_LOCKS.values(), "uv.lock")
+            },
+        }
+        with patch.object(release_bundle, "REPO", self.root):
+            return release_bundle.audit_summary(self.output, identity)
+
+    def check_review(self, recent, *, preview=False):
+        started = int(time.time())
+        self.assess(success=True, RECENT=json.dumps(recent))
+        evidence = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        self.assertEqual(set(evidence), set(audit.REPORTS))
+        original = json.loads(evidence["upstream.json"])
+        self.assertEqual("preview" in original, preview)
+        self.assertEqual(self.trace.read_text().count("https://"), 2)
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(sys, "argv", ["test", "verify", str(self.output)]),
+            patch.object(audit.os, "statvfs") as statvfs,
+        ):
+            os.environ["AUDIT_DIGEST"] = audit.binding(self.output, started=started)
+            statvfs.return_value.f_flag = os.ST_RDONLY
+            audit.main()
+            review = json.loads(json.dumps(self.package()))
+        self.assertEqual(review["upstream"]["preview"], original.get("preview"))
+        for key in ("pinned", "stable", "auto_upgrade"):
+            self.assertEqual(review["upstream"][key], original[key])
+        self.assertEqual(release_approval.expected_issues(review), [])
+        release = {
+            "fertile_version": "1.0.0",
+            "fertile": self.env["GITHUB_SHA"],
+            "build_source": {"github_run_id": self.env["GITHUB_RUN_ID"]},
+        }
+        intent = release_approval.intent({"review": review, "release": release}, "a" * 64)
+        self.assertEqual(intent["review_sha256"], release_approval.fingerprint(review))
+        self.assertEqual({p.name: p.read_bytes() for p in self.output.iterdir()}, evidence)
+
+    def test_empty_recent_list_is_explicit_in_the_packaged_review(self):
+        self.check_review([])
+
+    def test_stable_only_is_distinct_from_an_invalid_or_missing_snapshot(self):
+        self.check_review([{"tag_name": "v1.231.0", "draft": False, "prerelease": False}])
+        path = self.output / "upstream.json"
+        original = json.loads(path.read_bytes())
+        for key in ("pinned", "stable"):
+            path.write_text(json.dumps({k: v for k, v in original.items() if k != key}))
+            with self.assertRaisesRegex(ValueError, "invalid upstream"):
+                self.package()
+        for bad in (None, [], {}, {"tag": "v1.232.0-rc.1", "commit": "bad"}, original["stable"]):
+            path.write_text(json.dumps(original | {"preview": bad}))
+            with self.assertRaisesRegex(ValueError, "invalid upstream preview"):
+                self.package()
+
+    def test_preview_survives_packaging_intact(self):
+        self.check_review(
+            [
+                {
+                    "tag_name": "v1.232.0-rc.1",
+                    "draft": False,
+                    "prerelease": True,
+                    "published_at": "fixture",
+                }
+            ],
+            preview=True,
+        )
+
+    def test_second_query_must_return_a_complete_list(self):
+        for status, body in (("403", "[]"), ("206", "[]"), ("200", "{}"), ("200", "[{}]")):
+            with self.subTest(status=status, body=body):
+                self.trace.write_text("")
+                self.assess(RECENT_STATUS=status, RECENT=body)
+                self.assertEqual(self.trace.read_text().count("https://"), 2)
+                self.assertNotIn("curl", self.trace.read_text())
+                self.assertFalse(any(self.output.iterdir()))
 
     def test_rate_limit_and_redirect_fail_without_retry_or_security_digest(self):
         for code, error in (("403", "HTTP Error 403"), ("302", "redirect refused")):

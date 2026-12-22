@@ -2,6 +2,7 @@
 
 from datetime import datetime
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -94,6 +95,36 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("upstream API redirect refused")
 
 
+class ReleaseResponses(urllib.request.BaseHandler):
+    # Run after HTTPErrorProcessor. Finance selects the tags from the original
+    # bytes, but an empty object or a partial response must never mean no match.
+    handler_order = 1100
+    checked = 0
+
+    def https_response(self, request, response):
+        with response:
+            require(response.status == 200, "incomplete upstream response")
+            raw = response.read()
+        rows = json.loads(raw)
+        if request.full_url == RELEASES + "/latest":
+            rows = [rows]
+        require(
+            isinstance(rows, list)
+            and len(rows) <= 30
+            and all(
+                isinstance(row, dict)
+                and isinstance(row.get("draft"), bool)
+                and isinstance(row.get("prerelease"), bool)
+                and isinstance(row.get("tag_name"), str)
+                and row["tag_name"]
+                for row in rows
+            ),
+            "invalid upstream release metadata",
+        )
+        self.checked += 1
+        return BytesIO(raw)
+
+
 def query(directory):
     pins()
     require(
@@ -125,7 +156,8 @@ def query(directory):
             # Finance calls only the public Git client here, with no explicit environment.
             require(args[0] == "git" and args[3] is None, "unexpected upstream child")
 
-    urllib.request.install_opener(urllib.request.build_opener(NoRedirect()))
+    responses = ReleaseResponses()
+    urllib.request.install_opener(urllib.request.build_opener(NoRedirect(), responses))
     sys.addaudithook(boundary)
     # CPython's unsetenv removes the process variable without changing the
     # os.environ mapping. Finance's own releases() still reads the token
@@ -136,7 +168,7 @@ def query(directory):
     sys.path.append(str(script.parent))
     sys.argv = [str(script), "--output", str(directory)]
     runpy.run_path(str(script), run_name="__main__")
-    require(not expected, "incomplete upstream requests")
+    require(not expected and responses.checked == 2, "incomplete upstream requests")
 
 
 def binding(directory, *, started=None):
