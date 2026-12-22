@@ -1,0 +1,478 @@
+"""A finite turn of one research role. Reuse the pinned commands and their ledgers."""
+
+from collections import Counter
+from configparser import Error as ConfigError
+from pathlib import Path
+import os
+import signal
+import sqlite3
+import subprocess
+import tempfile
+import time
+
+import research
+from research_service_config import (
+    Blocked,
+    KEY,
+    check,
+    decode,
+    digest,
+    encode,
+    locked,
+    private,
+    record,
+    save,
+)
+from research_signals import observe
+
+
+def stored(path, fallback):
+    try:
+        return record(path)
+    except FileNotFoundError:
+        return fallback
+
+
+def connection(role, ids):
+    return digest(encode([role.role, ids]))
+
+
+def connected(role):
+    value = stored(role.home / "enabled.json", {})
+    return value if value.get("enabled") is True else {}
+
+
+def terminate(child):
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+        try:
+            child.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+        # rclone or the isolated worker may still be in the process group.
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    child.wait(timeout=5)
+
+
+def invoke(role, command, *, timeout, stop, heartbeat=None, interval=10):
+    argv, env = command
+    due = time.monotonic() + interval
+    deadline = time.monotonic() + timeout
+    check(not stop(), "stopping")
+    with tempfile.TemporaryFile(dir=role.home) as output:
+        child = subprocess.Popen(
+            argv,
+            env=env,
+            cwd=role.home,
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                check(remaining > 0, "operation_timeout")
+                try:
+                    child.wait(timeout=min(0.5, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    check(not stop(), "stopping")
+                    if heartbeat and time.monotonic() >= due:
+                        heartbeat()
+                        due = time.monotonic() + interval
+        finally:
+            if child.poll() is None:
+                terminate(child)
+        check(output.tell() <= 4 * 1024**2, "oversized_response")
+        output.seek(0)
+        raw = output.read()
+        check(raw, "transport_or_inputs")
+        data = decode(raw)
+        check(type(data) is dict, "runtime_contract")
+        if child.returncode not in (0, 1):
+            # Only pass through bounded reason codes from our own bridge.
+            code = data.get("blocked")
+            if code in {
+                "calendar_unavailable",
+                "incompatible_runtime",
+                "sample_cadence",
+                "rclone_copyid",
+                "drive_probe",
+                "drive_root",
+                "registry_mismatch",
+                "publication_missing",
+                "projection_conflict",
+                "control_changed",
+                "exposure_conflict",
+                "history_grant_missing",
+                "audit_conflict",
+                "control_conflict",
+                "review_required",
+                "missing_publication",
+                "stopped",
+                "bridge_inputs",
+            }:
+                raise Blocked(code)
+            raise Blocked("transport_or_inputs")
+        return data
+
+
+def bridge(role, op, key="", stop=lambda: False):
+    argv = [
+        role.python,
+        "-I",
+        "-B",
+        Path(__file__).with_name("research_bridge.py"),
+        op,
+        role.home,
+        key,
+    ]
+    env = {
+        "PATH": str(role.rclone.parent),
+        "LANG": "C.UTF-8",
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+    }
+    return invoke(role, (argv, env), timeout=360, stop=stop)
+
+
+def finance(role, op, *args, stop, heartbeat=None):
+    flags = ["--release", str(role.release)] if role.release else []
+    if op in research.TRANSFER_OPS:
+        flags.extend(["--rclone", str(role.rclone)])
+        args = ("--root", role.root, "--drive-config", role.drive, *args)
+    cmd = research.command([*flags, op, *map(str, args)])
+    timeout = 180
+    interval = 10
+    if heartbeat:
+        policy = record(role.policy)
+        timeout = min(1800, policy["attempt_seconds"]) + 300
+        interval = max(1, min(10, policy["max_sample_age"] // 3))
+    return invoke(role, cmd, timeout=timeout, stop=stop, heartbeat=heartbeat, interval=interval)
+
+
+def qualify(role, online=False, *, write=False):
+    role.locations()
+    bridge(role, "runtime")
+    ids = role.transport()
+    approved = []
+    blocked = Counter()
+    for key in role.approvals():
+        try:
+            role.approve(key, ids)
+            approved.append(key)
+        except Blocked as reason:
+            blocked[str(reason)] += 1
+        except (ValueError, TypeError, OSError):
+            blocked["grant_invalid"] += 1
+    check(approved, next(iter(blocked), "missing_grant"))
+    if role.role != "observer":
+        # A stale or absent producer cannot be compensated for by a current OS sample.
+        observe(role, approved[0], ids)
+    if online:
+        bridge(role, "connect" if write else "read")
+        check(ids == role.transport(), "drive_changed")
+    return {
+        "status": "ready",
+        "approved": len(approved),
+        "blocked": dict(blocked),
+        "online": online,
+    }
+
+
+def scopes(role, ids, keys, plans):
+    allowed = {}
+    denied = Counter()
+    for key in keys:
+        try:
+            path, grant = role.approve(key, ids)
+            if plans:
+                plan = decode(plans[key]["plan"]["canonical"])
+                check(
+                    grant["snapshot"] == plan["snapshot"]
+                    and grant["expires_at"] >= plan["expires_at"],
+                    "grant_binding",
+                )
+            allowed[key] = path
+        except Blocked as reason:
+            denied[str(reason)] += 1
+        except (KeyError, ValueError, TypeError, OSError):
+            denied["grant_invalid"] += 1
+    return allowed, denied
+
+
+def waiting(root):
+    path = root / "charges.sqlite"
+    if not path.exists():
+        return 0
+    private(path)
+    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        items = db.execute("SELECT count(*) FROM outbox WHERE sent=0").fetchone()[0]
+    db.close()
+    return items
+
+
+def publication(role, key, options, stop, refresh):
+    with locked(role.coordination or role.projection / "research-v2"):
+        if role.replica:
+            bridge(role, "projection", key, stop)
+        flags = []
+        if role.role == "evaluator":
+            flags = ["--verify", "--verify-existing"]
+            if role.observe_only:
+                flags.append("--observe-only")
+        end = int(time.time()) // 3600 * 3600
+        receipt = finance(
+            role,
+            "sync",
+            "--start",
+            end - 7 * 86400,
+            "--end",
+            end,
+            "--registry",
+            role.projection,
+            "--cadence",
+            15,
+            *options,
+            *flags,
+            stop=stop,
+            heartbeat=refresh,
+        )
+    check(set(receipt["studies"]) == {key}, "registry_mismatch")
+    result = receipt["studies"][key]
+    if result in {"permission", "conflict", "review", "verification_deferred", "blocked"}:
+        raise Blocked(result)
+    check(
+        result in {"complete", "queued", "running", "paused", "cancelled", "expired"},
+        "runtime_contract",
+    )
+    if role.role == "evaluator":
+        check(result == "complete", "missing_final_receipt")
+    return result
+
+
+def turn(role, key, path, ids, stop):
+    options = ["--request", key, "--grant", path]
+    if role.role == "observer":
+        data = finance(role, "inspect", "--brief", *options, stop=stop)
+        check(
+            len(data["items"]) == 1
+            and data["items"][0]["digest"] == key
+            and data["items"][0].get("summary"),
+            "summary_missing",
+        )
+        save(role.root / f"inspection-{key}.json", data["items"][0]["summary"])
+        return "observed"
+
+    def measure():
+        check(ids == role.transport(), "drive_changed")
+        sample = observe(role, key, ids)
+        finance(
+            role,
+            "measure",
+            "--root",
+            role.root,
+            "--signals",
+            sample,
+            "--policy",
+            role.policy,
+            stop=stop,
+        )
+        current = record(role.root / "sample.json")
+        for veto, code in (
+            (not current["authorized"], "permission"),
+            (current["protected"], "protection"),
+            (current["user_active"], "user_active"),
+            (not current["fresh"], "data_stale"),
+            (current["clock_error"] > record(role.policy)["max_clock_error"], "clock_error"),
+        ):
+            check(not veto, code)
+
+    measure()
+    decision = bridge(role, "gate", stop=stop)
+    if decision["action"] != "accept":
+        reason = decision.get("reason")
+        if reason in {
+            "pressure",
+            "protection",
+            "observing",
+            "load",
+            "permission",
+            "stale",
+            "disk",
+            "policy_changed",
+        }:
+            raise Blocked(reason)
+        raise Blocked("resources")
+    options.extend(["--policy", role.policy, "--health", role.root / "sample.json"])
+    if role.source:
+        options.extend(["--source", role.source])
+    if role.role == "publisher":
+        return publication(role, key, options, stop, measure)
+    evaluator = role.role == "evaluator"
+    response = finance(
+        role,
+        "worker",
+        *options,
+        "--steps",
+        "1",
+        "--phase",
+        "holdout" if evaluator else "candidate",
+        stop=stop,
+        heartbeat=measure,
+    )
+    outcomes = response["outcomes"]
+    check(outcomes in ({"idle": 1}, {"accepted": 1}), "worker_interrupted")
+    if outcomes == {"idle": 1}:
+        reason = next(iter(response["waiting"]), "publication_missing")
+        if reason in {
+            "budget",
+            "incompatible",
+            "permission",
+            "offline",
+            "conflict",
+            "review",
+            "blocked",
+            "stale",
+            "pressure",
+            "protection",
+            "input",
+            "load",
+            "disk",
+            "observing",
+            "publication_missing",
+        }:
+            raise Blocked(reason)
+        if not evaluator or reason != "complete":
+            return "idle"
+    if evaluator:
+        # Recover a crash between the final receipt and the independently verified
+        # projection. Verification never leases a candidate or publishes controls.
+        measure()
+        return publication(role, key, options, stop, measure)
+    return "accepted"
+
+
+def select(role, ids, state, stop):
+    plans = {}
+    if role.role == "publisher":
+        inbox = role.registry / "research-v2"
+        if not (inbox / "requests.sqlite").exists():
+            check(not state.get("registered"), "registry_missing")
+            return None
+        with locked(role.coordination or inbox):
+            receipt = finance(role, "sync", "--registry", role.registry, "--stops-only", stop=stop)
+        check(receipt.get("stops") == "synchronized", "stop_unconfirmed")
+        state["last_controls"] = int(time.time())
+        view = finance(role, "list", role.registry, stop=stop)
+        for entry in view["items"]:
+            key = entry["plan"]["digest"]
+            check(KEY.fullmatch(key) and key not in plans, "registry_mismatch")
+            plans[key] = entry
+        state["registered"] = len(plans)
+    role.locations()
+    keys = sorted(plans) if role.role == "publisher" else role.approvals()
+    allowed, denied = scopes(role, ids, keys, plans)
+    state.update(approved=len(allowed), denied=dict(denied))
+    if not keys and role.role == "publisher":
+        return None
+    check(allowed, next(iter(denied), "missing_grant"))
+    queue = role.home / "queue.json"
+    private_state = stored(queue, {})
+    cursor = private_state.get("cursor", "")
+    # Advance before dispatch. A single poisoned or interrupted plan must not
+    # monopolize the host. Preserve per-request retry deadlines across restarts.
+    order = [*sorted(k for k in allowed if k > cursor), *sorted(k for k in allowed if k <= cursor)]
+    pending = {k: v for k, v in private_state.get("pending", {}).items() if k in allowed}
+    now = int(time.time())
+    ready = [k for k in order if not now < pending.get(k, {}).get("next", 0) <= now + 900]
+    if not ready:
+        state["next_attempt"] = min(v["next"] for v in pending.values())
+        return "waiting"
+    key = ready[0]
+    failures = min(8, pending.get(key, {}).get("failures", 0) + 1)
+    pending[key] = {"failures": failures, "next": now + min(900, 15 * 2 ** (failures - 1))}
+    save(queue, {"cursor": key, "pending": pending})
+    try:
+        result = turn(role, key, allowed[key], ids, stop)
+        delay = (
+            60
+            if result in {"idle", "observed", "complete", "expired", "paused", "cancelled"}
+            else 15
+        )
+        pending[key] = {"failures": 0, "next": int(time.time()) + delay}
+        save(queue, {"cursor": key, "pending": pending})
+        return result
+    finally:
+        state["next_attempt"] = max(
+            int(time.time()) + 15, min(pending.get(k, {}).get("next", 0) for k in allowed)
+        )
+
+
+def cycle(role, interrupted=lambda: False):
+    status = role.home / "status.json"
+    with locked(role.home):
+        enabled = connected(role)
+        if not enabled:
+            return {"status": "disabled"}
+        state = stored(status, {})
+        now = int(time.time())
+
+        def stopped():
+            return interrupted() or connected(role) != enabled
+
+        if state.get("retry_after", 0) > now and state.get("attempted", 0) <= now:
+            return state
+        state.update(attempted=now, status="running", next_attempt=now + 15)
+        save(status, state)
+        try:
+            check(not (role.home / "recovery.json").exists(), "reconciliation_required")
+            ids = role.transport()
+            check(connection(role, ids) == enabled["exchange"], "drive_changed")
+            # Stops do not require usable grants, approval, healthy inputs or a
+            # functioning weekly report. Check the root and the inbox first.
+            role.locations(stops=role.role == "publisher")
+            result = select(role, ids, state, stopped)
+            state.update(failures=0, retry_after=0)
+            if result == "waiting":
+                state["status"] = "waiting"
+            else:
+                state.update(status=result or "empty", reason=None, last_success=int(time.time()))
+                if not result:
+                    state["next_attempt"] = now + 60
+        except (
+            Blocked,
+            ConfigError,
+            OSError,
+            RuntimeError,
+            ValueError,
+            KeyError,
+            TypeError,
+            sqlite3.Error,
+            subprocess.SubprocessError,
+        ) as err:
+            failures = min(8, state.get("failures", 0) + 1)
+            reason = str(err) if isinstance(err, Blocked) else "check_configuration_or_transport"
+            retry = int(time.time()) + min(900, 15 * 2 ** (failures - 1))
+            if role.role == "publisher" or (state.get("approved", 0) > 1):
+                retry = int(time.time()) + 15
+            state.update(
+                status="blocked",
+                reason=reason,
+                failures=failures,
+                retry_after=retry,
+                next_attempt=retry,
+            )
+        try:
+            state["outbox"] = waiting(role.root)
+            health = stored(role.root / "sample.json", {})
+            state["observed"] = health.get("observed")
+            state["feed_age_ms"] = health.get("feed_age_ms")
+        except (OSError, ValueError, Blocked, sqlite3.Error):
+            state["outbox"] = None
+        save(status, state)
+        return state

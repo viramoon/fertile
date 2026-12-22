@@ -1,0 +1,342 @@
+"""Exercise the opt-in service with packaged engines and a process-isolated synthetic remote."""
+
+import argparse
+from contextlib import closing
+from dataclasses import asdict, replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def require(condition, reason):
+    if not condition:
+        raise AssertionError(reason)
+
+
+def wait_for(predicate, seconds, description):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        if predicate():
+            return
+        time.sleep(0.5)
+    raise AssertionError(description)
+
+
+def read(path):
+    return json.loads(path.read_bytes()) if path.exists() else {}
+
+
+def exercise(release, base, entry):
+    sys.path.insert(0, str(release / "finance/python"))
+    from fertile_finance.core.research_plan import encode
+    from fertile_finance.core.study_request import example
+    from fertile_finance.runtime.research.publish import prepare
+    from fertile_finance.runtime.research.resources import fixture_policy
+    from fertile_finance.runtime.research.storage import Local
+
+    source = Local(base / "development")
+    final = Local(base / "holdout")
+    inbox = Local(base / "registry")
+    remote = Local(base / "synthetic")
+    (remote.root / "synthetic-only").touch()
+    (remote.root / "interrupt-once").touch()
+    rclone = remote.root / "rclone"
+    shutil.copy(ROOT / "tests/research_test_remote.py", rclone)
+    rclone.chmod(0o700)
+    inputs = Local(remote.root / "exampleInput")
+    outputs = Local(remote.root / "exampleOutput")
+    coordination = Local(base / "shared-lock")
+    roles = {
+        "publisher": ["publish", "report"],
+        "worker-one": ["research"],
+        "worker-two": ["research"],
+        "evaluator": ["publish", "report", "research", "holdout"],
+        "observer": ["report"],
+    }
+    # Exercise the protected-input path without using real inputs or a cloud account.
+    spec = example(int(time.time()) + 3600)
+    data = prepare(expires_at=spec.expires_at)
+    plan = replace(data.plan, source="parquet", price_basis="unadjusted")
+    spec = replace(spec, snapshot=plan.key)
+    source.put(f"plan-{plan.key}.json", encode(asdict(plan)))
+    source.put(f"part-{plan.study}.bin", data.study)
+    hidden = f"part-{plan.holdout}.bin"
+    final.put(hidden, data.holdout)
+    env = {
+        "LANG": "C.UTF-8",
+        "PATH": os.defpath,
+        "OTHER_TOKEN": "synthetic",
+        "FERTILE_DATA_ROOT": "forbidden",
+        "IB_ACCOUNT_MODE": "forbidden",
+    }
+
+    def registry(op, body=None):
+        return json.loads(
+            subprocess.check_output(
+                [release / "bin/finance-api", "research", op, inbox.root],
+                input=encode(body) if body else b"",
+                cwd=base,
+                env=env,
+                timeout=15,
+            )
+        )
+
+    first = registry("register", {"content": encode(asdict(spec)).decode()})
+    require(first["plan"]["digest"] == spec.key, "registry identity")
+
+    def service(role, op, *options, expected=0):
+        argv = [sys.executable, "-I", "-B", entry, op, "--home", base / role, *options]
+        if op == "start":
+            return subprocess.Popen(
+                argv, cwd=base, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+        result = subprocess.run(argv, capture_output=True, cwd=base, env=env, timeout=60)
+        require(
+            result.returncode == expected and not result.stderr,
+            "service command failed: " + role + " " + op + " " + result.stdout.decode()[:200],
+        )
+        return json.loads(result.stdout)
+
+    def status(role):
+        return read(base / role / "status.json")
+
+    def initialize(role):
+        kind = role.split("-")[0]
+        args = ["--role", kind, "--release", release, "--rclone", rclone]
+        if role == "publisher":
+            args.extend(
+                [
+                    "--source",
+                    source.root,
+                    "--registry",
+                    inbox.root,
+                    "--coordination",
+                    coordination.root,
+                ]
+            )
+        if kind == "evaluator":
+            args.extend(["--source", final.root, "--replica", "--coordination", coordination.root])
+        home = base / role
+        if role != "observer":
+            args.extend(["--signals", home / "signals.json"])
+        service(role, "init", *args)
+        policy = replace(
+            fixture_policy(),
+            max_cpu_bps=10000,
+            max_core_bps=10000,
+            max_sample_age=900,
+            max_io_ms=5000,
+        )
+        (home / "policy.json").write_bytes(encode(asdict(policy)))
+        (home / "signals.json").write_bytes(
+            encode(
+                {
+                    "schema": "research-signals.v1",
+                    "observed": int(time.time()),
+                    "clock_error": 0,
+                    "user_active": False,
+                    "protected": False,
+                    "fresh": True,
+                    "authorized": True,
+                    "backlog": 0,
+                    "decision_ms": 0,
+                    "feed_age_ms": 0,
+                }
+            )
+        )
+        (home / "grants" / (spec.key + ".json")).write_bytes(
+            encode(
+                {
+                    "schema": "study-grant.v2",
+                    "request": spec.key,
+                    "snapshot": plan.key,
+                    "expires_at": spec.expires_at,
+                    "input": "exampleInput",
+                    "output": "exampleOutput",
+                    "purposes": roles[role if role in roles else kind],
+                    "derive_non_display": True,
+                    "retain_outputs": True,
+                    "cross_device": True,
+                    "redistribute": False,
+                    "cohort": "1" * 64,
+                    "sole_evaluator": kind == "evaluator",
+                }
+            )
+        )
+        config = ""
+        for name, dest in (("research-in", "exampleInput"), ("research-out", "exampleOutput")):
+            write = (
+                kind == "evaluator"
+                or (role == "publisher" and name == "research-in")
+                or (role.startswith("worker") and name == "research-out")
+            )
+            config += f"[{name}]\ntype=drive\nroot_folder_id={dest}\n"
+            config += "scope=" + ("drive" if write else "drive.readonly") + "\n"
+            config += (
+                "token="
+                + json.dumps(dict.fromkeys(("access_token", "refresh_token"), "synthetic"))
+                + "\n"
+            )
+        (home / "rclone.conf").write_text(config)
+        service(role, "doctor", "--online")
+        require(service(role, "status")["status"] == "disabled", "opt-in violated")
+
+    for role in roles:
+        initialize(role)
+    started = {}
+
+    def start(role):
+        started[role] = service(role, "start", "--foreground")
+
+    def stop(role):
+        service(role, "stop")
+        proc = started.pop(role)
+        stdout, stderr = proc.communicate(timeout=40)
+        require(
+            proc.returncode == 0 and not stderr and json.loads(stdout)["status"] == "stopped",
+            "exit",
+        )
+
+    def progress():
+        return registry("list")["items"][0].get("progress", {})
+
+    def wait(role, check, seconds, why):
+        def condition():
+            if started[role].poll() is not None:
+                stdout, stderr = started[role].communicate(timeout=3)
+                raise AssertionError("role exited: " + role + " " + stdout.decode()[:200])
+            return check()
+
+        try:
+            wait_for(condition, seconds, why)
+        except AssertionError:
+            print("role state", role, status(role), flush=True)
+            raise
+
+    try:
+        start("publisher")
+        wait("publisher", lambda: status("publisher").get("status") == "blocked", 90, "lost reply")
+        wait("publisher", lambda: progress().get("status") == "queued", 120, "publication recovery")
+        require(
+            len(list(inputs.root.glob("v2-release-*"))) == 1
+            and not (inputs.root / hidden).exists(),
+            "publication dependencies or holdout isolation",
+        )
+        start("worker-one")
+        wait(
+            "worker-one",
+            lambda: status("worker-one").get("status") == "accepted",
+            120,
+            "first worker",
+        )
+        stop("worker-one")
+        start("worker-two")
+        wait(
+            "worker-two",
+            lambda: len(progress().get("accepted", [])) == 3,
+            210,
+            "cold worker continuation",
+        )
+        require(
+            progress()["status"] != "complete" and not list(outputs.root.glob("v2-open-*")),
+            "ordinary worker disclosed the holdout",
+        )
+        start("evaluator")
+        wait(
+            "evaluator",
+            lambda: progress().get("status") == "complete",
+            210,
+            "independent verification",
+        )
+        completed = progress()
+        require(
+            completed["attempts"] == 4 and len(list(outputs.root.glob("v2-open-*"))) == 1,
+            "unexpected charges or disclosure",
+        )
+        report = completed["report"]
+        raw = (base / "evaluator/state" / f"report-{report}.json").read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == report, "report mismatch")
+        require(
+            not list((base / "publisher/state").glob("report-*")),
+            "publisher received private report",
+        )
+        start("observer")
+        wait("observer", lambda: status("observer").get("status") == "observed", 90, "brief read")
+        require(
+            read(base / "observer/state" / f"inspection-{spec.key}.json")["report"] == report,
+            "wrong brief",
+        )
+        # Take a cold snapshot. Simulate loss of the evaluator and require a
+        # successful transport reconciliation before any new activation.
+        stop("evaluator")
+        archive = Local(base / "archives").root / "snapshot"
+        checkpoint = Local(base / "anchors").root / "latest"
+        options = ["--snapshot", archive, "--checkpoint", checkpoint]
+        service("evaluator", "backup", *options)
+        initialize("evaluator-restored")
+        service("evaluator-restored", "restore", *options)
+        require(service("evaluator-restored", "status")["reconciliation_required"], "restore guard")
+        service("evaluator-restored", "reconcile")
+        require(not service("evaluator-restored", "status")["enabled"], "unexpected activation")
+        with closing(sqlite3.connect(base / "evaluator-restored/state/charges.sqlite")) as db:
+            require(
+                db.execute("SELECT count(*) FROM reveals").fetchone()[0] == 1
+                and db.execute("SELECT count(*) FROM charges").fetchone()[0] == 1
+                and db.execute("SELECT count(*) FROM checks WHERE outcome='verified'").fetchone()[0]
+                >= 1,
+                "lost verification or exposure history",
+            )
+        # Removal of ordinary approvals and a stale health source must not delay a stop.
+        (base / "publisher/grants" / (spec.key + ".json")).unlink()
+        (base / "publisher/signals.json").unlink()
+        registry(
+            "control", {"digest": spec.key, "expected_revision": 0, "action": "cancel", "value": 0}
+        )
+        wait(
+            "publisher",
+            lambda: bool(list(inputs.root.glob("v2-control-*"))),
+            90,
+            "cancel propagation",
+        )
+        require((remote.root / "read-by-id").exists(), "no content-ID verification")
+        with closing(sqlite3.connect(base / "evaluator/state/charges.sqlite")) as db:
+            require(
+                db.execute("SELECT COUNT(*) FROM reveals").fetchone()[0] == 1, "disclosure history"
+            )
+        print(
+            "PASS synthetic isolated transfer, lost reply, empty workers, protected final, report and stop"
+        )
+    finally:
+        for role in list(started):
+            service(role, "stop")
+            proc = started[role]
+            try:
+                proc.communicate(timeout=40)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                proc.communicate(timeout=10)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--release", required=True, type=Path)
+    release = parser.parse_args().release.resolve(strict=True)
+    os.umask(0o077)
+    python = release / "runtime/venv/bin/python"
+    if Path(sys.executable) != python:
+        os.execve(
+            python,
+            [str(python), "-I", "-B", str(Path(__file__).resolve()), "--release", str(release)],
+            {"PATH": os.defpath, "LANG": "C.UTF-8", "OPENBLAS_NUM_THREADS": "1"},
+        )
+    with tempfile.TemporaryDirectory(prefix="role-drill.") as work:
+        exercise(release, Path(work), release / "fertile/scripts/research_service.py")

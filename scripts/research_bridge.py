@@ -1,0 +1,274 @@
+"""Run private policy and exchange checks under the pinned Finance interpreter."""
+
+from contextlib import closing
+from dataclasses import asdict
+from importlib import import_module
+import json
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from research_service_config import Blocked, DRIVES, check, digest, encode, load, private, record
+
+
+def research(module):
+    return import_module("fertile_finance.runtime.research." + module)
+
+
+def check_runtime(role):
+    parser = research("distributed").parser()
+    key = "0" * 64
+    # Negotiate closed options before connecting. Never retry with a broader worker.
+    try:
+        parser.parse_args(["worker", "--root", ".", "--phase", "candidate", "--request", key])
+        if role.role in ("publisher", "evaluator"):
+            parser.parse_args(["sync", "--registry", ".", "--root", ".", "--stops-only"])
+            parser.parse_args(
+                [
+                    "sync",
+                    "--registry",
+                    ".",
+                    "--root",
+                    ".",
+                    "--verify",
+                    "--verify-existing",
+                    "--request",
+                    key,
+                ]
+            )
+    except SystemExit:
+        raise Blocked("incompatible_runtime") from None
+    if role.role != "observer":
+        policy = research("resources").Policy(**record(role.policy))
+        check(5 <= policy.max_sample_age <= 900, "sample_cadence")
+        if policy.protect_market:
+            try:
+                import_module("exchange_calendars").get_calendar("XNYS")
+            except (ImportError, ValueError, OSError):
+                raise Blocked("calendar_unavailable") from None
+    help_text = subprocess.check_output(
+        [str(role.rclone), "--config", "/dev/null", "backend", "help", "drive"],
+        timeout=15,
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    check(b"### copyid" in help_text.splitlines(), "rclone_copyid")
+    return {"status": "compatible"}
+
+
+def probe(role, state, *, write):
+    """List both roots. Prove writes with fresh, read-by-ID challenges on approved roots only."""
+    for remote in DRIVES:
+        area = research("storage").Drive(state, role.drive, remote)
+        try:
+            result = json.loads(area._call("lsjson", area.remote, "--stat", "--metadata"))
+            # rclone StatJSON synthesizes the remote root after listing it. Its
+            # root ID can be omitted. Drive.put still verifies the new file by ID.
+            check(
+                result["IsDir"] is True and result.get("ID", "") in ("", area.folder_id),
+                "drive_root",
+            )
+            # An empty listing alone does not demonstrate readable file contents.
+            # Read an existing challenge by ID, without probing writes on read-only roots.
+            proofs = research("exchange").names(area, "research-access-")
+            if proofs:
+                name = min(proofs)
+                value = name.removeprefix("research-access-").removesuffix(".json")
+                check(
+                    len(value) == 32
+                    and area.require(name)
+                    == encode({"schema": "research-access.v1", "challenge": value}),
+                    "drive_probe",
+                )
+            if write and remote in role.writes():
+                value = secrets.token_hex(16)
+                name = "research-access-" + value + ".json"
+                area.put(name, encode({"schema": "research-access.v1", "challenge": value}))
+        except (OSError, ValueError, KeyError, RuntimeError, TypeError):
+            raise Blocked("drive_probe") from None
+    return {"status": "connected" if write else "readable"}
+
+
+def prepare_projection(role, ex, key):
+    """Only published requests and their verified control prefix reach this private mirror."""
+    check(role.replica and role.role == "evaluator" and not role.observe_only, "role_scope")
+    path, approval = role.approve(key, role.transport())
+    m = ex.manifests(isolate=True).get(key)
+    check(
+        m
+        and approval["snapshot"] == m.request.snapshot
+        and approval["expires_at"] >= m.request.expires_at,
+        "publication_missing",
+    )
+    request = m.request
+    registry = role.projection
+    with ex.authorized(request, path, "research", "report", "holdout", "publish"):
+        directive = ex.directive(request)
+        check(directive.state == "active" and directive.limit > 0, "stopped")
+        body = encode(asdict(request)).decode()
+        args = [role.release / "bin/finance-api", "research", "register", registry]
+        entry = json.loads(
+            subprocess.check_output(
+                args,
+                input=encode({"content": body}),
+                env={"LANG": "C.UTF-8", "PATH": os.defpath},
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        )
+        check(
+            entry["plan"]["digest"] == key and entry["plan"]["canonical"] == body,
+            "registry_mismatch",
+        )
+        changes = [(c.revision, c.action, c.value, c.created) for c in directive.changes]
+        # Re-issuing historical controls via the API would replace their timestamps.
+        # Append only the verified missing suffix to this evaluator-owned projection.
+        with (
+            closing(
+                research("ledger").protected_db(
+                    registry / "research-v2/requests.sqlite", existing=True
+                )
+            ) as db,
+            db,
+        ):
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute(
+                "SELECT revision,action,value,created FROM controls WHERE digest=? ORDER BY revision",
+                (key,),
+            ).fetchall()
+            check(prior == changes[: len(prior)], "projection_conflict")
+            db.executemany(
+                "INSERT INTO controls(digest,revision,action,value,created) VALUES(?,?,?,?,?)",
+                [(key, *row) for row in changes[len(prior) :]],
+            )
+        check(ex.directive(request) == directive, "control_changed")
+    return {"revision": directive.revision}
+
+
+def reconcile(role, ex):
+    """Read back every witnessed exchange prefix before allowing a cold recovery."""
+    manifests = ex.manifests()
+    ids = role.transport()
+    approvals = role.approvals()
+    known = set()
+    if role.projection:
+        inbox = role.projection / "research-v2/requests.sqlite"
+        with closing(research("ledger").protected_db(inbox, existing=True)) as db:
+            known.update(key for (key,) in db.execute("SELECT digest FROM requests"))
+    charges = role.root / "charges.sqlite"
+    if charges.exists():
+        private(charges)
+        with closing(research("ledger").protected_db(charges, existing=True)) as db:
+            known.update(
+                key
+                for (key,) in db.execute(
+                    "SELECT digest FROM charges UNION SELECT digest FROM outbox "
+                    "UNION SELECT digest FROM seen UNION SELECT request FROM checks"
+                )
+            )
+    check(known.issubset(approvals), "history_grant_missing")
+    for key in approvals:
+        path, grant = role.approve(key, ids)
+        m = manifests.get(key)
+        check(m is not None and grant["snapshot"] == m.request.snapshot, "missing_publication")
+        with ex.authorized(m.request, path, *grant["purposes"]):
+            remote = ex.directive(m.request)
+            if "report" in grant["purposes"] or "research" in grant["purposes"]:
+                view = research("events").View.read(ex, m, int(time.time()))
+                check(view.status != "review", "review_required")
+            if "report" in grant["purposes"]:
+                summary = research("brief").latest(ex, m)
+                check(not summary or summary["revision"] <= remote.revision, "control_conflict")
+            if charges.exists():
+                with closing(research("ledger").protected_db(charges, existing=True)) as db:
+                    for name, payload, sha, sent in db.execute(
+                        "SELECT name,payload,hash,sent FROM outbox WHERE digest=?", (key,)
+                    ):
+                        check(
+                            digest(payload) == sha and name.endswith(sha + ".json"),
+                            "audit_conflict",
+                        )
+                        other = ex.outputs.get(name)
+                        check(
+                            (other is None and sent != 1) or other == payload,
+                            "audit_conflict",
+                        )
+            if role.projection:
+                inbox = role.projection / "research-v2/requests.sqlite"
+                with closing(research("ledger").protected_db(inbox, existing=True)) as db:
+                    rows = db.execute(
+                        "SELECT revision,action,value,created FROM controls WHERE digest=? ORDER BY revision",
+                        (key,),
+                    ).fetchall()
+                    check(
+                        rows
+                        == [(c.revision, c.action, c.value, c.created) for c in remote.changes],
+                        "control_conflict",
+                    )
+    if role.role == "evaluator":
+        private(charges)
+        with closing(research("ledger").protected_db(charges, existing=True)) as db:
+            prior = {
+                tuple(row)
+                for row in db.execute("SELECT key,cohort,partition,after,through FROM reveals")
+            }
+        seen = ex.records(ex.outputs, "v2-open-")
+        current = {
+            (k, item["cohort"], item["partition"], item["after"], item["through"])
+            for k, item in seen.items()
+        }
+        check(prior == current, "exposure_conflict")
+    return {"status": "reconciled"}
+
+
+def launch(home, operation, key):
+    role = load(home, verify=False)
+    role.locations()
+    sys.path.insert(0, str(role.library))
+    if operation == "runtime":
+        return check_runtime(role)
+    state = research("storage").Local(role.root)
+    with state.locked():
+        if operation == "gate":
+            monitor = research("resources").Monitor(
+                state, role.policy, role.root / "sample.json", isolated=False
+            )
+            return asdict(monitor.check())
+        if operation in {"read", "connect"}:
+            return probe(role, state, write=operation == "connect")
+        ex = research("exchange").Exchange.connect(state, role.drive, None)
+        if operation == "projection":
+            return prepare_projection(role, ex, key)
+        if operation == "reconcile":
+            return reconcile(role, ex)
+    raise Blocked("operation")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        _, operation, home, key = sys.argv
+        print(json.dumps(launch(Path(home), operation, key)))
+    except Blocked as reason:
+        print(json.dumps({"blocked": str(reason)}))
+        raise SystemExit(2) from None
+    except (
+        AttributeError,
+        IndexError,
+        KeyError,
+        ImportError,
+        ValueError,
+        TypeError,
+        OSError,
+        RuntimeError,
+        ArithmeticError,
+        sqlite3.Error,
+        subprocess.SubprocessError,
+    ):
+        print('{"blocked":"bridge_inputs"}')
+        raise SystemExit(2) from None

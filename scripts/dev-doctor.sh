@@ -20,7 +20,7 @@ check_storage() {
     missing "无法写入 $dest，请选择可写的安装目录"
   fi
   if free=$(df -Pk -- "$parent" | awk 'NR==2 {print int($4/1048576)}') && [[ $free =~ ^[0-9]+$ ]]; then
-    if [[ $scope != frontend && $scope != colab && $free -lt 40 ]]; then
+    if [[ $scope != frontend && $scope != colab && $scope != research-node && $free -lt 40 ]]; then
       warn "$dest 所在磁盘剩余 $free GiB，首次编译 Nautilus 建议预留 40 GiB"
     else
       ok "$dest 所在磁盘剩余 $free GiB"
@@ -103,13 +103,13 @@ elif [[ -f /etc/os-release ]]; then
   esac
 fi
 host_tools=(git curl tar gzip sha256sum)
-if [[ $scope == colab ]]; then host_tools+=(flock cmp); else host_tools+=(xz); fi
+if [[ $scope == colab || $scope == research-node ]]; then host_tools+=(flock cmp); else host_tools+=(xz); fi
 for tool in "${host_tools[@]}"; do
   command -v "$tool" >/dev/null || missing "宿主缺少 $tool"
 done
 check_storage "$root"
 
-if [[ $scope == colab ]]; then
+if [[ $scope == colab || $scope == research-node ]]; then
   source scripts/colab-tools.sh
   check_module . finance
   colab_source_ready || missing "finance 缺少研究入口或未锁定 Python $PYTHON_VERSION，请核对检出版本"
@@ -118,7 +118,9 @@ if [[ $scope == colab ]]; then
     missing "拒绝通过符号链接检查 $colab_venv"
   else
     check_version "$colab_venv/bin/python3" "$PYTHON_VERSION"
-    if [[ -f $colab_venv/pyvenv.cfg ]] && colab_cli_ready; then
+    if [[ $scope == research-node ]]; then
+      if research_node_ready; then ok '隔离计算环境和交易日历'; else missing '缺少研究计算依赖或交易日历'; fi
+    elif [[ -f $colab_venv/pyvenv.cfg ]] && colab_cli_ready; then
       ok "google-colab-cli $colab_version"
     else
       missing "需要可运行的 google-colab-cli $colab_version"
@@ -130,7 +132,7 @@ if [[ $scope == colab ]]; then
     missing "需要支持 Drive copyid 的 rclone $rclone_version"
   fi
   if [[ -f $env_file ]] && ! cmp -s "$env_file" <(colab_environment); then
-    missing 'colab-env.sh 与当前安装目录或依赖版本不符'
+    missing "$scope-env.sh 与当前安装目录或依赖版本不符"
   fi
 elif [[ $scope != frontend ]]; then
   if [[ $FINANCE_BUILD_ROOT != "$root"/* ]]; then check_storage "$FINANCE_BUILD_ROOT"; fi
@@ -220,10 +222,10 @@ fi
 case $scope in
   all) command=setup; activation=dev-env.sh ;;
   finance) command=setup-finance; activation=finance-env.sh ;;
-  colab) command=setup-colab; activation=colab-env.sh ;;
+  colab|research-node) command=setup-$scope; activation=$scope-env.sh ;;
   frontend) command=setup-frontend; activation=frontend-env.sh ;;
 esac
-if [[ $scope != colab && ! -f $root/$activation && -f $root/dev-env.sh ]]; then activation=dev-env.sh; fi
+if [[ $scope != colab && $scope != research-node && ! -f $root/$activation && -f $root/dev-env.sh ]]; then activation=dev-env.sh; fi
 [[ -f $root/$activation ]] || missing "缺少 $activation"
 if [[ $scope == all || $scope == finance ]]; then
   checks_scope=$scope

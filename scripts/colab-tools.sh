@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# 仅由 dev.sh 和 dev-doctor.sh 在 colab 范围内加载，调用方已读取 deploy/toolchain.env。
-colab_base="$FERTILE_ROOT/tools/colab"
+# 仅由 dev.sh 和 dev-doctor.sh 在 colab 或 research-node 范围内加载，调用方已读取 deploy/toolchain.env。
+colab_base="$FERTILE_ROOT/tools/$scope"
 colab_uv="$colab_base/uv-$UV_VERSION/uv"
-colab_lock=scripts/requirements-colab.txt
-colab_version=$(sed -n 's/^google-colab-cli==//p' scripts/requirements-colab.in)
-colab_digest=$(sha256sum "$colab_lock")
+if [[ $scope == research-node ]]; then
+  colab_lock=finance/uv.lock
+  colab_version=
+  colab_digest=$(sha256sum "$colab_lock" 2>/dev/null || printf missing)
+else
+  colab_lock=scripts/requirements-colab.txt
+  colab_version=$(sed -n 's/^google-colab-cli==//p' scripts/requirements-colab.in)
+  colab_digest=$(sha256sum "$colab_lock")
+fi
 colab_venv="$colab_base/cli-$PYTHON_VERSION-${colab_digest:0:12}"
 rclone_version=1.76.0
 colab_rclone="$colab_base/rclone-$rclone_version/rclone"
@@ -65,9 +71,25 @@ colab_download() {
     { echo "下载文件校验失败：$url" >&2; return 1; }
 }
 
-install_colab() (
+research_node_ready() {
+  [[ -f $colab_venv/pyvenv.cfg && -x $colab_venv/bin/python3 && -f finance/uv.lock ]] || return 1
+  "$colab_venv/bin/python3" -IB - <<'PYTHON'
+from importlib.metadata import distributions
+from pathlib import Path
+import tomllib
+import exchange_calendars as calendars
+
+packages = {p["name"]: p["version"] for p in tomllib.loads(Path("finance/uv.lock").read_text())["package"]}
+for package in distributions():
+    if packages.get(package.name.lower().replace("_", "-")) != package.version:
+        raise SystemExit(1)
+calendars.get_calendar("XNYS")
+PYTHON
+}
+
+install_research_tools() (
   [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] ||
-    { echo 'Colab 控制端安装仅支持 Linux x86_64' >&2; exit 2; }
+    { echo '研究工具安装仅支持 Linux x86_64' >&2; exit 2; }
   if ! colab_source_ready; then
     echo "请核对 finance 的 research_runner.py 和 Python $PYTHON_VERSION，保留当前检出。" >&2
     echo '若需对齐总仓，请先保存本地修改，再执行 git submodule update --init --checkout -- finance' >&2
@@ -75,7 +97,7 @@ install_colab() (
   fi
   umask 077
   unset PYTHONHOME PYTHONPATH VIRTUAL_ENV CONDA_PREFIX
-  export UV_PYTHON_INSTALL_DIR="$colab_base/python" UV_CACHE_DIR="$FERTILE_ROOT/cache/colab"
+  export UV_PYTHON_INSTALL_DIR="$colab_base/python" UV_CACHE_DIR="$FERTILE_ROOT/cache/$scope"
   export UV_PYTHON_PREFERENCE=only-managed
   mkdir -p -- "$colab_base" "$UV_CACHE_DIR"
   exec 8>"$colab_base/install.lock"
@@ -116,7 +138,18 @@ install_colab() (
     fresh=true
   fi
   [[ -f $colab_venv/pyvenv.cfg && $colab_venv/bin/python3 -ef $python_path ]] ||
-    { echo "Colab 虚拟环境与托管解释器不匹配，请检查 $colab_venv" >&2; exit 1; }
+    { echo "隔离虚拟环境与托管解释器不匹配，请检查 $colab_venv" >&2; exit 1; }
+  if [[ $scope == research-node ]]; then
+    # 使用锁定的交易日历传递闭包，不拉取嵌套源码或编译交易引擎。
+    (cd finance && "$colab_uv" export --frozen --no-dev --no-emit-project \
+      --prune nautilus-trader --prune apsw --no-header --no-annotate) > "$stage/node.txt"
+    "$colab_uv" pip sync --no-config --quiet --python "$colab_venv/bin/python3" \
+      --only-binary :all: --require-hashes --strict "$stage/node.txt"
+    research_node_ready
+    colab_environment > "$stage/research-node-env.sh"
+    mv -fT "$stage/research-node-env.sh" "$FERTILE_ROOT/research-node-env.sh"
+    exit 0
+  fi
   local repair=()
   if ! $fresh && ! colab_cli_ready; then
     # 缺失的入口脚本等损坏不一定能靠版本解析发现。

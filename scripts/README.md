@@ -29,6 +29,8 @@
 | scripts/dev.sh doctor [all\|finance\|frontend\|colab] | 离线诊断开发依赖、检出版本、权限和可用资源。可选的 Colab 环境单独检查。缺失项返回非零。 |
 | scripts/dev.sh setup、setup-finance、setup-frontend | 按需初始化子模块和安装[全栈、回测研究或前端依赖](../docs/dev-environment.md#安装开发依赖)。安装后按输出提示加载开发环境。 |
 | scripts/dev.sh setup-colab | 单独准备 [Colab 研究控制端](../docs/dev-environment.md#colab-研究控制端)，生成 `colab-env.sh`。不登录 Google 或申请运行时。 |
+| scripts/dev.sh setup-research-node | 仅安装交易日历、研究计算环境与 rclone。通过 `doctor research-node` 离线诊断。 |
+| [scripts/research_service.py](research_service.py) | [默认关闭的双机研究](../deploy/research-service.md)，按角色初始化、启停、诊断、核对状态与冷恢复。使用 [tests/research_service_acceptance.py](../tests/research_service_acceptance.py) 验收已集成的同版构建。 |
 | [scripts/research.py](research.py) | 研究节点、报告读取、收件箱与离线证据工具。单次运行即退出，按[操作说明](../docs/distributed-research.md)选择角色。 |
 | [tests/research_acceptance.py](../tests/research_acceptance.py) | 使用当前锁定的构建产物，核对 Web、独立节点、命令行和合成报告。可加 `--browser` 验收同源页面。 |
 | scripts/dev.sh build | 在开发实例执行 `scripts/fertile build`，支持 `--ref` 和 `--stage-only`。 |
