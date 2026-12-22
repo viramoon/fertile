@@ -227,6 +227,44 @@ def packages(source):
             if distro == "ubuntu"
             else ["libgtk-3-0", "libasound2"]
         )
+    return missing_packages(wanted)
+
+
+def setup_packages(gateway=False):
+    wanted = ["rclone", "python3-cryptography"]
+    if gateway:
+        distro, _ = check_os(platform.freedesktop_os_release(), platform.machine())
+        # Match bootstrap-box.sh. The only local compilation is the loopback policy.
+        wanted.extend(
+            [
+                "gcc",
+                "libc6-dev",
+                "xvfb",
+                "xauth",
+                "x11-utils",
+                "unzip",
+                "libxi6",
+                "libxrender1",
+                "libxtst6",
+                "libxext6",
+                "libfontconfig1",
+                "fonts-liberation",
+                "libnss3",
+                "libxrandr2",
+                "libxkbcommon0",
+                "libxcomposite1",
+                "libxdamage1",
+                "libxfixes3",
+                "libgbm1",
+                "libgl1",
+                "libgtk-3-0t64" if distro == "ubuntu" else "libgtk-3-0",
+                "libasound2t64" if distro == "ubuntu" else "libasound2",
+            ]
+        )
+    return missing_packages(wanted)
+
+
+def missing_packages(wanted):
     status = subprocess.run(
         ["dpkg-query", "-W", "-f=" + "$" + "{Package} $" + "{Status}\n", *wanted],
         env=SAFE,

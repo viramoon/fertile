@@ -1,0 +1,261 @@
+"""Private files for the opt-in host console. No paths or commands from HTTP."""
+
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import tempfile
+
+from ibkr_config import load_ibkr
+
+
+class Refused(ValueError):
+    """Only fixed error codes are returned to the browser."""
+
+
+def check(condition, code="invalid"):
+    if not condition:
+        raise Refused(code)
+
+
+def unique(pairs):
+    fields = dict(pairs)
+    check(len(fields) == len(pairs))
+    return fields
+
+
+def decode(raw):
+    obj = json.loads(raw, object_pairs_hook=unique)
+    check(type(obj) is dict)
+    return obj
+
+
+def fields(obj, *expected):
+    check(type(obj) is dict and set(obj) == set(expected))
+
+
+def private_dir(path):
+    check(path.is_absolute() and path.resolve() == path, "unsafe")
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    check(
+        stat.S_ISDIR(info.st_mode)
+        and stat.S_IMODE(info.st_mode) == 0o700
+        and info.st_uid == os.getuid(),
+        "unsafe",
+    )
+    return path
+
+
+def read(path, limit=65536):
+    check(path.parent.resolve() == path.parent, "unsafe")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        check(
+            stat.S_ISREG(info.st_mode)
+            and stat.S_IMODE(info.st_mode) == 0o600
+            and info.st_uid == os.getuid()
+            and info.st_nlink == 1
+            and info.st_size <= limit,
+            "unsafe",
+        )
+        data = stream.read(limit + 1)
+    check(len(data) <= limit, "unsafe")
+    return data
+
+
+def sync(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write(path, value):
+    private_dir(path.parent)
+    if os.path.lexists(path):
+        read(path, 1024 * 1024)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            out.write(value)
+            out.flush()
+            os.fsync(out.fileno())
+            os.replace(tmp, path)
+            sync(path.parent)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+@contextmanager
+def exclusive(path, *, create=False):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags | (os.O_CREAT if create else 0), 0o600), "rb") as handle:
+        info = os.fstat(handle.fileno())
+        check(
+            stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1,
+            "unsafe",
+        )
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("busy") from None
+        yield
+
+
+def admin_token(directory):
+    rows = [
+        s
+        for s in read(directory / "web.env", 8192).decode().splitlines()
+        if s.strip() and not s.lstrip().startswith("#")
+    ]
+    check(
+        len(rows) == 1 and re.fullmatch(r"WEB_ADMIN_TOKEN=[A-Za-z0-9._~+/-]{32,512}=*", rows[0]),
+        "admin",
+    )
+    return rows[0].partition("=")[2]
+
+
+def initialize(directory, action, terminal):
+    """Called by the local service user only. Never print a stored token."""
+    marker = directory / "host-setup.enabled"
+    if action in ("disable", "rotate"):
+        session = private_dir(directory.parent / "strategy-session")
+        (session / "signals.enabled").unlink(missing_ok=True)
+        if action == "disable":
+            (session / "ib.enabled").unlink(missing_ok=True)
+        sync(session)
+    if action == "disable":
+        marker.unlink(missing_ok=True)
+        sync(directory)
+        return
+    check(action in ("initialize", "rotate"))
+    path = directory / "web.env"
+    if action == "rotate" or not os.path.lexists(path):
+        check(terminal.isatty(), "tty")
+        token = secrets.token_urlsafe(36)
+        write(path, f"WEB_ADMIN_TOKEN={token}\n".encode())
+        print(f"请保存管理员密钥（仅本次显示）  {token}", file=terminal, flush=True)
+    admin_token(directory)
+    write(marker, b"primary-v1\n")
+
+
+def ibkr_values(values):
+    fields(values, "mode", "account", "username", "password")
+    mode = values["mode"]
+    check(mode in ("paper", "live"), "account")
+    for value in values.values():
+        check(type(value) is str and 0 < len(value) <= 512 and value.isprintable(), "account")
+    check(
+        re.fullmatch(r"DU[0-9]+" if mode == "paper" else r"U[0-9]+", values["account"]), "account"
+    )
+    return (
+        (
+            "IB_ACCOUNT_MODE={mode}\nIB_ALLOWED_ACCOUNT={account}\n"
+            "IBKR_USERNAME={username}\nIBKR_PASSWORD={password}\n"
+        )
+        .format(**values)
+        .encode()
+    )
+
+
+def theta_value(key):
+    check(isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9._~+/=-]{8,2048}", key), "theta")
+    return f"THETADATA_API_KEY={key}\n".encode()
+
+
+class Config:
+    def __init__(self, root):
+        self.root = root
+        self.directory = private_dir(root / "secrets")
+        self.ib = self.directory / "ibkr.env"
+        self.theta = private_dir(self.directory / "thetadata") / ".env"
+        self.paths = {"ibkr": self.ib, "theta": self.theta}
+        self.journal = self.directory / ".setup-rollback"
+
+    def available(self):
+        return {key: os.path.lexists(path) for key, path in self.paths.items()}
+
+    def export(self):
+        values = {}
+        if os.path.lexists(self.ib):
+            read(self.ib, 8192)
+            cfg = load_ibkr(self.root)
+            values["ibkr"] = dict(
+                mode=cfg.mode,
+                account=cfg.allowed_account,
+                username=cfg.values["IBKR_USERNAME"],
+                password=cfg.values["IBKR_PASSWORD"],
+            )
+        if os.path.lexists(self.theta):
+            raw = read(self.theta, 4096)
+            key = raw.decode().removeprefix("THETADATA_API_KEY=").rstrip("\n")
+            check(theta_value(key) == raw, "theta")
+            values["theta"] = key
+        self.validate(values)
+        return values
+
+    def validate(self, values):
+        check(type(values) is dict and values and values.keys() <= self.paths.keys(), "snapshot")
+        return {k: ibkr_values(v) if k == "ibkr" else theta_value(v) for k, v in values.items()}
+
+    def recover(self):
+        if not os.path.lexists(self.journal):
+            return
+        before = decode(read(self.journal))
+        check(before.keys() <= self.paths.keys(), "unsafe")
+        for key, old in before.items():
+            path = self.paths[key]
+            if old is None:
+                path.unlink(missing_ok=True)
+                sync(path.parent)
+            else:
+                write(path, old.encode())
+        self.journal.unlink()
+        sync(self.directory)
+
+    def save(self, values):
+        # Caller holds the deployment and Gateway locks. Validate the entire
+        # snapshot, including any old destination, before changing either file.
+        changes = self.validate(values)
+        check(not os.path.lexists(self.journal), "busy")
+        previous = {}
+        for key in changes:
+            path = self.paths[key]
+            previous[key] = read(path, 8192).decode() if os.path.lexists(path) else None
+        write(self.journal, json.dumps(previous, ensure_ascii=False).encode())
+        try:
+            for key, raw in changes.items():
+                write(self.paths[key], raw)
+            if "ibkr" in changes:
+                load_ibkr(self.root, read=False)
+            self.journal.unlink()
+            sync(self.directory)
+        except Exception:
+            self.recover()
+            raise
+
+    def revision(self):
+        """No secret-derived hash in responses. Detect stale tabs and external edits."""
+        versions = []
+        for path in [
+            *self.paths.values(),
+            self.directory / "setup-rclone.conf",
+            self.directory / "paper-strategies.conf",
+            self.root / "config/runtime.env",
+            self.root / "strategy-session/selection.json",
+            self.root / "strategy-session/ib.enabled",
+        ]:
+            try:
+                meta = path.lstat()
+            except FileNotFoundError:
+                versions.append(None)
+            else:
+                versions.append((meta.st_ino, meta.st_ctime_ns))
+        return hashlib.sha256(json.dumps(versions).encode()).hexdigest()

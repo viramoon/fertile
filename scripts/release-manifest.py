@@ -108,6 +108,34 @@ def main():
     declared = services.read_bytes() if services.is_file() else b""
     if b"finance-strategy-sync" in declared:
         check_strategy_artifacts(root)
+    if b"host-setup" in declared:
+        for name in (
+            "host_setup.py",
+            "host_drive.py",
+            "host_config.py",
+            "host_strategy.py",
+            "host_gateway.py",
+            "ibkr_config.py",
+            "ibgateway.py",
+            "ibgateway.sh",
+            "ibgateway-java",
+            "install-ibgateway.sh",
+        ):
+            if not (root / "fertile/scripts" / name).is_file():
+                raise ValueError(f"missing host console component: {name}")
+        for name in ("index.html", "setup.css", "setup.js", "requirements-sdk.txt"):
+            if not (root / "fertile/deploy/setup" / name).is_file():
+                raise ValueError(f"missing host console resource: {name}")
+        for name in (
+            "finance-execute-live",
+            "finance-execute",
+            "finance-decision",
+            "finance-paper-feed",
+        ):
+            if not os.access(root / "finance/scripts" / name, os.X_OK):
+                raise ValueError(f"missing host console executable: {name}")
+        if not (root / "finance/python/fertile_finance/runtime/live_execution.py").is_file():
+            raise ValueError("missing dedicated execution module")
     if b"finance-options" in declared:
         worker = root / "finance/scripts/finance-options"
         if not worker.is_file() or not os.access(worker, os.X_OK):
