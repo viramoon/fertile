@@ -20,6 +20,10 @@ FERTILE_PROFILE=stable BUILD_MODE=release HIGH_PRECISION=true scripts/fertile bu
 
 ## 独立 Wheel 的验收与复用
 
+生产验收先核对总仓提交、递归 gitlink 和资源，在同一台临时宿主机按 `deploy/bootstrap.sha256` 和两仓 `toolchain.env` 准备审计工具，再在新建的空目录执行完整 `finance/scripts/nautilus-audit.sh`。上游查询和安全评估使用当次真实来源，包含稳定版和预发布观察、标签与 Git 对象、两个 Cargo 锁、撤回状态、RustSec 和冻结的 uv 依赖。上游限流、重定向、工具或脚本摘要漂移、报告缺失都中止验收。更换 Finance 审计脚本时须先复核调用、导入和凭据边界，同步更新 `tests/candidate_audit.py` 并在递归检出上运行 `python3 -ISB tests/candidate_audit_test.py`。
+
+审计步骤只把只读授权交给锁定的 Finance 上游脚本访问 NautilusTrader 的 GitHub Releases 最新版和最近 30 条记录。Git、下载器、扫描器及构建容器均不继承这项授权。宿主机检查两份报告的核查时间，将八个公开报告文件的摘要与当前提交、运行号、尝试号一并计算 SHA256，释放临时工具后再次核对 30 GiB 可用空间。Debian 构建容器只读挂载报告，在启动验收及打包前各复核一次摘要。打包仍独立核对实际锁文件、撤回覆盖和扫描结果。历史报告或另一次运行的结果不能替代本次验收。
+
 Finance 的 `nautilus-wheel.yml` 从未改写的 vendor gitlink 出发，使用锁定的 Rust、LLVM、Python 和 uv，分别在 Debian 12 生成两份 Wheel、实际 rustc/clang 参数、冷暖测量与回放证据。维护细节见 [Nautilus 治理](https://github.com/viramoon/finance/blob/main/docs/nautilus.md) 和 [构建实测](https://github.com/viramoon/finance/blob/main/docs/build.md)。上游巡检报告只触发评估，不改生产 pin。优先配置和上游修复，不维护隐性 vendor 修改。
 
 Finance 合入后取得同一提交在 main 上成功的运行号 `RUN`。总仓检出目标 finance gitlink 后，在有 Actions 读取权限的终端执行提案命令。外部目录必须为空。
