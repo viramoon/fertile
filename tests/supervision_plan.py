@@ -732,6 +732,28 @@ class RuntimePlan(unittest.TestCase):
         self.assertEqual({key: services["web"]["env"][key] for key in settings}, expected)
         self.assertTrue(settings.keys().isdisjoint(services["finance-api"]["env"]))
 
+    def test_research_library_is_read_only_web_configuration(self):
+        rows = [
+            {"name": name, "directory": str(self.root), "command": ["/bin/true"]}
+            for name in ("web", "web-notifier", "finance-api")
+        ]
+        self.manifest.write_text(json.dumps({"services": rows}))
+        key = "WEB_RESEARCH_LIBRARY_FILE"
+        with patch.dict(os.environ):
+            os.environ.pop(key, None)
+            for service in ctl.build_plan()["services"].values():
+                self.assertNotIn(key, service["env"])
+            path = self.root / "private" / "library.json"
+            (self.root / "config/runtime.env").write_text(f"{key}={path}\n")
+            for expected in (path, path.with_name("replacement.json")):
+                if expected != path:
+                    os.environ[key] = str(expected)
+                services = ctl.build_plan()["services"]
+                self.assertEqual(services["web"]["env"][key], str(expected))
+                for name in ("finance-api", "web-notifier"):
+                    self.assertNotIn(key, services[name]["env"])
+            self.assertFalse(path.exists())
+
     def test_rendered_launcher_runs_without_version_in_runtime_directory(self):
         self.write(command=["/bin/echo", "launcher reached fixture"])
         ctl.render(ctl.build_plan())
