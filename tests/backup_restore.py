@@ -383,13 +383,43 @@ class Snapshots(unittest.TestCase):
                         backup.copy_tree_payload(tree, target, kind, None, remote=remote)
                     self.assertFalse((target / name).exists())
 
+    def test_research_catalog_capture_skips_inbox_and_restore_preserves_it(self):
+        catalog = self.root / "research"
+        bars = catalog / "SYN.XNYS/data/bar/closed.parquet"
+        bars.parent.mkdir(parents=True)
+        bars.write_bytes(b"synthetic")
+        inbox = catalog / "research-v2"
+        inbox.mkdir(mode=0o700)
+        for name in ("requests.sqlite", "requests.sqlite-wal", "dataset.json", "alias.parquet"):
+            (inbox / name).write_bytes(b"private fixture")
+        before = filesystem_state(catalog)
+        for remote in (False, True):
+            target = self.root / f"snapshot-{remote}"
+            self.assertTrue(backup.copy_tree_payload(catalog, target, "research", None, remote=remote))
+            self.assertEqual((target / bars.relative_to(catalog)).read_bytes(), b"synthetic")
+            self.assertFalse((target / "research-v2").exists())
+        box = SimpleNamespace(trees={"research": catalog})
+        for present in (False, True):
+            with self.assertRaisesRegex(ValueError, "research inbox"):
+                backup.check_restore_trees(box, {"trees": {"research": present}})
+        backup.check_restore_trees(box, {"trees": {}})
+        self.assertEqual(filesystem_state(catalog), before)
+        with self.assertRaisesRegex(ValueError, "research inbox"):
+            list(backup.members(self.root / "research"))
+        other = self.root / "another"
+        other.mkdir()
+        (other / "research-v2").symlink_to(inbox, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            list(backup.payload_files(other, "research"))
+
     def test_private_ledger_and_log_sources_are_outside_ordinary_backup_and_restore(self):
         data = self.root / "data"
         data.mkdir()
         for name, filename in (("private-accounts", "ledger.sqlite3"),
                                ("market-radar", "options-v1.sqlite"),
                                ("private-diagnostics", "finance-500000.jsonl"),
-                               ("private-strategies", "example.json")):
+                               ("private-strategies", "example.json"),
+                               ("research-v2", "requests.sqlite")):
             private = data / name
             private.mkdir()
             (private / filename).write_bytes(b"synthetic")
@@ -717,6 +747,18 @@ class Snapshots(unittest.TestCase):
         escape.unlink()
         dry = run(REPO / "scripts/restore.sh", snapshot, "--dry-run")
         self.assertIn("SHA256 verified", dry.stdout)
+        protected = self.root / "guarded"
+        ledger = protected / "research/research-v2/requests.sqlite"
+        ledger.parent.mkdir(mode=0o700, parents=True)
+        ledger.write_bytes(b"unsynced synthetic plan")
+        before = filesystem_state(protected)
+        for extra in (("--dry-run",), ()):
+            refused = run(RESTORE, snapshot, "--target-data-root", protected, "--target-database",
+                          "guarded_drill", "--overwrite", *extra, check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("research inbox", refused.stderr)
+            self.assertEqual(filesystem_state(protected), before)
+            self.assertFalse((root / "run/restore-journal.json").exists())
         broken = self.root / "broken"
         shutil.copytree(snapshot, broken)
         (broken / "config/runtime.env").write_text("corrupted")

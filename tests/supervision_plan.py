@@ -203,12 +203,16 @@ class RuntimePlan(unittest.TestCase):
         })
         self.assertEqual(services["finance-api"]["volumes"], {
             **worker_volumes,
+            str(research / "research-v2"): "rw",
             str(data / "private-strategies"): "rw",
             **{str(state / path): "ro" for path in (
                 "bars", "collector", "decisions", "factor-research", "market-projection", "market-wal",
             )},
             str(data / "catalog"): "ro",
         })
+        for name, service in services.items():
+            if name != "finance-api":
+                self.assertNotIn(str(research / "research-v2"), service["volumes"], name)
         self.assertEqual(services["finance-collector"]["volumes"], {
             str(data / "catalog"): "rw",
             str(state / "collector"): "rw",

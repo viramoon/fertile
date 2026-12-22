@@ -47,7 +47,9 @@ TRADE_ARCHIVE = "binance-spot-trades"
 BAR_ARCHIVES = {"yahoo-daily", "ibkr-minute", "binance", "hyperliquid"}
 RESEARCH_METADATA = {"dataset.json", "yahoo-lineage.json"}
 IB_GATEWAY_STATE_DIRS = ("data/ibgateway", "data/ibgateway-live")
+RESEARCH_INBOX = "research-v2"
 PRIVATE_RUNTIME_DIRS = {
+    RESEARCH_INBOX,
     "private-accounts",
     "private-diagnostics",
     "market-radar",
@@ -60,7 +62,7 @@ def check_backup_path(path):
     # its private files or replace them during an in-place restore.
     require(
         PRIVATE_RUNTIME_DIRS.isdisjoint(path.parts),
-        "backup path overlaps a private account or diagnostic directory, market radar or strategy cache",
+        "backup path overlaps a private account or diagnostic directory, market radar, strategy cache or research inbox",
     )
 
 
@@ -361,6 +363,12 @@ def payload_files(tree, kind, *, remote=False):
         dirs.sort()
         for name in dirs.copy():
             path = base / name
+            # Never walk the private plan ledger, even for an otherwise
+            # publishable filename. Restore still protects the whole directory.
+            if kind == "research" and base == tree and name == RESEARCH_INBOX:
+                require(not path.is_symlink(), "symlink found in research")
+                dirs.remove(name)
+                continue
             check_backup_path(path)
             if kind == "catalog" and path == tree / "historical":
                 # Capture versioned series separately, under their publication locks.
@@ -1019,7 +1027,7 @@ def check_restore_tree(path):
     for _, directories, _ in os.walk(path, onerror=raise_walk_error, followlinks=False):
         require(
             PRIVATE_RUNTIME_DIRS.isdisjoint(directories),
-            "restore would overwrite a private account or diagnostic directory, market radar or strategy cache",
+            "restore would overwrite a private account or diagnostic directory, market radar, strategy cache or research inbox",
         )
 
 

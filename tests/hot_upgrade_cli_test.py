@@ -178,6 +178,35 @@ class HostHandoff(unittest.TestCase):
         manager.stop.assert_not_called()
         self.assertEqual(selection.selected(self.root, self.base, "finance-api"), self.base)
 
+    def test_inbox_volume_requires_maintenance_before_upgrading_or_reverting_the_api(self):
+        name = "finance-api"
+        args = SimpleNamespace(service=name, release=self.target.name, migrate=False, rollback=False)
+        manager, hook = Mock(), Mock()
+        for release in (self.base, self.target):
+            (release / "fertile/deploy").mkdir(parents=True)
+            (release / "finance").mkdir()
+            path = release / "bin" / name
+            path.parent.mkdir()
+            path.touch(mode=0o755)
+        current = (REPO / "deploy/services.yaml").read_text()
+        old = json.loads(current)
+        api = next(row for row in old["services"] if row["name"] == name)
+        self.assertEqual(api["volumes"].pop("${research}/research-v2"), "rw")
+        legacy = json.dumps(old)
+        for rollback in (False, True):
+            args.rollback = rollback
+            (self.base / "fertile/deploy/services.yaml").write_text(current if rollback else legacy)
+            (self.target / "fertile/deploy/services.yaml").write_text(legacy if rollback else current)
+            with (self.subTest(rollback=rollback),
+                  patch.dict(os.environ, {"PATH": os.defpath, "FERTILE_MARKET_SOURCE": "replay"}, clear=True),
+                  patch.object(cli, "installed", return_value=(self.base, manager)),
+                  patch.object(cli, "verify_release"),
+                  self.assertRaisesRegex(ValueError, "maintenance window")):
+                cli.upgrade(args, hook)
+            self.assertEqual(manager.mock_calls, [])
+            hook.assert_not_called()
+            self.assertEqual(selection.selected(self.root, self.base, name), self.base)
+
     def test_upgrade_preflights_real_manifest_and_rechecks_queue_after_stop(self):
         name = "finance-api"
         for release in (self.base, self.target):

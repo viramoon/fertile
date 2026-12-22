@@ -117,6 +117,7 @@ paths: # 均相对于持久根，默认值见 profiles，可用 FERTILE_ROOT / F
   active: current
   data: data
   research_catalog: data/research
+  research_inbox: data/research/research-v2 # 相对实际研究根，私有收件箱不进通用快照。
   config: config
   logs: logs
   run: run

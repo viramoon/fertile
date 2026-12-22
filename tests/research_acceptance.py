@@ -1,6 +1,7 @@
 """Finite synthetic exercise of the packaged inbox, gateway and independent peers."""
 
 import argparse
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -87,6 +88,25 @@ def verify_search(study):
         )
 
 
+@contextmanager
+def read_only_catalog(registry):
+    """Pre-provision only the private inbox for the browser scenario."""
+    inbox = registry / "research-v2"
+    inbox.mkdir(mode=0o700)
+    registry.chmod(0o500)
+    try:
+        yield
+        require(
+            list(registry.iterdir()) == [inbox]
+            and registry.stat().st_mode & 0o777 == 0o500
+            and inbox.stat().st_mode & 0o777 == 0o700
+            and (inbox / "requests.sqlite").is_file(),
+            "study writes escaped the private inbox or changed permissions",
+        )
+    finally:
+        registry.chmod(0o700)
+
+
 def exercise(release, work, *, browser=False):
     data, registry = work / "data", work / "registry"
     for path in (data, registry):
@@ -158,6 +178,7 @@ def exercise(release, work, *, browser=False):
     address = f"127.0.0.1:{port}"
     api = [release / "bin/finance-api", "serve-isolated", data, registry, str(port)]
     with (
+        read_only_catalog(registry) if browser else nullcontext(),
         postgres(work) as database,
         child(
             api,
@@ -173,6 +194,13 @@ def exercise(release, work, *, browser=False):
             # Use a new fixture for this scenario. The regular gateway limits
             # and the same package serve both the CLI and browser exercises.
             document = study("example")
+            inbox = registry / "research-v2"
+            inbox.chmod(0o750)
+            try:
+                rejected("register", document, b"study_unavailable")
+                require(not list(inbox.iterdir()), "unsafe inbox received a write")
+            finally:
+                inbox.chmod(0o700)
             preview = study("preview", registry, doc=document)
             digest = preview["digest"]
             browser_step(work, http, token, document=document, digest=digest)
