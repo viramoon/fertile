@@ -14,9 +14,9 @@ finance API 和采集器分别在本机环回的 8081、8082 端口提供健康�
 
 用 `scripts/fertile status --json` 分别核对每项服务的 `live` 和 `ready`。未配置或未执行的探测为 `null`。连接失败、超时、状态行或响应头无法解析时，该项为 `0`，其他探测仍独立返回。对合法 HTTP 响应保留原状态码，不跟随重定向。就绪核验另见[单进程热升级](hot-upgrade.md)。
 
-| 进程 | 在 `${data}` 内声明为可写 | 只读数据目录 |
+| 进程 | 声明为可写的目录（未标根时相对于 `${data}`） | 只读数据目录 |
 | --- | --- | --- |
-| `finance-api` | `finance-state/backtests`、`private-strategies`，启用[市场雷达](../docs/configuration.md#市场雷达)后管理 `market-radar` 下的雷达、分钟线与实收账本 | `catalog`、`finance-state/{bars,collector,decisions,factor-research,market-projection,market-wal}` 以及 `${research}` |
+| `finance-api` | `finance-state/backtests`、`private-strategies`、`${research}/research-v2`，启用[市场雷达](../docs/configuration.md#市场雷达)后管理 `market-radar` 下的雷达、分钟线与实收账本 | `catalog`、`finance-state/{bars,collector,decisions,factor-research,market-projection,market-wal}` 以及 `${research}`（私有收件箱除外） |
 | `finance-options` | [启用历史补录](../ops/option-history.md)后只写 `market-radar` 下的独立研究库、临时文件与锁 | 同目录下只读实收账本 |
 | `finance-collector` | `catalog`、`finance-state/collector` | |
 | `finance-backtest-worker` | `finance-state/backtests` | `${research}` |
@@ -27,5 +27,7 @@ supervisord 和 systemd 默认在专用配置就绪后启动只读同步。没�
 API 的队列数据库同时承载作业、策略登记和回放输入快照。worker 的租约锁、临时作业目录、日志和结果都在队列目录下。首次建立队列或采集状态时仍可创建所需父目录。核心采集器写 Nautilus catalog、采集状态和回放起点，并在 catalog 根探测可写性。WAL 由独立行情生产者写入。
 
 `ro` 与 `rw` 声明进程的预期读写归属。systemd 使用声明路径生成 `RequiresMountsFor`，核对为这些目录提供存储的文件系统。可选数据子目录可以尚未生成。实际访问沿用宿主文件系统权限。单服务热升级的兼容检查要求 `after` 和卷布局一致，卷布局变化属于整栈维护范围。[热升级边界](hot-upgrade.md#升级与兼容回退)
+
+使用[研究计划](../docs/distributed-research.md#只在批准环境启用实际输入)前，核对 `FERTILE_RESEARCH_ROOT` 是获准的本地绝对目录并确认挂载就绪。预建其下独立的 `research-v2` 目录，由 API 运行身份持有，权限为 `0700`，不得使用符号链接。只在此子目录允许 API 写入收件箱及 SQLite 辅助文件。研究根和行情分区仍按只读提供，旧回测 worker 不获得写权限。单独挂载收件箱时依照服务清单重新生成 systemd 依赖。首次引入或回退这个卷均须整栈维护。通用快照不包含该目录，按[备份与恢复边界](../ops/backup.md#数据与位置)核对。
 
 web 的 systemd 启动关系面向 PostgreSQL。回测 worker 停止时，web 可提供页面和状态查询。finance API 不可用时，默认 `/healthz/ready` 在 PostgreSQL 和静态首页正常的前提下返回 `200 degraded`。启用 `WEB_REQUIRE_FINANCE` 时，finance 不可用返回 `503 not_ready`。回测作业执行仍依赖 worker。

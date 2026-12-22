@@ -23,7 +23,8 @@
         "${data}/finance-state/factor-research": "ro",
         "${data}/finance-state/market-projection": "ro",
         "${data}/finance-state/market-wal": "ro",
-        "${research}": "ro"
+        "${research}": "ro",
+        "${research}/research-v2": "rw"
       },
       "limits": {"nofile": 4096},
       "live": "http://127.0.0.1:${finance_port}/healthz/live",

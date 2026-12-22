@@ -33,6 +33,8 @@ fertile 以 git submodule 引入 finance、web、frontend；agent 是独立仓�
 ## 本仓库文档索引
 
 - [系统架构](architecture.md)
+- [分布式研究、Paper 回放与周报验收](distributed-research.md)
+- [按角色运行研究工具的决策](adr/ADR-007-research-tools.md)
 - [部署与迁移边界](deploy-topology.md)
 - [唯一发版规则](release.md)
 - [环境与网络约束](adr/ADR-001-cloud-box-network-constraints.md)

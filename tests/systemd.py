@@ -85,7 +85,7 @@ class Render(unittest.TestCase):
                           f'"{data}/finance-state/bars" "{data}/finance-state/collector" '
                           f'"{data}/finance-state/decisions" "{data}/finance-state/factor-research" '
                           f'"{data}/finance-state/market-projection" "{data}/finance-state/market-wal" '
-                          f'"{research}"\n', api)
+                          f'"{research}" "{research}/research-v2"\n', api)
             self.assertNotIn("fertile-finance-strategy-sync.service", rendered)
             script = units.release_path(root, "a" * 40) / "finance/scripts/finance-strategies"
             script.parent.mkdir(parents=True)
@@ -98,6 +98,12 @@ class Render(unittest.TestCase):
             worker = rendered["fertile-finance-backtest-worker.service"]
             self.assertIn(f'RequiresMountsFor="{root}" "{data}/finance-state/backtests" "{research}"\n', worker)
             self.assertNotIn(str(data), rendered["fertile-web.service"].split("[Service]")[0])
+            inbox = research / "research-v2"
+            split = units.render(root, "a" * 40, "trader", "trading", mounts={mount, inbox})
+            units.validate_units(split)
+            expected = units.quote(f"FERTILE_SYSTEMD_MOUNTS={json.dumps([str(mount), str(inbox)])}")
+            self.assertIn(expected, split["fertile-finance-api.service"])
+            self.assertNotIn(str(inbox), split["fertile-finance-backtest-worker.service"])
 
     def test_market_radar_mount_follows_explicit_opt_in_and_rejects_drift(self):
         with TemporaryDirectory() as directory:
