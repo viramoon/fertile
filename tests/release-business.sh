@@ -32,6 +32,7 @@ sdk="$FERTILE_ROOT/tools/paper"
 uv venv --python "$python" "$sdk"
 uv pip install --python "$sdk/bin/python" -r "$release/finance/scripts/requirements-paper.txt"
 "$sdk/bin/python" -B tests/paper_trial_bridge.py --release "$release"
+"$python" -I -B tests/host_strategy_bridge.py "$release" "$sdk/bin/python"
 
 mkdir -p "$FERTILE_ROOT"/{config,secrets,run}
 python3 -B tests/replay_fixture.py "$FERTILE_ROOT/run"

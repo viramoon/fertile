@@ -85,6 +85,7 @@ PY
     "${installer[@]}"
     sha256sum -c check
     test -f "$root/secrets/drill-sentinel"
+    python3 -I -B host_setup_guest.py "$root" "${installer[@]}" --setup
     pid=$(systemctl show -p MainPID --value fertile-web.service)
     fertile upgrade --dry-run "${args[@]}"
     for lock in /usr/local/lib/fertile/state/operation.lock "$root/run/control.lock"; do

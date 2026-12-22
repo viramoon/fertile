@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fertile · 主机配置</title>
+<link rel="stylesheet" href="/setup.css">
+<script defer src="/setup.js"></script>
+</head>
+<body>
+<header><div class="bar"><div class="brand"><i aria-hidden="true"></i>Fertile</div><span class="separator">/</span>主机配置
+<span class="spacer"></span><span class="badge">本机管理</span><button class="plain" id="logout" hidden>退出</button></div></header>
+<main>
+<section id="login">
+<div class="eyebrow">FERTILE &nbsp; / &nbsp; PRIMARY</div>
+<h1>验证管理员身份</h1>
+<p>使用主生产机上生成的管理员密钥。会话有效期为 15 分钟。</p>
+<form autocomplete="off" id="auth" method="post">
+<label>管理员密钥<input name="key" type="password" required autocomplete="off" autofocus></label>
+<button class="primary wide">进入主机配置</button>
+</form>
+<small>请仅在本机或受信任的 SSH 隧道中访问。</small>
+</section>
+<div id="console" hidden>
+<aside id="activeOrders" hidden role="alert"><div><strong id="orderAlert"></strong>
+<small>退出页面不会停止委托。停止后仍需在券商端核对挂单与持仓。</small></div>
+<button class="danger" id="quickStop">停止新增委托</button></aside>
+<div class="heading"><div><div class="eyebrow">PRIMARY &nbsp; / &nbsp; 01</div><h1>主生产机</h1></div><button id="refresh">刷新状态</button></div>
+<div class="summary">
+<div>策略行情<strong id="source">—</strong></div>
+<div>IBKR 账户<strong id="mode">—</strong></div>
+<div>策略信号<strong id="signals">—</strong></div>
+<div>委托通道<strong id="orders">—</strong></div>
+</div>
+<nav aria-label="配置分区"><button data-tab="connections" aria-pressed="true">连接与凭据</button><button data-tab="history" aria-pressed="false">备份与恢复</button><button data-tab="strategy" aria-pressed="false">策略执行</button></nav>
+<section id="connections" class="panel">
+<div class="row"><div><h2>rclone · Google Drive <span id="drive" class="state"></span></h2>
+<p>连接私有配置文件夹后，可在「备份与恢复」选择已有快照。请使用只含一个 Drive 后端的配置文件，包含文件夹 ID 和 OAuth 授权。</p></div>
+<form id="connect" method="post" autocomplete="off"><label>配置盘授权文件<input type="file" name="profile" required></label><button class="primary">连接并查找历史配置</button></form></div>
+<div class="row"><div><h2>IBKR <span id="ibkr" class="state"></span></h2>
+<p>账户类型决定可用的委托通道。保存仅更新本机凭据。受管行情网关始终只读。</p><p>更换账户前，先停策略、对账并关闭原网关。已保存的密码不会回显。</p></div>
+<form id="broker" method="post" autocomplete="off">
+<fieldset><legend>账户类型</legend><div class="switch"><label><input type="radio" name="mode" value="paper" required>Paper · 模拟</label><label><input type="radio" name="mode" value="live" required>Live · 实盘</label></div></fieldset>
+<label>允许的唯一账号<input name="account" type="password" placeholder="Paper 用 DU 加数字，Live 用 U 加数字" required autocomplete="off"></label>
+<div class="pair"><label>登录用户名<input name="username" type="password" autocomplete="off" required></label>
+<label>登录密码<input type="password" name="password" autocomplete="new-password" required></label></div>
+<button class="primary">保存 IBKR 凭据</button>
+</form></div>
+<div class="row"><div><h2>ThetaData <span id="theta" class="state"></span></h2>
+<p>供本机 Theta Terminal 使用。更新后需重启已配置的 Terminal。页面不会显示已保存的密钥。</p></div>
+<form id="thetaForm" method="post" autocomplete="off"><label>API Key<input type="password" name="key" autocomplete="new-password" required></label><button class="primary">保存 API Key</button></form></div>
+</section>
+<section id="history" class="panel" hidden>
+<div class="row"><div><h2>恢复主机配置</h2>
+<p>先核对快照内容，再确认覆盖对应凭据。未包含的项目保持不变。恢复不会启动策略或授权委托。</p>
+<button id="reload">重新查找快照</button></div>
+<form id="restore" method="post" autocomplete="off">
+<label>配置快照 · UTC<select name="name" id="snapshots" required><option value="">请先连接配置盘</option></select></label>
+<label>独立恢复口令<input name="password" type="password" autocomplete="off" minlength="16" required></label>
+<button class="primary">预览并确认恢复</button></form></div>
+<div class="row"><div><h2>创建加密快照</h2>
+<p>仅备份已保存的 IBKR 凭据、账户类型和 ThetaData 密钥。管理员密钥、云盘授权、策略、委托权限与账本均留在本机。</p><p>请单独保管恢复口令，遗失后无法解密。</p></div>
+<form id="backup" method="post" autocomplete="off">
+<label>新恢复口令<input type="password" name="password" placeholder="至少 16 位，请勿复用管理员密钥" minlength="16" autocomplete="new-password" required></label>
+<label>重复恢复口令<input type="password" name="repeat" minlength="16" autocomplete="new-password" required></label>
+<button class="primary">加密备份并校验</button>
+</form></div>
+</section>
+<section id="strategy" class="panel" hidden>
+<div class="notice" id="strategyInfo"></div>
+<div class="row" id="sourceRow"><div><h2>只读 IB 行情</h2>
+<p>保留主服务的回放数据。使用独立的实时目录，开启信号时才启动采集。请先准备只读网关和所需订阅。</p></div>
+<div class="actions"><button id="strategySource">为策略启用 IB 行情</button></div></div>
+<div class="row"><div><h2>只读 Gateway <span id="gatewayState" class="state"></span></h2>
+<p id="gatewayHelp">登录后请在手机确认二次验证。只管理本页启动的网关，端口固定为 Paper 4002、Live 4001。</p></div>
+<div class="actions" id="gatewayControl"><button id="gatewayLogin">登录只读网关</button><button id="gatewayStop">停止网关</button></div></div>
+<div class="row"><div><h2>策略库与计划 <span id="selected" class="state"></span></h2><p>使用独立策略文件夹。先拉取已发布策略，再导入与历史回测匹配的 v2 绑定和行情授权。只运行信号可以不提供委托限额。</p>
+<p>更换计划要先完成对账和窗口切换。已有行情流不能直接切换计划。</p>
+<div id="planInfo" hidden><strong id="target"></strong><p>计划 SHA-256</p><code id="planDigest"></code><p id="risk"></p></div></div>
+<div><form id="libraryForm" method="post"><label>策略库 rclone 文件<input type="file" name="profile" required></label><div class="actions"><button>保存策略库连接</button><button type="button" id="pull">只读拉取策略</button></div></form>
+<form class="second" id="selectPlan" method="post"><label>目标资产<select name="asset"><option value="etf">ETF</option><option value="stock">股票</option></select></label>
+<label>绑定文件 · PaperBinding<input type="file" name="binding" required></label>
+<label>行情授权 · grant.json<input type="file" name="grant" required></label>
+<label>委托限额 · policy.json（可选）<input type="file" name="policy"></label>
+<button>核验并固定计划</button></form></div></div>
+<div class="row"><div><h2>策略信号</h2><p>读取实时收盘分钟柱，生成目标仓位。停止信号会先停委托，不会撤销已发送订单或自动平仓。</p></div>
+<div><label class="check"><input type="checkbox" id="auto">主机重启后恢复信号计算</label>
+<div class="actions"><button id="start" class="primary">开启信号</button><button id="stop">停止全部策略进程</button></div></div></div>
+<div class="row"><div><h2 id="orderTitle">委托授权</h2>
+<p>需独立网关和单账户对账。只读检查通过后 90 秒内可确认启用。Live 仅执行新信号，授权最长 8 小时。重启不会恢复任何委托授权。</p>
+<button id="sdk">安装锁定版执行 SDK</button></div>
+<form id="orderForm" method="post" autocomplete="off">
+<label>再次输入允许的唯一账号<input name="account" type="password" required autocomplete="off"></label>
+<div class="actions"><button id="probe" type="button">只读检查账户与报价</button><button id="reconcile" type="button">仅对账</button></div>
+<label id="confirmLabel">确认委托通道<input name="confirm" id="confirm" autocomplete="off" required></label>
+<label>重新验证管理员密钥<input name="key" type="password" required autocomplete="off"></label>
+<div class="actions"><button class="danger" id="arm">授权委托</button><button type="button" id="stopOrders">停止委托</button></div></form></div>
+</section>
+</div>
+<p id="message" role="status" aria-live="polite" hidden></p>
+</main>
+</body>
+</html>

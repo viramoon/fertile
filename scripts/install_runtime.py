@@ -100,6 +100,13 @@ def selected(commit):
 
 def settings():
     config = read_settings(CONFIG)
+    require(
+        not any(
+            os.path.lexists(ROOT / "strategy-session" / marker)
+            for marker in ("ib.enabled", "signals.enabled")
+        ),
+        "stop strategies, reconcile orders and disable the strategy IB feed before maintenance",
+    )
     source, data = market_data(ROOT, config)
     require(
         source == "replay" and config.get("FERTILE_PROFILE") == "stable",

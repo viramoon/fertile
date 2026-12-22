@@ -10,7 +10,8 @@ embedded=''
 if ! command -v python3 >/dev/null; then
   for option in "$@"; do
     case "$option" in --dry-run|-h|--help)
-      echo 'sudo ./install.sh [--version vX.Y.Z] [--root /var/lib/fertile] [--from-source] [--dry-run]'
+      echo 'sudo ./install.sh [--version vX.Y.Z] [--root /var/lib/fertile] [--from-source] [--setup [--with-gateway]] [--dry-run]'
+      echo '主生产机可用 --setup 启用本机配置页，--with-gateway 同时准备只读 IB Gateway。'
       echo '系统缺少 python3，安装时将由 apt 准备。'; exit 0 ;;
     esac
   done

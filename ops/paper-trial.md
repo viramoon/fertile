@@ -1,5 +1,7 @@
 # IBKR Paper 首月试跑与验收
 
+主生产机的[配置页与执行控制](host-setup.md)可启动已验证的分钟信号并单独授权 Paper。下文仅说明 Paper 演练。独立 Live 通道不会从 Paper 自动切换或继承授权。
+
 [巡检](monitoring.md) · [市场雷达](../docs/configuration.md#市场雷达) · [受管 Gateway](ibgateway.md) · [决策输入](https://github.com/viramoon/finance/blob/main/docs/decision-process.md) · [委托与对账](https://github.com/viramoon/finance/blob/main/docs/target-execution.md)
 
 建议先有人值守跑完一个开盘和收盘，确认一次真实的 Paper 订单回报，再开始计算 30 天。交易日计数用纽约时区，日志和报告窗口用 UTC。系统可以无信号正常运行，报告会把稳定性和触发验证分开给出结论。

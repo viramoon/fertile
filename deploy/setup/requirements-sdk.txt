@@ -1,0 +1,3 @@
+# Linux x86_64, CPython 3.12. Matches the optional finance execution SDK.
+nautilus-ibapi==10.45.1 --hash=sha256:34ea8df8f520dd587667aab7a9916618d7b372103c2c2c1b68ec3b6e19c69c52
+protobuf==5.29.6 --hash=sha256:e3387f44798ac1106af0233c04fb8abf543772ff241169946f698b3a9a3d3ab9

@@ -1,5 +1,7 @@
 # 部署与校验命令
 
+主生产机的[配置与策略控制](../ops/host-setup.md)由安装控制器按需启用。运行 `python -I -B tests/host_setup_test.py -v` 验证认证、恢复与子进程，需安装静态检查依赖与 rclone。两种 SDK 离线检查和 systemd 演练分别在 `tests/release-business.sh` 与 `tests/production-guest.sh` 中执行。
+
 ## 生产部署
 
 总仓 [install.sh](../install.sh) 使用 `fertile_admin.py` 处理显式请求，`admin_host.py` 管理系统权限和锁，`install_runtime.py` 在普通账户中准备运行时与备份，`admin_transaction.py` 记录切换和恢复阶段。受管服务器调用 `/usr/local/bin/fertile`。仓库内的 `scripts/fertile` 继续服务于开发、云盒子和手工管理的部署，两个入口共用实例布局及服务定义。见[安装、迁移与回滚](../deploy/installation.md)。
