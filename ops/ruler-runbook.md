@@ -52,7 +52,7 @@ curl -fsS http://127.0.0.1:8090/api/v1/backtests/sample
 
 | 再部署项目 | 操作 |
 | --- | --- |
-| 必需环境变量 | 无。四项可选的 web 设置及默认行为见 [web 管理会话与集成凭据](../docs/configuration.md#web-管理会话与集成凭据)。本机 HTTP 压测省略 `WEB_PUBLIC_ORIGIN`，继续使用已配置的 Bearer 令牌。 |
+| 必需环境变量 | 无。可选的 web 设置及默认行为见 [web 管理会话与集成凭据](../docs/configuration.md#web-管理会话与集成凭据)。本机 HTTP 压测省略 `WEB_PUBLIC_ORIGIN`，继续使用已配置的 Bearer 令牌。 |
 | 必需数据库迁移 | 执行新版 `web migrate` 应用 `20261126000000_integration_lifecycle.sql`，再启动新版 web。迁移在 `app` 创建集成配置、版本、凭据引用、测试和审计表。 |
 | 前端制品 | 重新构建并用新版 web 托管完整的 `dist`。许可证文件随新脚本和样式一起切换，磁盘和 HTTP 路径见[第三方许可证复验](#第三方许可证复验)。 |
 | finance 运行时变更 | 新增行情协议 crate 及 `export-market-protocol`、`finance-strategy` 两个源码工具，现有 Cargo `--bins` 构建覆盖它们。新增部署进程、端口、持久数据要求与 finance 数据迁移均为无。 |

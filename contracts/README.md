@@ -7,6 +7,8 @@
 
 快照保留 gitlink 对应代码导出的原始字节。消费者分别保存输入快照和生产者的完整提交号，见 `web/openapi/finance.commit` 与 `frontend/openapi/web.commit`。Finance 的版本化市场协议位于子仓 `protocol/v1/`、`protocol/v2/` 和 `protocol/v3/`。v1 读流包含 WebSocket、SSE 和合成消息样例。浏览器 WebSocket 指令及运维 SSE 负载由 web 的 OpenAPI 导出。
 
+Web 的 `GET /api/v1/research/library` 由生成的前端客户端读取，沿用研究管理员权限。来源为部署方的[私有研究资料库](../docs/configuration.md#研究与战绩)，表格内数值和标识均按文本保留。该功能没有新增 Finance 端点或数据库迁移。
+
 部署控制器的热升级协议通过本机进程调用，定义了候选就绪、旧版回读、采集水位交接与回退证据。[热升级与本机接口](../deploy/hot-upgrade.md)
 
 接口示例、生成快照及客户端测试输入适用 [四仓数据发布政策](../docs/data-policy.md)。行情 fixture 可复现并登记合成来源，CI 报告只发布获准公开的摘要。
