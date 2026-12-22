@@ -11,7 +11,10 @@ import sqlite3
 import tempfile
 import time
 
+import research_account
+from research_account import recover_confirmed
 from research_cycle import bridge, connected, connection, stored, wait_idle
+from research_signals import authorization
 from research_service_config import (
     Blocked,
     check,
@@ -159,8 +162,7 @@ def linked(role, binding):
 
 def binding_for(role):
     check(not (role.home / "backup.json").exists(), "backup_in_progress")
-    binding = stored(role.home / "checkpoint.json", {})
-    check(bool(binding) == (role.root / ".checkpoint").exists(), "checkpoint_mismatch")
+    binding = research_account.checkpoint(role)
     if binding:
         check(binding.get("reconciled") is True, "reconciliation_required")
     return binding
@@ -183,16 +185,20 @@ def verify_restored(role, binding):
     private(target, directory=True)
     raw = read(target / "history.json", 32 * 1024**2)
     check(digest(raw) == binding["latest"], "checkpoint_mismatch")
-    for name, identity in decode(raw)["files"].items():
+    files = decode(raw)["files"]
+    databases = [Path("state/charges.sqlite")]
+    if role.projection:
+        databases.append(INBOX)
+    for name in databases:
+        db = source(role, name)
+        check(os.path.lexists(db) == (str(name) in files), "restored_history_changed")
+        check(
+            not any(os.path.lexists(str(db) + suffix) for suffix in ("-wal", "-shm", "-journal")),
+            "restored_history_changed",
+        )
+    for name, identity in files.items():
         dest = source(role, name)
         check(dest.is_file() and fingerprint(dest) == identity, "restored_history_changed")
-        if dest.suffix == ".sqlite":
-            check(
-                not any(
-                    os.path.lexists(str(dest) + suffix) for suffix in ("-wal", "-shm", "-journal")
-                ),
-                "restored_history_changed",
-            )
 
 
 def resume(role, *, commit=False):
@@ -397,6 +403,9 @@ def archive(role, operation, target, anchor):
     with ExitStack() as stack:
         stack.enter_context(locked(role.home))
         wait_idle(role)
+        if operation == "backup":
+            check(not connected(role), "stop_before_archive")
+            recover_confirmed(role, home_locked=True)
         private(anchor.parent, directory=True)
         stack.enter_context(locked(anchor.parent))
         stack.enter_context(locked(role.root))
@@ -407,13 +416,61 @@ def archive(role, operation, target, anchor):
         return restore(role, target, anchor)
 
 
+def approvals(role):
+    keys = role.approvals()
+    ids = role.transport()
+    check(keys, "missing_grant")
+    return [role.approve(key, ids)[1] for key in keys]
+
+
+def reconcile_account(role):
+    """A stopped, interrupted node may retain proven additions, never reset them."""
+    with ExitStack() as stack:
+        stack.enter_context(research_account.custody(role))
+        if role.projection:
+            stack.enter_context(locked(role.coordination or role.projection / "research-v2"))
+        role.locations()
+        allowed = approvals(role)
+        ids = role.transport()
+        keys = [grant["request"] for grant in allowed]
+        with locked(role.home / "active"), locked(role.root):
+            intent = research_account.interrupted(role)
+            check(intent["exchange"] == connection(role, ids), "drive_changed")
+            check(intent["request"] in keys, "history_grant_missing")
+            current = role.account(runtime=True, strict=True)
+            before = {name: fingerprint(source(role, name)) for name in inventory(role)}
+            authorization(role, keys, ids)
+        # The bridge owns Finance's root lock for its complete read-only
+        # audit. New immutable witnesses are allowed. No previous file may
+        # disappear or change while controls and receipts are being checked.
+        bridge(role, "runtime")
+        result = bridge(role, "reconcile")
+        check(result["status"] == "reconciled", "reconciliation_required")
+        with locked(role.home / "active"), locked(role.root):
+            check(research_account.interrupted(role) == intent, "account_unsealed")
+            check(
+                current == role.account(runtime=True, strict=True)
+                and all(fingerprint(source(role, name)) == stamp for name, stamp in before.items()),
+                "account_changed",
+            )
+            check(approvals(role) == allowed, "permission")
+            authorization(role, keys, ids)
+            research_account.commit(role, intent, current)
+        return result
+
+
 def reconcile(role):
     with ExitStack() as stack:
         stack.enter_context(locked(role.home))
         wait_idle(role)
         pending = role.home / "recovery.json"
+        check(not connected(role), "recovery_incomplete")
+        if not os.path.lexists(pending):
+            check(os.path.lexists(role.home / "accounting.json"), "recovery_incomplete")
+            return reconcile_account(role)
+        check(not os.path.lexists(role.home / "accounting.json"), "account_unsealed")
         status = record(pending)
-        check(not connected(role) and status["ready"] is True, "recovery_incomplete")
+        check(status["ready"] is True, "recovery_incomplete")
         marker = record(role.home / "checkpoint.json")
         anchor = external(Path(marker["anchor"]))
         private(anchor.parent, directory=True)
@@ -427,13 +484,7 @@ def reconcile(role):
             "checkpoint_mismatch",
         )
 
-        def approvals():
-            keys = role.approvals()
-            ids = role.transport()
-            check(keys, "missing_grant")
-            return [role.approve(key, ids)[1] for key in keys]
-
-        approved = approvals()
+        approved = approvals(role)
         with locked(role.root):
             verify_restored(role, marker)
         bridge(role, "runtime")
@@ -446,7 +497,7 @@ def reconcile(role):
                 role.account(bind=True)
             # A slow remote read or local integrity scan may outlive the
             # original grant. Never publish a ready mark on stale authority.
-            check(approvals() == approved, "permission")
+            check(approvals(role) == approved, "permission")
             bridge(role, "recovery-permission")
             save(role.home / "checkpoint.json", {**marker, "reconciled": True})
             pending.unlink()

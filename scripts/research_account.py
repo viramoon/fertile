@@ -1,12 +1,24 @@
 """Check a previously bound research ledger before Finance may open it for writing."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager, ExitStack
 import hashlib
 import os
 from pathlib import Path
 import sqlite3
 
-from research_service_config import Blocked, check, digest, encode, private
+from research_service_config import (
+    Blocked,
+    KEY,
+    check,
+    digest,
+    encode,
+    external,
+    flush,
+    locked,
+    private,
+    record,
+    save,
+)
 
 # Only these delivery fields and the evictable cache may be rewritten on a
 # subsequent turn. Resource reservations, costs and completed verification
@@ -19,6 +31,112 @@ HISTORY = {
     "seen": set(),
     "outbox": {"sent", "failures", "after"},
 }
+
+
+def checkpoint(role):
+    path = role.home / "checkpoint.json"
+    witness = role.root / ".checkpoint"
+    check(os.path.lexists(path) == os.path.lexists(witness), "checkpoint_mismatch")
+    if not os.path.lexists(path):
+        return {}
+    check(record(witness) == {"bound": True}, "checkpoint_mismatch")
+    return record(path)
+
+
+@contextmanager
+def custody(role):
+    """Keep the live node's right to spend pinned throughout local recovery."""
+    check(
+        not os.path.lexists(role.home / "backup.json")
+        and not os.path.lexists(role.home / "recovery.json"),
+        "account_unsealed",
+    )
+    marker = checkpoint(role)
+    if not marker:
+        yield
+        return
+    anchor = external(Path(marker["anchor"]))
+    private(anchor.parent, directory=True)
+    with locked(anchor.parent):
+        check(
+            marker["reconciled"] is True
+            and os.path.lexists(anchor)
+            and record(anchor) == {"latest": marker["latest"], "active": marker["custodian"]},
+            "checkpoint_mismatch",
+        )
+        yield
+
+
+def begin(role, key):
+    pending = role.home / "accounting.json"
+    check(not os.path.lexists(pending), "account_unsealed")
+    confirmed = role.account(runtime=True, strict=True)
+    check(confirmed == record(role.home / "account.json"), "account_unsealed")
+    save(
+        pending,
+        {
+            "schema": "research-accounting.v1",
+            "owner": role.marker(),
+            "checkpoint": digest(encode(checkpoint(role))),
+            "exchange": digest(encode([role.role, role.transport()])),
+            "request": key,
+            "before": digest(encode(confirmed)),
+        },
+    )
+
+
+def interrupted(role):
+    check(role.role in {"worker", "evaluator"}, "account_unsealed")
+    check(record(role.root / ".role-volume") == role.marker(), "volume_changed")
+    intent = record(role.home / "accounting.json")
+    check(
+        intent.get("schema") == "research-accounting.v1"
+        and intent["owner"] == role.marker()
+        and intent["checkpoint"] == digest(encode(checkpoint(role)))
+        and (intent["request"] == "" or KEY.fullmatch(intent["request"]))
+        and digest(encode(record(role.home / "account.json")))
+        in (intent["before"], intent.get("after")),
+        "account_unsealed",
+    )
+    return intent
+
+
+def commit(role, intent, current):
+    """Write the validated outcome first so either rename can be replayed."""
+    pending = role.home / "accounting.json"
+    outcome = digest(encode(current))
+    check(record(pending) == intent and intent.get("after", outcome) == outcome, "account_unsealed")
+    if "after" not in intent:
+        save(pending, {**intent, "after": outcome})
+    save(role.home / "account.json", current)
+    pending.unlink()
+    flush(role.home)
+
+
+def recover_confirmed(role, *, home_locked=False):
+    """Complete an interrupted, fully known transaction without inferring costs."""
+    pending = role.home / "accounting.json"
+    if not os.path.lexists(pending):
+        return
+    with ExitStack() as stack:
+        if not home_locked:
+            stack.enter_context(locked(role.home))
+        stack.enter_context(locked(role.home / "active"))
+        if not os.path.lexists(pending):
+            return
+        stack.enter_context(custody(role))
+        stack.enter_context(locked(role.root))
+        intent = interrupted(role)
+        check(
+            intent["exchange"] == digest(encode([role.role, role.transport()])),
+            "drive_changed",
+        )
+        current = role.account(runtime=True, strict="after" not in intent)
+        check(
+            digest(encode(current)) == intent.get("after", intent["before"]),
+            "account_unsealed",
+        )
+        commit(role, intent, current)
 
 
 def history(db, table, prior, writing):

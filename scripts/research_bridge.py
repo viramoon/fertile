@@ -1,6 +1,6 @@
 """Run private policy and exchange checks under the pinned Finance interpreter."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from importlib import import_module
 import json
@@ -13,7 +13,17 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from research_service_config import Blocked, DRIVES, check, digest, encode, load, private, record
+from research_service_config import (
+    Blocked,
+    DRIVES,
+    check,
+    decode,
+    digest,
+    encode,
+    load,
+    private,
+    record,
+)
 from research_signals import admission, authorization, sample
 
 
@@ -169,19 +179,58 @@ def prepare_projection(role, ex, key):
     return {"revision": directive.revision}
 
 
+@contextmanager
+def audit_db(path):
+    private(path)
+    for suffix in ("-wal", "-shm", "-journal"):
+        if os.path.lexists(str(path) + suffix):
+            private(Path(str(path) + suffix))
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        check(db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "audit_conflict")
+        yield db
+
+
+def check_costs(db):
+    # Unfinished reservations can retain NULL costs. A credit, malformed
+    # value or discarded reservation must never enlarge the remaining cap.
+    for query in (
+        "SELECT started, elapsed_ms, cpu_ms, gpu_wall_ms FROM charges",
+        "SELECT started, elapsed_ms FROM checks",
+        "SELECT reserved, started, transferred FROM inputs",
+    ):
+        for row in db.execute(query):
+            check(
+                all(item is None or (type(item) is int and 0 <= item <= 2**60) for item in row),
+                "audit_conflict",
+            )
+
+
 def reconcile(role, ex):
     """Read back every witnessed exchange prefix before allowing a cold recovery."""
     ids = role.transport()
     approvals = role.approvals()
     known = set()
-    if role.projection:
-        inbox = role.projection / "research-v2/requests.sqlite"
-        with closing(research("ledger").protected_db(inbox, existing=True)) as db:
+    inbox = role.projection / "research-v2/requests.sqlite" if role.projection else None
+    if inbox and not os.path.lexists(inbox):
+        check(role.replica, "registry_missing")
+        # A cold evaluator may have observed the exchange but never seen
+        # a final receipt. A projection is created only for verification.
+        # The caller separately enforces the archive's exact SQLite inventory.
+        inbox = None
+    if inbox:
+        with audit_db(inbox) as db:
             known.update(key for (key,) in db.execute("SELECT digest FROM requests"))
     charges = role.root / "charges.sqlite"
     if charges.exists():
         private(charges)
-        with closing(research("ledger").protected_db(charges, existing=True)) as db:
+        with audit_db(charges) as db:
+            check_costs(db)
+            if role.replica and inbox is None:
+                # A recorded verification implies an earlier projection.
+                check(not db.execute("SELECT 1 FROM checks LIMIT 1").fetchone(), "registry_missing")
             known.update(
                 key
                 for (key,) in db.execute(
@@ -211,7 +260,9 @@ def reconcile(role, ex):
                 summary = research("brief").latest(ex, m)
                 check(not summary or summary["revision"] <= remote.revision, "control_conflict")
             if charges.exists():
-                with closing(research("ledger").protected_db(charges, existing=True)) as db:
+                with audit_db(charges) as db:
+                    claims = {}
+                    attempts = set()
                     for name, payload, sha, sent in db.execute(
                         "SELECT name,payload,hash,sent FROM outbox WHERE digest=?", (key,)
                     ):
@@ -219,14 +270,41 @@ def reconcile(role, ex):
                             digest(payload) == sha and name.endswith(sha + ".json"),
                             "audit_conflict",
                         )
+                        if name.startswith("v2-event-"):
+                            event = research("events").Event.load(decode(payload))
+                            check(
+                                name == f"v2-event-{key}-{event.key}.json"
+                                and event.job.release == m.key
+                                and event.lease <= m.plan.attempt_seconds
+                                and event.job.phase
+                                == ("holdout" if role.role == "evaluator" else "candidate"),
+                                "audit_conflict",
+                            )
+                            attempts.add(event.attempt)
+                            if event.kind == "claimed":
+                                check(event.attempt not in claims, "audit_conflict")
+                                claims[event.attempt] = (
+                                    event.at,
+                                    event.device,
+                                    event.job.experiment,
+                                )
                         other = ex.outputs.get(name)
                         check(
                             (other is None and sent != 1) or other == payload,
                             "audit_conflict",
                         )
-            if role.projection:
-                inbox = role.projection / "research-v2/requests.sqlite"
-                with closing(research("ledger").protected_db(inbox, existing=True)) as db:
+                    charges_by_attempt = {
+                        attempt: (started, device, experiment)
+                        for attempt, started, device, experiment in db.execute(
+                            "SELECT attempt,started,device,experiment FROM charges WHERE digest=?",
+                            (key,),
+                        )
+                    }
+                    check(
+                        claims == charges_by_attempt and attempts == claims.keys(), "audit_conflict"
+                    )
+            if inbox:
+                with audit_db(inbox) as db:
                     rows = db.execute(
                         "SELECT revision,action,value,created FROM controls WHERE digest=? ORDER BY revision",
                         (key,),
@@ -240,12 +318,14 @@ def reconcile(role, ex):
                         "control_conflict",
                     )
     if role.role == "evaluator":
-        private(charges)
-        with closing(research("ledger").protected_db(charges, existing=True)) as db:
-            prior = {
-                tuple(row)
-                for row in db.execute("SELECT key,cohort,partition,after,through FROM reveals")
-            }
+        prior = set()
+        if charges.exists():
+            private(charges)
+            with audit_db(charges) as db:
+                prior = {
+                    tuple(row)
+                    for row in db.execute("SELECT key,cohort,partition,after,through FROM reveals")
+                }
         seen = ex.records(ex.outputs, "v2-open-")
         current = {
             (k, item["cohort"], item["partition"], item["after"], item["through"])
@@ -268,6 +348,7 @@ def launch(home, operation, key):
     state = research("storage").Local(role.root)
     with state.locked():
         if operation == "gate":
+            check(not os.path.lexists(role.home / "accounting.json"), "account_unsealed")
             monitor = research("resources").Monitor(
                 state, role.policy, role.root / "sample.json", isolated=False
             )
@@ -278,7 +359,14 @@ def launch(home, operation, key):
                 if not os.path.lexists(role.root / "charges.sqlite"):
                     ex = research("exchange").Exchange.connect(state, role.drive, None)
                     research("ledger").Ledger(ex, None).close()
-                role.account(bind=True, runtime=True)
+                marker = role.home / "account.json"
+                if os.path.lexists(role.root / ".account"):
+                    check(
+                        role.account(runtime=True, strict=True) == record(marker),
+                        "account_unsealed",
+                    )
+                else:
+                    role.account(bind=True, runtime=True, initial=True)
             return asdict(decision)
         if operation in {"read", "connect"}:
             return probe(role, state, key, write=operation == "connect")

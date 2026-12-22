@@ -35,7 +35,7 @@ def read(path):
     return json.loads(path.read_bytes()) if path.exists() else {}
 
 
-def exercise(release, base, entry):
+def exercise(release, base, entry, *, paused_backup=False):
     sys.path.insert(0, str(release / "finance/python"))
     from fertile_finance.core.research_plan import encode
     from fertile_finance.core.study_request import example
@@ -215,7 +215,7 @@ def exercise(release, base, entry):
         require(service(role, "status")["status"] == "disabled", "opt-in violated")
 
     for role in roles:
-        if role not in {"worker-spare", "worker-expiry"}:
+        if role not in {"worker-spare", "worker-expiry", "evaluator"}:
             initialize(role)
     started = {}
 
@@ -256,11 +256,56 @@ def exercise(release, base, entry):
             and not (inputs.root / hidden).exists(),
             "publication dependencies or holdout isolation",
         )
+        # Starting the isolated evaluator before a candidate exists is normal.
+        # There is no projection yet, and reconciliation must not create one.
+        initialize("evaluator-early")
+        start("evaluator-early")
+        wait(
+            "evaluator-early",
+            lambda: status("evaluator-early").get("status") == "idle",
+            90,
+            "early evaluator",
+        )
+        if paused_backup:
+            registry(
+                "control",
+                {"digest": spec.key, "expected_revision": 0, "action": "pause", "value": 0},
+            )
+            wait(
+                "publisher",
+                lambda: len(list(inputs.root.glob("v2-control-*"))) == 1,
+                90,
+                "published pause",
+            )
+        stop("evaluator-early")
+        projection = "projection/research-v2/requests.sqlite"
+        require(not (base / "evaluator-early" / projection).exists(), "premature projection")
+        early = Local(base / "archives").root / "earliest"
+        anchor = Local(base / "anchors").root / "latest"
+        early_options = ["--snapshot", early, "--checkpoint", anchor]
+        service("evaluator-early", "backup", *early_options)
+        # A newly configured replacement must get its own observation after
+        # the snapshot. An older signal is correctly rejected as stale.
+        initialize("evaluator")
+        service("evaluator", "restore", *early_options)
+        service("evaluator", "reconcile")
+        require(
+            not (base / "evaluator" / projection).exists()
+            and not service("evaluator", "status")["enabled"]
+            and not list(outputs.root.glob("v2-open-*")),
+            "early reconciliation created a projection or disclosure",
+        )
+        if paused_backup:
+            print("PASS paused pre-candidate evaluator recovery without disclosure")
+            return
         # Terminate only the synthetic scheduler while a claimed event is
         # still in rclone. No transfer may outlive successful stop.
         start("worker-crash")
         paused = remote.root / "blocked-claim"
         wait("worker-crash", paused.exists, 90, "worker claim")
+        crash = base / "worker-crash"
+        before_charge = (crash / "account.json").read_bytes()
+        in_flight = (crash / "accounting.json").read_bytes()
         daemon = started.pop("worker-crash")
         daemon.kill()
         daemon.communicate(timeout=10)
@@ -276,6 +321,21 @@ def exercise(release, base, entry):
         require(
             read(base / "worker-crash/account.json")["history"]["charges"][0] == 1,
             "interrupted reservation was not bound",
+        )
+        # Reproduce loss of *all* processes after Finance reserved a real
+        # charge and before either guardian could commit its local summary.
+        (crash / "account.json").write_bytes(before_charge)
+        (crash / "accounting.json").write_bytes(in_flight)
+        unconfirmed = service("worker-crash", "start", "--foreground", expected=2)
+        require(unconfirmed.get("reason") == "account_unsealed", "unconfirmed charge admitted")
+        service("worker-crash", "reconcile")
+        recovered = service("worker-crash", "status")
+        require(
+            not recovered["enabled"]
+            and not recovered["accounting_pending"]
+            and read(crash / "account.json")["history"]["charges"][0] == 1
+            and not list(outputs.root.glob("v2-event-*")),
+            "reconciliation changed costs or published work",
         )
         # The monitor's original deadline can precede the next heartbeat.
         # A stalled manifest listing must not lead to a claim on expired authority.
@@ -465,3 +525,7 @@ if __name__ == "__main__":
         )
     with tempfile.TemporaryDirectory(prefix="role-drill.") as work:
         exercise(release, Path(work), release / "fertile/scripts/research_service.py")
+    with tempfile.TemporaryDirectory(prefix="role-paused.") as work:
+        exercise(
+            release, Path(work), release / "fertile/scripts/research_service.py", paused_backup=True
+        )

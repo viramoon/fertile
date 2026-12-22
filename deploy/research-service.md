@@ -68,7 +68,7 @@ python3 -I -B "$SERVICE" init --home "$ROLE_HOME" --role evaluator \
 
 ## 本地信号和准入
 
-`init` 创建 `research-service.v1` 配置、私有状态、默认 `policy.json` 与空的 `grants` 目录，相同参数可重复。也可在初始化时用 `--policy`、`--grants`、`--drive-config` 指向互不嵌套的专有路径。初始化对实际状态目录持排他锁，写入归属后才完成配置。并发抢占同一卷会收到 `busy` 或 `state_not_empty`。若初始化中断，在原目录用完全相同的参数重试。发现归属不一致或已有其他历史，保留原卷并换用已核实的空目录。
+`init` 创建 `research-service.v1` 配置、私有状态、默认 `policy.json` 与空的 `grants` 目录，相同参数可重复。也可在初始化时用 `--policy`、`--grants`、`--drive-config` 指向互不嵌套的专有路径。初始化对实际状态目录持排他锁，写入归属后才完成配置。并发抢占同一卷会收到 `busy` 或 `state_not_empty`。若初始化中断，在原目录用完全相同的参数重试。服务只续写属于该配置且内容完全匹配或为已知前缀的暂存文件。`initialization_conflict` 表示暂存内容或已有配置不符，禁止覆盖或清空。发现归属不一致或已有其他历史，保留原卷并换用已核实的空目录。
 
 策略使用 Finance `Policy` 格式。默认保护美股时段及前后 30 分钟，至少保留 2 GiB 空盘、1 GiB 内存，要求两次健康样本，样本最多 60 秒，单次 600 秒，每请求本地上限 16 次并限制本地输入、存储与 CPU 消耗。保留 GPU 关闭。策略可以进一步收紧。全局严格排他 `exclusive` 无所有权证明时保持受阻。
 
@@ -187,8 +187,23 @@ python3 -I -B "$SERVICE" uninstall --home "$ROLE_HOME"
 | warming、observing、sample_cadence | 健康预热独立于失败退避。窗口短于连续定时器采样需要时，在本轮补采有界样本。确保 `max_sample_age` 至少为 5 秒且大于两倍的额外样本数，生产者必须及时刷新原始时间 |
 | waiting、idle、offline、operation_timeout | 同一请求退避最长 900 秒，其他请求按队列轮换。发布者仍优先检查停止控制 |
 | backup_in_progress、backup_source_changed | 保留原目录和暂存文件，按下节同参重试。源历史已变化时保持停机，核对前序历史 |
-| account_unsealed、account_missing、account_changed | 上次支出未核实或账本缺失、损坏。保留原件及待核对记录，禁止删除标记或重新建库。用已核实的完整历史和独立检查点恢复 |
+| account_unsealed | 仍有未确认支出。先停用，在原角色执行下节的对账 |
+| account_missing、account_changed、audit_conflict、registry_missing | 账本、发件证据或主收件箱缺失或不一致。保留原件，不能删标记、重建库或回滚额度 |
 | reconciliation_required、checkpoint_mismatch、restored_history_changed、control_conflict、exposure_conflict | 保持禁用，核对独立备份、远端修订和揭示历史 |
+
+## 原机记账中断后恢复
+
+`status` 中的 `accounting_pending` 表示本次计算或复核尚未确认本地支出。操作尚在运行时，等待该轮结束。断电或全部进程退出后，已启用的角色在开机接续时持角色、活动、状态卷及适用的独立检查点锁，核对保管资格、卷、账本身份和完整历史。尚未新增支出，或本次结果摘要已经持久化且与当前账本完全吻合时，允许完成同一事务。`doctor`、`start` 和停机冷备也执行该检查。首次空账本写入身份时中断，下一次准入只会为仍为空且与已写摘要一致的账本续写卷见证。没有角色会因此自动获得新权限。
+
+若实际账本已有新增记录但确认摘要还未提交，保留状态卷、角色目录、见证和检查点。在原身份、原目录、同版工具中执行以下命令。先确认 `stop` 成功。检查原任务、留出及交换区的批准仍然有效，再开始对账。
+
+```bash
+python3 -I -B "$SERVICE" stop --home "$ROLE_HOME"
+python3 -I -B "$SERVICE" reconcile --home "$ROLE_HOME"
+python3 -I -B "$SERVICE" status --home "$ROLE_HOME"
+```
+
+对账只读核验账本与远端证据，保留新增的本地见证、已发生但尚未上传的尝试和待发记录。不会领取、揭示、上传或启用角色。对账前后都核验已确认历史、请求与权限，按每次领取核对计费，确认投递内容、控制修订及揭示史。成功后 `accounting_pending` 与 `enabled` 均为假，另行明确 `start` 才能恢复。对账本身中断时，在停机状态重跑同一命令。若历史已变化、证据缺失、揭示冲突或原机不再持有有效检查点，保持隔离并交负责人核查，禁止删除待核对记录或把旧冷备当作最新支出。
 
 ## 专用冷备、恢复和回退
 
@@ -214,6 +229,8 @@ python3 -I -B "$SERVICE" reconcile --home "$NEW_ROLE_HOME"
 python3 -I -B "$SERVICE" status --home "$NEW_ROLE_HOME"
 ```
 
+尚无候选或已经暂停时，分置评价者可能尚未创建投影。只有可信清单原本没有该库且没有既往复核记录时，才按空控制前缀对账。恢复仍核对账本、交换见证、远端修订与揭示，直到第一次复核才创建投影。清单列出的投影、主收件箱及已绑定账本均不得缺失。接替节点需从获批的本机监控重新取得健康信号。观测时间早于快照末次记录时会报告 `stale`，应等待新观测，禁止改写旧时间戳。
+
 恢复中断可用同一最新快照继续，存在不一致时拒绝覆盖。对账前后持锁复验最新独立检查点、原始清单、文件身份和 SQLite 旁文件，读取交换区核对授权、见证、控制、结果、发件与揭示。对账前逐一核准任务授权和相应角色的业务许可，拒绝时不读取远端。读取期间和解除阻塞前再次核准，撤权后保留待对账状态，恢复许可再运行同一条 `reconcile`。丢失、替换或不一致时保留阻塞标记。对账完成前及恢复副本首次启用前，保留原快照与独立检查点可读。缺失最新历史、过期授权或检测到别的修订时保留停机状态，交数据负责人复核并取回最新记录，禁止删除阻塞标记。对账成功仍需明确 `start`。回退先停止并卸载调度，再按原批准边界恢复同版本工具。没有匹配的引擎时保留历史和单次诊断，等待兼容版本。无热升级或自动改写旧账本。
 
 ## 合成验收
@@ -224,4 +241,4 @@ python3 -I -B tests/research_service_test.py
 python3 -I -B tests/research_service_acceptance.py --release "$CANDIDATE"
 ```
 
-最后一项要求集成后具备上述能力的同版候选。使用一次登记、多进程、独立空根、真实 Rust 和 CPU、合成保护分区和本地 rclone 替身。核对丢回执后重试、父进程中断、信号到期、账本原地截断、候选接续、独立揭示、回写、只读回读、冷恢复、撤权时拒绝对账、不同节点的支出归属及慢速汇总与撤权后的取消。其他跨仓浏览器与 Finance 并发故障测试见[整体验收](../docs/distributed-research.md)。合成结果不证明真机 ACL、Google 可用性或真实输入有效。
+最后一项要求集成后具备上述能力的同版候选。使用一次登记、多进程、独立空根、真实 Rust 和 CPU、合成保护分区和本地 rclone 替身。核对丢回执后重试、父进程中断、停机确认本地新增支出、候选前及暂停后的评价者恢复、信号到期、账本原地截断、候选接续、独立揭示、回写、只读回读、冷恢复、撤权时拒绝对账、不同节点的支出归属及慢速汇总与撤权后的取消。其他跨仓浏览器与 Finance 并发故障测试见[整体验收](../docs/distributed-research.md)。合成结果不证明真机 ACL、Google 可用性或真实输入有效。

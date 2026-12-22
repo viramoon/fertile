@@ -102,7 +102,45 @@ def flush(path):
         os.close(fd)
 
 
+class InitialRecord(dict):
+    """Write-once record in the ongoing initialization transaction."""
+
+
+def initial_stage(path, value):
+    # Bind the staging name to this destination and its full intended bytes.
+    # Never infer ownership from a random temporary filename in an empty root.
+    return path.with_name(".initial-" + digest(encode([path.name, value])))
+
+
+def create_initial(path, value):
+    """Finish an interrupted, write-once record under the home or volume lock."""
+    private(path.parent, directory=True)
+    stage = initial_stage(path, value)
+    payload = encode(value)
+    if os.path.lexists(stage):
+        info = private(stage)
+        prefix = read(stage)
+        check(payload.startswith(prefix), "initialization_conflict")
+        fd = os.open(stage, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+    else:
+        info = None
+        prefix = b""
+        fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "ab") as file:
+        if info:
+            check(os.path.samestat(info, os.fstat(fd)), "initialization_conflict")
+        file.write(payload[len(prefix) :])
+        file.flush()
+        os.fsync(fd)
+    check(read(stage) == payload and not os.path.lexists(path), "initialization_conflict")
+    stage.replace(path)
+    flush(path.parent)
+
+
 def save(path, value):
+    if isinstance(value, InitialRecord):
+        create_initial(path, value)
+        return
     private(path.parent, directory=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
         temp.write(encode(value))
@@ -346,7 +384,7 @@ class Profile:
         check(record(self.root / ".role-volume") == self.marker(), "volume_changed")
         self.account()
 
-    def account(self, *, bind=False, runtime=False):
+    def account(self, *, bind=False, runtime=False, strict=False, initial=False):
         if self.role not in ("worker", "evaluator"):
             return
         from research_account import validate
@@ -363,15 +401,33 @@ class Profile:
         previous = record(marker) if marker.exists() else None
         if previous is not None:
             check(previous["identity"] == identity, "account_changed")
+        if strict or (runtime and not bind):
+            check(previous and bound.exists(), "account_missing")
         if bound.exists():
             check(previous and record(bound) == identity, "account_changed")
         current = validate(
-            ledger, previous, runtime=runtime, writing=(self.home / "accounting.json").exists()
+            ledger,
+            previous,
+            runtime=runtime,
+            writing=not strict and (self.home / "accounting.json").exists(),
         )
+        summary = {"identity": identity, **current}
+        if initial:
+            # The first gate writes the summary before the volume witness.
+            # A retry may finish that pair only for a pristine, matching ledger.
+            check(
+                bind
+                and runtime
+                and not os.path.lexists(bound)
+                and (previous is None or summary == previous)
+                and all(row[0] == 0 for row in current["history"].values()),
+                "account_missing",
+            )
         if bind:
-            save(marker, {"identity": identity, **current})
+            save(marker, summary)
             if not bound.exists():
                 save(bound, identity)
+        return summary
 
     def marker(self):
         return {"role": self.role, "owner": digest(str(self.home).encode())}
@@ -506,11 +562,13 @@ def initialize(args):
         stack.enter_context(locked(home))
         profile = home / "profile.json"
         pending = home / "initializing.json"
-        expected = {
-            "schema": "research-service.v1",
-            "profile": role.fields(),
-            "installation": identity,
-        }
+        expected = InitialRecord(
+            {
+                "schema": "research-service.v1",
+                "profile": role.fields(),
+                "installation": identity,
+            }
+        )
         if profile.exists():
             check(record(profile) == expected, "already_configured")
             check(record(role.root / ".role-volume") == role.marker(), "volume_changed")
@@ -522,8 +580,21 @@ def initialize(args):
         retry = pending.exists()
         if retry:
             check(record(pending) == expected, "initialization_in_progress")
+            allowed = {
+                pending,
+                role.root,
+                role.grants,
+                home / "intent",
+                home / "active",
+                initial_stage(profile, expected),
+            }
+            if role.replica:
+                allowed.add(home / "projection")
+            if not args.policy and role.role != "observer":
+                allowed.update({role.policy, initial_stage(role.policy, DEFAULT_POLICY)})
+            check(set(home.iterdir()) <= allowed, "home_not_empty")
         else:
-            check(not any(home.iterdir()), "home_not_empty")
+            check(set(home.iterdir()) <= {initial_stage(pending, expected)}, "home_not_empty")
         if role.registry:
             private(role.registry / "research-v2", directory=True)
         if role.source:
@@ -550,21 +621,36 @@ def initialize(args):
         entries = set(role.root.iterdir())
         if entries:
             check(
-                retry and entries == {volume} and record(volume) == role.marker(),
+                retry
+                and (
+                    (entries == {volume} and record(volume) == role.marker())
+                    or entries == {initial_stage(volume, role.marker())}
+                ),
                 "state_not_empty",
             )
         if not local and not retry:
             save(pending, expected)
-        if not entries:
-            save(volume, role.marker())
+        if volume not in entries:
+            save(volume, InitialRecord(role.marker()))
         for directory in (role.grants, home / "intent", home / "active"):
             if directory.parent == home:
                 directory.mkdir(mode=0o700, exist_ok=retry)
                 private(directory, directory=True)
-        if not args.policy and role.role != "observer" and not role.policy.exists():
-            save(role.policy, DEFAULT_POLICY)
+                check(not any(directory.iterdir()), "home_not_empty")
+        if not args.policy and role.role != "observer":
+            if os.path.lexists(role.policy):
+                check(retry and record(role.policy) == DEFAULT_POLICY, "initialization_conflict")
+            else:
+                save(role.policy, InitialRecord(DEFAULT_POLICY))
         if role.replica:
-            (home / "projection/research-v2").mkdir(mode=0o700, parents=True, exist_ok=retry)
+            projection = home / "projection/research-v2"
+            projection.mkdir(mode=0o700, parents=True, exist_ok=retry)
+            private(projection.parent, directory=True)
+            private(projection, directory=True)
+            check(
+                set(projection.parent.iterdir()) == {projection} and not any(projection.iterdir()),
+                "home_not_empty",
+            )
         role.locations()
         save(profile, expected)
         pending.unlink()

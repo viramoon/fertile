@@ -16,6 +16,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from research_recovery import archive, reconcile, resume
+from research_account import recover_confirmed
 from research_cycle import connected, connection, cycle, qualify, stored, wait_idle
 from research_service_config import (
     Blocked,
@@ -213,6 +214,7 @@ def enable(role, foreground, interrupted=lambda: False):
         check(not previous.get("enabled"), "already_enabled")
         wait_idle(role)
         resume(role)
+        recover_confirmed(role, home_locked=True)
         ids = role.transport()
         qualify(
             role,
@@ -262,6 +264,7 @@ def report(role):
         "sample_age_s": int(time.time()) - observed if observed else None,
         "reconciliation_required": (role.home / "recovery.json").exists(),
         "backup_in_progress": (role.home / "backup.json").exists(),
+        "accounting_pending": (role.home / "accounting.json").exists(),
     }
 
 

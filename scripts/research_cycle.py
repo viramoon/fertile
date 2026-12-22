@@ -13,6 +13,7 @@ import time
 
 import research
 import research_process
+from research_account import recover_confirmed
 from research_service_config import (
     Blocked,
     KEY,
@@ -148,6 +149,7 @@ def invoke(
                 "missing_grant",
                 "drive_root",
                 "registry_mismatch",
+                "registry_missing",
                 "publication_missing",
                 "projection_conflict",
                 "control_changed",
@@ -161,6 +163,7 @@ def invoke(
                 "bridge_inputs",
                 "account_changed",
                 "account_missing",
+                "account_unsealed",
             }:
                 raise Blocked(code)
             raise Blocked("transport_or_inputs")
@@ -229,7 +232,7 @@ def finance(role, op, *args, stop, heartbeat=None):
 
 
 def qualify(role, online=False, *, write=False, stop=lambda: False):
-    check(not (role.home / "accounting.json").exists(), "account_unsealed")
+    recover_confirmed(role)
     role.locations()
     bridge(role, "runtime", stop=stop)
     ids = role.transport()
@@ -525,7 +528,7 @@ def cycle(role, interrupted=lambda: False):
         save(status, state)
         try:
             check(not (role.home / "recovery.json").exists(), "reconciliation_required")
-            check(not (role.home / "accounting.json").exists(), "account_unsealed")
+            recover_confirmed(role, home_locked=True)
             ids = role.transport()
             check(connection(role, ids) == enabled["exchange"], "drive_changed")
             # Stops do not require usable grants, approval, healthy inputs or a

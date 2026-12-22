@@ -67,6 +67,8 @@ else:
         assert remote == "research-in:"
     elif role.startswith("worker"):
         assert remote == "research-out:" and not name.startswith("v2-open-")
+    elif role == "evaluator-early":
+        assert name.startswith("research-access-")
     elif role == "evaluator":
         if remote == "research-in:":
             assert name.startswith(("research-access-", "v2-summary-"))

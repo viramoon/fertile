@@ -38,23 +38,21 @@ def drain():
             os.waitpid(-1, 0)
 
 
-def accounting(*, begin=False):
+def accounting(*, begin=False, key=""):
     # Bind the final committed accounting prefix on every exit, even if the
     # controller can no longer receive a result. No Finance operation remains.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from research_service_config import check, flush, load, locked, save
+    import research_account
+    from research_service_config import load, locked
 
     role = load(Path.cwd(), verify=False)
     pending = role.home / "accounting.json"
     with locked(role.root):
         if begin:
-            check(not pending.exists(), "account_unsealed")
-            role.account(runtime=True)
-            save(pending, {"pending": True})
+            research_account.begin(role, key)
         elif pending.exists():
-            role.account(bind=True, runtime=True)
-            pending.unlink()
-            flush(role.home)
+            intent = research_account.interrupted(role)
+            research_account.commit(role, intent, role.account(runtime=True))
 
 
 # No Finance code can run until the outer subreaper has a durable-in-pipe
@@ -146,7 +144,7 @@ def guard(expected, until, account, argv):
     if guardian == 0:
         os.close(reader)
         if account:
-            accounting(begin=True)
+            accounting(begin=True, key=argv[argv.index("--request") + 1])
         code = supervise(parent, writer, expected, until, argv)
         if account:
             accounting()

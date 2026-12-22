@@ -1,6 +1,6 @@
 """Local research service boundaries. All examples use isolated synthetic state."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import json
@@ -15,12 +15,15 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import research
 import research_bridge
+import research_account as accounting
+import research_process as process
 import research_service_config as config
 import research_signal_export as exporter
 import research_cycle as cycle
@@ -1133,6 +1136,377 @@ print("{}")
         self.assertCountEqual([job.exitcode for job in jobs], [0, 33])
         winner = "first" if jobs[0].exitcode == 0 else "second"
         load(self.base / winner).locations()
+
+    def bound_worker(self, label, *, pristine=False):
+        node = self.make(label=label)
+        self.allow(node)
+        sys.path.insert(0, str(ROOT / "finance/python"))
+        self.addCleanup(sys.path.pop, 0)
+        from fertile_finance.runtime.research.ledger import Ledger
+        from fertile_finance.runtime.research.exchange import Exchange
+        from fertile_finance.runtime.research.storage import Local
+
+        with (
+            closing(Ledger(Exchange.connect(Local(node.root), node.drive, None), None)) as ledger,
+            ledger.db,
+        ):
+            # The pre-integration gitlink lacks this cache. It still fails
+            # the CLI capability test. Only the local ledger is used here.
+            ledger.db.execute(
+                "CREATE TABLE IF NOT EXISTS development_cache(sha256 TEXT PRIMARY KEY, bytes INTEGER, touched INTEGER)"
+            )
+            if pristine:
+                return node
+            ledger.db.execute("INSERT INTO inputs(reserved,started,transferred) VALUES(10,1,5)")
+        node.account(bind=True, runtime=True)
+        return node
+
+    def test_interrupted_first_account_binding_only_finishes_for_an_empty_ledger(self):
+        node = self.bound_worker("first", pristine=True)
+        marker, witness = node.home / "account.json", node.root / ".account"
+
+        def crash():
+            def saving(path, value):
+                if path == witness:
+                    os._exit(77)
+                save(path, value)
+
+            with locked(node.root), patch.object(config, "save", side_effect=saving):
+                node.account(bind=True, runtime=True, initial=True)
+
+        child = multiprocessing.get_context("fork").Process(target=crash)
+        child.start()
+        child.join(timeout=8)
+        self.assertEqual(child.exitcode, 77)
+        self.assertTrue(marker.exists())
+        self.assertFalse(witness.exists())
+        before = record(marker)
+        with locked(node.root):
+            self.assertEqual(node.account(bind=True, runtime=True, initial=True), before)
+        self.assertEqual(record(witness), before["identity"])
+        self.assertEqual(node.account(runtime=True, strict=True), before)
+        spent = self.bound_worker("spent")
+        original = record(spent.home / "account.json")
+        (spent.root / ".account").unlink()
+        with self.assertRaisesRegex(Blocked, "account_missing"):
+            spent.account(bind=True, runtime=True, initial=True)
+        self.assertFalse((spent.root / ".account").exists())
+        self.assertEqual(record(spent.home / "account.json"), original)
+
+    def test_exact_accounting_crash_replays_under_all_custody_locks(self):
+        ctx = multiprocessing.get_context("fork")
+        for phase in ("before_launch", "after_outcome", "after_summary", "before_unlink"):
+            node = self.bound_worker(phase)
+            target, anchor = self.backups / phase, self.anchor.with_name(phase)
+            recovery.archive(node, "backup", target, anchor)
+            recovery.resume(node, commit=True)
+            pending = node.home / "accounting.json"
+            confirmed = node.home / "account.json"
+            db = node.root / "charges.sqlite"
+
+            def crash():
+                os.chdir(node.home)
+                process.accounting(begin=True, key=self.key)
+                if phase == "before_launch":
+                    os._exit(77)
+                with closing(sqlite3.connect(db)) as handle, handle:
+                    handle.execute(
+                        "INSERT INTO inputs(reserved,started,transferred) VALUES(10,2,6)"
+                    )
+                original = Path.unlink
+
+                def saving(path, value):
+                    save(path, value)
+                    if (phase == "after_outcome" and path == pending) or (
+                        phase == "after_summary" and path == confirmed
+                    ):
+                        os._exit(77)
+
+                def removing(path, *args, **kwargs):
+                    if path == pending:
+                        os._exit(77)
+                    return original(path, *args, **kwargs)
+
+                with (
+                    patch.object(accounting, "save", side_effect=saving),
+                    patch.object(Path, "unlink", removing),
+                ):
+                    process.accounting()
+
+            worker = ctx.Process(target=crash)
+            worker.start()
+            worker.join(timeout=8)
+            self.assertEqual(worker.exitcode, 77)
+            self.assertTrue(service.report(node)["accounting_pending"])
+            prior, ledger = record(anchor), db.read_bytes()
+            for held in (node.home, node.home / "active", node.root, anchor.parent):
+                with locked(held), self.assertRaisesRegex(Blocked, "busy"):
+                    accounting.recover_confirmed(node)
+            save(anchor, {"latest": prior["latest"]})
+            with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+                accounting.recover_confirmed(node)
+            save(anchor, prior)
+            if phase == "before_launch":
+                save(
+                    node.home / "enabled.json",
+                    {
+                        "enabled": True,
+                        "mode": "foreground",
+                        "exchange": cycle.connection(node, self.ids),
+                    },
+                )
+                with patch.object(cycle, "select", return_value="idle"):
+                    self.assertEqual(cycle.cycle(load(node.home))["status"], "idle")
+                service.stop(node)
+            elif phase == "after_outcome":
+                with patch.object(cycle, "bridge"):
+                    self.assertEqual(service.qualify(load(node.home))["status"], "ready")
+            elif phase == "after_summary":
+                with patch.object(cycle, "bridge"):
+                    service.enable(load(node.home), True)
+                service.stop(node)
+            else:
+                recovery.archive(load(node.home), "backup", self.backups / "next", anchor)
+            self.assertEqual(ledger, db.read_bytes())
+            self.assertFalse(pending.exists())
+            self.assertEqual(
+                record(confirmed)["history"]["inputs"][0], 1 if phase == "before_launch" else 2
+            )
+            accounting.recover_confirmed(node)
+
+    def test_unconfirmed_costs_require_stopped_reconciliation_and_previous_history(self):
+        node = self.bound_worker("worker")
+        snapshot = self.backups / "snapshot"
+        recovery.archive(node, "backup", snapshot, self.anchor)
+        recovery.resume(node, commit=True)
+        accounting.begin(node, self.key)
+        pending = node.home / "accounting.json"
+        db = node.root / "charges.sqlite"
+        with closing(sqlite3.connect(db)) as handle, handle:
+            handle.execute("INSERT INTO inputs(reserved,started) VALUES(8,2)")
+        with self.assertRaisesRegex(Blocked, "account_unsealed"):
+            service.enable(node, True)
+        save(node.home / "enabled.json", {"enabled": True, "mode": "foreground"})
+        with self.assertRaisesRegex(Blocked, "recovery_incomplete"):
+            recovery.reconcile(node)
+        service.stop(node)
+        self.allow(node, authorized=False)
+        with patch.object(recovery, "bridge") as bridge:
+            with self.assertRaisesRegex(Blocked, "permission"):
+                recovery.reconcile(node)
+            bridge.assert_not_called()
+        self.allow(node)
+        with patch.object(recovery, "bridge", side_effect=Blocked("audit_conflict")):
+            with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                recovery.reconcile(node)
+        correct = db.read_bytes()
+        with closing(sqlite3.connect(db)) as handle, handle:
+            handle.execute("UPDATE inputs SET transferred=0 WHERE id=1")
+        with self.assertRaisesRegex(Blocked, "account_changed"):
+            recovery.reconcile(node)
+        self.assertTrue(pending.exists())
+        db.write_bytes(correct)
+        known = record(node.home / "account.json")
+        with patch.object(recovery, "bridge", return_value={"status": "reconciled"}):
+
+            def fail(path, value):
+                if path == node.home / "account.json":
+                    raise OSError("interrupted")
+                save(path, value)
+
+            with patch.object(accounting, "save", side_effect=fail):
+                with self.assertRaises(OSError):
+                    recovery.reconcile(node)
+            self.assertEqual(record(node.home / "account.json"), known)
+            self.assertTrue(pending.exists())
+            recovery.reconcile(node)
+        self.assertFalse(pending.exists())
+        self.assertFalse(cycle.connected(node))
+        self.assertEqual(db.read_bytes(), correct)
+        self.assertEqual(record(node.home / "account.json")["history"]["inputs"][0], 2)
+        with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+            recovery.archive(self.make(label="cold"), "restore", snapshot, self.anchor)
+
+    def test_reconciliation_pairs_actual_claims_with_spend_and_delivery(self):
+        node = self.bound_worker("interrupted")
+        from fertile_finance.runtime.research.events import Event, Job, View
+        from fertile_finance.runtime.research.exchange import Exchange
+        from fertile_finance.runtime.research.ledger import Ledger
+        from fertile_finance.runtime.research.storage import Local
+
+        accounting.begin(node, self.key)
+        job = Job("e" * 64, 1, "d" * 64, 2, "candidate", "f" * 64)
+        event = Event.claim(job, "b" * 32, 0, int(time.time()), 30, "cpu")
+        with closing(Ledger(Exchange.connect(Local(node.root), node.drive, None), None)) as ledger:
+            ledger.event(self.key, event)
+        db = node.root / "charges.sqlite"
+        before = db.read_bytes()
+        marker = node.home / "account.json"
+        original = marker.read_bytes()
+        ex = Mock()
+        ex.authorized.return_value = nullcontext()
+        ex.outputs.get.return_value = None
+        ex.manifests.return_value = {
+            self.key: SimpleNamespace(
+                key=job.release,
+                request=SimpleNamespace(snapshot="c" * 64),
+                plan=SimpleNamespace(attempt_seconds=30),
+            )
+        }
+
+        def operation(role, name):
+            return research_bridge.reconcile(role, ex) if name == "reconcile" else {}
+
+        with (
+            patch.object(View, "read", return_value=SimpleNamespace(status="queued")),
+            patch.object(recovery, "bridge", side_effect=operation),
+        ):
+            for mutation in (
+                "DELETE FROM outbox",
+                "DELETE FROM charges",
+                "UPDATE charges SET elapsed_ms=-1",
+                "UPDATE charges SET started=0",
+                "UPDATE outbox SET sent=1",
+            ):
+                with closing(sqlite3.connect(db)) as handle, handle:
+                    handle.execute(mutation)
+                with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                    recovery.reconcile(node)
+                self.assertEqual(marker.read_bytes(), original)
+                self.assertTrue(service.report(node)["accounting_pending"])
+                db.write_bytes(before)
+            self.assertEqual(recovery.reconcile(node)["status"], "reconciled")
+        self.assertEqual(db.read_bytes(), before)
+        self.assertEqual(record(marker)["history"]["charges"][0], 1)
+        self.assertFalse(cycle.connected(node))
+        ex.outputs.put.assert_not_called()
+
+    def test_initialization_replays_only_same_transaction_across_atomic_renames(self):
+        ctx = multiprocessing.get_context("fork")
+        for target in ("initializing.json", ".role-volume", "policy.json", "profile.json"):
+            for before in (True, False):
+                label = f"init-{target}-{before}"
+                root = self.mkdir(f"volume-{label}")
+                args = self.args("worker", label, ["--offline-host", "--root", str(root)])
+
+                def crash():
+                    replace_file = Path.replace
+
+                    def interrupted(path, dest):
+                        if dest.name == target and before:
+                            os._exit(77)
+                        result = replace_file(path, dest)
+                        if dest.name == target:
+                            os._exit(77)
+                        return result
+
+                    with patch.object(Path, "replace", interrupted):
+                        initialize(args)
+
+                p = ctx.Process(target=crash)
+                p.start()
+                p.join(timeout=8)
+                self.assertEqual(p.exitcode, 77)
+                with self.assertRaises(Blocked):
+                    initialize(self.args("worker", label, ["--offline-host"]))
+                if before and target in (".role-volume", "initializing.json"):
+                    directory = root if target == ".role-volume" else args.home
+                    (stage,) = list(directory.glob(".initial-*"))
+                    original = stage.read_bytes()
+                    stage.write_bytes(b"other")
+                    with self.assertRaisesRegex(Blocked, "initialization_conflict"):
+                        initialize(args)
+                    self.assertEqual(stage.read_bytes(), b"other")
+                    stage.write_bytes(original)
+                    foreign = directory / "another-history"
+                    foreign.write_bytes(b"preserve")
+                    with self.assertRaisesRegex(Blocked, "not_empty"):
+                        initialize(args)
+                    self.assertEqual(foreign.read_bytes(), b"preserve")
+                    foreign.unlink()
+                initialize(args)
+                initialize(args)
+                load(args.home).locations()
+                for directory in (args.home, root):
+                    self.assertFalse(list(directory.glob(".initial-*")))
+
+    def replica(self, label):
+        home = self.base / label
+        args = self.args(
+            "evaluator",
+            label,
+            [
+                "--signals",
+                str(home / "signals.json"),
+                "--source",
+                str(self.mkdir(label + "-source")),
+                "--replica",
+                "--coordination",
+                str(self.mkdir(label + "-coordination")),
+            ],
+        )
+        initialize(args)
+        node = load(home)
+        self.config(node)
+        self.grant(node)
+        self.allow(node)
+        return node
+
+    def test_pre_candidate_replica_accepts_empty_prefix_but_never_unwitnessed_exposure(self):
+        node = self.replica("early")
+        (node.root / "observations").write_bytes(b"synthetic")
+        snapshot = self.backups / "pre-final"
+        recovery.archive(node, "backup", snapshot, self.anchor)
+        target = self.replica("target")
+        recovery.archive(target, "restore", snapshot, self.anchor)
+        inbox = target.projection / "research-v2/requests.sqlite"
+        ex = Mock()
+        ex.inputs = SimpleNamespace()
+        ex.outputs = SimpleNamespace()
+        ex.authorized.return_value = nullcontext()
+        request = SimpleNamespace(snapshot="c" * 64)
+        ex.manifests.return_value = {self.key: SimpleNamespace(request=request)}
+        ex.directive.return_value = SimpleNamespace(revision=1, state="paused")
+        api = Mock()
+        api.View.read.return_value = SimpleNamespace(status="paused")
+        api.latest.return_value = None
+
+        def operation(role, name):
+            return research_bridge.reconcile(role, ex) if name == "reconcile" else {}
+
+        with (
+            patch.object(research_bridge, "research", return_value=api),
+            patch.object(recovery, "bridge", side_effect=operation),
+        ):
+            inbox.touch()
+            with self.assertRaisesRegex(Blocked, "restored_history_changed"):
+                recovery.reconcile(target)
+            inbox.unlink()
+            ex.records.return_value = {
+                "other": {"cohort": "other", "partition": "test", "after": 1, "through": 2}
+            }
+            with self.assertRaisesRegex(Blocked, "exposure_conflict"):
+                recovery.reconcile(target)
+            ex.records.return_value = {}
+            self.assertEqual(recovery.reconcile(target)["status"], "reconciled")
+            self.assertFalse(inbox.exists())
+            self.assertFalse((target.root / "charges.sqlite").exists())
+            self.assertFalse(cycle.connected(target))
+
+    def test_declared_replica_projection_cannot_disappear(self):
+        node = self.replica("original")
+        with closing(sqlite3.connect(node.projection / "research-v2/requests.sqlite")) as db, db:
+            db.execute("CREATE TABLE controls(id INTEGER)")
+        snapshot = self.backups / "declared"
+        recovery.archive(node, "backup", snapshot, self.anchor)
+        target = self.replica("recovered")
+        recovery.archive(target, "restore", snapshot, self.anchor)
+        (target.projection / "research-v2/requests.sqlite").unlink()
+        with patch.object(recovery, "bridge") as bridge:
+            with self.assertRaisesRegex(Blocked, "restored_history_changed"):
+                recovery.reconcile(target)
+            bridge.assert_not_called()
+        self.assertTrue(service.report(target)["reconciliation_required"])
 
     def test_cli_never_echoes_inputs(self):
         marker = "RESEARCH_UNTRUSTED_ARG"
