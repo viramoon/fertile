@@ -67,6 +67,7 @@ WEB_RUNTIME_SETTINGS = {
     "WEB_ADMIN_SESSION_TTL_SECONDS",
     "WEB_CREDENTIAL_DIR",
     "WEB_CREDENTIAL_RECIPIENT_PUBLIC_KEY_FILE",
+    "WEB_RESEARCH_LIBRARY_FILE",
 }
 NOTIFIER_SETTINGS = {
     "WEB_SMTP_HOST",
@@ -885,6 +886,8 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             )
         if name in {"web", "web-notifier"}:
             env.update(web_settings)
+            if name == "web-notifier":
+                env.pop("WEB_RESEARCH_LIBRARY_FILE", None)
             # The controlling CLI can be newer than the selected release. Earlier
             # managed-role bundles shipped the SQL before declaring the capability.
             sql_available = (release / "fertile/scripts/prepare-web-db.sql").is_file()

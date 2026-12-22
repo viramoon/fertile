@@ -116,8 +116,19 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 | `WEB_ADMIN_SESSION_TTL_SECONDS` | 会话期限，默认 900 秒，允许 1 至 900 秒。重启 web 后已有会话需要重新登录。 |
 | `WEB_CREDENTIAL_DIR` | 与公钥路径成对设置。填写 web 运行账户所有的 0700 持久绝对目录，例如 `$FERTILE_ROOT/secrets/web-credentials`。目录须避开版本、静态资源及整栈备份采集路径。两项均省略时，集成凭据录入返回 503。 |
 | `WEB_CREDENTIAL_RECIPIENT_PUBLIC_KEY_FILE` | 与密文目录成对设置。填写 web 可读的 RSA 公钥 PEM 绝对路径。公钥由 web 运行账户或 root 所有，组和其他用户不可写。私钥由获授权的接收方保管。 |
+| `WEB_RESEARCH_LIBRARY_FILE` | 可选的研究资料库 JSON 绝对路径。仅传给 web，默认未配置。资料库与原始导出放在仓库、发布目录、静态目录和公开归档之外。详见[研究与战绩](#研究与战绩)。 |
 
 `runtime.env` 只放 origin、期限和路径等非机密值。启用凭据录入后，在 PostgreSQL 备份之外单独保管配套 JWE 密文和接收方私钥。权限、密钥轮换和备份说明见 [web 运行手册](https://github.com/viramoon/web/blob/fcfda737d5152518d1d77cd55a5287c7185f3fb7/RUNBOOK.md#集成配置及凭据)。
+
+## 研究与战绩
+
+研究管理员从「量化研究」打开 `/research-library`。Web 通过 `GET /api/v1/research/library` 读取本机快照，按资料截止日和生成时刻展示策略研究、预测核对与原始表格。文件与策略作业数据根互相独立。缺少文件只影响资料库读取。
+
+在私有目录准备经授权的单标签文档 JSON、工作表 CSV 和清单。按[配套 Web 的离线导入说明](https://github.com/viramoon/web/blob/9cde2131d61c1bbded64a75479cf59895984b922/RUNBOOK.md#私有研究资料库)检查目录及来源，在对应版本的 Web 源码检出中运行转换。将生成文件的实际绝对路径写入 `config/runtime.env` 的 `WEB_RESEARCH_LIBRARY_FILE`。输入与输出目录权限为 0700，快照为 0600。主机仅需提供 Web 可读的输出文件。
+
+首次配置按上节刷新进程配置。后续可在原路径原子替换快照，在页面选择「重新读取」核对截止日、条目数和原件。浏览器不直接拉取或自动同步云端文件。原件另行授权。若要恢复上一批，用保留的上一批导出重新生成。撤下时移除该设置并刷新 Web 配置。
+
+用合成样本验收时，确认未登录的 GET 与 HEAD 均被拒绝，已授权会话能分组阅读并查看未截断的字段，退出后私有内容消失。部署记录只保留验收结论。真实文件、私有地址及页面截图不得进入 Git、日志或 CI 制品。
 
 ## 隔离历史验收的路径
 
