@@ -34,9 +34,43 @@
 
 单资产结论最多支持相应事件报告。截面目录按 `research → out_of_sample_validation → observe_only → backtest_selectable` 逐级人工审批。依次核对冻结协议、同版样本外有效 IC、至少一期超过九个配对资产的有效截面及审核理由。退回观察后停止新选用。复算方法、精度与反例见[数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md)。回测、Paper 和 Live 分别审批。
 
+## 只运行研究计算
+
+同一台机器可按需启停研究。角色和授权绑定到本地私有目录。先以独立非 root 用户按[最小安装](research-workflow.md#先选主机)加载环境。以下在本次核准的总仓根目录执行。`ROLE_HOME` 使用工作树、服务卷和云盘之外的新空目录。`init` 只执行一次，以下选择其中一种初始化方式。
+
+~~~bash
+umask 077
+ROLE_HOME="$HOME/study-worker"
+SERVICE="$PWD/scripts/research_service.py"
+~~~
+
+**共用主机**先由巡检进程提供受信的 `research-signals.v2`。`SIGNALS` 是该进程发布的 `signals.json` 绝对路径，`MONITOR_UID` 是发布身份的数字 UID。生产者独占写入，目录 2750，信号文件 0640，计算账户只读。不得把演练信号用于业务主机。
+
+~~~bash
+python3 -I -B "$SERVICE" init --home "$ROLE_HOME" --mode research \
+  --signals "$SIGNALS" --signals-owner "$MONITOR_UID"
+~~~
+
+**专用无业务主机**只处理有期限的获批历史快照，且无交易和其他业务时，才可改用下列命令。仍核对交易日历、内核时钟、用户活动和资源。
+
+~~~bash
+python3 -I -B "$SERVICE" init --home "$ROLE_HOME" --mode research --offline-host
+~~~
+
+按同版 `deploy/research-service.md` 核准逐请求的 `study-grant.v2`、本机策略与专用双根 rclone。`--mode research` 仅消费开发分区，状态角色为 `worker`，不能与 `--role` 同用。收件箱管理、发布和留出复核均须另行授权。此后在同一用户下按需运行以下命令。`start` 会核验交换区的读写权限，仅在获准后执行。
+
+~~~bash
+python3 -I -B "$SERVICE" doctor --home "$ROLE_HOME"
+python3 -I -B "$SERVICE" start --home "$ROLE_HOME"
+python3 -I -B "$SERVICE" status --home "$ROLE_HOME"
+python3 -I -B "$SERVICE" stop --home "$ROLE_HOME"
+~~~
+
+默认由本用户的 systemd 计时器接续。无人登录时需管理员批准并启用该账户的 linger，核对 `loginctl show-user "$USER" -p Linger`。没有用户管理器时用 `start --foreground`。`status` 若以退出码 2 返回 `blocked`，按原因核查信号、授权或额度。`stop` 停止接单，`uninstall` 卸下本目录的计时器，均保留费用和揭示史。恢复时使用原目录。
+
 ## 角色和隔离
 
-角色默认关闭。开发机上发布与评价使用分开的系统身份，研究机仅给计算身份。各角色一个受控持久根，目录 0700、普通文件 0600，凭据、授权、输入、状态、报告、灾备和诊断按用途分开。用系统身份、挂载与远端权限共同约束。不得传递 Web 管理令牌、交易账户、主机 setup 的 rclone 或个人云盘配置。
+研究调度默认关闭。发布与评价使用分开的系统身份，计算进程只分配开发输入。每个运行目录有独立持久根，目录 0700、普通文件 0600，凭据、授权、输入、状态、报告、灾备和诊断按用途分开。用系统身份、挂载与远端权限共同约束。不得传递 Web 管理令牌、交易账户、主机 setup 的 rclone 或个人云盘配置。
 
 | 角色 | 逐请求授权 | research-in / research-out | 本地读取边界 |
 | --- | --- | --- | --- |

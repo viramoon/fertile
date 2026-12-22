@@ -89,7 +89,9 @@ sudo fertile start
 sudo fertile restart
 ~~~
 
-主生产机如需 [Web 配置和策略控制](../ops/host-setup.md)，在支持该功能的安装器和目标版本上选择 `sudo ./install.sh --version "$TAG" --setup`。管理密钥只在受信终端首次生成时显示，配置页只监听 `127.0.0.1:8091`。若同时选择 `--with-gateway`，额外安装只读网关及依赖。此选项不会安装可下单的 Gateway。研究机不选这两项。
+主生产机如需 [Web 配置和策略控制](../ops/host-setup.md)，在支持该功能的安装器和目标版本上选择 `sudo ./install.sh --version "$TAG" --setup`。管理密钥只在受信终端首次生成时显示，配置页只监听 `127.0.0.1:8091`。若同时选择 `--with-gateway`，额外安装只读网关及依赖。此选项不会安装可下单的 Gateway。
+
+普通安装会启动主服务，省略 `--setup` 只省去配置页。若只需计算候选，用独立非 root 账户按[研究模式](../docs/research-operations.md#只运行研究计算)操作。研究进程默认关闭，不在 `fertile.target` 中。`FERTILE_PROFILE` 只选择部署环境。
 
 默认无管理令牌，不自动启用 IBKR、Paper、Live、通知或公网访问。按 [账户与管理令牌](linux-server.md#2-配置行情与管理令牌) 的格式以运行账户单独生成 `secrets/web.env`，文件 0600，轮换后重启。切换至已授权的只读 IBKR 前必须退出自动维护路径，依照 [Gateway 运维](../ops/ibgateway.md) 核对账户、权限、端口和白名单。交易或执行有未完成任务时先按 [Paper 安全流程](../ops/paper-trial.md) 停机对账。自动升级、自动启停和本流程的 doctor 只覆盖受控 replay 基线，其他配置按[手动 runbook](../ops/ruler-runbook.md)操作。
 

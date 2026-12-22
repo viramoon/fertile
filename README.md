@@ -26,7 +26,9 @@ sudo ./install.sh --from-source --commit "$(git rev-parse HEAD)"
 
 首个签名 Release 获批后，用受信的独立安装器执行 `sudo ./install.sh --version "$TAG"`。已接管的实例用 `sudo fertile upgrade --version "$TAG"`，按需执行 `sudo fertile rollback`。`TAG` 必须是实际已发布的标签。生产服务器使用通过双模式验收的 release Wheel，安装无需 Rust、Node 或应用源码。具体资源、来源核对、现有 v1.0.0 接管和回滚边界见[生产安装与升级](deploy/installation.md)。开发机和无 systemd 的云盒子继续使用原有入口。
 
-主生产机可在安装命令末尾加 `--setup`，已安装含此功能的版本也可运行 `sudo fertile setup`。需要同时安装只读 IB Gateway 时加 `--with-gateway`。保存终端仅显示一次的管理员密钥，使用 SSH 转发访问 [本机配置页](ops/host-setup.md)，在浏览器设置 rclone、IBKR、ThetaData、恢复加密快照并控制策略。研究机省略这些选项。保存凭据、恢复和开机均不会自动授权委托。
+主生产机可在安装命令末尾加 `--setup`，已安装含此功能的版本也可运行 `sudo fertile setup`。需要同时安装只读 IB Gateway 时加 `--with-gateway`。保存终端仅显示一次的管理员密钥，使用 SSH 转发访问 [本机配置页](ops/host-setup.md)，在浏览器设置 rclone、IBKR、ThetaData、恢复加密快照并控制策略。保存凭据、恢复和开机均不会自动授权委托。
+
+**只运行研究计算**请直接看[非 root 最短路径](docs/research-operations.md#只运行研究计算)。首次初始化用 `--mode research` 选定一个私有目录。后续只凭同一 `--home` 启停。普通安装即使省略 `--setup` 也会启动主服务。系统部署配置与研究目录各自独立。
 
 ## 开发机快速安装
 

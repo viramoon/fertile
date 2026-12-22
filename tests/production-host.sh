@@ -42,6 +42,12 @@ for test in "${cases[@]}"; do
   docker exec "$guest" chmod 0644 /opt/drill/production_research.py
   if [[ $mode == offline ]]; then
     docker cp "$RUNNER_TEMP/output/candidate" "$guest:/opt/drill/candidate"
+    if [[ $test == fresh ]]; then
+      for file in production-timer.sh production_timer.py research_test_remote.py; do
+        docker cp "tests/$file" "$guest:/opt/drill/$file"
+        docker exec "$guest" chmod 0644 "/opt/drill/$file"
+      done
+    fi
     if [[ $test == legacy ]]; then
       docker cp "$RUNNER_TEMP/drill/legacy.tar.zst" "$guest:/opt/drill/legacy.tar.zst"
       docker cp tests/upgrade-drill.py "$guest:/opt/drill/upgrade.py"
@@ -61,7 +67,7 @@ PY
   docker restart --time 90 "$guest" >/dev/null
   wait_manager
   docker exec "$guest" touch /run/fertile-disposable-drill
-  docker exec "$guest" bash /opt/drill/guest.sh reboot "$GITHUB_SHA"
+  docker exec "$guest" bash /opt/drill/guest.sh reboot "$GITHUB_SHA" "$test"
   cleanup
   guest=
 done

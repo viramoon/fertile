@@ -10,9 +10,10 @@
 | 主生产机，同时准备本机只读网关 | `sudo ./install.sh --version "$TAG" --setup --with-gateway` |
 | 已完成安装，想启用管理页 | `sudo fertile setup` |
 | 已完成安装，还需准备只读网关 | `sudo fertile setup --with-gateway` |
-| 普通安装或研究机 | `sudo ./install.sh --version "$TAG"` |
+| 需要全栈回放，不启用主机配置页 | `sudo ./install.sh --version "$TAG"` |
+| 只运行研究计算 | 非 root 账户执行 `bash scripts/dev.sh setup-research-node`，加载环境后按[最小研究路径](../docs/research-operations.md#只运行研究计算)用 `init --mode research` 初始化一次 |
 
-`--setup` 是该主机的显式选择。普通安装不生成管理员密钥，不监听 8091。不要把主机配置目录复制到研究机。此入口不为机器自动判定角色，也不取代研究节点的隔离设置。
+`--setup` 单独开启配置页。省略后仍会安装和启动主服务，不生成管理员密钥，不监听 8091。只做研究无需运行生产安装器，也无需给机器分配永久角色。研究模式只作用于选定的 `--home`，共用机器须接受信信号。不要把主机配置目录、账户或授权转交给研究进程。
 
 在终端保存一次性显示的管理员密钥。再次执行会复用已有的 `secrets/web.env`，不会打印旧值。新令牌保存在运行账户的 0600 文件中。请避开录屏、终端日志、共享终端和 CI。普通看板仍使用该令牌验证写权限。仅将此令牌交给可以管理券商配置、授权交易的可信管理员。遗失时执行 `sudo fertile setup --rotate`。这会停用当前配置会话及其子进程、清除信号自启选择、轮换管理令牌并重启 Web。
 

@@ -19,7 +19,7 @@ bash scripts/dev.sh doctor research-node
 python3 -I -B scripts/research.py demo
 ~~~
 
-`demo` 在临时目录验证发布方退出后的发现、四次接受和 CPU 留出复核，结果应为 `simulation`。自动接续另行初始化，见[角色和隔离](research-operations.md#角色和隔离)。切勿复制主机 `secrets`。
+`demo` 在临时目录验证发布方退出后的发现、四次接受和 CPU 留出复核，结果应为 `simulation`。需要自动接续时，在自己的私有目录按[共用或专用主机步骤](research-operations.md#只运行研究计算)初始化一次。切勿复制主机 `secrets`。
 
 ~~~mermaid
 sequenceDiagram
@@ -40,6 +40,8 @@ sequenceDiagram
 ~~~
 
 首次安装没有旧实例可回退。已有实例按[升级与回滚](../deploy/installation.md)区分旧版接管、普通维护和手动对账。隔离验收复用 `tests/production-host.sh` 和 `tests/production-guest.sh`，仅在一次性 systemd 主机执行。
+
+两系统的离线全新安装另跑 `tests/production-timer.sh` 和 `tests/production_timer.py`。使用同一制品和独立无特权账户，先以合成信号保护业务，在用户计时器启动后核实未领取、未计费。重启后检查新用户管理器自行恢复原计时器。只解除合成保护，核对一次候选、一次计费、零留出，停用并核实记录仍在。信号和交换区使用本地替身。源码安装另验没有 Python 时的自举。前台启动及多角色接续由 `tests/research_service_acceptance.py` 独立核验。
 
 ## 采集与历史
 

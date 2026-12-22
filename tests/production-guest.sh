@@ -23,6 +23,7 @@ if [[ $case == reboot ]]; then
     if fertile doctor > /opt/drill/reboot.log 2>&1; then
       fertile version | grep -F "$commit release"
       research verify
+      if [[ $3 == fresh ]]; then bash production-timer.sh resumed "$commit" "$root"; fi
       echo "PASS actual systemd boot"
       exit 0
     fi
@@ -147,5 +148,6 @@ if runuser -u fertile -- /usr/local/bin/fertile stop 2>error; then exit 1; fi
 grep -Fq sudo error
 fertile doctor
 research verify
+if [[ $case == fresh ]]; then bash production-timer.sh prepare "$commit" "$root"; fi
 printf '%s\n' "$commit" >/opt/drill/installed
 echo "PASS $ID $VERSION_ID $case $root"
