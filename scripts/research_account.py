@@ -170,6 +170,116 @@ def written_by(ledger, intent):
     return min(int(time.time()), private(ledger).st_mtime_ns // 10**9, intent["deadline"])
 
 
+def retry_step(db, prior, key, target, earliest, through):
+    """Prove a new worker step queued a terminal event and flushed a second time."""
+    # A single step can claim one job. Only its exception handler can
+    # retry a failed renewal, result, checkpoint or completion in this turn.
+    rows = db.execute(
+        "SELECT id,digest,name,payload,purpose,sent FROM outbox ORDER BY id LIMIT -1 OFFSET ?",
+        (prior["outbox"][0],),
+    )
+    events = []
+    receipt = None
+    previous = ""
+    for index, request, name, data, purpose, sent in rows:
+        check(request == key and sent in (0, 1), "account_changed")
+        item = decode(data)
+        if name.startswith("v2-result-"):
+            check(receipt is None and events, "account_changed")
+            receipt = (index, digest(data), item, purpose, len(events))
+            continue
+        check(
+            len(events) <= 512
+            and name.startswith("v2-event-")
+            and item["previous"] == previous
+            and item["sequence"] == len(events)
+            and earliest <= item["at"] <= through
+            and purpose == ("holdout" if item["job"]["phase"] == "holdout" else "research"),
+            "account_changed",
+        )
+        if events:
+            first = events[0][1]
+            check(
+                all(
+                    item[k] == first[k]
+                    for k in ("attempt", "job", "session", "revision", "lease", "device")
+                )
+                and item["elapsed_ms"] >= events[-1][1]["elapsed_ms"],
+                "account_changed",
+            )
+        events.append((index, item))
+        previous = digest(data)
+        earliest = item["at"]
+
+    check(len(events) >= 3 and events[0][1]["kind"] == "claimed", "account_changed")
+    claim = events[0][1]
+    step_id, step = events[-2]
+    terminal = events[-1][1]
+    completed = step["kind"] == "completed"
+    check(
+        terminal["kind"] == ("expired" if completed else "yielded")
+        and step["kind"] in ("renewed", "checkpoint", "completed"),
+        "account_changed",
+    )
+    if step["kind"] == "renewed":
+        check(receipt is None and target == step_id, "account_changed")
+        prefix = events[1:-1]
+    else:
+        checkpoint_pos = len(events) - (3 if completed else 2)
+        _, checkpoint = events[checkpoint_pos]
+        prefix = events[1:checkpoint_pos]
+        check(
+            checkpoint["kind"] == "checkpoint"
+            and step["result"] == checkpoint["result"]
+            and step["cached"] == checkpoint["cached"],
+            "account_changed",
+        )
+        if receipt:
+            _, sha, result, purpose, position = receipt
+            check(position == checkpoint_pos and sha == checkpoint["result"], "account_changed")
+        else:
+            # A duplicate enqueue can reuse an already delivered result.
+            earlier = db.execute(
+                "SELECT payload,purpose FROM outbox WHERE digest=? AND name=? AND sent=1",
+                (key, "v2-result-" + checkpoint["result"] + ".json"),
+            ).fetchone()
+            check(earlier, "account_changed")
+            result, purpose = decode(earlier[0]), earlier[1]
+        check(
+            type(result) is dict
+            and set(result) == {"experiment", "result"}
+            and result["experiment"] == claim["job"]["experiment"]
+            and purpose == ("holdout" if claim["job"]["phase"] == "holdout" else "research")
+            and (target == step_id or (not completed and receipt and target == receipt[0])),
+            "account_changed",
+        )
+    check(all(e["kind"] == "renewed" for _, e in prefix), "account_changed")
+
+    charges = db.execute(
+        "SELECT attempt,digest,started,device,experiment,state,elapsed_ms,cached,cpu_ms,gpu_wall_ms "
+        "FROM charges "
+        "ORDER BY rowid LIMIT 2 OFFSET ?",
+        (prior["charges"][0],),
+    ).fetchall()
+    check(len(charges) == 1, "account_changed")
+    job = (claim["attempt"], key, claim["at"], claim["device"], claim["job"]["experiment"])
+    final = (terminal["kind"], terminal["elapsed_ms"], terminal["cached"])
+    check(charges[0][:8] == job + final, "account_changed")
+    # Node.execute records both meters together in its finally block. A
+    # crash inside flush can leave the original reservation unmetered.
+    cpu, gpu = charges[0][8:]
+    check(
+        (cpu is None and gpu is None)
+        or (
+            type(cpu) is type(gpu) is int
+            and cpu >= 0
+            and (gpu == 0 if claim["device"] == "cpu" else gpu >= terminal["elapsed_ms"])
+        ),
+        "account_changed",
+    )
+    return step["at"], terminal["at"]
+
+
 def deliveries(db, prior, intent, through):
     """Reconstruct every old retry field. Return only settled acceptance changes."""
     key = intent["request"]
@@ -188,11 +298,12 @@ def deliveries(db, prior, intent, through):
     first, failures, earliest = head or (None, 0, 0)
     reached = False
     gap = False
+    second = None
     previous = hashlib.sha256()
     accepted = {}
     rows = db.execute("SELECT id,digest,sent,failures,after,name,payload FROM outbox ORDER BY id")
     for position, (index, request, sent, count, after, name, data) in enumerate(rows):
-        old = position < prior[0]
+        old = position < prior["outbox"][0]
         if not old:
             check(request == key, "account_changed")
         if old and (request != key or first is None or index < first):
@@ -211,7 +322,22 @@ def deliveries(db, prior, intent, through):
             and not (gap and sent),
             "account_changed",
         )
-        if (count, after) != before:
+        if not old and (sent, count) in ((1, 1), (0, 2)):
+            check(not gap and second is None, "account_changed")
+            step, terminal = retry_step(
+                db, prior, key, index, max(intent["started"], earliest), through
+            )
+            if sent:
+                # Success retains the original two-second backoff.
+                check(step <= after - 2 <= terminal, "account_changed")
+                second = max(terminal, after)
+            else:
+                # A second failure replaces the first retry timestamp. Its
+                # start must admit both the earlier delay and the new event.
+                second = after - 4
+                check(second >= max(step + 2, terminal), "account_changed")
+            check(second <= through, "account_changed")
+        elif (count, after) != before:
             # Ledger.flush timestamps the attempt before the transfer, adds
             # exactly one failure, then returns immediately without sending.
             failed_at = after - min(3600, 2 ** min(12, before[0] + 1))
@@ -219,7 +345,7 @@ def deliveries(db, prior, intent, through):
                 not gap
                 and sent == 0
                 and count == before[0] + 1
-                and max(intent["started"], earliest) <= failed_at <= through,
+                and max(intent["started"], earliest, second or 0) <= failed_at <= through,
                 "account_changed",
             )
         gap = sent == 0
@@ -235,7 +361,9 @@ def deliveries(db, prior, intent, through):
                 attempt = event["attempt"]
                 check(attempt not in accepted, "account_changed")
                 accepted[attempt] = "accepted" if sent == 1 else "expired"
-    check((first is None or reached) and previous.hexdigest() == prior[2], "account_changed")
+    check(
+        (first is None or reached) and previous.hexdigest() == prior["outbox"][2], "account_changed"
+    )
     return accepted
 
 
@@ -248,7 +376,7 @@ def audit(role, intent):
     prior = record(role.home / "account.json")["history"]
     ledger = role.root / "charges.sqlite"
     with readonly(ledger) as db:
-        accepted = deliveries(db, prior["outbox"], intent, written_by(ledger, intent))
+        accepted = deliveries(db, prior, intent, written_by(ledger, intent))
         # Both delivery and expiry close the exact matching reservation in
         # one transaction. Only the bridge can prove the remote disposition.
         previous = hashlib.sha256()

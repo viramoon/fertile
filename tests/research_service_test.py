@@ -1733,6 +1733,154 @@ print("{}")
             bridge.assert_not_called()
         return original
 
+    def test_new_result_retry_matches_the_two_worker_flushes(self):
+        for case in ("slow", "persistent", "fast", "next_failure", "partial"):
+            with self.subTest(case=case):
+                self.check_same_turn(case)
+
+    def test_only_a_failed_intermediate_step_can_retry_before_the_terminal_event(self):
+        for case in ("renewed", "checkpoint", "completed"):
+            with self.subTest(case=case):
+                self.check_same_turn(case)
+
+    def check_same_turn(self, case):
+        node, ex, manifest, job = self.queued_exchange(case)
+        from fertile_finance.runtime.research.events import Event, View
+        from fertile_finance.runtime.research.ledger import Ledger
+
+        start = int(time.time()) - 8
+        claim = Event.claim(job, "b" * 32, 0, start, 6, "cpu")
+        receipt = config.encode({"experiment": job.experiment, "result": {"synthetic": True}})
+        result_key = config.digest(receipt)
+        name = "v2-result-" + result_key + ".json"
+        terminal = "expired" if case == "completed" else "yielded"
+        put = ex.outputs.put
+        begin = accounting.begin
+
+        def starting(*args, **kwargs):
+            with patch.object(time, "time", return_value=start):
+                begin(*args, **kwargs)
+
+        def worker():
+            with (
+                closing(Ledger(ex, None)) as ledger,
+                patch.object(time, "time", return_value=start) as clock,
+            ):
+                ledger.event(self.key, claim)
+                self.assertTrue(ledger.flush(manifest, start))
+                event = claim
+                clock.return_value = start + 2
+                if case == "renewed":
+                    event = event.step("renewed", start + 2, elapsed_ms=2000)
+                else:
+                    ledger.enqueue(self.key, name, receipt)
+                    event = event.step("checkpoint", start + 2, result=result_key, elapsed_ms=2000)
+                    if case == "completed":
+                        ledger.event(self.key, event)
+                        self.assertTrue(ledger.flush(manifest, start + 2))
+                        event = event.step("completed", start + 2, result=result_key)
+                ledger.event(self.key, event)
+                event_name = f"v2-event-{self.key}-{event.key}.json"
+                target = event_name if case in ("renewed", "checkpoint", "completed") else name
+
+                def first(key, data):
+                    if key == target:
+                        raise OSError("first send failed")
+                    put(key, data)
+
+                with patch.object(ex.outputs, "put", side_effect=first):
+                    self.assertFalse(ledger.flush(manifest, start + 2))
+                clock.return_value = now = start + (2 if case == "fast" else 5)
+                ledger.event(self.key, event.step(terminal, now, elapsed_ms=(now - start) * 1000))
+
+                def second(key, data):
+                    if case == "fast":
+                        raise AssertionError("retry before the original delay")
+                    if case == "persistent" or (case == "next_failure" and key == event_name):
+                        raise OSError("second flush failed")
+                    if case == "partial" and key == event_name:
+                        os._exit(77)
+                    put(key, data)
+
+                with patch.object(ex.outputs, "put", side_effect=second):
+                    self.assertEqual(
+                        ledger.flush(manifest, now),
+                        case not in ("fast", "next_failure", "persistent"),
+                    )
+                ledger.account(claim.attempt, 7, 0)
+
+        mutations = []
+        if case in ("slow", "persistent"):
+            mutations = [
+                "UPDATE outbox SET failures=3 WHERE id=2",
+                "UPDATE outbox SET sent=1,failures=2 WHERE id=2",
+                f"UPDATE outbox SET after={start + 3} WHERE id=2",
+                f"UPDATE outbox SET after={start + 300} WHERE id=2",
+                f"UPDATE outbox SET failures=1,after={start + 4} WHERE id=1",
+                f"UPDATE outbox SET failures=1,after={start + 5} WHERE id=3",
+                "UPDATE outbox SET digest='other' WHERE id=3",
+                "UPDATE outbox SET payload=x'7b7d' WHERE id=2",
+                "DELETE FROM outbox WHERE id=4",
+                "UPDATE charges SET state='claimed'",
+                "UPDATE charges SET elapsed_ms=elapsed_ms+1",
+                "UPDATE charges SET gpu_wall_ms=100",
+                "DELETE FROM charges",
+            ]
+            if case == "persistent":
+                mutations.extend(
+                    [
+                        "UPDATE outbox SET sent=1 WHERE id=3",
+                        f"UPDATE outbox SET after={start + 8} WHERE id=2",
+                    ]
+                )
+        if case == "next_failure":
+            mutations = [f"UPDATE outbox SET after={start + 6} WHERE id=3"]
+        with patch.object(accounting, "begin", side_effect=starting):
+            original = self.check_interrupted_delivery(node, worker, mutations)
+
+        def operation(role, operation):
+            return research_bridge.reconcile(role, ex) if operation == "reconcile" else {}
+
+        with (
+            patch.object(View, "read", return_value=SimpleNamespace(status="queued")),
+            patch.object(recovery, "bridge", side_effect=operation),
+            patch.object(ex.outputs, "put", side_effect=AssertionError("unexpected upload")),
+        ):
+            result = ex.outputs.root / name
+            if case in ("slow", "persistent"):
+                if case == "slow":
+                    result.unlink()
+                    with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                        recovery.reconcile(node)
+                result.write_bytes(b"other")
+                with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                    recovery.reconcile(node)
+                result.unlink()
+                if case == "slow":
+                    result.write_bytes(receipt)
+            self.assertEqual(recovery.reconcile(node)["status"], "reconciled")
+        db = node.root / "charges.sqlite"
+        self.assertEqual(db.read_bytes(), original)
+        with closing(sqlite3.connect(db)) as connection:
+            charges = connection.execute("SELECT state,cpu_ms FROM charges").fetchall()
+            self.assertEqual(charges, [(terminal, None if case == "partial" else 7)])
+            self.assertEqual(connection.execute("SELECT count(*) FROM reveals").fetchone(), (0,))
+            rows = connection.execute(
+                "SELECT sent,failures,after FROM outbox ORDER BY id"
+            ).fetchall()
+            retry = len(rows) - 2 if case in ("renewed", "checkpoint", "completed") else 1
+            expected = [(1, 0, 0)] * len(rows)
+            expected[retry] = (1, 1, start + 4)
+            if case in ("persistent", "fast"):
+                expected[1] = (0, 2, start + 9) if case == "persistent" else (0, 1, start + 4)
+            if case in ("persistent", "fast", "partial", "next_failure"):
+                expected[2:] = [(0, 0, 0)] * 2
+            if case == "next_failure":
+                expected[2] = (0, 1, start + 7)
+            self.assertEqual(rows, expected)
+        self.assertFalse(cycle.connected(node))
+        self.assertFalse(service.report(node)["accounting_pending"])
+
     def test_interrupted_retry_can_only_record_one_timed_failure_at_the_head(self):
         for case in ("again", "mixed"):
             with self.subTest(case=case):
