@@ -1,0 +1,57 @@
+# Fertile 四仓模块地图
+
+接手一个问题时，先核对[协作规则](../AGENTS.md)和对应 issue 最新方案。issue #1 的初始化限制只适用于那次任务。定位当前版本请运行 `git rev-parse HEAD` 和 `git submodule status --recursive`，再查下表。链接中的 `main` 方便导航，判断实际能力须在本次 gitlink 上查源码和测试。服务部署以[系统清单](../deploy/service.yaml)和[进程清单](../deploy/services.yaml)为准。
+
+| 我要查什么 | 先看谁调用谁 | 实现与独立验证 |
+| --- | --- | --- |
+| 进程拿到什么参数，写到哪里 | 总仓安装器 → 双守护 → 各进程。浏览器无权遍历磁盘 | 本页下表、[配置](configuration.md)、[权限和排错](research-operations.md) |
+| 行情、期权、回测、历史、审批 | Finance 采集与归档 → API 或离线任务 → 已核验读模型 | [Finance 地图](https://github.com/viramoon/finance/blob/main/docs/agent-map.md)、[数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md)、[研究契约](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md) |
+| 网关、资料发布、授权、提醒和托管 | Web 校验请求和返回值，按用途读 PostgreSQL、资料目录或 Finance HTTP | [Web 地图](https://github.com/viramoon/web/blob/main/docs/agent-map.md)、[资料手册](https://github.com/viramoon/web/blob/main/docs/library.md)、`src/lib.rs::check_access`、`src/auth.rs`、`src/research/`、`migrations/` |
+| 页面、会话、数据加载和退出 | 前端 `src/app` 路由 → `src/features` → `src/api` → 同源 Web | [前端地图](https://github.com/viramoon/frontend/blob/main/docs/agent-map.md)、[前端文档](https://github.com/viramoon/frontend/blob/main/docs/README.md)、`src/testing/routes.test.tsx`、`research-library.test.tsx`、`study-plans.test.tsx` |
+| 从阅读复核到独立实验 | 资料管理员 → 预览和确认 → 发布、计算、独立评价 → Web 或离线读者 | [研究流程](research-workflow.md)、[数据字典和任务清单](research-operations.md)、[旧计划与 Paper](distributed-research.md) |
+
+下文“可用”指已有入口及合成验证。“需配置”还要求资源或明确授权。“实验”指隔离样本或未默认启用的集成模板。“计划”指没有可执行交付链的目标。合成测试、获准资料复算、外部互通和生产验收分别留证，任何一项均不替代另一项。
+
+## 部署与进程
+
+`R` 为 `FERTILE_ROOT`，普通 `stable` 默认 `/var/lib/fertile`，`cloudbox` 默认 `/home/box/fertile`。`B` 是一次解析的 `R/current` 真实目录，`D` 是 `FERTILE_DATA_ROOT`，回放默认 `R/data/replay`，IB 默认 `R/data`。`Q` 是 `FERTILE_RESEARCH_ROOT`，默认 `R/data/research`，与回放根分开。`S` 表示 `D/finance-state`。覆盖顺序与可接受路径见 `scripts/runtime_root.py::{resolve_root,market_data,research_root}`。先看 `R/config/runtime.env`，再看控制器进程的显式覆盖、启用标记、受限文件和实际挂载。卷声明用于依赖与检查，操作系统仍须限制访问。
+
+| 进程与默认状态 | 调用入口、读写和真实消费者 | 合成验证或故障入口 |
+| --- | --- | --- |
+| `postgres`、`web`，可用 | `postgres.sh` 持有 `R/data/postgres`，Unix socket 在 `R/run/postgres`。`prepare-web-db.sql` 限定角色，`web migrate` 管理 SQLx，`web serve` 监听本机 8090，托管 `B/static`，读 app、blog 和同版 Finance | `tests/web-database.py`、`tests/t3b_integration.py`。迁移失败核对账本和快照，不手改校验值 |
+| `finance-collector`、`finance-api`，安装器默认 replay | 8082 采集器写 `D/catalog` 与 `S/collector`。8081 API 读目录、指标、投影、因子和授权快照，写 `S/backtests`、`D/private-strategies` 与 `Q/research-v2`。网关只走环回 HTTP | `tests/production_research.py`、`tests/t3b_market.py`。先核对 `/api/v1/system/status` 的来源、新鲜度和版本 |
+| `finance-backtest-worker`，可用 | 读 `Q` 的授权分区，消费 `S/backtests/jobs.sqlite3` 并写结果。`finance-backtest-worker-f13` 为默认禁用的实验模板 | `tests/t7_backtest_acceptance.py`、`tests/published_queue_readback.py`。重启前查作业租约与输入快照 |
+| `finance-collector-hyperliquid`、`finance-projector`，需配置 | `FERTILE_ENABLE_FINANCE_HYPERLIQUID` 和 `FERTILE_ENABLE_FINANCE_PROJECTOR` 分别默认关闭。前者写 `S/market-wal/hyperliquid`，后者读 WAL 写 `S/market-projection`、`D/catalog/market-events` | `tests/backup_wal.py`。按水位复核已提交索引后再恢复写入 |
+| `finance-collector-binance`、`finance-live-decision`，实验 | 进程清单默认禁用。分别写 `S/market-wal/binance`，或读 WAL 写 `S/decisions`。执行委托须另有授权 | `tests/supervision_plan.py`。核对模板当前可用性，禁止为消除缺配置告警启用 |
+| 雷达与 `finance-options`，需配置 | 雷达归 `finance-api`，`FERTILE_ENABLE_MARKET_RADAR`、`FERTILE_ENABLE_OPTION_HISTORY` 默认关闭。`D/market-radar` 隔离实收、分钟和历史补录，`option_preflight.py` 检查输入 | `tests/option_history_test.py`、[补录](../ops/option-history.md)、[分钟覆盖](../ops/minute-coverage.md)。先查交易日、到期及授权 |
+| `xvfb`、`ib-gateway`、`finance-accounts`，需配置 | `ibkr_config.py`、`ibgateway.py`、`ibgateway.sh`、`ibgateway-java` 管理只读网关。账户开关 `FERTILE_ENABLE_ACCOUNTS` 默认关。专用进程读决策、写 `D/private-accounts` 和私有诊断，授权查询经 API | `tests/ibgateway.py`、`tests/account_services_test.py`。核对账户种类和端口。不得用重复登录代替排障 |
+| `host-setup`、`finance-strategy-sync`，需配置 | `host_setup.py::Console` 和 `deploy/setup/` 仅在主机选择配置页时监听 8091。`host_config.py`、`host_drive.py`、`host_gateway.py`、`host_strategy.py` 分管权限、快照、网关和子进程。策略同步只操作 `D/private-strategies` | `tests/host_setup_test.py`、[主机页](../ops/host-setup.md)、[开关矩阵](configuration.md#私有分钟策略同步)。恢复配置、拉取策略及重启均无新增交易授权 |
+| `web-notifier`、外部日历，需配置 | 通知开关默认关，独立 SMTP 配置消费 PostgreSQL outbox。日历只在 Web 明确配置三项后抓取，以管理员路由读滚动缓存 | `tests/t3c_integration.py`、[日历](configuration.md#外部日历)。查出站限制和预算，演练用替身 |
+| `healthwatch`、`diagnostics`，按环境配置 | `healthwatch.py`、`http_deadline.py`、`http_origin.py` 执行有时限的本机和外部探测。`diagnostics.py`、`diagnostic_events.py`、`diagnostic_archive.py` 管理 `D/private-diagnostics` 与独立加密归档 | `tests/healthwatch_test.py`、`tests/diagnostics_test.py`、[诊断手册](../ops/accounts-diagnostics.md)。探测未运行与实际失败要区分 |
+| 研究四角色，需配置 | `research_service.py` 独立控制每个用户的有限步循环，默认关闭，不属于主生产启动目标。读写权限见[角色表](research-operations.md#角色和隔离) | `tests/research_service_test.py`、`tests/research_service_acceptance.py`。状态根和最终揭示账本需单独冷备 |
+
+## 总仓代码定位
+
+以下文件位于 `scripts/`，除非标明其他目录。先在独立实例复现，凭据字段和目录内容只在获准本机查看。
+
+| 任务与状态 | 入口、关键符号和生成物 | 最小检查与恢复 |
+| --- | --- | --- |
+| 开发环境，可用 | `Justfile` → `dev.sh`、`dev-doctor.sh`、`colab-tools.sh`，读取 `deploy/toolchain.env` 和锁文件。`bootstrap-box.sh`、`setup-supervisor.sh` 在独立根准备工具 | `bash scripts/dev.sh doctor`、`bash tests/bootstrap-packages.sh`。按 [开发机](dev-environment.md)区分全栈、Finance、最小节点与 Colab |
+| 来源和契约，可用 | `check-submodules.sh`、`check-toolchain.sh`、`contract-diff.sh`、`fetch-openapi-generator.sh`。Finance protocol → Web 生成客户端 → Web API → 前端客户端。`contracts/` 保存导出快照，`openapi/*.commit` 标识上游 | `bash scripts/contract-diff.sh --check-pins`，再查 [契约流程](../contracts/README.md)。重生成必须从上游已合入的提交开始 |
+| 安装和切换，需配置 | `install.sh` → `fertile_admin.py::preflight` → `admin_host.py` 系统权限边界 → `install_runtime.py::init` 或 `source_install.sh` → `admin_transaction.py::probe`。保留 `R/config`、`R/data`、`R/secrets` 和事务记录 | `./install.sh --help`、`python3 -B tests/release_delivery_test.py`、[安装手册](../deploy/installation.md)。签名或来源不全时停止 |
+| 构建和发布，需批准 | `build-release.sh`、`approved_wheels.py`、`release-manifest.py`、`release_identity.py` 绑定制品。`release_wheels.py`、`release_notices.py`、`release_bundle.py` 打包。`release_control.py`、`verify_candidate.py` 校验。`rebuild-nautilus.sh` 用于独立重编 | `python3 -B tests/release_gate_test.py`。`release-preview.py`、`release.sh` 管理版本记录，`release_observe.py`、`release_approval.py` 分别记录观察和核验授权。见[发版规则](release.md) |
+| 双守护，可用 | `fertile` → `supervision.py::{runtime_settings,build_plan}`、`supervisor_rpc.py`。`systemd_units.py`、`systemd-service.sh`、`systemd_runtime.py` 读取同一进程清单。`runtime-root.sh` 与 Python 根解析一致 | `python3 -B tests/systemd.py`、`python3 -B tests/supervision_plan.py`。卷或身份漂移时先停服务核对单元和配置 |
+| 旧部署维护，需配置 | `service_releases.py`、`hot_upgrade_cli.py`、`hot_upgrade.py`、`handoff_start.py` 管理受支持的指针切换。涉及卷、数据库或新安装时选择整栈维护 | `tests/hot_upgrade_recovery_test.py`、[恢复手册](../ops/ruler-runbook.md)。本轮新基线按整栈验证 |
+| 数据保护，可用或需配置 | `data-guard.py`、`policy/` 和 `.githooks/` 审查公开内容。`backup.sh`、`restore.sh`、`backup.py`、`backup_job.py` 协调停写和快照。`backup_postgres.py`、`backup_wal.py` 核对一致性，`backup_crypt.py`、`backup_remote.py` 处理加密和异地恢复 | `python3 -B scripts/data-guard.py index`、`tests/backup_restore.py`、[备份边界](../ops/backup.md#数据与位置)。不要把独立研究根加入未核准备份 |
+| 研究和 Paper，离线可用 | `research.py::command` 限定角色和参数。`market_seats.py` 核对覆盖。`paper-report`、`paper_report.py`、`paper_analysis.py`、`paper_trial.py`、`soak_report.py` 分别汇总试验与观察 | `python3 -I -B scripts/research.py paper drill`、`tests/paper_trial_test.py`。缺口和冲突保留为未知，先复核绑定与输入 |
+
+## 跨仓消费者
+
+- 行情交易从 `/dashboard`、`/workspace`、`/trading` 到 `/portfolio`、`/portfolio/risk`、`/options/flow`、`/options/exposure`。看板状态可匿名，账户、组合和受限行情使用 Web 权限。指标查 Finance `crates/finance-api/src/indicators/registry.rs` 和 `domain/strategy_indicators.py`。交易、分配、手续费与记账查 `minute_strategy.py`、`strategy_allocation.py`、`strategy_fee_search.py`、`accounting.py`。
+- 量化研究从 `/research-library`、`/strategies?library=studies`、`/factors?view=screener` 到 `/backtests`、`/review-journal`。历史分区、已授权快照、研究目录和期权历史见[数据字典](research-operations.md)。日线研究在 `domain/daily_ridge.py` 和 `research_search.py`。搜索审计、区块抽样与多重试验核对见 `research_search_audit.py`、`research_search_statistics.py` 和[数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md)。合成比较仅检验算法行为。
+- 运维从 `/alerts`、`/calendar`、`/settings/integrations`、`/settings/notifications` 到 Web 授权、日志和 PostgreSQL。博客数据使用独立 `blog` schema。通知和研究条目的可见性均由实际请求权限决定。前端按钮和导航不授予后端权限。无独立前端生产进程。
+- `finance/vendor/nautilus_trader` 仅作为递归固定的上游来源。上游版本与 Wheel 变更由 Finance 维护并审查，统一构建、摘要与复用规则见[构建](../deploy/build.md)。不在总仓修补 vendor 或手改生成物。
+
+## 怎样判断改完了
+
+先按[任务清单](research-operations.md#改动和交接清单)检查实际版本。`.github/workflows/docs-check.yml`、`data-policy.yml`、`python-static.yml` 分别覆盖文档、上传范围和脚本。`bootstrap-box.yml`、`supervisor.yml`、`healthwatch.yml`、`ibgateway.yml`、`recovery.yml` 验证环境、进程、巡检、网关和备份。`integration.yml` 运行契约、服务、前端及研究验收。`release-validation.yml` 另走双模式与真实系统启动。`release.yml` 在获得独立授权后才处理签名和发布。CI 使用合成输入，不申请真实账户、私有 Drive、外部日历费用或交易权限。

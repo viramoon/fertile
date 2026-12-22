@@ -1,5 +1,7 @@
 # fertile
 
+[四仓模块地图](docs/agent-map.md) · [研究流程与合成演练](docs/research-workflow.md) · [数据字典与排错](docs/research-operations.md) · [Finance 数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md)
+
 fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部署在同一台 Linux 主机上。浏览器访问 web，web 经 HTTP 调用 finance。finance 将行情写入 Nautilus Parquet catalog，worker 从持久队列执行回测。PostgreSQL 保存 web 的 app 和 blog 数据。IBKR 受管行情网关保持只读。独立的 Paper 模拟委托和 Live 真实委托各自需要对应账户、网关和单独授权。
 
 [市场雷达](docs/configuration.md#市场雷达) 可选启用。从仪表盘进入 `/market/radar` 看盘前候选、IBKR 扫描榜单与底层覆盖、3 分钟异动、ThetaData 全期限大单与每日 OI、0DTE 和盘后漏报。无需账户可打开 `/market/radar?market=replay`，或用 `/market/radar?market=replay&view=scan` 直接试用扫描。IBKR OPRA 的两日接收时间轴和 0DTE 专注面板另见 `/options/interest?market=replay`。
@@ -14,7 +16,7 @@ fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部�
 
 新实例使用安装入口 `install.sh`，支持 Debian 12 和 Ubuntu 24.04 的 x86_64、systemd 主机。默认根为 `/var/lib/fertile`，默认只在本机开放 `http://127.0.0.1:8090/`，使用合成 replay 行情。安装器分开处理系统权限与普通账户，完成 PostgreSQL 初始化、迁移、服务自启和行情就绪检查。
 
-**当前仍为 v1.0.0。** 历史标签没有签名二进制包。本次变更以完整提交识别候选，不移动标签。拿到经核对的总仓源码后，在仓库根目录可先执行以下检查。最后一行仅供隔离验收，使用当前获批、已推送的完整提交，首次源码构建会花较长时间。
+源码版本见 [VERSION](VERSION)，签名安装资产以实际获准发布的 GitHub Release 为准。历史标签 v1.0.0 没有签名二进制包。拿到经核对的总仓源码后，在仓库根目录可先执行以下检查。最后一行仅供隔离验收，使用已审核、已推送的完整提交，首次源码构建会花较长时间。
 
 ~~~bash
 ./install.sh --help
@@ -48,17 +50,18 @@ Colab 工具仅在显式选择 `setup-colab` 时安装。安装和诊断都不�
 
 Ubuntu 24.04 和 Debian 12（x86_64）的普通服务器按[部署指南](deploy/linux-server.md)准备运行账户、构建并安装 systemd 服务。无 systemd 的主机可使用 supervisord，容器以 tini 包装前台 supervisord。两种守护器共用一份进程清单，本地压测盒子的部署与恢复由 Ruler 管理。
 
-首次安装 v1.0.0 时，递归克隆总仓标签即可取得匹配的 finance、web、frontend 和嵌套 Nautilus 源码。这些仓库均可公开读取。以下命令适用于新建的独立开发实例。
+递归克隆总仓即可取得匹配的 finance、web、frontend 和嵌套 Nautilus 源码。以下命令适用于新建的独立开发实例。先核对当前提交，重现实验时使用之前记录的完整提交。
 
 ~~~sh
-git clone --branch v1.0.0 --recurse-submodules https://github.com/viramoon/fertile.git
+git clone --recurse-submodules https://github.com/viramoon/fertile.git
 cd fertile
 scripts/check-submodules.sh
 scripts/contract-diff.sh --check-pins
 export FERTILE_ROOT="$HOME/fertile-dev"
 scripts/bootstrap-box.sh
 source "$FERTILE_ROOT/env.sh"
-scripts/fertile build --ref v1.0.0
+bash scripts/setup-supervisor.sh
+scripts/fertile build --ref "$(git rev-parse HEAD)"
 ~~~
 
 已有检出切换版本时，先保存各仓的本地改动，再按[发版说明](docs/release.md#还原发布版本)同步子模块。

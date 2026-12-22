@@ -1,0 +1,223 @@
+# 从资料到可复核报告
+
+从[四仓地图](agent-map.md)选入口，按[数据字典](research-operations.md)核对数据版本、使用目的和故障类型。先跑合成例子，再为每条实际输入核对展示、派生、跨机、留出和保存授权。研究结论不会更改历史卡、审批状态或交易权限。
+
+## 先选主机
+
+| 场景 | 入口和完成条件 |
+| --- | --- |
+| 普通生产机 | Ubuntu 24.04 或 Debian 12 x86_64，按[安装手册](../deploy/installation.md)核对签名资产和所选提交。`sudo fertile doctor` 检查 replay、Web、Finance、SQLx 和实际进程。普通安装不生成管理员令牌 |
+| 开发机 | `bash scripts/dev.sh doctor` 后按需执行 `bash scripts/dev.sh setup` 或 `bash scripts/dev.sh setup-finance`。按最后一行加载独立工具链。可选 `bash scripts/dev.sh setup-colab` 与 `bash scripts/dev.sh doctor colab`，不自动登录 |
+| 无交易权限的研究机 | 单独的 Linux 用户、持久根和获准提交，按下例安装。仅需 Finance 研究环境、交易日历与专用 rclone，无需运行 Web、券商或回测引擎。计算身份不能持有管理员令牌、主收件箱或留出 |
+
+~~~bash
+umask 077
+export FERTILE_ROOT="$HOME/fertile-research-tools"
+bash scripts/dev.sh setup-research-node
+source "$FERTILE_ROOT/research-node-env.sh"
+bash scripts/dev.sh doctor research-node
+python3 -I -B scripts/research.py demo
+~~~
+
+`demo` 在临时目录验证发布方退出后的发现、四次接受和 CPU 留出复核，结果应为 `simulation`。自动接续另行初始化，见[角色和隔离](research-operations.md#角色和隔离)。切勿复制主机 `secrets`。
+
+~~~mermaid
+sequenceDiagram
+    participant O as 运维
+    participant I as 安装控制器
+    participant U as 运行账户
+    participant S as systemd
+    O->>I: 帮助及离线主机预检
+    I->>I: 核验签名候选或显式选择已审核源码
+    I->>U: 同版解包或递归构建与双模式校验
+    U->>U: 维护锁、停写、保存一致恢复点
+    I->>S: 切换目标并启动
+    S-->>I: SQLx、版本、进程和 replay 健康
+    alt 中断或迁移失败
+        I->>U: 读取事务，保留故障副本，恢复已核验快照
+        I->>S: 复核上一健康版本和未完成任务
+    end
+~~~
+
+首次安装没有旧实例可回退。已有实例按[升级与回滚](../deploy/installation.md)区分旧版接管、普通维护和手动对账。隔离验收复用 `tests/production-host.sh` 和 `tests/production-guest.sh`，仅在一次性 systemd 主机执行。
+
+## 采集与历史
+
+~~~mermaid
+sequenceDiagram
+    participant C as 采集器
+    participant D as 目录与 WAL
+    participant A as Finance API
+    participant W as Web
+    participant F as 页面
+    C->>D: 按来源写目录或追加市场事件
+    D->>D: 获准投影器按提交水位生成索引
+    A->>D: 校验来源、新鲜度和授权
+    F->>W: 同源请求或授权订阅
+    W->>A: HTTP 或流请求
+    A-->>W: 读模型、缺口或不可用
+    W-->>F: 展示来源和覆盖范围
+~~~
+
+离线示例从 `/dashboard` 或 `/market/coverage?market=replay` 开始，查看 `/api/v1/system/status`。回放、交易所历史、分钟补录和实收账本必须分开。`/api/v1/market/calendar/external` 的滚动候选只作提示，研究前必须核实原始发布和历史许可。受限接口拒绝访问时先查授权，禁止切到其他来源冒充成功。
+
+## 阅读、预览和确认
+
+~~~mermaid
+sequenceDiagram
+    participant A as 资料管理员
+    participant P as 离线发布工具
+    participant W as Web 研究区
+    participant R as Finance 计划收件箱
+    A->>P: 独立许可、结构化导出、区域和卡版本
+    P->>P: 试算、加锁、原子发布、回读
+    W->>P: 共享锁核验快照、读取凭据和历史
+    W-->>A: 正文、原表、出处和数据缺口
+    A->>W: 选择卡片，审阅声明原文
+    W->>R: preview
+    R-->>A: 规范文本和摘要，尚未登记
+    A->>W: 确认相同文本
+    W->>R: register
+    R-->>W: 固定版本和修订号
+~~~
+
+1. 逐父目录分页列出已获准原件，核对文件身份、标签或 gid、修订与范围。说明行、空行和表头按每个区域定义。显示精度和原始坐标留在阅读层。按[资料配置](configuration.md#研究与战绩)在发布目录执行 `--dry-run`、`--publish`、`--verify`。不执行 ZIP、HTML、单元格或文档指令。
+2. 管理员在 `/research-library` 通过 `GET /api/v1/research/library` 检查正文、引用、原表、对照和缺口。把研究 ID、卡版本、`card_digest`、模板、成本、截止点和冻结条件同计划对照。旧版单文件只用于阅读。原件访问权和计算派生权独立确认。
+3. 在 `/strategies?library=studies` 或同版 CLI 预览。通过 `POST /api/v1/research/plans/preview` 检查规范内容、成本、输入、期限和候选，再以同一文本向 `POST /api/v1/research/plans` 确认。遇到超时先用 GET 按摘要和修订回读。控制使用 `/api/v1/research/plans/control`，不能靠改文件重开已取消任务。
+
+## 同版合成演练
+
+在无业务数据的 Linux 账户上运行。`CANDIDATE` 是已核验、已展开的完整制品目录。命令使用新建的私有绝对目录，禁止替换为现网根。退出后保留目录供本机复核。每次重试整体演练使用新目录。
+
+~~~bash
+set -eu
+umask 077
+bundle=$(readlink -f "$CANDIDATE")
+python="$bundle/runtime/venv/bin/python"
+study=("$python" -I -B "$bundle/fertile/scripts/research.py" --release "$bundle")
+area=$(mktemp -d /var/tmp/fertile-synthetic.XXXXXXXX)
+mkdir "$area/inbox"
+"${study[@]}" example --template event-surprise-v1 > "$area/document"
+"${study[@]}" preview "$area/inbox" < "$area/document" > "$area/preview"
+"${study[@]}" list "$area/inbox"
+"${study[@]}" register "$area/inbox" < "$area/document" > "$area/entry"
+digest=$("$python" -I -B -c 'import json,sys;print(json.load(sys.stdin)["plan"]["digest"])' < "$area/entry")
+scope=(--fixture "$area/share" --request "$digest")
+sync_args=(--registry "$area/inbox" "${scope[@]}")
+"${study[@]}" sync "${sync_args[@]}" --root "$area/publisher"
+"${study[@]}" worker "${scope[@]}" --root "$area/compute" --phase candidate --steps 5
+"${study[@]}" sync "${sync_args[@]}" --root "$area/evaluator" --verify --verify-existing
+"${study[@]}" worker "${scope[@]}" --root "$area/evaluator" --steps 1
+"${study[@]}" sync "${sync_args[@]}" --root "$area/evaluator" --verify --verify-existing
+"${study[@]}" list "$area/inbox" > "$area/index"
+"$python" -I -B - "$area" <<'PY'
+from hashlib import sha256
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+item, = json.loads((root / "index").read_bytes())["items"]
+assert item["plan"] == json.loads((root / "preview").read_bytes())
+progress = item["progress"]
+assert (progress["status"], progress["verdict"]) == ("complete", "simulation")
+raw = (root / "evaluator" / ("report-" + progress["report"] + ".json")).read_bytes()
+assert sha256(raw).hexdigest() == progress["report"]
+assert json.loads(raw)["request"] == item["plan"]["digest"]
+print("合成报告回读通过")
+PY
+~~~
+
+三项候选完成后首次核验应显示 `running`，没有最终回执不得完成。合成演练只剩最后一步时，由独立空目录中的 worker 按精确请求生成合成留出。总仓禁止把 `--fixture` 和受保护的 `--source` 混用。真实数据只允许独立评价者带 `--phase holdout --request` 与获准 `--source` 执行。`sync --stops-only` 只传播停止，禁止与核验混用。
+
+## 双机自动接续
+
+~~~mermaid
+sequenceDiagram
+    participant R as 本机收件箱
+    participant P as 发布者
+    participant X as 研究专用交换区
+    participant C as 计算节点
+    participant E as 唯一评价者
+    R->>P: 已确认请求、暂停或取消
+    P->>X: 发布指定版本和获准开发分区
+    C->>X: 发现清单、核验权限与当前资源
+    C->>X: 提交候选结果并按身份回读
+    E->>X: 核对冻结选择和全部候选
+    E->>E: CPU 重算、核对揭示记录、打开独立留出
+    E->>X: 最终回执及核验摘要
+    P->>R: 按请求和修订回写，保留失败原因
+~~~
+
+采用分离评价身份时，独立评价者使用受控投影。正式报告留在核验身份本地，Web 仅取经过验证的进度、结论和报告摘要。核对 `inspect --brief` 的选择、回执和报告摘要。遇到未知应答先复核远端与本地记录，禁止通过新建评价根重置已用额度或揭示历史。角色初始化、启停、冷备和恢复见同一提交的 `deploy/research-service.md`。
+
+## 宏观版本和评价
+
+~~~mermaid
+sequenceDiagram
+    participant D as 已授权离线包
+    participant M as finance-macro
+    participant A as 主副本和检查点
+    participant P as 投影与人工审核
+    participant E as 事件研究
+    D->>M: 核对传输摘要并暂存单一来源
+    M->>A: 双副本确认后固定检查点
+    P->>A: 依检查点、决策时刻、可见口径读取
+    P->>P: 审核交易带、成本、延迟、许可和切分
+    P->>E: 固定开发和留出分区
+    E-->>P: 事件报告、排除原因、局限
+~~~
+
+以下是**独立操作**。沿用上节 `bundle`、`python` 与 `study`。真实归档需明确授权，先在受控本机核对输出再执行对应下一步。`CONFIG` 是本地 `macro-config.v1`，`ALIAS` 指单一来源。审核文件与发布回执使用新的私有路径。传输摘要来自已核实的原包，`CHECKPOINT` 取自独立保管的双副本发布确认。
+
+~~~bash
+macro=("$bundle/finance/scripts/finance-macro" --config "$CONFIG" --series "$ALIAS")
+FINANCE_PYTHON="$python" "${macro[@]}" audit-seed --archive "$ZIP" --archive-sha256 "$ZIP_SHA" --output "$AUDIT"
+FINANCE_PYTHON="$python" "${macro[@]}" import-seed --archive "$ZIP" --archive-sha256 "$ZIP_SHA"
+FINANCE_PYTHON="$python" "${macro[@]}" publish --output "$RECEIPT"
+FINANCE_PYTHON="$python" "${macro[@]}" verify --checkpoint "$CHECKPOINT"
+FINANCE_PYTHON="$python" "${macro[@]}" read --cutoff-ns "$AS_OF_NS" --visibility recorded \
+  --checkpoint "$CHECKPOINT" --output "$HISTORY"
+~~~
+
+`SPEC` 是规范请求内文，不含外层 `content` 和换行。`TAPE`、`RECORDS` 是有许可的交易带和投影。`INPUT_SHA` 来自审核前已核实的投影输出。`GRANT` 是独立审批的 `projection-grant.v1`。下列入口不继承研究云盘、Web 或账户配置。
+
+~~~bash
+"${study[@]}" macro-input --spec "$SPEC" --config "$CONFIG" --checkpoint "$CHECKPOINT" \
+  --tape "$TAPE" --tape-sha256 "$TAPE_SHA" --output "$RECORDS"
+"${study[@]}" review-input --spec "$SPEC" --records "$RECORDS" --input-sha256 "$INPUT_SHA"
+"${study[@]}" project --spec "$SPEC" --records "$RECORDS" --approval "$GRANT" \
+  --source "$DEVELOPMENT" --holdout-source "$HOLDOUT" > "$BOUND"
+~~~
+
+登记时只选 `BOUND` 中的 `content`，重新预览确认。逐项核对[投影契约](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)。`public` 严格按已有发布证据，`recorded` 还要求当时已收录。缺交易带、无有效首报、已撤回、不可成交、窗口重叠和等待结算分别记录。修订生成新版本，历史复算仍指定原检查点。
+
+## 审核、回测和 Paper
+
+~~~mermaid
+sequenceDiagram
+    participant R as 研究员
+    participant C as 因子目录
+    participant S as 因子读模型
+    participant W as Web
+    participant B as 审核回测
+    R->>C: 定义、版本、证据和当前 head
+    C->>C: 样本外验证与人工观察审批
+    C->>S: 核对旧摘要和逐项许可后发布
+    W->>S: 经 Finance 读取 /api/v1/factors
+    W-->>R: 展示证据和是否可选
+    R->>B: 仅已批准定义、固定快照和回测参数
+~~~
+
+`factors --root "$BOOK" --head "$HEAD_SHA"` 核对目录。仅持发布授权者可另行运行 `factors --root "$BOOK" --data-root "$READ_ROOT" --approval "$APPROVAL"`。两条命令均经 `"${study[@]}"` 执行。复核 `/factors?view=screener` 历史版本和选择边界。单资产事件只形成报告，不能伪造横截面 IC、绕过状态迁移或自动提交回测。
+
+~~~mermaid
+sequenceDiagram
+    participant A as 研究管理员
+    participant M as 隔离的策略镜像
+    participant P as Paper 离线回放
+    participant O as 观察者
+    A->>M: 只读复制批准版本及绑定
+    P->>M: 复核摘要、回放输入和覆盖许可
+    P->>P: 既有撮合语义、成本、分钟覆盖与反例
+    P-->>O: 对照报告、缺失项和适用范围
+~~~
+
+合成使用 `python3 -I -B scripts/research.py paper drill` 和 `python3 -I -B scripts/research.py coverage drill`。获批的离线比较须使用[独立镜像](distributed-research.md#在隔离副本核对-paper)。首次成交边界、执行额度、网关授权和账本均不能由研究结果放宽。
