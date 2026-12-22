@@ -1,0 +1,129 @@
+"""Check the installed service account, CLI and Web on disposable replay guests."""
+
+from hashlib import sha256
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import subprocess
+import sys
+
+PLANS = "/api/v1/research/plans"
+LIBRARY = "/api/v1/research/library"
+CALENDAR = "/api/v1/market/calendar/external"
+
+
+def read(path, expected, *, method="GET", token=None):
+    headers = {} if token is None else {"Authorization": "Bearer " + token}
+    connection = HTTPConnection("127.0.0.1", 8090, timeout=10)
+    try:
+        connection.request(method, path, headers=headers)
+        response = connection.getresponse()
+        assert response.status == expected, (method, path, response.status)
+        body = response.read(1024**2)
+        if token:
+            assert token.encode() not in body
+        return body
+    finally:
+        connection.close()
+
+
+def private(path, mode):
+    info = path.lstat()
+    assert not path.is_symlink() and info.st_uid == os.getuid()
+    assert stat.S_IMODE(info.st_mode) == mode
+
+
+def verify_web(root, entries):
+    pages = (
+        "/dashboard",
+        "/research-library",
+        "/strategies?library=studies",
+        "/factors",
+    )
+    index = read("/", 200)
+    assert b"<script" in index and all(read(path, 200) == index for path in pages)
+    secret = root / "secrets/web.env"
+    for path in (PLANS, LIBRARY, CALENDAR):
+        for method in ("GET", "HEAD"):
+            read(path, 401 if secret.exists() else 403, method=method)
+    if secret.exists():
+        # The offline guest alone generated this temporary token via --setup.
+        private(secret, 0o600)
+        token = secret.read_text().strip().split("=", 1)[1]
+        assert json.loads(read(PLANS, 200, token=token)) == entries
+        assert b"library_unconfigured" in read(LIBRARY, 503, token=token)
+        calendar = json.loads(read(CALENDAR, 200, token=token))
+        assert calendar["status"] == "disconnected" and not calendar["events"]
+
+
+def verify_registry(release, registry, seed):
+    command = [
+        release / "runtime/venv/bin/python",
+        "-I",
+        "-B",
+        release / "fertile/scripts/research.py",
+        "--release",
+        release,
+    ]
+
+    def study(*args, document=None):
+        result = subprocess.run(
+            [*command, *args],
+            env={"LANG": "C.UTF-8", "PATH": os.defpath},
+            input=b"" if document is None else json.dumps(document).encode(),
+            capture_output=True,
+            timeout=120,
+        )
+        assert result.returncode == 0, (args[0], result.returncode)
+        return json.loads(result.stdout)
+
+    # A fixed synthetic expiry gives every guest and every boot the same
+    # digest. Verification never recreates a lost request.
+    document = study("example", "--expires-at", "4102444800")
+    plan = study("preview", registry, document=document)
+    assert sha256(plan["canonical"].encode()).hexdigest() == plan["digest"]
+    if seed:
+        assert study("list", registry) == {"items": []}
+        record = study("register", registry, document=document)
+        assert record["plan"] == plan
+        assert study("register", registry, document=document) == record
+        sample = study("demo")
+        assert sample["source"] == "synthetic" and sample["completed"] == 4
+        assert sample["status"] == "complete" and sample["verdict"] == "simulation"
+        assert sample["holdout"] == "cpu_verified"
+    private(registry / "research-v2", 0o700)
+    private(registry / "research-v2/requests.sqlite", 0o600)
+    entries = study("list", registry)
+    (item,) = entries["items"]
+    assert item["state"] == "active" and item["plan"] == plan
+    return entries
+
+
+def main():
+    root, commit, action = sys.argv[1:]
+    root = Path(root)
+    assert Path("/run/fertile-disposable-drill").is_file()
+    assert root in (Path("/var/lib/fertile"), Path("/srv/fertile-replay"))
+    assert pwd.getpwuid(os.getuid()).pw_name == "fertile" and os.getuid() != 0
+    assert re.fullmatch("[0-9a-f]{40}", commit) and action in {"seed", "verify"}
+    os.umask(0o077)
+    release = (root / "current").resolve(strict=True)
+    assert release == root / "releases" / commit
+    assert Path(sys.prefix).resolve() == release / "runtime/venv"
+    assert sys.version_info[:2] == (3, 12)
+    config = (root / "config/runtime.env").read_text().splitlines()
+    assert "FERTILE_MARKET_SOURCE=replay" in config
+    assert "FERTILE_ENABLE_STRATEGY_SYNC=0" in config
+    for name in ("secrets", "backups", "data/research"):
+        private(root / name, 0o700)
+    entries = verify_registry(release, root / "data/research", action == "seed")
+    verify_web(root, entries)
+    print("PASS installed research CLI, retained pending study, Web routes and access")
+
+
+if __name__ == "__main__":
+    main()

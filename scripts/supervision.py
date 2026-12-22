@@ -62,12 +62,18 @@ BINDIR = Path(os.environ.get("FERTILE_SUPERVISOR_BIN", ROOT / "tools/supervisor/
 NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]*\Z")
 SETTING = re.compile(r"[A-Z_][A-Z_0-9]*\Z")
 EXTERNAL_PROGRAMS = {"cloudflared", "tunnel", "viramoon-site", "watchdog", "viramoon-watchdog"}
+CALENDAR_SETTINGS = {
+    "WEB_OPENAI_CALENDAR_KEY_FILE",
+    "WEB_OPENAI_CALENDAR_MODEL",
+    "WEB_OPENAI_CALENDAR_RESERVE_MICROUSD",
+}
+WEB_ONLY_SETTINGS = {"WEB_RESEARCH_LIBRARY_FILE", *CALENDAR_SETTINGS}
 WEB_RUNTIME_SETTINGS = {
     "WEB_PUBLIC_ORIGIN",
     "WEB_ADMIN_SESSION_TTL_SECONDS",
     "WEB_CREDENTIAL_DIR",
     "WEB_CREDENTIAL_RECIPIENT_PUBLIC_KEY_FILE",
-    "WEB_RESEARCH_LIBRARY_FILE",
+    *WEB_ONLY_SETTINGS,
 }
 NOTIFIER_SETTINGS = {
     "WEB_SMTP_HOST",
@@ -259,6 +265,8 @@ def isolated_strategy_mode(mode):
 
 def strategy_mode(settings):
     """Default to a consumer. Never infer a publication grant from a file."""
+    from runtime_root import restored_strategy_data
+
     sync = settings.get("FERTILE_ENABLE_STRATEGY_SYNC")
     publish = settings.get("FERTILE_ENABLE_STRATEGY_PUBLISH", "0")
     if sync not in (None, "0", "1") or publish not in ("0", "1"):
@@ -268,14 +276,7 @@ def strategy_mode(settings):
     if sync == "0":
         return "disabled"
     mode = "auto_pull" if sync is None else "publish" if publish == "1" else "pull"
-    if (
-        re.fullmatch(r"web_rollback_[0-9a-f]{40}", settings.get("FERTILE_WEB_DATABASE", "web"))
-        or any(
-            re.fullmatch(r"data-paper-rollback-[0-9a-f]{40}", part)
-            for part in Path(settings.get("FERTILE_DATA_ROOT", "")).parts
-        )
-        or os.path.lexists(ROOT / "migration-rollback.sha")
-    ):
+    if restored_strategy_data(ROOT, settings):
         return isolated_strategy_mode(mode)
     return mode
 
@@ -455,7 +456,12 @@ def local_environment(service):
                 raise ValueError(
                     "external rollback DATABASE_URL must explicitly select the restored database"
                 )
-        env.update(settings)
+        # The shared database file must not grant an optional Web capability
+        # or forward its paths to the notifier.
+        env.update({key: value for key, value in settings.items() if key not in WEB_ONLY_SETTINGS})
+    if service.get("handoff_name") == "web":
+        for key in CALENDAR_SETTINGS:
+            env.pop(key, None)
     if local_file := service.get("local_env_file"):
         local = read_env(ROOT / "secrets" / local_file, secret=True)
         if local.keys() - NOTIFIER_SETTINGS or not all(
@@ -885,9 +891,13 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                 ),
             )
         if name in {"web", "web-notifier"}:
-            env.update(web_settings)
-            if name == "web-notifier":
-                env.pop("WEB_RESEARCH_LIBRARY_FILE", None)
+            env.update(
+                {
+                    k: v
+                    for k, v in web_settings.items()
+                    if name == "web" or k not in WEB_ONLY_SETTINGS
+                }
+            )
             # The controlling CLI can be newer than the selected release. Earlier
             # managed-role bundles shipped the SQL before declaring the capability.
             sql_available = (release / "fertile/scripts/prepare-web-db.sql").is_file()
@@ -913,9 +923,17 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             )
             if pin:
                 env["WEB_AUTO_MIGRATE"] = "false"
+        if WEB_ONLY_SETTINGS.intersection(row.get("environment", {})):
+            raise ValueError("web-only settings must come from runtime configuration")
         env.update({k: expand(v) for k, v in row.get("environment", {}).items()})
         skip = "" if row.get("enabled", True) else "disabled"
         if name == "host-setup":
+            # The console also checks runtime.env. A supervisor override can
+            # suppress manual pulls but never grant one.
+            from runtime_root import restored_strategy_data
+
+            manual = strategy == "disabled" and not restored_strategy_data(ROOT, settings)
+            env["FERTILE_HOST_SYNC_MANAGED"] = "0" if manual else "1"
             marker = check_secret(ROOT / "secrets/host-setup.enabled")
             skip = "disabled" if marker == "needs_credentials" else marker
         setting = row.get("enable_setting")
@@ -1715,7 +1733,10 @@ def prepare_web(plan):
                 check=True,
             )
         subprocess.run(
-            [release / "bin/web", "migrate"], cwd=web["directory"], env=web["env"], check=True
+            [release / "bin/web", "migrate"],
+            cwd=web["directory"],
+            env={k: v for k, v in web["env"].items() if k not in WEB_ONLY_SETTINGS},
+            check=True,
         )
     finally:
         if initial:

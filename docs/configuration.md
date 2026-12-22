@@ -59,7 +59,7 @@
 | 省略 | 省略或 0 | `auto_pull`。有专用配置就只读拉取。首次未配置且无本地绑定时，进程状态为 `disabled`，巡检跳过。已有绑定却丢失配置时报告 `needs_credentials`。 |
 | 1 | 省略或 0 | `pull`。只读拉取，即使首次启动也会报告缺少授权。 |
 | 1 | 1 | `publish`。只在唯一发布机启用。Web 和 CLI 都在这台机器登记新版本，后台同步后以云端回读为准。 |
-| 0 | 省略或 0 | `disabled`。明确停用，不检查策略授权或绑定。 |
+| 0 | 省略或 0 | `disabled`。安装器显式采用此项。后台停用，运行配置未变化的非隔离主机可在[主机页](../ops/host-setup.md)单独配置并只读拉取。 |
 
 仅设置发布开关为 1 会报错。省略同步开关时，已配置同步的隔离实例显示 `isolated`，仅支持手动启用的旧制品由新版控制器显示 `legacy`，两种情况均不自动启动。使用新版控制器接管旧制品时，先停止原同步进程，再执行 `scripts/fertile ensure`。supervisord 会在重建计划时更新启动检查，保留所选制品的同步程序和运行时。
 
@@ -117,8 +117,17 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 | `WEB_CREDENTIAL_DIR` | 与公钥路径成对设置。填写 web 运行账户所有的 0700 持久绝对目录，例如 `$FERTILE_ROOT/secrets/web-credentials`。目录须避开版本、静态资源及整栈备份采集路径。两项均省略时，集成凭据录入返回 503。 |
 | `WEB_CREDENTIAL_RECIPIENT_PUBLIC_KEY_FILE` | 与密文目录成对设置。填写 web 可读的 RSA 公钥 PEM 绝对路径。公钥由 web 运行账户或 root 所有，组和其他用户不可写。私钥由获授权的接收方保管。 |
 | `WEB_RESEARCH_LIBRARY_FILE` | 可选的研究资料库 JSON 绝对路径。仅传给 web，默认未配置。资料库与原始导出放在仓库、发布目录、静态目录和公开归档之外。详见[研究与战绩](#研究与战绩)。 |
+| `WEB_OPENAI_CALENDAR_KEY_FILE` | 外部日历专用密钥文件的绝对路径。使用运行账户可读的私有 0600 文件，密钥正文不可放入 `runtime.env`。 |
+| `WEB_OPENAI_CALENDAR_MODEL` | 经明确批准的模型名，非空且 UTF-8 编码不超过 100 字节。 |
+| `WEB_OPENAI_CALENDAR_RESERVE_MICROUSD` | 每次外部请求预留的微美元整数，范围 1 至 100000000。按批准的模型和请求上限保守估算。 |
 
 `runtime.env` 只放 origin、期限和路径等非机密值。启用凭据录入后，在 PostgreSQL 备份之外单独保管配套 JWE 密文和接收方私钥。权限、密钥轮换和备份说明见 [web 运行手册](https://github.com/viramoon/web/blob/fcfda737d5152518d1d77cd55a5287c7185f3fb7/RUNBOOK.md#集成配置及凭据)。
+
+### 外部日历
+
+默认省略以上三项。仅在已获付费授权后同时配置三项并重启 Web。两种守护均只传给 Web 服务。通知、数据库迁移和研究节点不接收这些设置。不要在共享数据库环境文件中设置。管理员通过 `GET /api/v1/market/calendar/external` 查看缓存状态。常规抓取相隔至少四小时，先在 PostgreSQL 的 `app.market_calendar_budget` 按 UTC 月预留，累计上限 100000000 微美元。失败仍占用预留额度。额度不足时暂停至下月，并在响应中标记 `budget_exhausted`。本机预留不代替供应商费用限制。
+
+停止抓取时从 `config/runtime.env` 移除三项，按本节步骤重新加载 Web。无缓存时显示 `disconnected`，启用但尚无结果时为 `empty`。已有结果在关闭、刷新失败、超额或距上次获取满 12 小时时显示 `stale`。保留原有预算和缓存记录，核对供应商授权后再决定是否恢复。`app.market_calendar_external` 是滚动候选缓存。研究使用前需另核实来源、许可和历史可见时间。CI 只使用替身和未启用状态。
 
 ## 研究与战绩
 

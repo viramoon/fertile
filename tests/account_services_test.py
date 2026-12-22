@@ -211,6 +211,58 @@ class Services(unittest.TestCase):
         path.symlink_to(alias)
         self.assertEqual(self.plan(**setting)[name]["skip"], "invalid_credentials_permissions")
 
+    def test_host_manual_pull_cannot_override_a_managed_strategy_service(self):
+        self.secret("paper-strategies.conf", "synthetic-private-material")
+        key = "FERTILE_HOST_SYNC_MANAGED"
+        self.assertEqual(self.plan()["host-setup"]["env"][key], "1")
+        (self.root / "config/runtime.env").write_text("FERTILE_ENABLE_STRATEGY_SYNC=0\n")
+        self.assertEqual(self.plan()["host-setup"]["env"][key], "0")
+        for publish in ("0", "1"):
+            with patch.dict(os.environ, FERTILE_ENABLE_STRATEGY_SYNC="1",
+                            FERTILE_ENABLE_STRATEGY_PUBLISH=publish):
+                services = self.plan()
+                self.assertEqual(services["host-setup"]["env"][key], "1")
+                for name, row in services.items():
+                    if name != "host-setup":
+                        self.assertNotIn(key, row["env"])
+
+    def test_systemd_exec_uses_calendar_only_from_the_web_runtime_selection(self):
+        import systemd_runtime as manager
+
+        settings = {
+            "WEB_OPENAI_CALENDAR_KEY_FILE": str(self.root / "secrets/calendar.key"),
+            "WEB_OPENAI_CALENDAR_MODEL": "offline-provider",
+            "WEB_OPENAI_CALENDAR_RESERVE_MICROUSD": "1",
+        }
+        self.secret("web-database.env", "WEB_OPENAI_CALENDAR_MODEL=injected\n")
+        self.secret("web-notifier.env", "WEB_SMTP_HOST=offline\nWEB_SMTP_FROM=a\nWEB_SMTP_TO=b\n")
+        (self.release / "bin").mkdir()
+        (self.release / "bin/web-notifier").touch()
+        runtime = self.root / "config/runtime.env"
+        with (
+            patch.object(ctl, "SCRIPTS", self.release / "fertile/scripts"),
+            patch.object(ctl, "daemon_pid", return_value=0),
+            patch.object(manager, "require_start"),
+            patch.object(manager.os, "chdir"),
+            patch.object(manager.os, "execvpe") as launch,
+        ):
+            for current in ({}, settings, {}):
+                runtime.write_text(
+                    "FERTILE_MARKET_SOURCE=replay\nFERTILE_ENABLE_WEB_NOTIFIER=1\n"
+                    + "".join(f"{key}={value}\n" for key, value in current.items())
+                )
+                for service in ("web", "web-notifier", "finance-api"):
+                    launch.reset_mock()
+                    with patch.dict(os.environ, WEB_OPENAI_CALENDAR_MODEL="shell-override"), \
+                         patch.object(sys, "argv", ["systemd_runtime.py", "run", service]):
+                        manager.main()
+                    launch.assert_called_once()
+                    env = launch.call_args.args[2]
+                    self.assertEqual({key: env[key] for key in settings if key in env},
+                                     current if service == "web" else {})
+        units_text = units.render(self.root, self.release.name, "fertile", "fertile", mounts=set())
+        self.assertNotIn("WEB_OPENAI_CALENDAR_", "".join(units_text.values()))
+
     def test_auto_pull_is_quiet_until_configured_and_never_grants_publication(self):
         name = "finance-strategy-sync"
         self.secret("backup-rclone.conf", "unrelated-backup")

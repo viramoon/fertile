@@ -20,7 +20,7 @@ finance API 和采集器分别在本机环回的 8081、8082 端口提供健康�
 | `finance-options` | [启用历史补录](../ops/option-history.md)后只写 `market-radar` 下的独立研究库、临时文件与锁 | 同目录下只读实收账本 |
 | `finance-collector` | `catalog`、`finance-state/collector` | |
 | `finance-backtest-worker` | `finance-state/backtests` | `${research}` |
-| `finance-strategy-sync`（配置后自动拉取） | `private-strategies` | |
+| `finance-strategy-sync`（安装器显式关闭，旧实例未设开关时按配置自动拉取） | `private-strategies` | |
 
 supervisord 和 systemd 默认在专用配置就绪后启动只读同步。没有配置和绑定的新实例可离线启动。发布须在唯一一台主机显式开启。该服务只使用同版编译器、运行时和独立的 Drive 配置，不启动执行器。已有绑定或显式启用时，配置缺失、权限不符和二进制缺失分别检查 `needs_credentials`、`invalid_credentials_permissions` 和 `missing_binary`。确认服务存活后，还应刷新本机版本的核验时间。见[私有分钟策略同步](../docs/configuration.md#私有分钟策略同步)。
 

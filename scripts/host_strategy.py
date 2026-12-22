@@ -15,7 +15,7 @@ import time
 
 from host_config import Refused, check, decode, exclusive, fields, private_dir, read, write, sync
 from ibkr_config import load_ibkr
-from runtime_root import market_data, read_settings
+from runtime_root import market_data, read_settings, restored_strategy_data
 
 
 def sha(raw):
@@ -242,7 +242,22 @@ class Strategy:
             )
             dest.rename(self.sdk.parents[1])
 
+    def manual_sync_allowed(self):
+        """A running console cannot reuse a stale configuration to edit a publisher."""
+        try:
+            current = read_settings(self.root / "config/runtime.env")
+        except (ValueError, OSError):
+            return False
+        return (
+            self.settings == current
+            and current.get("FERTILE_ENABLE_STRATEGY_SYNC") == "0"
+            and current.get("FERTILE_ENABLE_STRATEGY_PUBLISH", "0") == "0"
+            and os.environ.get("FERTILE_HOST_SYNC_MANAGED", "0") == "0"
+            and not restored_strategy_data(self.root, current)
+        )
+
     def pull(self):
+        check(self.manual_sync_allowed(), "sync_mode")
         self.ready()
         path = self.config.directory / "paper-strategies.conf"
         read(path)

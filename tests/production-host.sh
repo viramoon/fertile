@@ -38,6 +38,8 @@ for test in "${cases[@]}"; do
   docker exec "$guest" touch /run/fertile-disposable-drill
   docker cp tests/production-guest.sh "$guest:/opt/drill/guest.sh"
   docker cp tests/host_setup_guest.py "$guest:/opt/drill/host_setup_guest.py"
+  docker cp tests/production_research.py "$guest:/opt/drill/production_research.py"
+  docker exec "$guest" chmod 0644 /opt/drill/production_research.py
   if [[ $mode == offline ]]; then
     docker cp "$RUNNER_TEMP/output/candidate" "$guest:/opt/drill/candidate"
     if [[ $test == legacy ]]; then
@@ -58,6 +60,7 @@ PY
   docker exec "$guest" bash /opt/drill/guest.sh "$test" "$GITHUB_SHA"
   docker restart --time 90 "$guest" >/dev/null
   wait_manager
+  docker exec "$guest" touch /run/fertile-disposable-drill
   docker exec "$guest" bash /opt/drill/guest.sh reboot "$GITHUB_SHA"
   cleanup
   guest=

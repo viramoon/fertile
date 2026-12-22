@@ -10,9 +10,11 @@ embedded=''
 if ! command -v python3 >/dev/null; then
   for option in "$@"; do
     case "$option" in --dry-run|-h|--help)
-      echo 'sudo ./install.sh [--version vX.Y.Z] [--root /var/lib/fertile] [--from-source] [--setup [--with-gateway]] [--dry-run]'
+      echo 'sudo ./install.sh [--version vX.Y.Z] [--root /var/lib/fertile] [--setup [--with-gateway]] [--dry-run]'
+      echo "默认需要签名包。隔离验收可在受信、已审核且已推送的总仓根目录运行 sudo ./install.sh --from-source --commit \"\$(git rev-parse HEAD)\"。"
+      echo '离线演练须同时指定 --version、--commit、--candidate-dir 和 --trust-key。'
       echo '主生产机可用 --setup 启用本机配置页，--with-gateway 同时准备只读 IB Gateway。'
-      echo '系统缺少 python3，安装时将由 apt 准备。'; exit 0 ;;
+      echo '系统缺少 python3，安装时将由 apt 准备。尚未预检主机和制品。'; exit 0 ;;
     esac
   done
   (( EUID == 0 )) || { echo '请使用 sudo ./install.sh' >&2; exit 1; }
@@ -21,7 +23,7 @@ if ! command -v python3 >/dev/null; then
   [[ $(uname -m) == x86_64 && ( $ID:$VERSION_ID == debian:12 || $ID:$VERSION_ID == ubuntu:24.04 ) ]] ||
     { echo '仅支持 Debian 12 和 Ubuntu 24.04 x86_64' >&2; exit 1; }
   apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
-  DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends python3
+  DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends python3 ca-certificates
 fi
 if [[ -z $embedded ]]; then
   exec /usr/bin/python3 -I -B "$PWD/scripts/fertile_admin.py" install "$@"

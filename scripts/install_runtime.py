@@ -71,6 +71,12 @@ def init():
             and not path.stat().st_mode & 0o022,
             f"unsafe {path}",
         )
+    # Finance descends from an existing root. A shared read-only catalog can
+    # supply its own private inbox. Leave existing and external mounts alone.
+    research = ROOT / "data/research"
+    if not os.path.lexists(research) and "FERTILE_RESEARCH_ROOT" not in read_settings(CONFIG):
+        directory(research, 0o700)
+        directory(research / "research-v2", 0o700)
     launcher = ROOT / "tools/supervisor"
     if not os.path.lexists(launcher):
         launcher.symlink_to("../current/runtime/supervisor")
@@ -101,6 +107,11 @@ def selected(commit):
 def settings():
     config = read_settings(CONFIG)
     require(
+        config.get("FERTILE_ENABLE_STRATEGY_SYNC", "0") == "0"
+        and config.get("FERTILE_ENABLE_STRATEGY_PUBLISH", "0") == "0",
+        "disable strategy sync and publication before automatic maintenance",
+    )
+    require(
         not any(
             os.path.lexists(ROOT / "strategy-session" / marker)
             for marker in ("ib.enabled", "signals.enabled")
@@ -128,9 +139,7 @@ def settings():
                 "FERTILE_ENABLE_ACCOUNTS",
                 "FERTILE_ENABLE_FINANCE_HYPERLIQUID",
                 "FERTILE_ENABLE_FINANCE_PROJECTOR",
-                "FERTILE_ENABLE_STRATEGY_PUBLISH",
                 "FERTILE_ENABLE_OPTION_HISTORY",
-                "FERTILE_ENABLE_STRATEGY_SYNC",
                 "FERTILE_ENABLE_MARKET_RADAR",
             )
         ),

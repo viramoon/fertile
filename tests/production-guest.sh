@@ -7,12 +7,22 @@ case=$1
 commit=$2
 [[ $EUID == 0 && $(cat /proc/1/comm) == systemd && $commit =~ ^[0-9a-f]{40}$ ]]
 export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+[[ -f /run/fertile-disposable-drill ]]
+# shellcheck disable=SC1091
+source /etc/os-release
+root=/var/lib/fertile
+if [[ $ID == ubuntu ]]; then root=/srv/fertile-replay; fi
+research() {
+  runuser -u fertile -- "$root/current/runtime/venv/bin/python" -I -B \
+    /opt/drill/production_research.py "$root" "$commit" "$1"
+}
 if [[ $case == reboot ]]; then
   [[ -f /opt/drill/installed && $(cat /opt/drill/installed) == "$commit" ]]
   systemctl is-enabled fertile.target
   until (( SECONDS > 720 )); do
     if fertile doctor > /opt/drill/reboot.log 2>&1; then
       fertile version | grep -F "$commit release"
+      research verify
       echo "PASS actual systemd boot"
       exit 0
     fi
@@ -21,20 +31,25 @@ if [[ $case == reboot ]]; then
   cat /opt/drill/reboot.log
   exit 1
 fi
-[[ -f /run/fertile-disposable-drill && ! -e /usr/local/lib/fertile/state && ! -e /var/lib/fertile ]]
-# shellcheck disable=SC1091
-source /etc/os-release
-root=/var/lib/fertile
-if [[ $ID == ubuntu ]]; then root=/srv/fertile-replay; fi
-[[ ! -e $root ]]
+[[ ! -e /usr/local/lib/fertile/state && ! -e /var/lib/fertile && ! -e $root ]]
 if [[ $case == source ]]; then
+  ! command -v python3 >/dev/null || { echo "dirty host, found python3" >&2; exit 1; }
+  bash ./install.sh --help | grep -F -- '--from-source'
+  bash ./install.sh --dry-run --root "$root" | grep -F '系统缺少 python3'
+  [[ ! -e $root && ! -e /usr/bin/python3 ]]
   bash ./install.sh --from-source --commit "$commit" --root "$root"
+  research seed
+  bash ./install.sh --dry-run --root "$root" | grep -F '仅检查本机'
   bash ./install.sh --from-source --commit "$commit" --root "$root"
+  research verify
 else
   for executable in rustc cargo node pnpm git; do
     if command -v "$executable"; then echo "dirty host, found $executable" >&2; exit 1; fi
   done
   candidate=$PWD/candidate
+  rclone --config /dev/null backend help drive | grep -F '### copyid'
+  bash "$candidate/install.sh" --help | grep -F -- '--from-source'
+  sha256sum candidate/manifest.json
   (cd candidate; sha256sum --check SHA256SUMS)
   version=$(python3 -I -c 'import json; print("v"+json.load(open("candidate/manifest.json"))["release"]["fertile_version"])')
   openssl genpkey -algorithm Ed25519 -out /root/drill-private.pem
@@ -43,6 +58,8 @@ else
     -in candidate/SHA256SUMS -out candidate/SHA256SUMS.sig
   args=(--candidate-dir "$candidate" --trust-key /root/drill.pub --version "$version" --commit "$commit")
   installer=(bash "$candidate/install.sh" --root "$root" "${args[@]}")
+  "${installer[@]}" --dry-run
+  test ! -e "$root"
   if [[ $case == fresh ]]; then
     bash "$candidate/install.sh" --dry-run --root "$root"
     test ! -e "$root"
@@ -78,6 +95,7 @@ PY
     mkdir -p "$root/cache"
     printf preserve > "$root/cache/sentinel"
     "${installer[@]}"
+    research seed
     test "$(cat "$root"/cache.held-*/sentinel)" == preserve
     test "$(stat -c %U "$root/cache")" == fertile
     runuser -u fertile -- touch "$root/secrets/drill-sentinel"
@@ -85,6 +103,7 @@ PY
     "${installer[@]}"
     sha256sum -c check
     test -f "$root/secrets/drill-sentinel"
+    research verify
     python3 -I -B host_setup_guest.py "$root" "${installer[@]}" --setup
     pid=$(systemctl show -p MainPID --value fertile-web.service)
     fertile upgrade --dry-run "${args[@]}"
@@ -117,6 +136,7 @@ fertile version | grep -F "$commit release"
 fertile status --json > /opt/drill/status.json
 fertile logs web >/dev/null
 fertile doctor
+research verify
 fertile stop
 fertile start
 systemctl is-enabled fertile.target
@@ -126,5 +146,6 @@ done
 if runuser -u fertile -- /usr/local/bin/fertile stop 2>error; then exit 1; fi
 grep -Fq sudo error
 fertile doctor
+research verify
 printf '%s\n' "$commit" >/opt/drill/installed
 echo "PASS $ID $VERSION_ID $case $root"

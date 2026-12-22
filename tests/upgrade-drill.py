@@ -231,6 +231,10 @@ def main():
     )
     run("bash", DIR / "install.sh", "--root", root, *args)
     check(host, trx, target)
+    host.user(
+        root / "current/runtime/venv/bin/python", "-I", "-B",
+        DRILL / "production_research.py", root, target, "seed",
+    )
     run(CLI, "rollback", "--dry-run", "--commit", OLD)
     assert trx.current() == target
     run(CLI, "rollback", "--commit", OLD)

@@ -79,6 +79,17 @@ def market_data(root, settings):
     return source, data
 
 
+def restored_strategy_data(root, settings):
+    return bool(
+        re.fullmatch(r"web_rollback_[0-9a-f]{40}", settings.get("FERTILE_WEB_DATABASE", "web"))
+        or any(
+            re.fullmatch(r"data-paper-rollback-[0-9a-f]{40}", part)
+            for part in Path(settings.get("FERTILE_DATA_ROOT", "")).parts
+        )
+        or os.path.lexists(root / "migration-rollback.sha")
+    )
+
+
 def account_generation(root, source):
     """A shared service-plan guard over public file metadata only, never credential contents."""
     directory = root / "secrets"

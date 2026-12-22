@@ -27,6 +27,7 @@ python3 -I -B scripts/approved_wheels.py verify --directory /native
 python3 -B tests/release_delivery_test.py -v
 bash scripts/check-submodules.sh
 bash scripts/contract-diff.sh --check-pins
+bash scripts/contract-diff.sh --check-integration-pins
 bash scripts/bootstrap-box.sh
 # shellcheck source=/dev/null
 source "$FERTILE_ROOT/env.sh"
@@ -77,6 +78,11 @@ for mode in ci-pr release; do
     [[ $(readlink -f "$FERTILE_ROOT/current") == "$FERTILE_ROOT/releases/$commit" ]]
     bash tests/release-business.sh
     if [[ $mode == release ]]; then
+      release="$FERTILE_ROOT/releases/$commit"
+      python3 -B tests/research_launcher_test.py
+      python3 -I -B scripts/research.py --release "$release" demo
+      python3 -B tests/research_acceptance.py --release "$release" --browser
+      python3 -I -B tests/research_service_acceptance.py --release "$release"
       export FINANCE_F3_TEST_PYTHON="$FERTILE_ROOT/current/runtime/venv/bin/python"
       export FINANCE_F8_TEST_PYTHON="$FINANCE_F3_TEST_PYTHON"
       (cd finance && cargo test --offline --locked --release -p finance-collector --test market_wal_projector -- --include-ignored)

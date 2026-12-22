@@ -255,6 +255,38 @@ class Provenance(Workspace):
             cli.check_remote(args, REV)
             api.assert_called_with("contents/scripts/release_identity.py?ref=" + REV)
 
+    def test_missing_signature_or_release_never_switches_install_source(self):
+        with patch.object(cli, "github", return_value=None) as request:
+            for options in ([], ["--version", VERSION]):
+                args = cli.parser().parse_args(["install", *options])
+                with self.assertRaisesRegex(ValueError, "--from-source --commit") as problem:
+                    cli.identifier(args)
+                self.assertIn("--trust-key", str(problem.exception))
+                self.assertFalse(args.from_source)
+            request.assert_called_once_with("releases/latest")
+            request.reset_mock()
+            local = cli.parser().parse_args(["install", "--dry-run"])
+            self.assertIn("仅检查本机", cli.identifier(local))
+            request.assert_not_called()
+            request.return_value = dict(
+                tag_name="v2.0.0", draft=False, prerelease=False,
+                assets=[dict(name="SHA256SUMS", state="uploaded", size=12)],
+            )
+            args = cli.parser().parse_args(["install"])
+            selected = cli.identifier(args)
+            self.assertEqual(selected, "v2.0.0")
+            with (
+                patch.object(host, "check_os", return_value=("ubuntu", "24.04")),
+                patch.object(host, "resources"), patch.object(host, "free_ports"),
+                patch.object(host, "packages", return_value=[]),
+                patch.object(host, "public_config", return_value={}),
+                patch.object(trx, "current", return_value=None),
+                self.assertRaisesRegex(ValueError, "正式制品缺失.*--from-source --commit"),
+            ):
+                cli.preflight(args, selected)
+            request.assert_called_with("releases/tags/v2.0.0")
+            self.assertFalse(args.from_source)
+
     def test_verified_bundle_binds_candidate_and_profile(self):
         archive = protocol.archive_name(VERSION)
         for filename in (archive, "install.sh"):
@@ -470,6 +502,73 @@ class PlatformAndState(Workspace):
             space.return_value.free = 1024
             with self.assertRaisesRegex(ValueError, "磁盘不足"):
                 host.resources(self.path, False)
+
+    def test_setup_packages_and_only_explicit_read_only_gateway(self):
+        for distro, version, suffix in (("ubuntu", "24.04", "t64"), ("debian", "12", "")):
+            with (
+                self.subTest(distro=distro),
+                patch.object(host, "check_os", return_value=(distro, version)),
+                patch.object(host, "missing_packages", side_effect=list),
+            ):
+                base = host.packages(False)
+                build = host.packages(True)
+                self.assertNotIn("git", base)
+                self.assertNotIn("rclone", base)
+                self.assertIn("libssl3" + suffix, base)
+                self.assertIn("git", build)
+                self.assertEqual(host.setup_packages(), ["rclone", "python3-cryptography"])
+                gateway = host.setup_packages(True)
+                for name in ("libgtk-3-0" + suffix, "libasound2" + suffix, "xvfb", "xauth"):
+                    self.assertIn(name, build)
+                    self.assertIn(name, gateway)
+        with (
+            patch.object(sys, "argv", ["fertile", "install", "--with-gateway"]),
+            patch.object(cli.os, "umask"),
+            patch.object(cli, "operation") as operation,
+            self.assertRaisesRegex(ValueError, "仅与 --setup"),
+        ):
+            cli.main()
+        operation.assert_not_called()
+
+    def test_clean_inbox_and_existing_or_custom_catalog(self):
+        research = self.path / "data/research"
+        inbox = research / "research-v2"
+        for path in (research, inbox):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+        (inbox / "retained").write_text("pending")
+        research.chmod(0o500)
+        runtime.init()
+        self.assertEqual((inbox / "retained").read_text(), "pending")
+        self.assertEqual(research.stat().st_mode & 0o777, 0o500)
+        research.chmod(0o700)
+        research.rename(self.path / "saved")
+        runtime.CONFIG.write_text(runtime.ENV + f"FERTILE_RESEARCH_ROOT={self.path}/saved\n")
+        runtime.init()
+        self.assertFalse(research.exists())
+
+    def test_unset_strategy_sync_needs_an_unbound_offline_host_for_maintenance(self):
+        base = "FERTILE_PROFILE=stable\nFERTILE_MARKET_SOURCE=replay\n"
+        runtime.CONFIG.write_text(base)
+        runtime.init()
+        self.assertNotIn("FERTILE_ENABLE_STRATEGY_SYNC", runtime.settings())
+        for name in ("secrets/paper-strategies.conf", "data/replay/private-strategies/.destination"):
+            target = self.path / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.touch(mode=0o600)
+            with self.assertRaisesRegex(ValueError, "disable optional strategy sync"):
+                runtime.settings()
+            target.unlink()
+        for sync in ("", "0", "1"):
+            for publish in ("", "0", "1"):
+                expected = base + f"FERTILE_ENABLE_STRATEGY_SYNC={sync}\nFERTILE_ENABLE_STRATEGY_PUBLISH={publish}\n"
+                runtime.CONFIG.write_text(expected)
+                runtime.init()
+                self.assertEqual(runtime.CONFIG.read_text(), expected)
+                if sync == publish == "0":
+                    self.assertEqual(runtime.settings()["FERTILE_ENABLE_STRATEGY_SYNC"], "0")
+                else:
+                    with self.assertRaisesRegex(ValueError, "strategy sync and publication"):
+                        runtime.settings()
 
     def test_local_ports_and_symlinks(self):
         self.assertEqual(host.ports({}), [8090, 8081, 8082])
