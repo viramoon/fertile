@@ -23,10 +23,12 @@ from research_service_config import (
     ROLES,
     check,
     digest,
+    flush,
     initialize,
     load,
     locked,
     private,
+    read,
     save,
 )
 
@@ -163,34 +165,125 @@ def systemctl(*args):
         raise Blocked("user_systemd_unavailable") from None
 
 
+def unit_identity(info, payload):
+    return [info.st_dev, info.st_ino, info.st_mtime_ns, digest(payload)]
+
+
+def publish_unit(path, name, text, journal, state):
+    # A Linux anonymous file disappears on crash until its identity has
+    # been journalled. linkat publishes without ever replacing a user file.
+    payload = text.encode()
+    fd = os.open(path, os.O_WRONLY | os.O_TMPFILE | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as output:
+        output.write(payload)
+        output.flush()
+        os.fsync(fd)
+        state["files"][name] = unit_identity(os.fstat(fd), payload)
+        save(journal, state)
+        directory = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(directory)
+            check([info.st_dev, info.st_ino] == state["directory"], "unit_directory")
+            os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=directory, follow_symlinks=True)
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
 def user_units(role, action):
     path = Path.home() / ".config/systemd/user"
     check(path.is_absolute() and path.resolve() == path, "unit_directory")
     files = unit_files(role)
+    service, timer = files
+    link = path / "timers.target.wants" / timer
+    journal = role.home / "units.json"
     if action == "install":
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
     info = path.stat()
     check(info.st_uid == os.getuid() and not info.st_mode & 0o022, "unit_directory")
-    for name, text in files.items():
-        file = path / name
-        if os.path.lexists(file):
-            private(file)
-            check(file.read_text() == text, "unit_conflict")
-        elif action == "install":
-            with file.open("x") as out:
-                out.write(text)
-    service, timer = files
+    owner = {
+        "owner": role.marker(),
+        "directory": [info.st_dev, info.st_ino],
+        "path": str(path),
+    }
+    state = stored(journal, {})
+    if not state:
+        check(
+            not os.path.lexists(link)
+            and not any(
+                os.path.lexists(path / (name + suffix)) for name in files for suffix in ("", ".d")
+            ),
+            "unit_conflict",
+        )
+        if action in ("stop", "uninstall"):
+            return
+        check(action == "install", "unit_conflict")
+        state = {**owner, "phase": "writing", "files": {}}
+        save(journal, state)
+    check(
+        all(state[key] == value for key, value in owner.items())
+        and state["phase"] in {"writing", "loading", "ready", "armed", "removing"}
+        and state["files"].keys() <= files.keys(),
+        "unit_conflict",
+    )
+
+    def phase(value):
+        state["phase"] = value
+        save(journal, state)
+
+    def verify():
+        check(path.resolve() == path and os.path.samestat(info, path.lstat()), "unit_directory")
+        if os.path.lexists(link):
+            check(
+                state["phase"] == "armed" and link.is_symlink() and link.resolve() == path / timer,
+                "unit_conflict",
+            )
+        for name, text in files.items():
+            check(not os.path.lexists(path / (name + ".d")), "unit_conflict")
+            file = path / name
+            if not os.path.lexists(file):
+                check(state["phase"] in {"writing", "removing"}, "unit_conflict")
+                continue
+            identity = unit_identity(private(file), read(file))
+            check(identity == state["files"].get(name), "unit_conflict")
+            if action in ("install", "enable"):
+                check(identity[-1] == digest(text.encode()), "unit_conflict")
+
+    verify()
     if action == "install":
+        check(state["phase"] not in {"armed", "removing"}, "uninstall_timer_first")
+        for name, text in files.items():
+            if not os.path.lexists(path / name):
+                check(state["phase"] == "writing", "unit_conflict")
+                publish_unit(path, name, text, journal, state)
+        phase("loading")
+        verify()
         systemctl("daemon-reload")
+        verify()
+        phase("ready")
     elif action == "enable":
+        check(state["phase"] == "ready", "unit_conflict")
+        phase("armed")
         systemctl("enable", "--now", timer)
+        verify()
     else:
-        systemctl("disable", "--now", timer)
-        systemctl("stop", service)
+        if state["phase"] == "armed":
+            systemctl("disable", "--now", timer)
+            check(not os.path.lexists(link), "unit_conflict")
+            verify()
+            systemctl("stop", service)
+            verify()
+            phase("ready")
         if action == "uninstall":
+            phase("removing")
             for name in files:
+                verify()
                 (path / name).unlink(missing_ok=True)
+            flush(path)
             systemctl("daemon-reload")
+            verify()
+            journal.unlink()
+            flush(role.home)
 
 
 def stop(role, *, remove=False):
@@ -201,7 +294,7 @@ def stop(role, *, remove=False):
         previous = stored(path, {})
         disabled = {"enabled": False, "generation": secrets.token_hex(16)}
         save(path, {**previous, **disabled})
-        if previous.get("mode") == "timer":
+        if previous.get("mode") == "timer" or os.path.lexists(role.home / "units.json"):
             user_units(role, "uninstall" if remove else "stop")
         wait_idle(role)
         if remove:
@@ -229,10 +322,20 @@ def enable(role, foreground, interrupted=lambda: False):
         check(ids == role.transport(), "drive_changed")
         with locked(role.home / "intent", wait=True):
             check(not interrupted() and stored(path, {}) == previous, "stopping")
-            check(foreground is False or previous.get("mode") != "timer", "uninstall_timer_first")
+            check(
+                not foreground
+                or (
+                    previous.get("mode") != "timer"
+                    and not os.path.lexists(role.home / "units.json")
+                ),
+                "uninstall_timer_first",
+            )
             if not foreground:
                 user_units(role, "install")
             resume(role, commit=True)
+            if not foreground:
+                user_units(role, "enable")
+            check(not interrupted(), "stopping")
             save(
                 path,
                 {
@@ -242,12 +345,6 @@ def enable(role, foreground, interrupted=lambda: False):
                     "generation": secrets.token_hex(16),
                 },
             )
-            if not foreground:
-                try:
-                    user_units(role, "enable")
-                except Blocked:
-                    save(path, {"enabled": False, "mode": mode})
-                    raise
 
 
 def report(role):

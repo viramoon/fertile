@@ -38,7 +38,7 @@ def drain():
             os.waitpid(-1, 0)
 
 
-def accounting(*, begin=False, key=""):
+def accounting(*, begin=False, key="", deadline=None):
     # Bind the final committed accounting prefix on every exit, even if the
     # controller can no longer receive a result. No Finance operation remains.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -49,7 +49,7 @@ def accounting(*, begin=False, key=""):
     pending = role.home / "accounting.json"
     with locked(role.root):
         if begin:
-            research_account.begin(role, key)
+            research_account.begin(role, key, deadline=deadline)
         elif pending.exists():
             intent = research_account.interrupted(role)
             research_account.commit(role, intent, role.account(runtime=True))
@@ -136,7 +136,7 @@ def supervise(parent, handoff, expected, until, argv):
     return child.returncode if child.returncode >= 0 else 2
 
 
-def guard(expected, until, account, argv):
+def guard(expected, until, account, deadline, argv):
     subreaper()
     reader, writer = os.pipe()
     parent = os.getpid()
@@ -144,7 +144,7 @@ def guard(expected, until, account, argv):
     if guardian == 0:
         os.close(reader)
         if account:
-            accounting(begin=True, key=argv[argv.index("--request") + 1])
+            accounting(begin=True, key=argv[argv.index("--request") + 1], deadline=deadline)
         code = supervise(parent, writer, expected, until, argv)
         if account:
             accounting()
@@ -167,7 +167,9 @@ def guard(expected, until, account, argv):
 
 if __name__ == "__main__":
     try:
-        result = guard(sys.argv[1], int(sys.argv[2]), sys.argv[3] == "account", sys.argv[4:])
+        result = guard(
+            sys.argv[1], int(sys.argv[2]), sys.argv[3] == "account", int(sys.argv[4]), sys.argv[5:]
+        )
     except Exception:
         # A supervisor failure must never be mistaken for Finance exit 1.
         result = 2

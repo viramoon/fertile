@@ -484,6 +484,158 @@ class Boundary(unittest.TestCase):
             self.assertFalse(any((fake_home / ".config/systemd/user").iterdir()))
             self.assertIn("enable", [call.args[0] for call in control.call_args_list])
 
+    def test_user_timer_interrupted_install_and_uninstall_remain_recoverable(self):
+        for point, visible in (
+            ("intent", 0),
+            ("service", 1),
+            ("reload", 2),
+            ("enable", 2),
+            ("remove", 1),
+        ):
+            with self.subTest(point=point):
+                role = self.make(label="role-" + point)
+                user = self.mkdir("user-" + point)
+                directory = self.mkdir("user-" + point + "/.config/systemd/user")
+                unrelated = directory / "unrelated.service"
+                unrelated.write_text("untouched")
+                marker = role.home / "units.json"
+                profile = (role.home / "profile.json").read_bytes()
+                publish, unlink = service.publish_unit, Path.unlink
+
+                def child():
+                    def saving(path, data):
+                        save(path, data)
+                        if path == marker and data["files"] and point == "intent":
+                            os._exit(79)
+
+                    def publishing(*args):
+                        publish(*args)
+                        if point == "service":
+                            os._exit(79)
+
+                    def manager(operation, *args):
+                        if (operation, point) in (
+                            ("daemon-reload", "reload"),
+                            ("enable", "enable"),
+                        ):
+                            os._exit(79)
+
+                    def removing(path, *args, **kwargs):
+                        unlink(path, *args, **kwargs)
+                        if point == "remove" and path.parent == directory:
+                            os._exit(79)
+
+                    with (
+                        patch.object(service, "save", side_effect=saving),
+                        patch.object(service, "publish_unit", side_effect=publishing),
+                        patch.object(service, "systemctl", side_effect=manager),
+                        patch.object(Path, "unlink", removing),
+                    ):
+                        service.enable(role, False)
+                        service.stop(role, remove=True)
+
+                with (
+                    patch.object(Path, "home", return_value=user),
+                    patch.object(service, "qualify"),
+                ):
+                    job = multiprocessing.get_context("fork").Process(target=child)
+                    job.start()
+                    job.join(timeout=10)
+                    self.assertEqual(job.exitcode, 79)
+                    self.assertFalse(cycle.connected(role))
+                    self.assertEqual(len(list(directory.iterdir())), visible + 1)
+                    with self.assertRaisesRegex(Blocked, "uninstall_timer_first"):
+                        service.enable(role, True)
+                    with patch.object(
+                        service, "systemctl", side_effect=Blocked("user_systemd_unavailable")
+                    ):
+                        with self.assertRaisesRegex(Blocked, "user_systemd_unavailable"):
+                            service.stop(role, remove=True)
+                    self.assertTrue(marker.exists())
+                    self.assertFalse(cycle.connected(role))
+                    with patch.object(service, "systemctl") as manager:
+                        self.assertEqual(service.stop(role, remove=True)["status"], "uninstalled")
+                        self.assertEqual(manager.call_args.args, ("daemon-reload",))
+                        manager.reset_mock()
+                        service.stop(role, remove=True)
+                        manager.assert_not_called()
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(list(directory.iterdir()), [unrelated])
+                    self.assertEqual(unrelated.read_text(), "untouched")
+                    self.assertEqual((role.home / "profile.json").read_bytes(), profile)
+
+    def test_user_timer_does_not_adopt_preexisting_or_replaced_files(self):
+        role = self.make(label="timer")
+        other = self.make(label="other")
+        user = self.mkdir("user")
+        units = self.mkdir("user/.config/systemd/user")
+        files = service.unit_files(role)
+        unit, timer = [units / name for name in files]
+        unit.write_text(files[unit.name])
+        with (
+            patch.object(Path, "home", return_value=user),
+            patch.object(service, "qualify"),
+            patch.object(service, "systemctl") as manager,
+        ):
+            with self.assertRaisesRegex(Blocked, "unit_conflict"):
+                service.enable(role, False)
+            service.stop(role, remove=True)
+            manager.assert_not_called()
+            self.assertEqual(unit.read_text(), files[unit.name])
+            unit.unlink()
+            service.enable(other, False)
+            service.enable(role, False)
+            original = timer.rename(self.base / "original")
+            timer.write_bytes(original.read_bytes())
+            manager.reset_mock()
+            with self.assertRaisesRegex(Blocked, "unit_conflict"):
+                service.stop(role, remove=True)
+            self.assertFalse(cycle.connected(role))
+            manager.assert_not_called()
+            self.assertEqual(timer.read_bytes(), original.read_bytes())
+            original.replace(timer)
+
+            def modified(operation, *args):
+                if operation == "disable":
+                    timer.write_text("operator change")
+
+            manager.side_effect = modified
+            with self.assertRaisesRegex(Blocked, "unit_conflict"):
+                service.stop(role, remove=True)
+            self.assertEqual(timer.read_text(), "operator change")
+            self.assertTrue(unit.exists())
+            self.assertTrue(cycle.connected(other))
+            for name, contents in service.unit_files(other).items():
+                self.assertEqual((units / name).read_text(), contents)
+
+    def test_user_manager_reload_failure_leaves_only_a_disabled_installation(self):
+        role = self.make()
+        user = self.mkdir("user")
+        with (
+            patch.object(Path, "home", return_value=user),
+            patch.object(service, "qualify"),
+            patch.object(service, "systemctl") as control,
+        ):
+            control.side_effect = Blocked("user_systemd_unavailable")
+            with self.assertRaisesRegex(Blocked, "user_systemd_unavailable"):
+                service.enable(role, False)
+            self.assertFalse(cycle.connected(role))
+            control.side_effect = None
+            service.stop(role, remove=True)
+            self.assertEqual(
+                [call.args for call in control.call_args_list], [("daemon-reload",)] * 2
+            )
+            self.assertFalse(any((user / ".config/systemd/user").iterdir()))
+            service.enable(role, False)
+            service.stop(role)
+            service.enable(role, False)
+            service.stop(role, remove=True)
+            self.assertEqual(
+                [call.args[0] for call in control.call_args_list[2:]],
+                ["daemon-reload", "enable", "disable", "stop"] * 2 + ["daemon-reload"],
+            )
+            self.assertFalse(cycle.connected(role))
+
     def test_explicit_stop_during_connect_and_mixed_release(self):
         role = self.make()
         with patch.object(service, "qualify", side_effect=lambda *a, **k: service.stop(role)):
@@ -1525,6 +1677,267 @@ print("{}")
                 self.assertTrue(service.report(node)["accounting_pending"])
                 db.write_bytes(original)
             bridge.assert_not_called()
+
+    def queued_exchange(self, label):
+        node = self.bound_worker(label)
+        from fertile_finance.core.study_request import Directive
+        from fertile_finance.runtime.research.events import Job
+        from fertile_finance.runtime.research.storage import Local
+
+        self.grant(node, snapshot="synthetic")
+        request = SimpleNamespace(
+            key=self.key, snapshot="synthetic", expires_at=int(time.time()) + 600
+        )
+        job = Job("e" * 64, 1, "d" * 64, 2, "candidate", "f" * 64)
+        manifest = SimpleNamespace(
+            key=job.release, request=request, plan=SimpleNamespace(attempt_seconds=30)
+        )
+        ex = SimpleNamespace(
+            state=Local(node.root),
+            inputs=SimpleNamespace(),
+            outputs=Local(self.base / (label + "-remote")),
+            authorized=Mock(return_value=nullcontext()),
+            manifests=Mock(return_value={self.key: manifest}),
+            directive=Mock(return_value=Directive(0, "active", 1, 2, ())),
+        )
+        return node, ex, manifest, job
+
+    def check_interrupted_delivery(self, node, flush, mutations):
+        db = node.root / "charges.sqlite"
+        prior = record(node.home / "account.json")
+
+        def interrupted():
+            os.chdir(node.home)
+            process.accounting(begin=True, key=self.key, deadline=int(time.time()) + 120)
+            flush()
+            os._exit(77)
+
+        worker = multiprocessing.get_context("fork").Process(target=interrupted)
+        worker.start()
+        worker.join(timeout=10)
+        self.assertEqual(worker.exitcode, 77)
+        service.stop(node)
+        with self.assertRaisesRegex(Blocked, "account_unsealed"):
+            accounting.recover_confirmed(node)
+        original = db.read_bytes()
+        with patch.object(recovery, "bridge") as bridge:
+            for mutation in mutations:
+                with self.subTest(sql=mutation):
+                    with closing(sqlite3.connect(db)) as handle, handle:
+                        handle.execute(mutation)
+                    with self.assertRaisesRegex(Blocked, "account_changed"):
+                        recovery.reconcile(node)
+                    self.assertEqual(record(node.home / "account.json"), prior)
+                    self.assertTrue(service.report(node)["accounting_pending"])
+                    db.write_bytes(original)
+            bridge.assert_not_called()
+        return original
+
+    def test_interrupted_retry_can_only_record_one_timed_failure_at_the_head(self):
+        for case in ("again", "mixed"):
+            with self.subTest(case=case):
+                self.check_retry_backoff(case)
+
+    def check_retry_backoff(self, case):
+        node, ex, manifest, job = self.queued_exchange(case)
+        from fertile_finance.runtime.research.events import Event, View
+        from fertile_finance.runtime.research.ledger import Ledger
+
+        now = int(time.time())
+        claim = Event.claim(job, "b" * 32, 0, now - 5, 30, "cpu")
+        put = ex.outputs.put
+
+        def lost(name, payload):
+            put(name, payload)
+            raise OSError("lost reply")
+
+        with closing(Ledger(ex, None)) as ledger:
+            ledger.event(self.key, claim)
+            with (
+                patch.object(time, "time", return_value=now - 4),
+                patch.object(ex.outputs, "put", side_effect=lost),
+            ):
+                self.assertFalse(ledger.flush(manifest, now - 4))
+            ledger.event(self.key, claim.step("yielded", now - 3))
+            data = config.encode({"synthetic": True})
+            ledger.enqueue(self.key, "v2-result-" + config.digest(data) + ".json", data)
+        node.account(bind=True, runtime=True)
+        first = f"v2-event-{self.key}-{claim.key}.json"
+        row = 1 if case == "again" else 2
+
+        def retry():
+            def offline(name, payload):
+                if name == first and case == "mixed":
+                    return put(name, payload)
+                raise OSError("offline")
+
+            with (
+                closing(Ledger(ex, None)) as ledger,
+                patch.object(ex.outputs, "put", side_effect=offline),
+            ):
+                self.assertFalse(ledger.flush(manifest, int(time.time())))
+
+        original = self.check_interrupted_delivery(
+            node,
+            retry,
+            [
+                f"UPDATE outbox SET failures=failures+1 WHERE id={row}",
+                f"UPDATE outbox SET failures=failures-1 WHERE id={row}",
+                f"UPDATE outbox SET after={now - 5} WHERE id={row}",
+                f"UPDATE outbox SET after={now + 300} WHERE id={row}",
+                f"UPDATE outbox SET sent=1 WHERE id={row}",
+                "UPDATE outbox SET sent=1 WHERE id=3",
+                f"UPDATE outbox SET after={now + 2},failures=1 WHERE id=3",
+                "UPDATE outbox SET payload=x'01' WHERE id=1",
+                "UPDATE charges SET cpu_ms=0",
+            ],
+        )
+        intent = record(node.home / "accounting.json")
+        self.assertEqual(intent["pending"], [1, 1, now - 2])
+        self.assertLessEqual(intent["deadline"] - intent["started"], 120)
+
+        def operation(role, name):
+            return research_bridge.reconcile(role, ex) if name == "reconcile" else {}
+
+        with (
+            patch.object(View, "read", return_value=SimpleNamespace(status="queued")),
+            patch.object(recovery, "bridge", side_effect=operation),
+            patch.object(ex.outputs, "put", side_effect=AssertionError("unexpected send")),
+        ):
+            receipt = ex.outputs.root / first
+            raw = receipt.read_bytes()
+            receipt.write_bytes(b"other")
+            with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                recovery.reconcile(node)
+            receipt.write_bytes(raw)
+            self.assertEqual(recovery.reconcile(node)["status"], "reconciled")
+        db = node.root / "charges.sqlite"
+        self.assertEqual(db.read_bytes(), original)
+        with closing(sqlite3.connect(db)) as handle:
+            rows = handle.execute("SELECT sent,failures FROM outbox ORDER BY id").fetchall()
+            self.assertEqual(
+                rows, [(0, 2), (0, 0), (0, 0)] if row == 1 else [(1, 1), (0, 1), (0, 0)]
+            )
+            self.assertEqual(handle.execute("SELECT state FROM charges").fetchall(), [("yielded",)])
+            self.assertEqual(handle.execute("SELECT count(*) FROM reveals").fetchone(), (0,))
+        self.assertFalse(cycle.connected(node))
+        self.assertFalse(service.report(node)["accounting_pending"])
+
+    def test_retry_before_the_previous_delay_or_on_another_request_is_refused(self):
+        node, ex, manifest, job = self.queued_exchange("early")
+        from fertile_finance.runtime.research.events import Event
+        from fertile_finance.runtime.research.ledger import Ledger
+
+        now = int(time.time())
+        with (
+            closing(Ledger(ex, None)) as ledger,
+            patch.object(ex.outputs, "put", side_effect=OSError("offline")),
+        ):
+            ledger.event(self.key, Event.claim(job, "b" * 32, 0, now, 30, "cpu"))
+            self.assertFalse(ledger.flush(manifest, now + 120))
+            ledger.event("f" * 64, Event.claim(job, "b" * 32, 0, now, 30, "cpu"))
+        node.account(bind=True, runtime=True)
+        accounting.begin(node, self.key)
+        intent = accounting.interrupted(node)
+        db = node.root / "charges.sqlite"
+        original = db.read_bytes()
+        for index in (1, 2):
+            with closing(sqlite3.connect(db)) as handle, handle:
+                handle.execute(
+                    "UPDATE outbox SET failures=failures+1,after=? WHERE id=?",
+                    (int(time.time()) + (4 if index == 1 else 2), index),
+                )
+            with self.assertRaisesRegex(Blocked, "account_changed"):
+                accounting.audit(node, intent)
+            db.write_bytes(original)
+
+    def test_expired_acceptance_needs_the_actual_lease_or_control_and_absent_receipt(self):
+        for case in ("lease", "pause"):
+            with self.subTest(case=case):
+                self.check_expired_acceptance(case)
+
+    def check_expired_acceptance(self, case):
+        node, ex, manifest, job = self.queued_exchange(case)
+        from fertile_finance.core.study_request import Control, Directive
+        from fertile_finance.runtime.research.events import Event, View
+        from fertile_finance.runtime.research.ledger import Ledger
+
+        now = int(time.time())
+        renewed = now - (47 if case == "lease" else 8)
+        claim = Event.claim(job, "b" * 32, 0, renewed - 26, 30, "cpu")
+        with closing(Ledger(ex, None)) as ledger:
+            ledger.event(self.key, claim)
+            event = claim.step("renewed", renewed)
+            ledger.event(self.key, event)
+            for kind in ("checkpoint", "completed"):
+                event = event.step(kind, renewed + 1, result="a" * 64, elapsed_ms=12)
+                ledger.event(self.key, event)
+            self.assertTrue(ledger.flush(manifest, now))
+            event = event.step("accepted", renewed + 1, result="a" * 64)
+            ledger.event(self.key, event)
+            ledger.account(event.attempt, 7, 0)
+        node.account(bind=True, runtime=True)
+        active = ex.directive.return_value
+        change = Control(1, "pause", 0, now)
+        paused = Directive(1, "paused", 1, 2, (change,))
+        if case == "pause":
+            ex.directive.return_value = paused
+
+        def retry():
+            with closing(Ledger(ex, None)) as ledger:
+                self.assertTrue(ledger.flush(manifest, int(time.time())))
+
+        original = self.check_interrupted_delivery(
+            node,
+            retry,
+            [
+                "UPDATE charges SET state='pending_acceptance'",
+                "UPDATE charges SET state='accepted'",
+                "UPDATE charges SET cpu_ms=0",
+                "UPDATE charges SET elapsed_ms=0",
+                "UPDATE outbox SET sent=0 WHERE id=5",
+                "UPDATE outbox SET sent=1 WHERE id=5",
+                "UPDATE outbox SET sent=0 WHERE id=2",
+                "UPDATE outbox SET after=after+1 WHERE id=5",
+            ],
+        )
+
+        def operation(role, name):
+            return research_bridge.reconcile(role, ex) if name == "reconcile" else {}
+
+        with (
+            patch.object(View, "read", return_value=SimpleNamespace(status="queued")),
+            patch.object(recovery, "bridge", side_effect=operation),
+            patch.object(ex.outputs, "put", side_effect=AssertionError("unexpected send")),
+        ):
+            receipt = ex.outputs.root / f"v2-event-{self.key}-{event.key}.json"
+            for data in (config.encode(asdict(event)), b"other"):
+                receipt.write_bytes(data)
+                with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                    recovery.reconcile(node)
+            receipt.unlink()
+            if case == "pause":
+                # The claim itself expired, but the actual renewal did not.
+                for control in (
+                    active,
+                    replace(paused, changes=(replace(change, created=now + 500),)),
+                    replace(paused, changes=(replace(change, observed=(event.key,)),)),
+                ):
+                    ex.directive.return_value = control
+                    with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                        recovery.reconcile(node)
+                ex.directive.return_value = paused
+            self.assertEqual(recovery.reconcile(node)["status"], "reconciled")
+        db = node.root / "charges.sqlite"
+        self.assertEqual(db.read_bytes(), original)
+        with closing(sqlite3.connect(db)) as handle:
+            self.assertEqual(handle.execute("SELECT sent FROM outbox WHERE id=5").fetchone(), (-1,))
+            self.assertEqual(
+                handle.execute("SELECT state,cpu_ms FROM charges").fetchall(), [("expired", 7)]
+            )
+            self.assertEqual(handle.execute("SELECT count(*) FROM reveals").fetchone(), (0,))
+        self.assertFalse(cycle.connected(node))
+        self.assertFalse(service.report(node)["accounting_pending"])
 
     def check_delivery_retry(self, point):
         node = self.bound_worker(point)

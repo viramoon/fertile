@@ -5,6 +5,7 @@ import hashlib
 import os
 from pathlib import Path
 import sqlite3
+import time
 
 from research_service_config import (
     Blocked,
@@ -68,26 +69,37 @@ def custody(role):
         yield
 
 
-def begin(role, key):
+MAX_TURN = 1800 + 300
+
+
+def begin(role, key, *, deadline=None):
     pending = role.home / "accounting.json"
     check(not os.path.lexists(pending), "account_unsealed")
     confirmed = role.account(runtime=True, strict=True)
     check(confirmed == record(role.home / "account.json"), "account_unsealed")
     # Ledger.flush visits the pending suffix of one request in id order and
-    # stops on its first unsuccessful delivery. Keep its original boundary.
+    # stops on its first unsuccessful delivery. Only the original head can
+    # have a previous retry. Later pending rows must still have zero counters.
     with readonly(role.root / "charges.sqlite") as db:
         first = db.execute(
-            "SELECT min(id) FROM outbox WHERE digest=? AND sent=0", (key,)
-        ).fetchone()[0]
+            "SELECT id,failures,after FROM outbox WHERE digest=? AND sent=0 ORDER BY id LIMIT 1",
+            (key,),
+        ).fetchone()
+    started = int(time.time())
+    if deadline is None:
+        deadline = started + MAX_TURN
+    check(started <= deadline <= started + MAX_TURN, "operation_timeout")
     save(
         pending,
         {
-            "schema": "research-accounting.v1",
+            "schema": "research-accounting.v2",
             "owner": role.marker(),
             "checkpoint": digest(encode(checkpoint(role))),
             "exchange": digest(encode([role.role, role.transport()])),
             "request": key,
-            "pending_from": first,
+            "pending": first,
+            "started": started,
+            "deadline": deadline,
             "before": digest(encode(confirmed)),
         },
     )
@@ -98,10 +110,12 @@ def interrupted(role):
     check(record(role.root / ".role-volume") == role.marker(), "volume_changed")
     intent = record(role.home / "accounting.json")
     check(
-        intent.get("schema") == "research-accounting.v1"
+        intent.get("schema") == "research-accounting.v2"
         and intent["owner"] == role.marker()
         and intent["checkpoint"] == digest(encode(checkpoint(role)))
         and (intent["request"] == "" or KEY.fullmatch(intent["request"]))
+        and type(intent["started"]) is type(intent["deadline"]) is int
+        and 0 < intent["started"] <= intent["deadline"] <= intent["started"] + MAX_TURN
         and digest(encode(record(role.home / "account.json")))
         in (intent["before"], intent.get("after")),
         "account_unsealed",
@@ -149,55 +163,108 @@ def recover_confirmed(role, *, home_locked=False):
         commit(role, intent, current)
 
 
-def audit(role, intent):
-    """Verify the settled prefix and only a provable FIFO delivery advance.
+def written_by(ledger, intent):
+    """The interrupted turn cannot acquire new evidence merely by waiting."""
+    # Finance uses the synchronous rollback journal. Bound the SQLite write
+    # by its file timestamp as well as the scheduler's original cutoff.
+    return min(int(time.time()), private(ledger).st_mtime_ns // 10**9, intent["deadline"])
 
-    Called under the Finance root lock before and after the independent
-    remote read. This never writes SQLite, retries uploads or creates jobs.
-    """
+
+def deliveries(db, prior, intent, through):
+    """Reconstruct every old retry field. Return only settled acceptance changes."""
+    key = intent["request"]
+    head: list[int] | None = intent["pending"]
+    check(
+        head is None
+        or (
+            isinstance(head, list)
+            and len(head) == 3
+            and all(type(v) is int and v >= 0 for v in head)
+            and head[0] > 0
+            and bool(head[1]) == bool(head[2])
+        ),
+        "account_changed",
+    )
+    first, failures, earliest = head or (None, 0, 0)
+    reached = False
+    gap = False
+    previous = hashlib.sha256()
+    accepted = {}
+    rows = db.execute("SELECT id,digest,sent,failures,after,name,payload FROM outbox ORDER BY id")
+    for position, (index, request, sent, count, after, name, data) in enumerate(rows):
+        old = position < prior[0]
+        if not old:
+            check(request == key, "account_changed")
+        if old and (request != key or first is None or index < first):
+            check(request != key or sent != 0, "account_changed")
+            previous.update(encode([sent, count, after]))
+            continue
+        if index == first:
+            check(old, "account_changed")
+            reached = True
+        before = (failures, earliest) if index == first else (0, 0)
+        if old:
+            previous.update(encode([0, *before]))
+        check(
+            type(count) is type(after) is type(sent) is int
+            and sent in (-1, 0, 1)
+            and not (gap and sent),
+            "account_changed",
+        )
+        if (count, after) != before:
+            # Ledger.flush timestamps the attempt before the transfer, adds
+            # exactly one failure, then returns immediately without sending.
+            failed_at = after - min(3600, 2 ** min(12, before[0] + 1))
+            check(
+                not gap
+                and sent == 0
+                and count == before[0] + 1
+                and max(intent["started"], earliest) <= failed_at <= through,
+                "account_changed",
+            )
+        gap = sent == 0
+        if sent:
+            check(earliest <= intent["deadline"], "account_changed")
+            event = decode(data) if name.startswith("v2-event-") else {}
+            if sent == -1:
+                check(
+                    event.get("kind") == "accepted" and max(intent["started"], earliest) <= through,
+                    "account_changed",
+                )
+            if old and event.get("kind") == "accepted":
+                attempt = event["attempt"]
+                check(attempt not in accepted, "account_changed")
+                accepted[attempt] = "accepted" if sent == 1 else "expired"
+    check((first is None or reached) and previous.hexdigest() == prior[2], "account_changed")
+    return accepted
+
+
+def audit(role, intent):
+    """Called under the Finance lock before and after the independent remote audit."""
     current = role.account(runtime=True)
     if "after" in intent:
         check(digest(encode(current)) == intent["after"], "account_unsealed")
         return current
     prior = record(role.home / "account.json")["history"]
-    first = intent["pending_from"]
-    check(first is None or type(first) is int and first > 0, "account_changed")
-    key = intent["request"]
-    delivered = set()
-    with readonly(role.root / "charges.sqlite") as db:
+    ledger = role.root / "charges.sqlite"
+    with readonly(ledger) as db:
+        accepted = deliveries(db, prior["outbox"], intent, written_by(ledger, intent))
+        # Both delivery and expiry close the exact matching reservation in
+        # one transaction. Only the bridge can prove the remote disposition.
         previous = hashlib.sha256()
-        gap = False
-        for index, request, sent, failures, after, name, data in db.execute(
-            "SELECT id,digest,sent,failures,after,name,payload FROM outbox ORDER BY id LIMIT ?",
-            (prior["outbox"][0],),
-        ):
-            # Reconstruct the exact old delivery digest. All previously sent
-            # rows, failed-attempt metadata and other requests stay unchanged.
-            if request == key and first is not None and index >= first:
-                check(sent in (0, 1) and not (gap and sent), "account_changed")
-                if sent and name.startswith("v2-event-"):
-                    event = decode(data)
-                    if event["kind"] == "accepted":
-                        check(event["attempt"] not in delivered, "account_changed")
-                        delivered.add(event["attempt"])
-                gap = sent == 0
-                sent = 0
-            previous.update(encode([sent, failures, after]))
-        check(previous.hexdigest() == prior["outbox"][2], "account_changed")
-
-        # A delivered acceptance also finishes its matching local reservation
-        # atomically. No other change of a settled charge is permitted.
-        previous = hashlib.sha256()
-        for request, attempt, state in db.execute(
-            "SELECT digest,attempt,state FROM charges ORDER BY rowid LIMIT ?",
-            (prior["charges"][0],),
-        ):
-            if attempt in delivered:
-                check(request == key and state == "accepted", "account_changed")
-                delivered.remove(attempt)
+        rows = db.execute("SELECT digest,attempt,state FROM charges ORDER BY rowid")
+        for position, (request, attempt, state) in enumerate(rows):
+            if position >= prior["charges"][0]:
+                check(request == intent["request"], "account_changed")
+                continue
+            if attempt in accepted:
+                check(
+                    request == intent["request"] and state == accepted.pop(attempt),
+                    "account_changed",
+                )
                 state = "pending_acceptance"
             previous.update(encode([state]))
-        check(not delivered and previous.hexdigest() == prior["charges"][2], "account_changed")
+        check(not accepted and previous.hexdigest() == prior["charges"][2], "account_changed")
     return current
 
 

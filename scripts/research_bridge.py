@@ -13,6 +13,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from research_account import interrupted, written_by
 from research_service_config import (
     Blocked,
     DRIVES,
@@ -208,6 +209,42 @@ def check_costs(db):
             )
 
 
+def acceptance(db, events, event, sent, manifest, directive, through):
+    """Match a terminal intent with its charge and, for -1, the actual failed lease."""
+    charge = db.execute(
+        "SELECT state,elapsed_ms,cached FROM charges WHERE digest=? AND attempt=?",
+        (manifest.request.key, event.attempt),
+    ).fetchone()
+    expected = {-1: "expired", 0: "pending_acceptance", 1: "accepted"}[sent]
+    check(charge == (expected, event.elapsed_ms, event.cached), "audit_conflict")
+    if sent != -1:
+        return
+    # Finance first reads back the acceptance and only then considers
+    # expiry. Rebuild the entire same-attempt ancestry, including renewals.
+    check(
+        all(e.sequence == i and delivered == 1 for i, (e, delivered) in enumerate(events[:-1]))
+        and event.at <= through
+        and all(event.key not in change.observed for change in directive.changes),
+        "audit_conflict",
+    )
+    chain = [e for e, _ in events]
+    end = manifest.request.expires_at
+    attempt = research("events").Attempt.rebuild(chain, through, directive, end)
+    check(attempt.last == event, "audit_conflict")
+    # Ledger.deadline uses the last renewal, even for a stale chain. Do
+    # not open a writable Ledger or infer expiry from today's wall clock.
+    lease = next(e for e in reversed(chain) if e.kind in {"claimed", "renewed"})
+    changed = (
+        directive.revision > event.revision and directive.changes[event.revision].created <= through
+    ) or (
+        directive.revision == event.revision
+        and directive.state != "active"
+        and directive.changes
+        and directive.changes[-1].created <= through
+    )
+    check(changed or through >= min(end, lease.at + lease.lease), "audit_conflict")
+
+
 def reconcile(role, ex):
     """Read back every witnessed exchange prefix before allowing a cold recovery."""
     ids = role.transport()
@@ -224,8 +261,11 @@ def reconcile(role, ex):
         with audit_db(inbox) as db:
             known.update(key for (key,) in db.execute("SELECT digest FROM requests"))
     charges = role.root / "charges.sqlite"
+    through = int(time.time())
     if charges.exists():
         private(charges)
+        if os.path.lexists(role.home / "accounting.json"):
+            through = written_by(charges, interrupted(role))
         with audit_db(charges) as db:
             check_costs(db)
             if role.replica and inbox is None:
@@ -262,9 +302,10 @@ def reconcile(role, ex):
             if charges.exists():
                 with audit_db(charges) as db:
                     claims = {}
-                    attempts = set()
+                    attempts = {}
                     for name, payload, sha, sent, failures, after in db.execute(
-                        "SELECT name,payload,hash,sent,failures,after FROM outbox WHERE digest=?",
+                        "SELECT name,payload,hash,sent,failures,after FROM outbox "
+                        "WHERE digest=? ORDER BY id",
                         (key,),
                     ):
                         check(
@@ -278,10 +319,9 @@ def reconcile(role, ex):
                             and after >= 0,
                             "audit_conflict",
                         )
-                        expired = False
+                        terminal = None
                         if name.startswith("v2-event-"):
                             event = research("events").Event.load(decode(payload))
-                            expired = event.kind == "accepted" and sent == -1
                             check(
                                 name == f"v2-event-{key}-{event.key}.json"
                                 and event.job.release == m.key
@@ -290,7 +330,9 @@ def reconcile(role, ex):
                                 == ("holdout" if role.role == "evaluator" else "candidate"),
                                 "audit_conflict",
                             )
-                            attempts.add(event.attempt)
+                            chain = attempts.setdefault(event.attempt, [])
+                            check(not chain or chain[-1][0].kind != "accepted", "audit_conflict")
+                            chain.append((event, sent))
                             if event.kind == "claimed":
                                 check(event.attempt not in claims, "audit_conflict")
                                 claims[event.attempt] = (
@@ -298,12 +340,18 @@ def reconcile(role, ex):
                                     event.device,
                                     event.job.experiment,
                                 )
-                        check(sent != -1 or expired, "audit_conflict")
+                            if event.kind == "accepted":
+                                terminal = (chain, event)
+                        else:
+                            check(name == f"v2-result-{sha}.json", "audit_conflict")
+                        check(sent != -1 or terminal is not None, "audit_conflict")
                         other = ex.outputs.get(name)
                         check(
-                            (other is None and sent != 1) or other == payload,
+                            (other is None and sent != 1) or (sent != -1 and other == payload),
                             "audit_conflict",
                         )
+                        if terminal:
+                            acceptance(db, *terminal, sent, m, remote, through)
                     charges_by_attempt = {
                         attempt: (started, device, experiment)
                         for attempt, started, device, experiment in db.execute(
@@ -312,7 +360,8 @@ def reconcile(role, ex):
                         )
                     }
                     check(
-                        claims == charges_by_attempt and attempts == claims.keys(), "audit_conflict"
+                        claims == charges_by_attempt and attempts.keys() == claims.keys(),
+                        "audit_conflict",
                     )
             if inbox:
                 with audit_db(inbox) as db:
