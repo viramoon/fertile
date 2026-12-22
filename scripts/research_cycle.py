@@ -2,6 +2,7 @@
 
 from collections import Counter
 from configparser import Error as ConfigError
+from functools import partial
 from pathlib import Path
 import os
 import sqlite3
@@ -24,7 +25,7 @@ from research_service_config import (
     record,
     save,
 )
-from research_signals import admission, observe, sample
+from research_signals import admission, authorization, observe, sample
 
 
 def stored(path, fallback):
@@ -56,7 +57,9 @@ def wait_idle(role):
             time.sleep(0.1)
 
 
-def invoke(role, command, *, timeout, stop, heartbeat=None, interval=10):
+def invoke(
+    role, command, *, timeout, stop, heartbeat=None, interval=10, authorize=None, account=False
+):
     argv, env = command
     due = time.monotonic() + interval
     deadline = time.monotonic() + timeout
@@ -64,8 +67,19 @@ def invoke(role, command, *, timeout, stop, heartbeat=None, interval=10):
         with locked(role.home / "active", shared=True) as activity:
             expected = research_process.generation(role.home)
             check(not stop(), "stopping")
+            until = authorize() if authorize else 0
             child = subprocess.Popen(
-                [sys.executable, "-I", "-B", "-S", research_process.__file__, expected, *argv],
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-S",
+                    research_process.__file__,
+                    expected,
+                    str(until),
+                    "account" if account else "read",
+                    *argv,
+                ],
                 env=env,
                 cwd=role.home,
                 stdin=subprocess.PIPE,
@@ -83,15 +97,33 @@ def invoke(role, command, *, timeout, stop, heartbeat=None, interval=10):
                     break
                 except subprocess.TimeoutExpired:
                     check(not stop(), "stopping")
-                    if heartbeat and time.monotonic() >= due:
-                        heartbeat()
+                    if heartbeat and (
+                        time.monotonic() >= due or (until and until - time.time() < 2)
+                    ):
+                        try:
+                            heartbeat()
+                        except (Blocked, OSError, subprocess.SubprocessError):
+                            if authorize:
+                                authorize()
+                                check(time.time() < until - 0.1, "signals_stale")
+                            raise
                         due = time.monotonic() + interval
+                    if authorize:
+                        refreshed = authorize()
+                        if refreshed != until and child.stdin is not None:
+                            check(time.time() < until, "signals_stale")
+                            os.write(child.stdin.fileno(), refreshed.to_bytes(8, "big"))
+                            until = refreshed
         finally:
             # EOF is also delivered on SIGKILL or abrupt scheduler shutdown.
             if child.stdin is not None:
                 child.stdin.close()
             child.wait(timeout=8)
         check(not stop(), "stopping")
+        check(child.returncode != research_process.EXPIRED, "signals_stale")
+        if authorize:
+            authorize()
+            check(time.time() < until, "signals_stale")
         check(output.tell() <= 4 * 1024**2, "oversized_response")
         output.seek(0)
         raw = output.read()
@@ -127,6 +159,8 @@ def invoke(role, command, *, timeout, stop, heartbeat=None, interval=10):
                 "missing_publication",
                 "stopped",
                 "bridge_inputs",
+                "account_changed",
+                "account_missing",
             }:
                 raise Blocked(code)
             raise Blocked("transport_or_inputs")
@@ -149,7 +183,15 @@ def bridge(role, op, key="", stop=lambda: False):
         "OPENBLAS_NUM_THREADS": "1",
         "OMP_NUM_THREADS": "1",
     }
-    return invoke(role, (argv, env), timeout=360, stop=stop)
+    authorize = None
+    if op in {"read", "connect", "projection", "reconcile", "recovery-permission"}:
+        keys = [key] if key else role.approvals()
+        ids = role.transport()
+
+        authorize = partial(authorization, role, keys, ids, work=op == "projection")
+        authorize()
+
+    return invoke(role, (argv, env), timeout=360, stop=stop, authorize=authorize)
 
 
 def finance(role, op, *args, stop, heartbeat=None):
@@ -164,10 +206,30 @@ def finance(role, op, *args, stop, heartbeat=None):
         policy = record(role.policy)
         timeout = min(1800, policy["attempt_seconds"]) + 300
         interval = max(1, min(10, policy["max_sample_age"] // 3))
-    return invoke(role, cmd, timeout=timeout, stop=stop, heartbeat=heartbeat, interval=interval)
+    authorize = None
+    if op in research.TRANSFER_OPS and "--request" in args:
+        key = args[args.index("--request") + 1]
+        ids = role.transport()
+
+        authorize = partial(authorization, role, [key], ids, work=op != "inspect")
+
+    account = op in {"worker", "sync"} and role.role in {"worker", "evaluator"}
+    if account:
+        role.account(runtime=True)
+    return invoke(
+        role,
+        cmd,
+        timeout=timeout,
+        stop=stop,
+        heartbeat=heartbeat,
+        interval=interval,
+        authorize=authorize,
+        account=account,
+    )
 
 
 def qualify(role, online=False, *, write=False, stop=lambda: False):
+    check(not (role.home / "accounting.json").exists(), "account_unsealed")
     role.locations()
     bridge(role, "runtime", stop=stop)
     ids = role.transport()
@@ -463,6 +525,7 @@ def cycle(role, interrupted=lambda: False):
         save(status, state)
         try:
             check(not (role.home / "recovery.json").exists(), "reconciliation_required")
+            check(not (role.home / "accounting.json").exists(), "account_unsealed")
             ids = role.transport()
             check(connection(role, ids) == enabled["exchange"], "drive_changed")
             # Stops do not require usable grants, approval, healthy inputs or a

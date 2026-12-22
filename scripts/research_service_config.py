@@ -1,7 +1,7 @@
 """Owner-only inputs for the opt-in research scheduler. No trading configuration."""
 
 from configparser import ConfigParser
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from dataclasses import asdict, dataclass
 import fcntl
 import hashlib
@@ -346,20 +346,32 @@ class Profile:
         check(record(self.root / ".role-volume") == self.marker(), "volume_changed")
         self.account()
 
-    def account(self, *, bind=False):
+    def account(self, *, bind=False, runtime=False):
         if self.role not in ("worker", "evaluator"):
             return
+        from research_account import validate
+
         marker = self.home / "account.json"
-        if not bind and not marker.exists():
+        bound = self.root / ".account"
+        if not marker.exists() and not bind:
+            check(not runtime and not bound.exists(), "account_missing")
             return
         ledger = self.root / "charges.sqlite"
         check(ledger.is_file(), "account_missing")
         info = private(ledger)
         identity = {"inode": info.st_ino, "device": info.st_dev}
-        if marker.exists():
-            check(record(marker) == identity, "account_changed")
-        elif bind:
-            save(marker, identity)
+        previous = record(marker) if marker.exists() else None
+        if previous is not None:
+            check(previous["identity"] == identity, "account_changed")
+        if bound.exists():
+            check(previous and record(bound) == identity, "account_changed")
+        current = validate(
+            ledger, previous, runtime=runtime, writing=(self.home / "accounting.json").exists()
+        )
+        if bind:
+            save(marker, {"identity": identity, **current})
+            if not bound.exists():
+                save(bound, identity)
 
     def marker(self):
         return {"role": self.role, "owner": digest(str(self.home).encode())}
@@ -490,8 +502,10 @@ def initialize(args):
     identity = role.identity()
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     private(home, directory=True)
-    with locked(home):
+    with ExitStack() as stack:
+        stack.enter_context(locked(home))
         profile = home / "profile.json"
+        pending = home / "initializing.json"
         expected = {
             "schema": "research-service.v1",
             "profile": role.fields(),
@@ -499,8 +513,17 @@ def initialize(args):
         }
         if profile.exists():
             check(record(profile) == expected, "already_configured")
+            check(record(role.root / ".role-volume") == role.marker(), "volume_changed")
+            if pending.exists():
+                check(record(pending) == expected, "already_configured")
+                pending.unlink()
+                flush(home)
             return
-        check(not any(home.iterdir()), "home_not_empty")
+        retry = pending.exists()
+        if retry:
+            check(record(pending) == expected, "initialization_in_progress")
+        else:
+            check(not any(home.iterdir()), "home_not_empty")
         if role.registry:
             private(role.registry / "research-v2", directory=True)
         if role.source:
@@ -512,21 +535,40 @@ def initialize(args):
             )
         if args.policy:
             private(role.policy)
-        if role.root.parent != home:
-            private(role.root, directory=True)
-            check(not any(role.root.iterdir()), "state_not_empty")
         if role.grants.parent != home:
             private(role.grants, directory=True)
-        for directory in (role.root, role.grants, home / "intent", home / "active"):
+        local = role.root.parent == home
+        if local:
+            if not retry:
+                save(pending, expected)
+            role.root.mkdir(mode=0o700, exist_ok=retry)
+        private(role.root, directory=True)
+        # Different homes have independent locks. Only the shared volume can
+        # serialize the empty check and the complete, durable owner binding.
+        stack.enter_context(locked(role.root))
+        volume = role.root / ".role-volume"
+        entries = set(role.root.iterdir())
+        if entries:
+            check(
+                retry and entries == {volume} and record(volume) == role.marker(),
+                "state_not_empty",
+            )
+        if not local and not retry:
+            save(pending, expected)
+        if not entries:
+            save(volume, role.marker())
+        for directory in (role.grants, home / "intent", home / "active"):
             if directory.parent == home:
-                directory.mkdir(mode=0o700)
-        if not args.policy and role.role != "observer":
+                directory.mkdir(mode=0o700, exist_ok=retry)
+                private(directory, directory=True)
+        if not args.policy and role.role != "observer" and not role.policy.exists():
             save(role.policy, DEFAULT_POLICY)
         if role.replica:
-            (home / "projection/research-v2").mkdir(mode=0o700, parents=True)
-        save(role.root / ".role-volume", role.marker())
+            (home / "projection/research-v2").mkdir(mode=0o700, parents=True, exist_ok=retry)
         role.locations()
         save(profile, expected)
+        pending.unlink()
+        flush(home)
 
 
 def load(home, *, verify=True, control_only=False):

@@ -261,6 +261,7 @@ def report(role):
         "status": state.get("status", "starting") if enabled else "disabled",
         "sample_age_s": int(time.time()) - observed if observed else None,
         "reconciliation_required": (role.home / "recovery.json").exists(),
+        "backup_in_progress": (role.home / "backup.json").exists(),
     }
 
 

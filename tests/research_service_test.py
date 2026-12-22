@@ -4,7 +4,9 @@ from contextlib import closing
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import json
+import multiprocessing
 import os
+import signal
 from pathlib import Path
 import shutil
 import sqlite3
@@ -19,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import research
 import research_bridge
+import research_service_config as config
 import research_signal_export as exporter
 import research_cycle as cycle
 import research_recovery as recovery
@@ -776,6 +779,360 @@ invoke(SimpleNamespace(home=Path.cwd()),([sys.executable, '-I', '-B', '-c', *sys
             node.signals.chmod(0o660)
             with self.assertRaisesRegex(Blocked, "monitor_permissions"):
                 observe(node, self.key, self.ids)
+
+    def test_same_inode_ledger_rollback_and_missing_tables_never_reopen_for_writes(
+        self,
+    ):
+        node = self.make()
+        self.allow(node)
+        sys.path.insert(0, str(ROOT / "finance/python"))
+        self.addCleanup(sys.path.pop, 0)
+        from fertile_finance.runtime.research.ledger import Ledger
+        from fertile_finance.runtime.research.exchange import Exchange
+        from fertile_finance.runtime.research.storage import Local
+
+        ledger = node.root / "charges.sqlite"
+        with closing(Ledger(Exchange.connect(Local(node.root), node.drive, None), None)) as account:
+            before = ledger.read_bytes()
+            with account.db:
+                account.db.execute(
+                    "INSERT INTO charges VALUES(?,?,?,?,NULL,?,NULL,?,NULL,NULL)",
+                    ("a" * 64, self.key, int(time.time()), "cpu", "claimed", "e" * 64),
+                )
+        node.account(bind=True)
+        accepted = ledger.read_bytes()
+        inode = ledger.stat().st_ino
+        damaged = [b"", before]
+        for statement in (
+            "DROP TABLE checks",
+            "UPDATE charges SET started=0",
+            "UPDATE charges SET state='accepted'",
+        ):
+            with closing(sqlite3.connect(ledger)) as db, db:
+                db.execute(statement)
+            damaged.append(ledger.read_bytes())
+            ledger.write_bytes(accepted)
+        for image in damaged:
+            ledger.write_bytes(image)
+            self.assertEqual(ledger.stat().st_ino, inode)
+            with self.assertRaisesRegex(Blocked, "account_changed"):
+                service.enable(node, True)
+            with self.assertRaisesRegex(Blocked, "account_changed"):
+                research_bridge.launch(node.home, "gate", "")
+            with self.assertRaisesRegex(Blocked, "account_changed"):
+                recovery.archive(node, "backup", self.backups / "lost", self.anchor)
+            self.assertEqual(ledger.read_bytes(), image)
+            self.assertFalse(cycle.connected(node))
+        ledger.write_bytes(accepted)
+        node.locations()
+        (node.home / "account.json").rename(node.home / "lost")
+        with self.assertRaisesRegex(Blocked, "account_missing"):
+            node.locations()
+
+    def test_guardian_loss_reaps_transfers_before_stop_and_restart(self):
+        self.check_supervisor_loss("guardian")
+
+    def test_outer_supervisor_loss_still_waits_for_the_inner_guardian(self):
+        self.check_supervisor_loss("outer")
+
+    def check_supervisor_loss(self, target):
+        node = self.make()
+        save(node.home / "enabled.json", {"enabled": True, "mode": "foreground"})
+        transfer = """
+from pathlib import Path
+import os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path("transfer").write_text(str(os.getpid()))
+for _ in range(500):
+    if Path("resume").exists():
+        Path("uploaded").touch()
+        break
+    time.sleep(0.02)
+"""
+        engine = """
+from pathlib import Path
+import os, subprocess, sys
+Path("guardian").write_text(str(os.getppid()))
+subprocess.run([sys.executable, "-I", "-B", "-c", sys.argv[1]], check=True)
+"""
+        controller = """
+import os, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+from research_cycle import invoke, subprocess
+start = subprocess.Popen
+def capture(*args, **kwargs):
+    child = start(*args, **kwargs)
+    Path("outer").write_text(str(child.pid))
+    return child
+subprocess.Popen = capture
+invoke(SimpleNamespace(home=Path.cwd()), ([sys.executable, "-I", "-B", "-c", *sys.argv[2:]], {"PATH":os.defpath}), timeout=20, stop=lambda: False)
+"""
+        with subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                controller,
+                str(ROOT / "scripts"),
+                engine,
+                transfer,
+            ],
+            cwd=node.home,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ) as parent:
+            ready = node.home / "transfer"
+            try:
+                limit = time.monotonic() + 7
+                while (not ready.exists() or not ready.read_text()) and time.monotonic() < limit:
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists())
+                pid = int(ready.read_text())
+                guardian = int((node.home / target).read_text())
+                self.assertEqual(os.getpgid(guardian), guardian)
+                self.assertNotIn(guardian, (os.getpid(), parent.pid))
+                os.kill(guardian, signal.SIGKILL)
+                parent.wait(timeout=4)
+            finally:
+                if parent.poll() is None:
+                    parent.kill()
+        self.assertEqual(service.stop(node)["status"], "stopped")
+        (node.home / "resume").touch()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertFalse((node.home / "uploaded").exists())
+        with patch.object(service, "qualify"):
+            service.enable(node, True)
+        self.assertEqual(service.stop(node)["status"], "stopped")
+
+    def test_deadline_precedes_heartbeat_and_allows_real_renewal(self):
+        node = self.make()
+        task = """
+from pathlib import Path
+import sys, time
+Path("executing").touch()
+time.sleep(float(sys.argv[1]))
+Path("result").touch()
+print("{}")
+"""
+
+        def run(deadline, seconds):
+            return cycle.invoke(
+                node,
+                (
+                    [sys.executable, "-I", "-B", "-c", task, str(seconds)],
+                    {"PATH": os.defpath},
+                ),
+                timeout=8,
+                stop=lambda: False,
+                interval=10,
+                authorize=deadline,
+            )
+
+        until = int(time.time()) + 2
+        with self.assertRaisesRegex(Blocked, "signals_stale"):
+            run(lambda: until, 3)
+        self.assertTrue((node.home / "executing").exists())
+        self.assertFalse((node.home / "result").exists())
+        self.assertEqual(run(lambda: int(time.time()) + 3, 3.2), {})
+        self.assertTrue((node.home / "result").exists())
+
+    def test_reconciliation_requires_approval_before_read_and_again_before_commit(self):
+        node, restored = self.make(), self.make(label="restored")
+        (node.root / "observations").write_bytes(b"test")
+        snapshot = self.backups / "snapshot"
+        recovery.archive(node, "backup", snapshot, self.anchor)
+        recovery.archive(restored, "restore", snapshot, self.anchor)
+        self.allow(restored, authorized=False)
+        pending = restored.home / "recovery.json"
+        with patch.object(cycle, "invoke", return_value={"status": "compatible"}) as invoke:
+            with self.assertRaisesRegex(Blocked, "permission"):
+                recovery.reconcile(restored)
+            self.assertEqual(invoke.call_count, 1)
+            self.assertIn("runtime", invoke.call_args.args[1][0])
+            self.assertTrue(pending.exists())
+
+        self.allow(restored)
+
+        def revoke(_, cmd, **options):
+            if "reconcile" in cmd[0]:
+                self.allow(restored, authorized=False)
+            return {"status": "reconciled"}
+
+        with patch.object(cycle, "invoke", side_effect=revoke):
+            with self.assertRaisesRegex(Blocked, "permission"):
+                recovery.reconcile(restored)
+            self.assertTrue(pending.exists())
+        self.allow(restored)
+        with patch.object(cycle, "invoke", return_value={"status": "reconciled"}):
+            recovery.reconcile(restored)
+        self.assertFalse(pending.exists())
+        self.assertFalse(cycle.connected(restored))
+
+    def test_cold_backup_replays_each_interrupted_commit_boundary(self):
+        ctx = multiprocessing.get_context("fork")
+        for i, phase in enumerate(("prepared", "volume", "binding", "seal", "committed")):
+            node = self.make(label=f"origin-{i}")
+            other = self.make(label=f"other-{i}")
+            history = node.root / "observations"
+            history.write_text("synthetic")
+            snapshot = self.backups / f"snapshot-{i}"
+            anchor = self.anchor.with_name(f"latest-{i}")
+            stop_at = {
+                "prepared": node.home / "backup.json",
+                "volume": node.root / ".checkpoint",
+                "binding": node.home / "checkpoint.json",
+                "seal": anchor,
+                "committed": anchor,
+            }[phase]
+
+            def crash():
+                def partial(path, value):
+                    if path == stop_at and phase not in {"prepared", "committed"}:
+                        os._exit(77)
+                    save(path, value)
+                    if path == stop_at:
+                        os._exit(77)
+
+                with patch.object(recovery, "save", side_effect=partial):
+                    recovery.archive(node, "backup", snapshot, anchor)
+
+            process = ctx.Process(target=crash)
+            process.start()
+            process.join(timeout=10)
+            self.assertEqual(process.exitcode, 77)
+            self.assertTrue(service.report(node)["backup_in_progress"])
+            with self.assertRaisesRegex(Blocked, "backup_in_progress"):
+                service.enable(node, True)
+            with self.assertRaisesRegex(Blocked, "backup_in_progress"):
+                recovery.archive(node, "backup", self.backups / "different", anchor)
+            history.write_text("altered")
+            with self.assertRaisesRegex(Blocked, "backup_source_changed"):
+                recovery.archive(node, "backup", snapshot, anchor)
+            history.write_text("synthetic")
+            result = recovery.archive(node, "backup", snapshot, anchor)
+            self.assertEqual(result["status"], "backed_up")
+            self.assertFalse(service.report(node)["backup_in_progress"])
+            recovery.archive(other, "restore", snapshot, anchor)
+            self.assertEqual((other.root / "observations").read_text(), "synthetic")
+            recovery.resume(node, commit=True)
+            with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+                recovery.archive(other, "restore", snapshot, anchor)
+
+    def test_closed_wal_database_can_be_backed_up_and_restored(self):
+        node, other = self.make(), self.make(label="other")
+        with closing(sqlite3.connect(node.root / "charges.sqlite")) as db, db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            db.execute("CREATE TABLE charges(id INTEGER)")
+            db.execute("INSERT INTO charges VALUES(1)")
+        snapshot = self.backups / "closed"
+        recovery.archive(node, "backup", snapshot, self.anchor)
+        recovery.archive(other, "restore", snapshot, self.anchor)
+        with closing(sqlite3.connect(other.root / "charges.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT * FROM charges").fetchall(), [(1,)])
+
+    def test_interrupted_rebackup_never_resurrects_consumed_checkpoint(self):
+        node, other = self.make(), self.make(label="other")
+        history = node.root / "observations"
+        history.write_text("first")
+        old, latest = self.backups / "old", self.backups / "new"
+        recovery.archive(node, "backup", old, self.anchor)
+        recovery.resume(node, commit=True)
+        history.write_text("more")
+
+        def fail(path, value):
+            if path == self.anchor:
+                raise OSError("interrupted")
+            save(path, value)
+
+        with patch.object(recovery, "save", side_effect=fail):
+            with self.assertRaises(OSError):
+                recovery.archive(node, "backup", latest, self.anchor)
+        for snap in (old, latest):
+            with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+                recovery.archive(other, "restore", snap, self.anchor)
+        recovery.archive(node, "backup", latest, self.anchor)
+        with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+            recovery.archive(other, "restore", old, self.anchor)
+        recovery.archive(other, "restore", latest, self.anchor)
+        self.assertEqual((other.root / "observations").read_text(), "more")
+
+    def test_external_volume_single_owner_and_interrupted_initialization(self):
+        ctx = multiprocessing.get_context("fork")
+        shared = self.mkdir("shared")
+        args = ["--offline-host", "--root", str(shared)]
+        first = self.args("worker", "first", args)
+        other = self.args("worker", "other", args)
+        checked, release = ctx.Event(), ctx.Event()
+
+        def slow():
+            def pause(path, value):
+                if path == shared / ".role-volume":
+                    checked.set()
+                    if not release.wait(timeout=10):
+                        os._exit(78)
+                save(path, value)
+
+            with patch.object(config, "save", side_effect=pause):
+                initialize(first)
+
+        process = ctx.Process(target=slow)
+        process.start()
+        try:
+            self.assertTrue(checked.wait(timeout=6))
+            with self.assertRaisesRegex(Blocked, "busy"):
+                initialize(other)
+        finally:
+            release.set()
+            process.join(timeout=10)
+        self.assertEqual(process.exitcode, 0)
+        (shared / "observations").write_text("owner")
+        with self.assertRaisesRegex(Blocked, "state_not_empty"):
+            initialize(other)
+        self.assertFalse(any(other.home.iterdir()))
+        load(first.home).locations()
+        self.assertEqual((shared / "observations").read_text(), "owner")
+
+        alternate = self.mkdir("other-state")
+        second = self.args("worker", "other", ["--offline-host", "--root", str(alternate)])
+
+        def interrupted(path, value):
+            if path == second.home / "profile.json":
+                raise OSError("interrupted")
+            save(path, value)
+
+        with patch.object(config, "save", side_effect=interrupted):
+            with self.assertRaises(OSError):
+                initialize(second)
+        initialize(second)
+        load(second.home).locations()
+
+    def test_simultaneous_external_volume_initialization_has_one_winner(self):
+        ctx = multiprocessing.get_context("fork")
+        shared = self.mkdir("shared")
+        barrier = ctx.Barrier(2)
+
+        def start(label):
+            args = self.args("worker", label, ["--offline-host", "--root", str(shared)])
+            barrier.wait(timeout=10)
+            try:
+                initialize(args)
+            except Blocked as exc:
+                if str(exc) not in {"busy", "state_not_empty"}:
+                    raise
+                os._exit(33)
+
+        jobs = [ctx.Process(target=start, args=(label,)) for label in ("first", "second")]
+        for job in jobs:
+            job.start()
+        for job in jobs:
+            job.join(timeout=10)
+        self.assertCountEqual([job.exitcode for job in jobs], [0, 33])
+        winner = "first" if jobs[0].exitcode == 0 else "second"
+        load(self.base / winner).locations()
 
     def test_cli_never_echoes_inputs(self):
         marker = "RESEARCH_UNTRUSTED_ARG"

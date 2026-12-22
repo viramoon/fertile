@@ -19,6 +19,8 @@ if args == ["--config", "/dev/null", "backend", "help", "drive"]:
     raise SystemExit
 assert "--drive-skip-shortcuts" in args and "--config" in args
 role = Path(args[args.index("--config") + 1]).parent.name
+if role == "worker-spare":
+    (root / "spare-access").touch()
 area = args[args.index("--drive-root-folder-id") + 1]
 assert area in {"exampleInput", "exampleOutput"}
 folder = root / area
@@ -35,6 +37,9 @@ if args[0] == "lsjson":
         print('{"IsDir":true}')
     else:
         pattern = args[args.index("--include") + 1].removeprefix("/")
+        if role == "worker-expiry" and pattern.startswith("v2-release-"):
+            (root / "slow-listing").touch()
+            time.sleep(20)
         print(
             json.dumps(
                 [

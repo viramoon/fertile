@@ -14,7 +14,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from research_service_config import Blocked, DRIVES, check, digest, encode, load, private, record
-from research_signals import admission, sample
+from research_signals import admission, authorization, sample
 
 
 def research(module):
@@ -45,6 +45,11 @@ def check_runtime(role):
     except SystemExit:
         raise Blocked("incompatible_runtime") from None
     if role.role != "observer":
+        if role.signals_owner is not None:
+            check(
+                "valid_until" in research("resources").Sample.__dataclass_fields__,
+                "incompatible_runtime",
+            )
         policy = research("resources").Policy(**record(role.policy))
         check(
             5 <= policy.max_sample_age <= 900
@@ -166,7 +171,6 @@ def prepare_projection(role, ex, key):
 
 def reconcile(role, ex):
     """Read back every witnessed exchange prefix before allowing a cold recovery."""
-    manifests = ex.manifests()
     ids = role.transport()
     approvals = role.approvals()
     known = set()
@@ -186,6 +190,14 @@ def reconcile(role, ex):
                 )
             )
     check(known.issubset(approvals), "history_grant_missing")
+
+    def approved():
+        authorization(role, approvals, ids)
+
+    approved()
+    ex.inputs.check = approved
+    ex.outputs.check = approved
+    manifests = ex.manifests()
     for key in approvals:
         path, grant = role.approve(key, ids)
         m = manifests.get(key)
@@ -240,6 +252,7 @@ def reconcile(role, ex):
             for k, item in seen.items()
         }
         check(prior == current, "exposure_conflict")
+    approved()
     return {"status": "reconciled"}
 
 
@@ -249,6 +262,9 @@ def launch(home, operation, key):
     sys.path.insert(0, str(role.library))
     if operation == "runtime":
         return check_runtime(role)
+    if operation == "recovery-permission":
+        authorization(role, role.approvals(), role.transport())
+        return {"status": "authorized"}
     state = research("storage").Local(role.root)
     with state.locked():
         if operation == "gate":
@@ -259,14 +275,23 @@ def launch(home, operation, key):
             if decision.action == "accept" and role.role in ("worker", "evaluator"):
                 # Bind the local cost ledger before any worker can claim, even
                 # if the scheduler dies before it receives the worker's result.
-                ex = research("exchange").Exchange.connect(state, role.drive, None)
-                research("ledger").Ledger(ex, None).close()
-                role.account(bind=True)
+                if not os.path.lexists(role.root / "charges.sqlite"):
+                    ex = research("exchange").Exchange.connect(state, role.drive, None)
+                    research("ledger").Ledger(ex, None).close()
+                role.account(bind=True, runtime=True)
             return asdict(decision)
         if operation in {"read", "connect"}:
             return probe(role, state, key, write=operation == "connect")
         ex = research("exchange").Exchange.connect(state, role.drive, None)
         if operation == "projection":
+            ids = role.transport()
+
+            def approved():
+                authorization(role, [key], ids, work=True)
+
+            approved()
+            ex.inputs.check = approved
+            ex.outputs.check = approved
             return prepare_projection(role, ex, key)
         if operation == "reconcile":
             return reconcile(role, ex)

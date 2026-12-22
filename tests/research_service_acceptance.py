@@ -58,6 +58,7 @@ def exercise(release, base, entry):
     roles = {
         "publisher": ["publish", "report"],
         "worker-crash": ["research"],
+        "worker-expiry": ["research"],
         "worker-spare": ["research"],
         "worker-one": ["research"],
         "worker-two": ["research"],
@@ -128,7 +129,14 @@ def exercise(release, base, entry):
         if kind == "evaluator":
             args.extend(["--source", final.root, "--replica", "--coordination", coordination.root])
         home = base / role
-        if role != "observer":
+        if role == "worker-expiry":
+            producer = base / "monitor"
+            producer.mkdir(mode=0o700)
+            producer.chmod(0o2750)
+            args.extend(
+                ["--signals", producer / "signals.json", "--signals-owner", str(os.getuid())]
+            )
+        elif role != "observer":
             args.extend(["--signals", home / "signals.json"])
         service(role, "init", *args)
         policy = replace(
@@ -138,6 +146,8 @@ def exercise(release, base, entry):
             max_sample_age=900,
             max_io_ms=5000,
         )
+        if role == "worker-one":
+            policy = replace(policy, attempts=1)
         (home / "policy.json").write_bytes(encode(asdict(policy)))
         (home / "signals.json").write_bytes(
             encode(
@@ -189,11 +199,23 @@ def exercise(release, base, entry):
                 + "\n"
             )
         (home / "rclone.conf").write_text(config)
+        if role == "worker-expiry":
+            signal = base / "monitor/signals.json"
+            signal.write_bytes(
+                encode(
+                    {
+                        **read(home / "signals.json"),
+                        "schema": "research-signals.v2",
+                        "valid_until": int(time.time()) + 600,
+                    }
+                )
+            )
+            signal.chmod(0o640)
         service(role, "doctor", "--online")
         require(service(role, "status")["status"] == "disabled", "opt-in violated")
 
     for role in roles:
-        if role != "worker-spare":
+        if role not in {"worker-spare", "worker-expiry"}:
             initialize(role)
     started = {}
 
@@ -251,6 +273,30 @@ def exercise(release, base, entry):
                 "interrupted operation lost its charge",
             )
         require(not list(outputs.root.glob("v2-event-*")), "orphaned transfer")
+        require(
+            read(base / "worker-crash/account.json")["history"]["charges"][0] == 1,
+            "interrupted reservation was not bound",
+        )
+        # The monitor's original deadline can precede the next heartbeat.
+        # A stalled manifest listing must not lead to a claim on expired authority.
+        initialize("worker-expiry")
+        signal = base / "monitor/signals.json"
+        expiry = int(time.time()) + 15
+        signal.write_bytes(encode({**read(signal), "valid_until": expiry}))
+        start("worker-expiry")
+        wait("worker-expiry", (remote.root / "slow-listing").exists, 25, "slow listing")
+        wait(
+            "worker-expiry",
+            lambda: status("worker-expiry").get("status") == "blocked",
+            45,
+            "expired signal",
+        )
+        stop("worker-expiry")
+        require(
+            read(base / "worker-expiry/state/sample.json").get("valid_until") == expiry
+            and not list(outputs.root.glob("v2-event-*")),
+            "expired signal admitted work",
+        )
         start("worker-one")
         wait(
             "worker-one",
@@ -259,6 +305,19 @@ def exercise(release, base, entry):
             "first worker",
         )
         stop("worker-one")
+        ledger = base / "worker-one/state/charges.sqlite"
+        data = ledger.read_bytes()
+        identity = ledger.stat().st_ino
+        ledger.write_bytes(b"")
+        refused = service("worker-one", "start", "--foreground", expected=2)
+        require(
+            refused.get("reason") == "account_changed"
+            and ledger.stat().st_ino == identity
+            and ledger.stat().st_size == 0
+            and sum(read(p)["kind"] == "accepted" for p in outputs.root.glob("v2-event-*")) == 1,
+            "local budget was recreated",
+        )
+        ledger.write_bytes(data)
         worker_archive = Local(base / "archives").root / "worker-snapshot"
         worker_anchor = Local(base / "anchors").root / "worker-latest"
         worker_options = ["--snapshot", worker_archive, "--checkpoint", worker_anchor]
@@ -303,7 +362,21 @@ def exercise(release, base, entry):
         # not be attributed to the original local budget during recovery.
         initialize("worker-spare")
         service("worker-spare", "restore", *worker_options)
+        approval = base / "worker-spare/signals.json"
+        approved = read(approval)
+        approval.write_bytes(encode({**approved, "authorized": False}))
+        seen = remote.root / "spare-access"
+        seen.unlink(missing_ok=True)
+        denied = service("worker-spare", "reconcile", expected=2)
+        require(
+            denied.get("reason") == "permission"
+            and service("worker-spare", "status")["reconciliation_required"]
+            and not seen.exists(),
+            "reconciliation on denied business authority",
+        )
+        approval.write_bytes(encode(approved))
         service("worker-spare", "reconcile")
+        require(seen.exists(), "restored authority did not allow remote reconciliation")
         with closing(sqlite3.connect(base / "worker-spare/state/charges.sqlite")) as db:
             require(
                 db.execute("SELECT count(*) FROM charges").fetchone()[0] == 1,

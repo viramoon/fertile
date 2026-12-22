@@ -17,6 +17,7 @@ from research_service_config import (
     check,
     decode,
     digest,
+    encode,
     external,
     flush,
     locked,
@@ -36,6 +37,7 @@ INBOX = Path("inbox/requests.sqlite")
 
 def unchanged(role, target, anchor):
     check(not connected(role), "stop_before_archive")
+    check(not (role.home / "accounting.json").exists(), "account_unsealed")
     role.locations()
     private(target.parent, directory=True)
     private(anchor.parent, directory=True)
@@ -136,16 +138,19 @@ def transfer(src, dest):
     dest.chmod(0o600)
 
 
-def linked(role, anchor, checkpoint, *, restored=None):
+def binding_at(anchor, checkpoint, *, restored=None):
     # Distinct local custodians of the same snapshot must not be able to
     # resume independently, even before either one has uploaded an event.
-    binding = {
+    return {
         **checkpoint,
         "anchor": str(anchor),
         "custodian": secrets.token_hex(32),
         "restored": str(restored) if restored else None,
         "reconciled": restored is None,
     }
+
+
+def linked(role, binding):
     # Losing the home-side link must not silently opt a previously sealed
     # ledger out of the cold-recovery protocol.
     save(role.root / ".checkpoint", {"bound": True})
@@ -153,6 +158,7 @@ def linked(role, anchor, checkpoint, *, restored=None):
 
 
 def binding_for(role):
+    check(not (role.home / "backup.json").exists(), "backup_in_progress")
     binding = stored(role.home / "checkpoint.json", {})
     check(bool(binding) == (role.root / ".checkpoint").exists(), "checkpoint_mismatch")
     if binding:
@@ -162,7 +168,7 @@ def binding_for(role):
 
 def check_seal(binding, anchor):
     check(binding.get("anchor") == str(anchor), "checkpoint_mismatch")
-    current = record(anchor)
+    current = stored(anchor, {})
     sealed = {"latest": binding["latest"]}
     active = {**sealed, "active": binding["custodian"]}
     check(current in (sealed, active), "checkpoint_mismatch")
@@ -209,9 +215,69 @@ def resume(role, *, commit=False):
             save(anchor, active)
 
 
+def source_identity(role):
+    # SQLite backup creates a logical copy and may change page headers. Bind
+    # the original bytes separately, including any write-ahead or undo log.
+    items = {}
+    for name in inventory(role):
+        path = source(role, name)
+        items[str(name)] = fingerprint(path)
+        if path.suffix == ".sqlite":
+            for suffix in ("-wal", "-journal"):
+                if os.path.lexists(str(path) + suffix):
+                    stamp = fingerprint(Path(str(path) + suffix))
+                    # A read-only SQLite snapshot of a closed WAL database
+                    # may create an empty WAL and its volatile shared index.
+                    if stamp[0]:
+                        items[str(name) + suffix] = stamp
+    return digest(encode(items))
+
+
+def commit_backup(role, target, anchor):
+    intent = role.home / "backup.json"
+    plan = record(intent)
+    binding = plan["binding"]
+    check(
+        plan["target"] == str(target)
+        and binding["anchor"] == str(anchor)
+        and plan["owner"] == role.marker(),
+        "backup_in_progress",
+    )
+    check(plan["source"] == source_identity(role), "backup_source_changed")
+    checkpoint = {"latest": binding["latest"]}
+    current = stored(anchor, {})
+    local = stored(role.home / "checkpoint.json", {})
+    check(
+        current in (plan["seal"], checkpoint) and local in (plan["previous"], binding),
+        "checkpoint_mismatch",
+    )
+    staging = external(Path(plan["staging"]))
+    check(staging.parent == target.parent and staging != target, "archive_overlap")
+    folder = target if os.path.lexists(target) else staging
+    private(folder, directory=True)
+    raw = read(folder / "history.json", 32 * 1024**2)
+    check(digest(raw) == binding["latest"], "checkpoint_mismatch")
+    data = decode(raw)
+    check(data["exchange"] == connection(role, role.transport()), "drive_changed")
+    for name, expected in data["files"].items():
+        source(role, name)
+        check(fingerprint(folder / name) == expected, "archive_integrity")
+    if folder != target:
+        staging.rename(target)
+    flush(target.parent)
+    linked(role, binding)
+    save(anchor, checkpoint)
+    intent.unlink()
+    flush(role.home)
+    return {"status": "backed_up", "files": len(data["files"])}
+
+
 def backup(role, target, anchor):
     unchanged(role, target, anchor)
     check(not (role.home / "recovery.json").exists(), "reconciliation_required")
+    intent = role.home / "backup.json"
+    if intent.exists():
+        return commit_backup(role, target, anchor)
     check(not os.path.lexists(target), "archive_exists")
     previous = binding_for(role)
     if previous:
@@ -220,9 +286,10 @@ def backup(role, target, anchor):
             verify_restored(role, previous)
     else:
         check(not os.path.lexists(anchor), "checkpoint_mismatch")
-    with tempfile.TemporaryDirectory(dir=target.parent) as name:
-        folder = Path(name) / "snapshot"
-        folder.mkdir(mode=0o700)
+        current = {}
+    before = source_identity(role)
+    folder = Path(tempfile.mkdtemp(dir=target.parent))
+    try:
         files = {}
         for rel in inventory(role):
             check(len(files) < 65536, "archive_capacity")
@@ -252,19 +319,34 @@ def backup(role, target, anchor):
         for child in (folder / "state/witness", folder / "state", folder / "inbox", folder):
             if child.is_dir():
                 flush(child)
-        folder.rename(target)
         flush(target.parent)
-        linked(role, anchor, checkpoint)
-        save(anchor, checkpoint)
-    return {"status": "backed_up", "files": len(files)}
+        # Commit intent before publishing any externally visible snapshot
+        # or advancing either side of the custody binding.
+        save(
+            intent,
+            {
+                "owner": role.marker(),
+                "source": before,
+                "target": str(target),
+                "staging": str(folder),
+                "previous": previous,
+                "seal": current,
+                "binding": binding_at(anchor, checkpoint),
+            },
+        )
+    finally:
+        if not intent.exists():
+            shutil.rmtree(folder)
+    return commit_backup(role, target, anchor)
 
 
 def restore(role, target, anchor):
     unchanged(role, target, anchor)
+    check(not (role.home / "backup.json").exists(), "backup_in_progress")
     private(target, directory=True)
     raw = read(target / "history.json", 32 * 1024**2)
     checkpoint = {"latest": digest(raw)}
-    check(checkpoint == record(anchor), "checkpoint_mismatch")
+    check(checkpoint == stored(anchor, {}), "checkpoint_mismatch")
     data = decode(raw)
     check(
         data["schema"] == "research-history.v1"
@@ -306,7 +388,7 @@ def restore(role, target, anchor):
                 temp.replace(dest)
                 flush(dest.parent)
         check(fingerprint(dest) == identity, "restore_conflict")
-    linked(role, anchor, checkpoint, restored=target)
+    linked(role, binding_at(anchor, checkpoint, restored=target))
     save(waiting, {**progress, "ready": True})
     return {"status": "reconciliation_required", "files": len(files)}
 
@@ -344,7 +426,14 @@ def reconcile(role):
             and status["checkpoint"] == {"latest": marker["latest"]} == record(anchor),
             "checkpoint_mismatch",
         )
-        check(role.approvals(), "missing_grant")
+
+        def approvals():
+            keys = role.approvals()
+            ids = role.transport()
+            check(keys, "missing_grant")
+            return [role.approve(key, ids)[1] for key in keys]
+
+        approved = approvals()
         with locked(role.root):
             verify_restored(role, marker)
         bridge(role, "runtime")
@@ -355,6 +444,10 @@ def reconcile(role):
             check(status["checkpoint"] == record(anchor), "checkpoint_mismatch")
             if (role.root / "charges.sqlite").exists():
                 role.account(bind=True)
+            # A slow remote read or local integrity scan may outlive the
+            # original grant. Never publish a ready mark on stale authority.
+            check(approvals() == approved, "permission")
+            bridge(role, "recovery-permission")
             save(role.home / "checkpoint.json", {**marker, "reconciled": True})
             pending.unlink()
             flush(role.home)

@@ -123,14 +123,15 @@ def signal_input(role, now):
             }
             else "monitor_unavailable"
         )
-    until = supplied.pop("valid_until", None)
+    until = supplied.get("valid_until")
     check(type(until) is int and now < until <= now + 900, "signals_stale")
     return supplied
 
 
-def sample(role, key, ids):
+def sample(role, key, ids, *, validate_locations=True):
     """Refresh from an authorized supervisor feed or a dedicated offline compute host."""
-    role.locations()
+    if validate_locations:
+        role.locations()
     _, grant = role.approve(key, ids)
     now = int(time.time())
     if role.offline_host:
@@ -167,7 +168,8 @@ def sample(role, key, ids):
                 "backlog",
                 "decision_ms",
                 "feed_age_ms",
-            },
+            }
+            | ({"valid_until"} if role.signals_owner is not None else set()),
             "signals_schema",
         )
         observed = supplied["observed"]
@@ -191,6 +193,9 @@ def sample(role, key, ids):
 
 
 def admission(role, current):
+    until = current.get("valid_until")
+    if until is not None:
+        check(type(until) is int and time.time() < until, "signals_stale")
     check(current["authorized"] is True, "permission")
     for veto, code in (
         (current["protected"], "protection"),
@@ -201,6 +206,33 @@ def admission(role, current):
         if veto:
             return code
     return None
+
+
+def authorization(role, keys, ids, *, work=False):
+    """Return the first absolute cutoff, without extending a measured sample."""
+    check(keys, "missing_grant")
+    check(role.transport() == ids, "drive_changed")
+    until = min(role.approve(key, ids)[1]["expires_at"] for key in keys)
+    if role.role == "observer":
+        return until
+    if not role.offline_host:
+        current = sample(role, keys[0], ids, validate_locations=False)
+        veto = admission(role, current)
+        if work and veto:
+            raise Blocked(veto)
+        until = min(until, current["observed"] + record(role.policy)["max_sample_age"])
+        if "valid_until" in current:
+            until = min(until, current["valid_until"])
+    if work:
+        measured = record(role.root / "sample.json")
+        veto = admission(role, measured)
+        if veto:
+            raise Blocked(veto)
+        until = min(until, measured["observed"] + record(role.policy)["max_sample_age"])
+        if measured.get("valid_until") is not None:
+            until = min(until, measured["valid_until"])
+    check(time.time() < until, "signals_stale")
+    return until
 
 
 def observe(role, key, ids):
