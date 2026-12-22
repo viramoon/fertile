@@ -50,6 +50,8 @@ scripts/fertile build
 
 ## 2. 配置行情与管理令牌
 
+使用统一安装器接管的主生产机，可按[主机配置页](../ops/host-setup.md)在 Web 录入凭据、选择策略专用 IB 行情并控制信号和委托。该选择不会改写下文的整机行情源。以下是手工配置整机时的步骤。
+
 创建 `$FERTILE_ROOT/config/runtime.env`，每行写一个非敏感 `KEY=VALUE`。新实例可直接使用下面的 replay 配置。命令会保护已有文件，之后请用编辑器修改并保留其他设置。
 
 ```bash

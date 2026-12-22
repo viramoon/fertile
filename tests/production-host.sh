@@ -37,6 +37,7 @@ for test in "${cases[@]}"; do
   wait_manager
   docker exec "$guest" touch /run/fertile-disposable-drill
   docker cp tests/production-guest.sh "$guest:/opt/drill/guest.sh"
+  docker cp tests/host_setup_guest.py "$guest:/opt/drill/host_setup_guest.py"
   if [[ $mode == offline ]]; then
     docker cp "$RUNNER_TEMP/output/candidate" "$guest:/opt/drill/candidate"
     if [[ $test == legacy ]]; then

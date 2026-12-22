@@ -1,6 +1,6 @@
 # fertile
 
-fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部署在同一台 Linux 主机上。浏览器访问 web，web 经 HTTP 调用 finance。finance 将行情写入 Nautilus Parquet catalog，worker 从持久队列执行回测。PostgreSQL 保存 web 的 app 和 blog 数据。券商接入范围为 IBKR 只读行情，默认 paper，live 需要专用用户名和账户白名单。
+fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部署在同一台 Linux 主机上。浏览器访问 web，web 经 HTTP 调用 finance。finance 将行情写入 Nautilus Parquet catalog，worker 从持久队列执行回测。PostgreSQL 保存 web 的 app 和 blog 数据。IBKR 受管行情网关保持只读。独立的 Paper 模拟委托和 Live 真实委托各自需要对应账户、网关和单独授权。
 
 [市场雷达](docs/configuration.md#市场雷达) 可选启用。从仪表盘进入 `/market/radar` 看盘前候选、IBKR 扫描榜单与底层覆盖、3 分钟异动、ThetaData 全期限大单与每日 OI、0DTE 和盘后漏报。无需账户可打开 `/market/radar?market=replay`，或用 `/market/radar?market=replay&view=scan` 直接试用扫描。IBKR OPRA 的两日接收时间轴和 0DTE 专注面板另见 `/options/interest?market=replay`。
 
@@ -23,6 +23,8 @@ sudo ./install.sh --from-source --commit "$(git rev-parse HEAD)"
 ~~~
 
 首个签名 Release 获批后，用受信的独立安装器执行 `sudo ./install.sh --version "$TAG"`。已接管的实例用 `sudo fertile upgrade --version "$TAG"`，按需执行 `sudo fertile rollback`。`TAG` 必须是实际已发布的标签。生产服务器使用通过双模式验收的 release Wheel，安装无需 Rust、Node 或应用源码。具体资源、来源核对、现有 v1.0.0 接管和回滚边界见[生产安装与升级](deploy/installation.md)。开发机和无 systemd 的云盒子继续使用原有入口。
+
+主生产机可在安装命令末尾加 `--setup`，已安装含此功能的版本也可运行 `sudo fertile setup`。需要同时安装只读 IB Gateway 时加 `--with-gateway`。保存终端仅显示一次的管理员密钥，使用 SSH 转发访问 [本机配置页](ops/host-setup.md)，在浏览器设置 rclone、IBKR、ThetaData、恢复加密快照并控制策略。研究机省略这些选项。保存凭据、恢复和开机均不会自动授权委托。
 
 ## 开发机快速安装
 

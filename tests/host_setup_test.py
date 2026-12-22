@@ -1,0 +1,732 @@
+"""Offline tests for the local console. No user configuration or broker credentials."""
+
+import hashlib
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "scripts"))
+import fertile_admin
+from host_config import (
+    Config,
+    Refused,
+    admin_token,
+    exclusive,
+    initialize,
+    private_dir,
+    read,
+    write,
+)
+from host_drive import profile, seal, unseal
+from host_setup import Console, Server
+from ibkr_config import load_ibkr
+import systemd_units
+
+PAPER = {
+    "mode": "paper",
+    "account": "DU" + str(1200),
+    "username": "synthetic",
+    "password": "test = access",
+}
+LIVE = {**PAPER, "mode": "live", "account": PAPER["account"][1:]}
+API_KEY = secrets.token_urlsafe(32)
+PASSWORD = secrets.token_urlsafe(32)
+DRIVE = '[backup]\ntype = drive\nroot_folder_id = test-folder-only\ntoken = {"access_token":"example","refresh_token":"fake-token"}\n'
+
+
+class Terminal(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class Setup(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        for name in ("run", "config", "data/replay"):
+            (self.root / name).mkdir(parents=True)
+        self.runtime = self.root / "config/runtime.env"
+        self.runtime.write_text(
+            "FERTILE_MARKET_SOURCE=replay\nFERTILE_ENABLE_STRATEGY_SYNC=0\n"
+        )
+        self.control = self.root / "run/control.lock"
+        self.control.touch(mode=0o600)
+        self.private = private_dir(self.root / "secrets")
+        self.release = self.root / "releases" / ("a" * 40)
+        self.release.mkdir(parents=True)
+        (self.release / "fertile").symlink_to(REPO)
+
+    def console(self):
+        initialize(self.private, "initialize", Terminal())
+        self.key = admin_token(self.private)
+        self.app = Console(self.root, self.release)
+        self.session = self.app.authenticate("login", self.key)
+        self.addCleanup(self.app.strategy.stop)
+
+    def invoke(self, action, **kwargs):
+        return self.app.dispatch(
+            action, kwargs, self.app.config.revision(), self.session
+        )
+
+    def test_research_and_default_install_have_no_admin_or_listener(self):
+        self.assertFalse(fertile_admin.parser().parse_args(["install"]).setup)
+        self.assertTrue(fertile_admin.parser().parse_args(["install", "--setup"]).setup)
+        self.assertEqual(fertile_admin.parser().parse_args(["setup"]).action, "setup")
+        with self.assertRaises(FileNotFoundError):
+            Console(self.root, self.release)
+        self.assertFalse((self.private / "web.env").exists())
+        with self.assertRaises(Refused):
+            initialize(self.private, "initialize", io.StringIO())
+        self.assertFalse((self.private / "web.env").exists())
+        rendered = systemd_units.render(
+            self.root, self.release.name, "fertile", "fertile", mounts=set()
+        )
+        systemd_units.validate_units(rendered)
+        self.assertIn("User=fertile", rendered["fertile-host-setup.service"])
+        self.assertIn("condition host-setup", rendered["fertile-host-setup.service"])
+
+    def test_admin_only_once_rotation_logout_and_disable(self):
+        tty = Terminal()
+        initialize(self.private, "initialize", tty)
+        self.console()
+        self.assertIn(self.key, tty.getvalue())
+        retry = Terminal()
+        initialize(self.private, "initialize", retry)
+        self.assertFalse(retry.getvalue())
+        self.assertEqual(admin_token(self.private), self.key)
+        self.app.authenticate("logout", self.session)
+        with self.assertRaises(Refused):
+            self.app.authenticate("status", self.session)
+        session = self.app.authenticate("login", self.key)
+        initialize(self.private, "rotate", Terminal())
+        self.assertNotEqual(admin_token(self.private), self.key)
+        with self.assertRaises(Refused):
+            self.app.authenticate("status", session)
+        initialize(self.private, "disable", Terminal())
+        with self.assertRaises(FileNotFoundError):
+            Console(self.root, self.release)
+
+    def test_auth_ttl_and_throttling(self):
+        self.console()
+        with (
+            patch.object(time, "monotonic", return_value=time.monotonic() + 901),
+            self.assertRaises(Refused),
+        ):
+            self.app.authenticate("status", self.session)
+        for _ in range(8):
+            with self.assertRaisesRegex(Refused, "auth"):
+                self.app.authenticate("login", "wrong")
+        with self.assertRaisesRegex(Refused, "rate"):
+            self.app.authenticate("login", "wrong")
+
+    def test_credentials_are_private_validated_and_never_reflected(self):
+        self.console()
+        for data, port in ((PAPER, 4002), (LIVE, 4001)):
+            response = self.invoke("ibkr", value=data)
+            self.assertEqual(response["status"]["mode"], data["mode"])
+            self.assertEqual(load_ibkr(self.root).port, port)
+            self.assertEqual(
+                load_ibkr(self.root).values["IBKR_PASSWORD"], data["password"]
+            )
+            for key in ("password", "username", "account"):
+                self.assertNotIn(data[key], json.dumps(response))
+        before = read(self.app.config.ib)
+        for bad in [
+            dict(account=PAPER["account"]),
+            dict(mode="test"),
+            dict(account=""),
+            dict(foo="x"),
+            dict(username="name\nIB_ALLOWED_ACCOUNT=x"),
+            dict(password="a\u2028x"),
+            dict(password="a\x00b"),
+        ]:
+            with self.assertRaises(Refused):
+                self.invoke("ibkr", value=dict(LIVE, **bad))
+        self.assertEqual(before, read(self.app.config.ib))
+        response = self.invoke("theta", value=API_KEY)
+        self.assertNotIn(API_KEY, json.dumps(response))
+        self.assertEqual(
+            read(self.app.config.theta).decode(), "THETADATA_API_KEY=" + API_KEY + "\n"
+        )
+        for path in (
+            self.app.config.theta,
+            self.app.config.ib,
+            self.private / "web.env",
+        ):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+        with self.assertRaises(Refused):
+            self.invoke("theta", value=API_KEY + "\nJAVA_TOOL_OPTIONS=x")
+
+    def test_conflicting_maintenance_gateway_and_tab_are_rejected(self):
+        self.console()
+        rev = self.app.config.revision()
+        self.invoke("theta", value=API_KEY)
+        with self.assertRaisesRegex(Refused, "changed"):
+            self.app.dispatch("ibkr", dict(value=LIVE), rev, self.session)
+        with exclusive(self.control), self.assertRaisesRegex(Refused, "busy"):
+            self.invoke("ibkr", value=LIVE)
+        parent = self.root / "run/ibgateway"
+        parent.mkdir(exist_ok=True)
+        with (
+            exclusive(parent / "launcher.lock", create=True),
+            self.assertRaisesRegex(Refused, "busy"),
+        ):
+            self.invoke("ibkr", value=LIVE)
+        self.assertFalse(self.app.config.ib.exists())
+
+    def test_refuse_symlinks_hard_links_and_unsafe_modes(self):
+        self.console()
+        target = self.root / "unrelated"
+        target.write_bytes(b"safe")
+        target.chmod(0o600)
+        path = self.app.config.ib
+        path.symlink_to(target)
+        with self.assertRaises(OSError):
+            self.invoke("ibkr", value=LIVE)
+        path.unlink()
+        os.link(target, path)
+        with self.assertRaises(Refused):
+            self.invoke("ibkr", value=LIVE)
+        self.assertEqual(target.read_bytes(), b"safe")
+        self.private.chmod(0o755)
+        with self.assertRaises(Refused):
+            Config(self.root)
+
+    def test_restore_rolls_back_interrupted_write_and_recovers_after_crash(self):
+        self.console()
+        config = self.app.config
+        config.save({"ibkr": PAPER})
+        before = read(config.ib)
+
+        def fail(path, raw):
+            if path == config.theta:
+                raise OSError
+            write(path, raw)
+
+        with patch("host_config.write", side_effect=fail), self.assertRaises(OSError):
+            config.save({"ibkr": LIVE, "theta": API_KEY})
+        self.assertEqual(read(config.ib), before)
+        self.assertFalse(config.theta.exists())
+        write(
+            config.journal,
+            json.dumps({"ibkr": before.decode(), "theta": None}).encode(),
+        )
+        write(config.ib, b"interrupted")
+        config.recover()
+        self.assertEqual(read(config.ib), before)
+        self.assertFalse(config.journal.exists())
+
+    def test_drive_is_a_fixed_backend_not_an_arbitrary_rclone_profile(self):
+        self.assertTrue(profile(DRIVE, "setup").startswith(b"[setup]"))
+        self.assertEqual(profile(DRIVE + "team_drive = \n", "setup"), profile(DRIVE, "setup"))
+        for bad in [
+            DRIVE + "team_drive = external\n",
+            DRIVE + "team_drive =\nteam_drive =\n",
+            DRIVE.replace("drive", "local"),
+            DRIVE + "[second]\n",
+            DRIVE + "token_url = https://invalid\n",
+            DRIVE + " service_account_file = x\n",
+            DRIVE.replace("test-folder-only", "../outside"),
+            DRIVE.replace("access_token", "refresh_token"),
+            DRIVE + "type = drive\n",
+        ]:
+            with self.assertRaises(ValueError):
+                profile(bad, "setup")
+        self.console()
+        with self.assertRaises(Refused):
+            self.app.drive.get("../other")
+
+    def test_authenticated_encryption_name_binding_and_allowlist(self):
+        self.console()
+        data = {"theta": API_KEY}
+        blob = seal("name", data, PASSWORD)
+        self.assertNotIn(API_KEY.encode(), blob)
+        self.assertEqual(unseal("name", blob, PASSWORD), data)
+        for name, raw, key in [
+            ("other", blob, PASSWORD),
+            ("name", blob, PASSWORD + "!"),
+            ("name", blob[:-1] + bytes([blob[-1] ^ 1]), PASSWORD),
+        ]:
+            with self.assertRaises(Refused):
+                unseal(name, raw, key)
+        for invalid in [
+            {"web.env": "bad"},
+            {"orders": True},
+            dict(data, auto=True),
+            {"../path": "value"},
+            {},
+        ]:
+            with self.assertRaises(Refused):
+                self.app.config.save(invalid)
+        with self.assertRaisesRegex(Refused, "password"):
+            self.invoke("backup", password=self.key)
+
+    @unittest.skipUnless(shutil.which("rclone"), "needs real rclone")
+    def test_real_local_rclone_roundtrip_and_cross_machine_confirmation(self):
+        self.console()
+        self.invoke("ibkr", value=LIVE)
+        self.invoke("theta", value=API_KEY)
+        target = self.root / "cloud"
+        target.mkdir()
+        real = subprocess.run
+
+        def transport(command, **options):
+            # Replace only the allowed Drive destination by an isolated local directory.
+            self.assertEqual(command[0], "/usr/bin/rclone")
+            self.assertNotIn("fake-token", str(command))
+            self.assertNotIn(PASSWORD, str(command))
+            self.assertNotIn(API_KEY.encode(), options["input"])
+            local = [shutil.which("rclone"), *command[1:]]
+            local[2] = "/dev/null"
+            return real(
+                [
+                    str(target / arg[6:])
+                    if isinstance(arg, str) and arg.startswith("setup:")
+                    else arg
+                    for arg in local
+                ],
+                **options,
+            )
+
+        with patch("host_drive.subprocess.run", side_effect=transport):
+            self.invoke("drive", profile=DRIVE)
+            name = self.invoke("backup", password=PASSWORD)["saved"]
+            self.assertEqual(self.invoke("list")["snapshots"], [name])
+            blob = (target / name).read_bytes()
+            self.assertFalse(
+                any(
+                    s.encode() in blob
+                    for s in (LIVE["password"], API_KEY, self.key, "fake-token")
+                )
+            )
+            self.assertEqual(
+                unseal(name, blob, PASSWORD), {"ibkr": LIVE, "theta": API_KEY}
+            )
+            self.root = self.root / "new"
+            for d in ("run", "config", "data/replay"):
+                (self.root / d).mkdir(parents=True)
+            (self.root / "run/control.lock").touch()
+            (self.root / "config/runtime.env").write_text(self.runtime.read_text())
+            self.private = private_dir(self.root / "secrets")
+            previous = self.key
+            self.console()
+            self.assertNotEqual(self.key, previous)
+            self.invoke("drive", profile=DRIVE)
+            args = dict(name=name, password=PASSWORD)
+            preview = self.invoke("preview", **args)["preview"]
+            self.assertNotIn(API_KEY, json.dumps(preview))
+            self.assertEqual(preview["mode"], "live")
+            self.assertFalse(self.app.config.ib.exists())
+            ticket = preview["ticket"]
+            self.invoke("restore", ticket=ticket, **args)
+            self.assertEqual(self.app.config.export(), {"ibkr": LIVE, "theta": API_KEY})
+            self.assertEqual(admin_token(self.private), self.key)
+            self.assertFalse(self.app.strategy.children)
+            with self.assertRaisesRegex(Refused, "changed"):
+                self.invoke("restore", ticket=ticket, **args)
+
+    def test_local_http_auth_csrf_no_cache_no_reflection(self):
+        self.console()
+        with Server(self.app, 0) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            host = f"127.0.0.1:{server.server_port}"
+
+            def call(token, raw, **changes):
+                conn = http.client.HTTPConnection(
+                    "127.0.0.1", server.server_port, timeout=4
+                )
+                headers = {
+                    "Authorization": "Bearer " + token,
+                    "Origin": "http://" + host,
+                    "Content-Type": "application/json",
+                }
+                conn.request("POST", "/api", raw, {**headers, **changes})
+                response = conn.getresponse()
+                result = response.read()
+                self.assertEqual(response.getheader("Cache-Control"), "no-store")
+                self.assertIn(
+                    "frame-ancestors 'none'",
+                    response.getheader("Content-Security-Policy"),
+                )
+                self.assertNotIn(self.key.encode(), result)
+                self.assertNotIn(API_KEY.encode(), result)
+                conn.close()
+                return response.status, json.loads(result)
+
+            try:
+                raw = json.dumps(dict(action="login", args={}, revision=""))
+                self.assertEqual(call("wrong", raw)[0], 401)
+                for settings in [
+                    {"Origin": "https://other.invalid"},
+                    {"Host": "other.invalid"},
+                    {"Sec-Fetch-Site": "cross-site"},
+                ]:
+                    self.assertEqual(call(self.key, raw, **settings)[0], 403)
+                token = call(self.key, raw)[1]["session"]
+                payload = json.dumps(
+                    dict(
+                        action="theta",
+                        args={"value": API_KEY},
+                        revision=self.app.config.revision(),
+                    )
+                )
+                self.assertEqual(
+                    call(token, payload, **{"Content-Type": "text/plain"})[0], 400
+                )
+                self.assertEqual(call(token, payload)[0], 200)
+                self.assertEqual(call(token, '{"action":"x","action":"y"}')[0], 400)
+                self.assertEqual(call(token, raw.replace("login", "logout"))[0], 200)
+                self.assertEqual(call(token, payload)[0], 401)
+            finally:
+                server.shutdown()
+                thread.join(timeout=3)
+
+    def setup_channel(self, value, *, dedicated=False):
+        if not dedicated:
+            self.runtime.write_text(
+                "FERTILE_MARKET_SOURCE=ib\nFERTILE_ENABLE_STRATEGY_SYNC=0\n"
+            )
+        self.console()
+        self.invoke("ibkr", value=value)
+        s = self.app.strategy
+        if dedicated:
+            self.invoke("strategy-source", enabled=True)
+            self.assertEqual(s.data, self.root / "data")
+            self.assertIn("FERTILE_MARKET_SOURCE=replay", self.runtime.read_text())
+        s.bin.mkdir(parents=True)
+        s.sdk.parent.mkdir(parents=True)
+        s.sdk.touch()
+        # Real process groups and pipes, deterministic stand-ins with no broker or network.
+        worker = """#!/usr/bin/env python3
+from pathlib import Path
+import hashlib, json, os, sqlite3, sys, time
+path=Path(sys.argv[0])
+session=Path(os.environ['FERTILE_ROOT'])/'strategy-session'
+options=sys.argv
+def arg(k):
+    return Path(options[options.index(k)+1])
+assert not {'WEB_ADMIN_TOKEN','IBKR_PASSWORD','IBKR_USERNAME','THETADATA_API_KEY'}.intersection(os.environ)
+assert os.environ['FERTILE_MARKET_SOURCE']=='ib'
+if path.name=='finance-strategies':
+    assert '--allow-untested' not in options
+    arg('--output').write_bytes(arg('--input').read_bytes())
+    arg('--output').chmod(0o600)
+    sys.exit(0)
+if path.name=='finance-paper-feed':
+    arg('--replay').touch()
+elif path.name=='finance-decision':
+    db=Path(os.environ['FERTILE_DATA_ROOT'])/'finance-state/decisions/decisions.sqlite3'
+    db.parent.mkdir(parents=True,exist_ok=True)
+    with sqlite3.connect(db) as conn:
+        conn.execute('CREATE TABLE IF NOT EXISTS trial_heartbeat(id,state,plan_sha256,following,at_ns)')
+        conn.execute('DELETE FROM trial_heartbeat')
+        conn.execute("INSERT INTO trial_heartbeat VALUES(1,'following',?,1,?)",
+                     (hashlib.sha256(arg('--plan').read_bytes()).hexdigest(),time.time_ns()))
+    conn.close()
+elif path.name=='finance-collector':
+    assert os.environ['IB_GATEWAY_ADDRESS']=='127.0.0.1:4001'
+    assert os.environ['FINANCE_COLLECTOR_BIND']=='127.0.0.1:8083'
+    assert 'TEST.ARCA' in Path(os.environ['FINANCE_COLLECTOR_CONFIG']).read_text()
+    status=Path(os.environ['FERTILE_DATA_ROOT'])/'finance-state/collector/status.json'
+    status.parent.mkdir(parents=True,exist_ok=True)
+    status.write_text(json.dumps({'source':'ib-realtime'}))
+else:
+    mode=os.environ['IB_ACCOUNT_MODE']
+    if mode=='live':
+        assert path.name=='finance-execute-live'
+        assert os.environ['IB_LIVE_GATEWAY_ADDRESS']=='127.0.0.1:4004'
+        assert 'IB_PAPER_GATEWAY_ADDRESS' not in os.environ
+    else:
+        assert mode=='paper' and path.name=='finance-execute'
+        assert os.environ['IB_PAPER_GATEWAY_ADDRESS']=='127.0.0.1:4003'
+        assert 'IB_LIVE_GATEWAY_ADDRESS' not in os.environ
+    if '--follow' not in options:
+        assert {'--check','--probe','--reconcile-only'}.intersection(options)
+        sys.exit(0)
+    if mode=='live':
+        record=json.loads(sys.stdin.readline())
+        assert record['action']=='authorize_live_orders'
+        assert record['account']==os.environ['IB_ALLOWED_ACCOUNT']
+        for name,opt in (('plan','--minute-plan'), ('policy','--policy')):
+            assert record[name+'_sha256']==hashlib.sha256(arg(opt).read_bytes()).hexdigest()
+        (session/'armed').write_text(mode)
+        assert sys.stdin.read()==''
+        (session/'revoked').touch()
+        sys.exit(0)
+    (session/'armed').write_text(mode)
+time.sleep(120)
+"""
+        for name in (
+            "finance-strategies",
+            "finance-paper-feed",
+            "finance-decision",
+            "finance-execute",
+            "finance-execute-live",
+        ):
+            path = s.bin / name
+            path.write_text(worker)
+            path.chmod(0o700)
+        if dedicated:
+            path = self.release / "bin/finance-collector"
+            path.parent.mkdir()
+            path.write_text(worker)
+            path.chmod(0o700)
+            template = self.release / "finance/config/collector/ib-cloudbox.yaml"
+            template.parent.mkdir(parents=True)
+            template.write_text("bind: 127.0.0.1:8082\nsource: ib\ninstruments: []\n")
+        python = self.release / "runtime/venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.symlink_to(sys.executable)
+        grant = self.release / "finance/python/fertile_finance/runtime/paper_feed.py"
+        grant.parent.mkdir(parents=True)
+        grant.write_text(
+            "def grant_label(path):\n    assert path.read_bytes() == b'{}'\n"
+        )
+        binding = json.dumps(
+            dict(kind="PaperBinding", instruments={"target": "TEST.ARCA"})
+        )
+        args = dict(binding=binding, grant="{}", asset="etf", policy="")
+        summary = self.invoke("select", **args)["status"]["summary"]
+        self.assertIsNone(summary["limits"])
+        policy = dict(
+            plan_sha256=summary["plan"],
+            contracts={"TEST.ARCA": 31},
+            max_order_usd="12.34",
+            max_shares=5,
+            max_session_buys=2,
+            max_session_buy_usd="14.0001",
+            max_deviation_bps=10,
+            max_signal_age_seconds=90,
+        )
+        with self.assertRaisesRegex(Refused, "policy"):
+            self.invoke(
+                "select",
+                **dict(args, policy=json.dumps(dict(policy, plan_sha256="0" * 64))),
+            )
+        self.invoke("select", **dict(args, policy=json.dumps(policy)))
+        self.assertEqual(
+            self.app.status()["summary"]["limits"]["max_session_buy_usd"], "14.0001"
+        )
+        self.invoke("start", auto=True)
+        self.assertEqual(self.app.status()["orders"], False)
+        self.auth = dict(
+            mode=value["mode"], account=value["account"], confirm=value["mode"].upper()
+        )
+        return s
+
+    def test_live_approval_is_session_bound_and_does_not_survive_restart(self):
+        s = self.setup_channel(LIVE, dedicated=True)
+        self.assertIn("collector", s.children)
+        with self.assertRaisesRegex(Refused, "probe"):
+            self.invoke("orders", key=self.key, **self.auth)
+        with self.assertRaisesRegex(Refused, "account"):
+            self.invoke("probe", **dict(self.auth, mode="paper"))
+        self.invoke("probe", **self.auth)
+        other = self.app.authenticate("login", self.key)
+        with self.assertRaisesRegex(Refused, "probe"):
+            self.app.dispatch(
+                "orders",
+                dict(self.auth, key=self.key),
+                self.app.config.revision(),
+                other,
+            )
+        with self.assertRaisesRegex(Refused, "auth"):
+            self.invoke("orders", key="invalid", **self.auth)
+        self.invoke("orders", key=self.key, **self.auth)
+        self.assertEqual((s.session / "armed").read_text(), "live")
+        with self.assertRaisesRegex(Refused, "busy"):
+            self.invoke("ibkr", value=PAPER)
+        s.stop(shutdown=True)
+        self.assertTrue((s.session / "revoked").exists())
+        self.assertTrue(s.auto.exists())
+        self.console()
+        self.app.strategy.resume()
+        self.assertEqual(
+            set(self.app.strategy.children), {"signals", "feed", "collector"}
+        )
+        self.assertFalse(self.app.status()["probed"])
+        self.invoke("stop")
+        self.invoke("strategy-source", enabled=False)
+        self.assertEqual(self.app.strategy.source, "replay")
+        self.assertFalse(s.auto.exists())
+
+    def test_paper_session_timeout_and_worker_exit(self):
+        s = self.setup_channel(PAPER)
+        self.invoke("probe", **self.auth)
+        s.permit = time.monotonic() - 1
+        with self.assertRaisesRegex(Refused, "probe"):
+            self.invoke("orders", key=self.key, **self.auth)
+        self.invoke("probe", **self.auth)
+        self.invoke("orders", key=self.key, **self.auth)
+        self.assertEqual((s.session / "armed").read_text(), "paper")
+        self.invoke("stop-orders")
+        self.assertEqual(set(s.children), {"signals", "feed"})
+        self.invoke("reconcile", **dict(self.auth, confirm="RECONCILE"))
+        s.children["feed"].terminate()
+        s.children["feed"].wait(timeout=5)
+        self.app.monitor()
+        self.assertFalse(s.children)
+        self.assertFalse(s.auto.exists())
+
+    def test_replacement_key_revokes_live_pipe_and_signal_restart(self):
+        s = self.setup_channel(LIVE)
+        self.invoke("probe", **self.auth)
+        self.invoke("orders", key=self.key, **self.auth)
+        initialize(self.private, "rotate", Terminal())
+        self.app.monitor()
+        self.assertFalse(s.children)
+        self.assertFalse(s.auto.exists())
+        self.assertTrue((s.session / "revoked").exists())
+
+    def test_host_stops_the_live_channel_at_its_deadline(self):
+        s = self.setup_channel(LIVE)
+        self.invoke("probe", **self.auth)
+        self.invoke("orders", key=self.key, **self.auth)
+        self.assertGreater(self.app.status()["liveMinutes"], 470)
+        s.live_deadline = time.monotonic() - 1
+        self.app.monitor()
+        self.assertFalse(self.app.status()["orders"])
+        self.assertTrue(self.app.status()["signals"])
+        self.assertIsNone(self.app.status()["liveMinutes"])
+        self.assertTrue((s.session / "revoked").exists())
+
+    def test_invalid_order_confirmations_share_budget_and_do_not_disable_stopping(self):
+        s = self.setup_channel(LIVE)
+        self.invoke("probe", **self.auth)
+        with patch("builtins.print") as audit:
+            for _ in range(8):
+                with self.assertRaisesRegex(Refused, "auth"):
+                    self.invoke("orders", key=API_KEY, **self.auth)
+            with self.assertRaisesRegex(Refused, "rate"):
+                self.invoke("orders", key=self.key, **self.auth)
+            with self.assertRaisesRegex(Refused, "rate"):
+                self.app.authenticate("login", self.key)
+            self.app.closing = True
+            self.invoke("stop")
+            self.assertFalse(s.children)
+            with self.assertRaisesRegex(Refused, "busy"):
+                self.invoke("start", auto=True)
+            for secret in [self.key, API_KEY, LIVE["account"], self.session]:
+                self.assertNotIn(secret, str(audit.call_args_list))
+
+    def test_private_library_and_snapshot_folder_must_differ(self):
+        self.console()
+        self.invoke("library", profile=DRIVE)
+        with self.assertRaisesRegex(Refused, "drive_folder"):
+            self.invoke("drive", profile=DRIVE)
+
+    def test_readonly_gateway_requires_explicit_login_and_blocks_account_change(self):
+        self.console()
+        self.invoke("ibkr", value=LIVE)
+        tool = self.root / "tools/ibgateway/loopback.so"
+        tool.parent.mkdir(parents=True)
+        tool.touch()
+        gateway = self.app.gateway
+        # No contact with the broker. Exercise lifecycle, mode checks and secret scoping.
+        gateway.bin = self.root / "fake-readonly"
+        gateway.bin.write_text("""#!/usr/bin/env python3
+from pathlib import Path
+import json,os,sys,time
+assert "IBKR_PASSWORD" not in os.environ and "IBKR_USERNAME" not in os.environ
+assert sys.argv[1] in ("xvfb","run","reset")
+root=Path(os.environ["FERTILE_ROOT"])
+if sys.argv[1]=="run":
+    path=root/"run/ibgateway/state.json"
+    path.write_text(json.dumps(dict(state="ready")))
+    path.chmod(0o600)
+time.sleep(120)
+""")
+        gateway.bin.chmod(0o700)
+        self.addCleanup(gateway.stop)
+        with self.assertRaisesRegex(Refused, "ib_source"):
+            self.invoke("login-gateway", mode="live")
+        self.invoke("strategy-source", enabled=True)
+        self.assertFalse(gateway.processes)
+        with self.assertRaisesRegex(Refused, "account"):
+            self.invoke("login-gateway", mode="paper")
+        status = self.invoke("login-gateway", mode="live")["status"]
+        self.assertEqual(status["gateway"], "ready")
+        self.assertFalse(status["signals"] or status["orders"])
+        self.assertEqual(len(gateway.processes), 2)
+        for action, payload in [
+            ("ibkr", dict(value=PAPER)),
+            ("strategy-source", dict(enabled=False)),
+            ("retry-gateway", dict(mode="live")),
+        ]:
+            with self.assertRaisesRegex(Refused, "gateway"):
+                self.invoke(action, **payload)
+        self.invoke("stop-gateway")
+        self.assertFalse(gateway.processes)
+        self.invoke("ibkr", value=PAPER)
+
+    def test_replacing_paper_credentials_does_not_move_the_old_policy_to_live(self):
+        s = self.setup_channel(PAPER)
+        self.invoke("stop")
+        self.invoke("ibkr", value=LIVE)
+        self.assertFalse(self.app.status()["selected"])
+        self.assertIsNone(self.app.status()["summary"])
+        with self.assertRaisesRegex(Refused, "rebind"):
+            self.invoke("start", auto=True)
+        self.assertFalse(s.children)
+        self.assertFalse(s.auto.exists())
+
+    def test_replay_cannot_execute_or_restore_an_authorization(self):
+        self.console()
+        self.invoke("ibkr", value=LIVE)
+        with self.assertRaisesRegex(Refused, "ib_source"):
+            self.invoke("start", auto=True)
+        with self.assertRaises(Refused):
+            self.invoke(
+                "orders",
+                mode="live",
+                account=LIVE["account"],
+                confirm="LIVE",
+                key=self.key,
+            )
+        self.assertFalse(self.app.strategy.children)
+        self.assertFalse(self.app.strategy.auto.exists())
+
+    def test_pending_or_locked_ledger_prevents_leaving_the_previous_account(self):
+        self.console()
+        self.invoke("ibkr", value=LIVE)
+        self.invoke("strategy-source", enabled=True)
+        directory = self.root / "data/finance-state/decisions"
+        directory.mkdir(parents=True)
+        stem = hashlib.sha256(LIVE["account"].encode()).hexdigest()[:24]
+        ledger = directory / f"live-{stem}.sqlite3"
+        db = sqlite3.connect(ledger)
+        self.addCleanup(db.close)
+        with db:
+            db.execute("CREATE TABLE executions(status TEXT)")
+            db.execute("INSERT INTO executions VALUES('pending')")
+        with self.assertRaisesRegex(Refused, "pending"):
+            self.invoke("ibkr", value=PAPER)
+        with self.assertRaisesRegex(Refused, "pending"):
+            self.invoke("strategy-source", enabled=False)
+        self.assertEqual(load_ibkr(self.root).mode, "live")
+        self.invoke("ibkr", value=dict(LIVE, password="new synthetic value"))
+        with db:
+            db.execute("UPDATE executions SET status='filled'")
+        with exclusive(ledger), self.assertRaisesRegex(Refused, "busy"):
+            self.invoke("ibkr", value=PAPER)
+        self.invoke("ibkr", value=PAPER)
+        self.assertEqual(load_ibkr(self.root).mode, "paper")
+
+
+if __name__ == "__main__":
+    unittest.main()

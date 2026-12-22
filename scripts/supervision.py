@@ -915,6 +915,9 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                 env["WEB_AUTO_MIGRATE"] = "false"
         env.update({k: expand(v) for k, v in row.get("environment", {}).items()})
         skip = "" if row.get("enabled", True) else "disabled"
+        if name == "host-setup":
+            marker = check_secret(ROOT / "secrets/host-setup.enabled")
+            skip = "disabled" if marker == "needs_credentials" else marker
         setting = row.get("enable_setting")
         if name == "finance-strategy-sync":
             # Preserve the original opt-in policy of older deployment manifests.

@@ -8,7 +8,7 @@ RUN export DEBIAN_FRONTEND=noninteractive \
       systemd dbus procps ca-certificates util-linux openssl python3 \
     && if [ "$mode" = offline ]; then \
       apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
-        curl zstd libstdc++6 libgcc-s1 zlib1g; fi \
+        curl zstd libstdc++6 libgcc-s1 zlib1g rclone python3-cryptography; fi \
     && mkdir /opt/drill \
     && apt-get clean
 STOPSIGNAL SIGRTMIN+3

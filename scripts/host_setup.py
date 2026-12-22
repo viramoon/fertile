@@ -1,0 +1,454 @@
+"""Opt-in local administration. Runs only as the unprivileged deployment owner."""
+
+from collections import deque
+from contextlib import nullcontext
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import sys
+import threading
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from host_config import (
+    Config,
+    Refused,
+    admin_token,
+    check,
+    decode,
+    exclusive,
+    fields,
+    initialize,
+    private_dir,
+    read,
+    write,
+)
+from host_drive import Drive, profile, folder_id
+from host_strategy import Strategy
+from host_gateway import ManagedGateway
+from ibkr_config import load_ibkr
+from runtime_root import read_settings
+
+
+RESOURCES = Path(__file__).resolve().parents[1] / "deploy/setup"
+STATIC = {
+    "/": ("index.html", "text/html"),
+    "/setup.js": ("setup.js", "text/javascript"),
+    "/setup.css": ("setup.css", "text/css"),
+}
+PORT = 8091
+# These are the only action names eligible for the local service journal.
+AUDITED = frozenset(
+    {
+        "ibkr",
+        "theta",
+        "drive",
+        "library",
+        "backup",
+        "restore",
+        "strategy-source",
+        "login-gateway",
+        "retry-gateway",
+        "stop-gateway",
+        "pull",
+        "select",
+        "sdk",
+        "start",
+        "stop",
+        "probe",
+        "orders",
+        "stop-orders",
+        "reconcile",
+    }
+)
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).digest()
+
+
+class Console:
+    def __init__(self, root, release):
+        self.config = Config(root)
+        self.root = root
+        self.drive = Drive(self.config)
+        self.strategy = Strategy(self.config, release)
+        self.gateway = ManagedGateway(self.strategy)
+        self.lock = threading.Lock()
+        self.auth_lock = threading.Lock()
+        self.sessions = {}
+        self.failures = deque(maxlen=8)
+        self.ticket = None
+        self.probed_by = None
+        self.closing = False
+        self.key = self.current_key()
+
+    def current_key(self):
+        check(read(self.config.directory / "host-setup.enabled") == b"primary-v1\n", "admin")
+        return digest(admin_token(self.config.directory))
+
+    def verify_key(self, hashed, now):
+        # The login and confirmation endpoints share a single attempt budget.
+        check(len(self.failures) < 8 or now - self.failures[0] >= 60, "rate")
+        if not hmac.compare_digest(hashed, self.key):
+            self.failures.append(now)
+            raise Refused("auth")
+        self.failures.clear()
+
+    def authenticate(self, action, token):
+        with self.auth_lock:
+            check(hmac.compare_digest(self.key, self.current_key()), "auth")
+            now = time.monotonic()
+            self.sessions = {s: t for s, t in self.sessions.items() if t > now}
+            hashed = digest(token)
+            if action == "login":
+                self.verify_key(hashed, now)
+                session = secrets.token_urlsafe(32)
+                if len(self.sessions) >= 8:
+                    self.sessions.pop(next(iter(self.sessions)))
+                self.sessions[digest(session)] = now + 900
+                return session
+            check(hashed in self.sessions, "auth")
+            if action == "logout":
+                self.sessions.pop(hashed)
+            return ""
+
+    def status(self, session=""):
+        files = self.config.available()
+        mode = None
+        if files["ibkr"]:
+            try:
+                read(self.config.ib, 8192)
+                mode = load_ibkr(self.root, read=False).mode
+            except (OSError, RuntimeError, ValueError):
+                mode = "invalid"
+        strategy = self.strategy.status()
+        strategy["probed"] = strategy["probed"] and self.probed_by == digest(session)
+        return {
+            **files,
+            "mode": mode,
+            "drive": self.drive.path.exists(),
+            "library": (self.config.directory / "paper-strategies.conf").exists(),
+            "source": self.strategy.source,
+            "gateway": self.gateway.state(),
+            "revision": self.config.revision(),
+            **strategy,
+        }
+
+    def save(self, values):
+        self.config.validate(values)
+        if "ibkr" in values:
+            check(not self.gateway.processes, "gateway")
+            runtime = read_settings(self.root / "config/runtime.env")
+            check(
+                runtime.get("FERTILE_ENABLE_ACCOUNTS") != "1" or self.strategy.source != "ib",
+                "gateway",
+            )
+            address = runtime.get("IB_GATEWAY_ADDRESS")
+            port = 4001 if values["ibkr"]["mode"] == "live" else 4002
+            check(not address or address in (f"127.0.0.1:{port}", f"localhost:{port}"), "gateway")
+            location = self.root / "run/ibgateway"
+            check(location.resolve() == location, "unsafe")
+            location.mkdir(mode=0o700, exist_ok=True)
+            with (
+                exclusive(location / "launcher.lock", create=True),
+                self.strategy.reconciled(values["ibkr"]),
+            ):
+                check(not (location / "process.json").exists(), "gateway")
+                self.config.save(values)
+            self.strategy.auto.unlink(missing_ok=True)
+            self.strategy.permit = None
+        else:
+            self.config.save(values)
+
+    def dispatch(self, action, args, revision, session):
+        check(type(args) is dict)
+        check(self.lock.acquire(timeout=0.5), "busy")
+        try:
+            self.gateway.poll()
+            self.strategy.poll()
+            fast = action in ("status", "stop", "stop-orders", "stop-gateway")
+            check(fast or not self.closing, "busy")
+            with nullcontext() if fast else exclusive(self.root / "run/control.lock"):
+                if not fast:
+                    self.authenticate("session", session)
+                    check(revision == self.config.revision(), "changed")
+                    check(not (self.root / "run/restore-journal.json").exists(), "busy")
+                try:
+                    result = self.apply(action, args, session)
+                except Exception:
+                    if action in AUDITED:
+                        print("host-setup", action, "failed", flush=True)
+                    raise
+                if action in AUDITED:
+                    print("host-setup", action, "accepted", flush=True)
+                return {"status": self.status(session), **result}
+        finally:
+            self.lock.release()
+
+    def apply(self, action, args, session):
+        s = self.strategy
+        if action == "status":
+            fields(args)
+        elif action in ("stop", "stop-orders"):
+            fields(args)
+            s.stop(orders_only=action == "stop-orders")
+        elif action == "stop-gateway":
+            fields(args)
+            check(not s.children, "busy")
+            self.gateway.stop()
+        elif action in ("login-gateway", "retry-gateway"):
+            fields(args, "mode")
+            self.gateway.login(args["mode"], action == "retry-gateway")
+        elif action in ("probe", "orders", "reconcile"):
+            if action == "orders":
+                key = args.pop("key", None)
+                check(isinstance(key, str), "auth")
+                with self.auth_lock:
+                    self.verify_key(digest(key), time.monotonic())
+                check(self.probed_by == digest(session), "probe")
+                self.probed_by = None
+            s.orders(action, args)
+            if action == "probe":
+                self.probed_by = digest(session)
+        elif action == "start":
+            fields(args, "auto")
+            check(not self.gateway.processes or self.gateway.state() == "ready", "gateway")
+            s.start(args["auto"])
+        else:
+            check(not s.children, "busy")
+            if action in ("ibkr", "theta"):
+                fields(args, "value")
+                self.save({action: args["value"]})
+            elif action in ("drive", "library"):
+                fields(args, "profile")
+                name = "setup" if action == "drive" else "strategies"
+                raw = profile(args["profile"], name)
+                library = self.config.directory / "paper-strategies.conf"
+                other = library if action == "drive" else self.drive.path
+                if os.path.lexists(other):
+                    check(folder_id(read(other)) != folder_id(raw), "drive_folder")
+                if action == "drive":
+                    return {"snapshots": self.drive.listing(raw)}
+                check(self.strategy.settings.get("FERTILE_ENABLE_STRATEGY_SYNC") == "0", "sync")
+                write(library, raw)
+            elif action == "list":
+                fields(args)
+                return {"snapshots": self.drive.listing()}
+            elif action == "backup":
+                fields(args, "password")
+                check(digest(args["password"]) != self.key, "password")
+                return {"saved": self.drive.backup(args["password"])}
+            elif action in ("preview", "restore"):
+                if action == "preview":
+                    fields(args, "name", "password")
+                else:
+                    fields(args, "name", "password", "ticket")
+                name = args["name"]
+                values, checksum = self.drive.preview(name, args["password"])
+                binding = (digest(session), self.config.revision(), checksum, name)
+                if action == "preview":
+                    ticket = secrets.token_urlsafe(24)
+                    self.ticket = (binding, ticket, time.monotonic() + 180)
+                    return {
+                        "preview": {
+                            "ticket": ticket,
+                            "mode": values.get("ibkr", {}).get("mode"),
+                            "theta": "theta" in values,
+                        }
+                    }
+                old = self.ticket
+                self.ticket = None
+                check(
+                    old and old[:2] == (binding, args["ticket"]) and time.monotonic() < old[2],
+                    "changed",
+                )
+                self.save(values)
+            elif action == "select":
+                s.select(args)
+            elif action == "strategy-source":
+                fields(args, "enabled")
+                check(not self.gateway.processes, "gateway")
+                s.configure_source(args["enabled"])
+            elif action == "sdk":
+                fields(args)
+                s.sdk_install()
+            elif action == "pull":
+                fields(args)
+                s.pull()
+            else:
+                raise Refused("invalid")
+        return {}
+
+    def monitor(self):
+        if self.lock.acquire(blocking=False):
+            try:
+                try:
+                    check(self.current_key() == self.key)
+                except Exception:
+                    self.strategy.stop()
+                    self.gateway.stop()
+                    with self.auth_lock:
+                        self.sessions.clear()
+                    return
+                self.gateway.poll()
+                self.strategy.poll()
+            finally:
+                self.lock.release()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # Never log a request line, body, headers or raw parser errors.
+
+    def reply(self, status, data, content_type="application/json"):
+        raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", content_type + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        )
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def send_error(self, code, message=None, explain=None):
+        self.reply(code, {"error": "invalid"})
+
+    def origin(self):
+        host = f"127.0.0.1:{getattr(self.server, 'server_port')}"
+        check(self.headers.get_all("Host") == [host], "origin")
+        return "http://" + host
+
+    def do_GET(self):
+        try:
+            self.origin()
+            name, kind = STATIC[self.path]
+            raw = (RESOURCES / name).read_bytes()
+        except Exception:
+            self.send_error(404)
+            return
+        self.reply(200, raw, kind)
+
+    def request_data(self, app):
+        check(
+            self.path == "/api"
+            and self.headers.get_all("Origin") == [self.origin()]
+            and self.headers.get("Sec-Fetch-Site", "same-origin") == "same-origin",
+            "origin",
+        )
+        check(
+            self.headers.get_all("Content-Type") == ["application/json"]
+            and "Transfer-Encoding" not in self.headers
+        )
+        lengths = self.headers.get_all("Content-Length", [])
+        check(len(lengths) == 1 and lengths[0].isdigit() and 0 < int(lengths[0]) <= 131072)
+        auth = self.headers.get_all("Authorization", [])
+        check(len(auth) == 1 and auth[0].startswith("Bearer ") and len(auth[0]) <= 1024, "auth")
+        token = auth[0][7:]
+        body = decode(self.rfile.read(int(lengths[0])))
+        fields(body, "action", "args", "revision")
+        action = body["action"]
+        check(type(action) is str)
+        session = app.authenticate(action, token)
+        if action == "login":
+            return {"session": session, "status": app.status(session)}
+        if action == "logout":
+            return {}
+        return app.dispatch(action, body["args"], body["revision"], token)
+
+    def do_POST(self):
+        try:
+            result = self.request_data(getattr(self.server, "console"))
+        except Refused as error:
+            code = str(error)
+            self.reply(
+                {"auth": 401, "origin": 403, "rate": 429, "busy": 409}.get(code, 400),
+                {"error": code},
+            )
+        except Exception:
+            self.reply(400, {"error": "invalid"})
+        else:
+            self.reply(200, result)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = False
+
+    def __init__(self, app, port=PORT):
+        self.console = app
+        self.slots = threading.BoundedSemaphore(12)
+        super().__init__(("127.0.0.1", port), Handler)
+
+    def handle_error(self, request, client_address):
+        pass
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        assert isinstance(request, socket.socket)
+        request.settimeout(8)
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def service_actions(self):
+        self.console.monitor()
+
+
+def main():
+    os.umask(0o077)
+    check(os.geteuid() != 0)
+    root = Path(os.environ["FERTILE_ROOT"])
+    check(root.is_absolute() and root.resolve() == root)
+    action = sys.argv[1]
+    if action == "ready":
+        ready = private_dir(root / "secrets") / ".host-setup.ready"
+        if ready.exists():
+            pid = read(ready, 12).decode()
+            check(pid.isdigit())
+            print(pid)
+        return
+    if action != "serve":
+        initialize(private_dir(root / "secrets"), action, sys.stdout)
+        return
+    release = Path(__file__).resolve().parents[2]
+    check(release == (root / "current").resolve() and release.parent == root / "releases")
+    app = Console(root, release)
+    with exclusive(root / "run/host-setup.lock", create=True), Server(app) as server:
+        app.config.recover()
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        ready = app.config.directory / ".host-setup.ready"
+        try:
+            app.strategy.resume()
+            write(ready, str(os.getpid()).encode())
+            server.serve_forever()
+        finally:
+            app.closing = True
+            ready.unlink(missing_ok=True)
+            with app.lock:
+                app.strategy.stop(shutdown=True)
+                app.gateway.stop()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        sys.exit("无法启动主机配置。请核对运行身份、私有目录、令牌、依赖及本机 8091 端口。")

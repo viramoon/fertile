@@ -1,5 +1,7 @@
 # IB Gateway 安装与恢复
 
+普通 systemd 服务器可使用[主机配置页](host-setup.md)保存账户、选择只读网关并确认登录。原有行情网关的只读约束覆盖两种账户模式。Paper 模拟委托和 Live 真实委托各用独立会话，禁止将行情网关改成可写。
+
 以下安装和恢复步骤由运维在已授权的私有部署中执行。使用运行账户，从 fertile 仓库根目录或部署中的 `current/fertile` 操作。先按 [bootstrap](../deploy/bootstrap.md) 安装系统库并确定持久根。supervisord 管理本机 Gateway。普通服务器的 systemd 核心服务由运维另行管理 Gateway，见 [部署指南](../deploy/linux-server.md)。
 
 ```sh

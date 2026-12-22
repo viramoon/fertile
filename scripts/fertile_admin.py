@@ -1,4 +1,4 @@
-"""One privileged entry point. No credentials, brokerage connections or automatic upgrades."""
+"""Host management. Only an explicitly selected primary can enable local Web setup."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -32,6 +33,14 @@ def parser():
         sub = commands.add_parser(name)
         if name == "install":
             sub.add_argument("--root", type=Path, help="默认 /var/lib/fertile")
+            sub.add_argument(
+                "--setup", action="store_true", help="仅主生产机。安装成功后初始化本机 Web 配置"
+            )
+            sub.add_argument(
+                "--with-gateway",
+                action="store_true",
+                help="配合 --setup 安装只读 IB Gateway，暂不登录",
+            )
         sub.add_argument("--dry-run", action="store_true", help="只检查环境和目标")
         sub.add_argument("--version", help="GitHub Release 标签 vX.Y.Z")
         sub.add_argument("--commit", help="完整 40 位候选或回滚提交")
@@ -45,6 +54,11 @@ def parser():
             sub.add_argument("--trust-key", type=Path, help="独立配置的候选签名公钥")
     for name in ("check-update", "version", "doctor", "start", "stop", "restart", "recover"):
         commands.add_parser(name)
+    setup = commands.add_parser("setup", help="仅主生产机。初始化本机 Web 配置")
+    choice = setup.add_mutually_exclusive_group()
+    choice.add_argument("--disable", action="store_true", help="停止管理页及其子进程，保留凭据")
+    choice.add_argument("--rotate", action="store_true", help="轮换管理员令牌并重启 Web")
+    choice.add_argument("--with-gateway", action="store_true", help="安装只读 IB Gateway，暂不登录")
     commands.add_parser("logs").add_argument("service", choices=trx.CORE)
     commands.add_parser("status").add_argument("--json", action="store_true")
     return cli
@@ -253,6 +267,68 @@ def diagnostics(args):
         report(active)
 
 
+def setup_pid(unit):
+    return subprocess.check_output(
+        ["/usr/bin/systemctl", "show", "--value", "-p", "MainPID", unit],
+        env=host.SAFE,
+        text=True,
+        timeout=10,
+    ).strip()
+
+
+def setup_console(args):
+    active = trx.current()
+    require(active, "尚未安装")
+    trx.owned(active)
+    unit = "fertile-host-setup.service"
+    action = (
+        "disable"
+        if getattr(args, "disable", False)
+        else "rotate"
+        if getattr(args, "rotate", False)
+        else "initialize"
+    )
+    helper = trx.release(active) / "fertile/scripts/host_setup.py"
+    trx.verify(active)
+    require(helper.is_file(), "当前版本不包含主机配置页")
+    if action != "disable":
+        require(sys.stdout.isatty(), "请在受信终端中执行 sudo fertile setup，勿重定向输出")
+        host.install_dependencies(host.setup_packages(args.with_gateway))
+        if args.with_gateway:
+            require(
+                not os.path.lexists(host.ROOT / "run/ibgateway/process.json"),
+                "请先停止受管只读网关",
+            )
+            host.user("/bin/bash", helper.with_name("install-ibgateway.sh"), timeout=2700)
+    if action != "initialize":
+        trx.systemctl("stop", unit)
+    if action == "initialize" and setup_pid(unit) == "0":
+        host.free_ports([8091])
+    refresh = action == "rotate" or not os.path.lexists(host.ROOT / "secrets/web.env")
+    host.user(*host.SYSTEM_PYTHON, helper, action, timeout=30)
+    if action == "disable":
+        print("主机配置页已停用。凭据和 Web 管理员权限保留。请核对未结订单及持仓。")
+        return
+    if refresh:
+        trx.systemctl("restart", "fertile-web.service")
+    trx.systemctl("start", unit)
+    # The unprivileged process publishes its own PID only after binding the listener.
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        pid = setup_pid(unit)
+        if (
+            pid.isdigit()
+            and int(pid) > 1
+            and host.user(*host.SYSTEM_PYTHON, helper, "ready", capture=True, timeout=10) == pid
+        ):
+            print("主机配置  http://127.0.0.1:8091/   仅本机或 SSH 转发访问")
+            return
+        time.sleep(0.5)
+    raise RuntimeError(
+        "主机配置页未就绪，暂勿输入密钥。检查 fertile-host-setup.service 和 8091 端口"
+    )
+
+
 def service(action):
     active = trx.current()
     require(active, "尚未安装")
@@ -282,9 +358,15 @@ def preflight(args, selected):
     if from_source:
         host.resources(host.SOURCE, True)
     values = host.ports(host.public_config())
+    if getattr(args, "setup", False):
+        require(8091 not in values, "8091 留给主机配置页")
+        values.append(8091)
     if not trx.current() and not trx.PENDING.exists():
         host.free_ports(values)
     missing = host.packages(from_source)
+    if getattr(args, "setup", False):
+        require(args.dry_run or sys.stdout.isatty(), "请在受信终端启用 --setup，勿重定向输出")
+        missing.extend(host.setup_packages(args.with_gateway))
     print(f"端口 {values}，待安装依赖 {', '.join(missing) or '无'}")
     if args.action != "rollback" and not args.candidate_dir:
         print(
@@ -354,6 +436,8 @@ def main():
     os.umask(0o022)
     args = parser().parse_args()
     if args.action == "install":
+        require(not args.with_gateway or args.setup, "--with-gateway 仅与 --setup 配合使用")
+    if args.action == "install":
         # An unsupported host must get the platform diagnostic before we inspect its paths.
         host.check_os(platform.freedesktop_os_release(), platform.machine())
         root = args.root or os.environ.get("FERTILE_ROOT") or host.ROOT
@@ -383,6 +467,9 @@ def main():
             if args.action in ("rollback", "upgrade", "install") and active != pending["target"]:
                 raise RuntimeError("已经恢复上一个健康版本。确认原因和运行状态后重新执行请求")
             return
+        if args.action == "setup":
+            setup_console(args)
+            return
         if args.action == "recover":
             print("未发现中断的安装或升级")
             return
@@ -395,6 +482,8 @@ def main():
             target = source(args, account) if args.from_source else binary(*binary_inputs)
         trx.apply(target, rollback=args.action == "rollback")
         report(target)
+        if getattr(args, "setup", False):
+            setup_console(args)
 
 
 if __name__ == "__main__":

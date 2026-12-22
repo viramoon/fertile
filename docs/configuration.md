@@ -138,9 +138,14 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 
 ## 凭据与轮换
 
+主生产机可通过[本机 Web 配置页](../ops/host-setup.md)初始化。管理入口仅在显式启用且主机标记有效时可用。命令行文件仍按下表生效，勿在管理页操作同时修改文件。
+
 | 文件 | 使用者与内容 |
 | --- | --- |
 | secrets/web.env | 可选。文件中只有 `WEB_ADMIN_TOKEN`。只读看板可匿名访问，提交回测等写操作需要 `Authorization: Bearer <token>`。 |
+| secrets/host-setup.enabled | 本机选择主生产机配置页的标记。仅使用安装控制器创建和撤销。 |
+| secrets/setup-rclone.conf | Web 配置快照专用的单目录 Drive 连接。不得指向策略库或普通数据备份目录。 |
+| secrets/thetadata/.env | 本机 Theta Terminal 使用的 `THETADATA_API_KEY`。不传给看板、采集器或执行器。 |
 | secrets/web-database.env | 可选，web 专用的 DATABASE_URL。 |
 | secrets/web-rollback-database.env | supervisord 外部库迁移回退专用。属主为运行账户，权限 0600。`DATABASE_URL` 的 URI 路径须是恢复库名。 |
 | secrets/web-notifier.env | 启用 notifier 时配置固定 SMTP 中继、发件和收件地址及可选的凭据文件引用。notifier 与 web 使用同一 DATABASE_URL。 |

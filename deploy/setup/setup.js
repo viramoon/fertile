@@ -1,0 +1,279 @@
+"use strict";
+const $ = (id) => document.getElementById(id);
+const text = (id, value) => { $(id).textContent = value; };
+let session = "", state = null, busy = false, timer, expiry, polling;
+const errors = {
+  invalid: "请核对文件格式、字段和本机环境。未确认结果时请先刷新状态。",
+  auth: "管理员密钥无效或会话已过期，请重新验证。",
+  rate: "尝试次数过多，请稍后重试。",
+  changed: "本机配置、快照或策略已变化，请刷新后重新核对。",
+  gateway: "请先停止原网关，核对端口、账户采集和未结订单。",
+  drive_config: "需专用 Drive 配置，含 root_folder_id、token 和刷新令牌。",
+  drive_folder: "请将配置快照和策略库放在不同的专用 Drive 目录。",
+  password: "请使用至少 16 位的独立恢复口令。",
+  drive: "云盘读写或回读校验失败，请核对 rclone 授权、目录和网络。",
+  snapshot: "恢复口令不匹配、快照损坏或缺少可备份的配置。",
+  unsafe: "私有文件权限或路径不安全，请核对所有者和权限。",
+  account: "请核对唯一账号和账户类型。Paper 使用 DU 加数字，Live 使用 U 加数字。",
+  theta: "请核对 ThetaData API Key 格式。",
+  busy: "有其他操作进行中，或策略尚未停止。请先检查当前状态。",
+  plan: "无法核验计划，请先同步策略并检查 v2 绑定及历史回测记录。",
+  window: "当前窗口已固定其他计划，请先完成对账和窗口切换。",
+  policy: "请检查已批准的限额、绑定摘要、SDK 和未决订单。",
+  rebind: "账户文件已更换，请核对旧账本，重新导入计划、行情授权和对应账户限额。",
+  sync: "拉取失败，请核对独立策略目录和授权。管理页要求关闭后台同步。",
+  sdk: "请核对执行 SDK、网络和所选发布中的 uv。",
+  ib_source: "行情路径或配置发生变化，请检查只读 IB 行情和订阅。",
+  subscriptions: "策略专用采集支持美股和 ETF。需指数等参考行情时请配置完整 IB 采集和市场雷达。",
+  grant: "请核对授权文件是否允许本地记录、实时显示和策略派生。",
+  collector: "策略采集未启动，请检查网关登录、账户、行情授权和本机 8083 端口。",
+  feed: "行情转换进程退出，请检查采集、授权、计划和分钟完整性。",
+  signals: "策略信号未就绪，请确认决策心跳、预热和行情状态。",
+  probe: "需通过本次会话的只读检查。请核对网关、交易时段、账户与实时行情。",
+  reconcile: "对账未确认或未找到对应账本，请人工核查券商记录。",
+  pending: "原账户仍有未决订单或账本无法检查。请先用原账户完成对账，再切换账户或停用行情。",
+  orders: "执行器已停止，请核对账本及券商端委托和持仓，勿直接重发。",
+  expired: "实盘委托授权已到期。请先在券商端核对订单和持仓。",
+  confirm: "确认文字与当前账户类型不一致。",
+  resume: "恢复信号失败，已保持停止。请核对本机配置后手动启动。",
+  network: "未收到明确结果，请先刷新并对账。请勿重复提交。"
+};
+function message(value, bad=false) {
+  clearTimeout(timer);
+  text("message",value);
+  $("message").classList.toggle("bad",bad);
+  $("message").hidden = !value;
+  timer = setTimeout(() => { $("message").hidden=true; }, bad ? 14000 : 5500);
+}
+function panel(id) {
+  for (const button of document.querySelectorAll("[data-tab]")) {
+    const selected = button.dataset.tab === id;
+    button.setAttribute("aria-pressed",String(selected));
+    $(button.dataset.tab).hidden = !selected;
+  }
+  message("");
+}
+function lock() {
+  polling?.abort();
+  clearTimeout(expiry);
+  session=""; state=null;
+  for (const form of document.forms) form.reset();
+  $("snapshots").replaceChildren(new Option("请先连接配置盘",""));
+  for(const id of ["target","planDigest","risk"]) text(id,"");
+  $("login").hidden=false;
+  $("logout").hidden=$("console").hidden=true;
+  panel("connections");
+  $("auth").elements.namedItem("key").focus();
+}
+function render(s) {
+  state=s;
+  const live = s.mode==="live", running=s.signals || s.orders;
+  $("login").hidden=true;
+  $("console").hidden=$("logout").hidden=false;
+  const ib=s.source==="ib" && ["live","paper"].includes(s.mode);
+  text("source",s.source==="ib"?(s.localFeed?"IB · 策略专用":"IB · 实时源"):"Replay · 回放");
+  text("mode",({paper:"Paper · 模拟",live:"Live · 实盘",invalid:"需检查"})[s.mode] || "未配置");
+  text("signals",s.signals?(s.following?"决策心跳正常":"等待决策心跳"):"已停止");
+  text("orders",s.orders?(live?"Live · 已启动":"Paper · 已启动"):"已关闭");
+  $("activeOrders").hidden=!s.orders;
+  text("orderAlert",live?"Live 真实委托已启动 · 授权剩余"+(s.liveMinutes>0?"约 "+s.liveMinutes+" 分钟":"不足 1 分钟"):
+    "Paper 模拟委托已启动");
+  for(const id of ["ibkr","theta","drive","selected"]) {
+    text(id,s[id]?"已保存":"未配置");
+    $(id).classList.toggle("ok",s[id]);
+  }
+  $("sourceRow").hidden=s.baseSource!=="replay";
+  const managed=!["external","stopped"].includes(s.gateway);
+  $("strategySource").disabled=running || managed || (!s.ibkr && !s.localFeed);
+  text("strategySource",s.localFeed?"停用策略专用 IB 行情":"为策略启用 IB 行情");
+  text("gatewayState",({external:"外部管理",stopped:"本页未启动",startup:"等待登录",ready:"已就绪",
+    waiting_for_2fa:"等待手机验证",needs_attention:"需检查",backoff:"等待重试"})[s.gateway]);
+  $("gatewayControl").hidden=s.gateway==="external";
+  text("gatewayHelp",s.gateway==="external" ?
+    "可使用已登录的外部只读网关。需要本页管理时，在主机执行 sudo fertile setup --with-gateway 安装。" :
+    "登录后请在手机确认二次验证。只管理本页启动的网关，端口固定为 Paper 4002、Live 4001。");
+  const retry=["needs_attention","waiting_for_2fa"].includes(s.gateway);
+  text("gatewayLogin",retry?"确认后重新登录":"登录只读网关");
+  $("gatewayLogin").disabled=!ib || running || (managed && !retry);
+  $("gatewayStop").disabled=running || !managed;
+  const info = s.summary, limits = info?.limits;
+  $("planInfo").hidden=!info;
+  text("planDigest",info?.plan || "");
+  text("target",info?.target || "");
+  text("risk",limits ? "合约 "+limits.con_id+"。最多 "+limits.max_shares+" 股，单笔上限 "+limits.max_order_usd+
+    " 美元。每个交易时段最多买入 "+limits.max_session_buys+" 次，合计不超过 "+
+    limits.max_session_buy_usd+" 美元。允许偏差 "+limits.max_deviation_bps+" bps，信号有效期 "+
+    limits.max_signal_age_seconds+" 秒。" : "未设委托限额。可按上方摘要准备限额，再次导入相同绑定、授权与限额文件。");
+  $("pull").disabled=!s.library || running || !ib;
+  $("auto").disabled=running;
+  if (running || s.auto) $("auto").checked=s.auto;
+  $("start").disabled=running || !s.selected || !ib || (managed && s.gateway!=="ready");
+  $("stop").disabled=!running && !s.auto;
+  $("stopOrders").disabled=!s.orders;
+  $("sdk").disabled=s.sdk || running;
+  text("sdk",s.sdk?"执行 SDK 已安装":"安装锁定版执行 SDK");
+  $("reconcile").disabled=!ib || !s.sdk || !limits || s.orders;
+  $("probe").disabled=!s.sdk || !s.following || s.orders || !limits;
+  $("arm").disabled=!s.probed || !s.following || s.orders || !limits;
+  $("confirm").placeholder=live?"输入 LIVE 确认真实资金交易":"输入 PAPER 确认模拟交易";
+  text("orderTitle",live?"Live · 真实委托":"Paper · 模拟委托");
+  text("arm",live?"授权实盘委托":"授权 Paper 模拟委托");
+  text("strategyInfo", errors[s.failure] || (s.source==="ib" ?
+    "启动前确认只读行情网关已登录，行情权限和订阅齐备。启用信号不会提交委托。" :
+    "默认使用回放行情，无法下单。先保存 IBKR 账户，再为策略启用只读 IB 行情。"));
+  for(const id of ["broker","thetaForm","connect","restore","backup","selectPlan","libraryForm"]) {
+    $(id).querySelector("button").disabled=running;
+  }
+  $("reload").disabled=!s.drive || running;
+  $("selectPlan").querySelector("button").disabled=running || !ib;
+  $("broker").querySelector("button").disabled=running || managed;
+}
+async function request(action,args={},auth=session,signal) {
+  const result=await fetch("/api",{method:"POST",credentials:"omit",cache:"no-store",redirect:"error",signal,
+    headers:{"Content-Type":"application/json",Authorization:"Bearer "+auth},
+    body:JSON.stringify({action,args,revision:state?.revision ?? ""})});
+  const body=await result.json();
+  if(signal?.aborted || (action!=="login" && auth!==session)) throw new Error("auth");
+  if(!result.ok) {
+    if(result.status===401) lock();
+    throw new Error(body.error);
+  }
+  if(action==="status" && state && body.status.revision!==state.revision) {
+    for(const form of document.forms) form.reset();
+    $("snapshots").replaceChildren(new Option("配置已更改，请重新查找快照",""));
+    render(body.status);
+    throw new Error("changed");
+  }
+  if(body.status) render(body.status);
+  if(body.snapshots) {
+    $("snapshots").replaceChildren(...body.snapshots.map(name => new Option(
+      name.slice(11,27).replace(/^(....)(..)(..)T(..)(..)(..)Z$/,"$1-$2-$3 $4:$5:$6")+" · "+name.slice(-10,-4),name)));
+    if(!body.snapshots.length) $("snapshots").add(new Option("此目录还没有配置快照",""));
+  }
+  return body;
+}
+// A refresh cannot consume an operator's stop click or repopulate a locked page.
+async function refresh(quiet) {
+  if(!session || busy || polling) return;
+  const controller=new AbortController();
+  polling=controller;
+  try {
+    await request("status",{},session,controller.signal);
+    if(!quiet) message("状态已更新");
+  } catch(e) {
+    if(!controller.signal.aborted || e.message==="auth") message(errors[e.message] || errors.network,true);
+  } finally {
+    if(polling===controller) polling=null;
+  }
+}
+async function run(task) {
+  if(busy) { message("上次操作尚未结束，本次操作未提交。请核对状态。",true); return; }
+  polling?.abort();
+  busy=true;
+  message("正在处理，请稍候…");
+  try {
+    const result=await task();
+    message(result || "");
+  } catch(e) {
+    message(errors[e.message] || errors.network,true);
+  } finally { busy=false; }
+}
+function submit(id,task) {
+  $(id).onsubmit=(e)=>{
+    e.preventDefault();
+    run(async()=>{
+      const data=new FormData($(id));
+      $(id).reset();
+      return task(data);
+    });
+  };
+}
+function click(id,task) { $(id).onclick=()=>run(task); }
+async function file(data,key,limit=32768) {
+  const value=data.get(key);
+  if(!value || value.size>limit) throw new Error("invalid");
+  return value.text();
+}
+for (const b of document.querySelectorAll("[data-tab]")) b.onclick=()=>panel(b.dataset.tab);
+submit("auth",async data=>{
+  const body=await request("login",{},data.get("key"));
+  session=body.session;
+  expiry=setTimeout(lock,900000);
+  $("auto").checked=state.auto;
+  if(state.drive && !state.signals) await request("list");
+});
+click("logout",async()=>{try{await request("logout");}finally{lock();}});
+$("refresh").onclick=()=>refresh(false);
+submit("connect",async data=>{
+  await request("drive",{profile:await file(data,"profile")});
+  panel("history");
+  return "已连接配置盘，已读取可用快照";
+});
+submit("broker",async data=>{
+  if(data.get("mode")==="live" && !confirm("将保存 Live 账户凭据。行情网关保持只读，不会发出委托。"))return;
+  await request("ibkr",{value:Object.fromEntries(data)});
+  return "IBKR 凭据已保存，网关仍需单独登录";
+});
+submit("thetaForm",async data=>{await request("theta",{value:data.get("key")});return "API Key 已保存，请按需重启 Theta Terminal";});
+click("reload",async()=>{await request("list");return "快照清单已更新";});
+submit("backup",async data=>{
+  if(data.get("password")!==data.get("repeat")) throw new Error("password");
+  await request("backup",{password:data.get("password")});
+  await request("list");
+  return "加密快照已上传并回读校验";
+});
+submit("restore",async data=>{
+  const args=Object.fromEntries(data);
+  const {preview}=await request("preview",args);
+  const items=[preview.mode && "IBKR "+preview.mode.toUpperCase(),preview.theta && "ThetaData API Key"].filter(Boolean);
+  if(!confirm("即将从 "+args.name+" 覆盖本机的 "+items.join("、")+"。请确认已备份本机旧值。不会恢复委托授权。")) return;
+  await request("restore",{...args,ticket:preview.ticket});
+  return "已恢复选定凭据，策略和委托保持关闭";
+});
+click("strategySource",async()=>{
+  const enabled=!state.localFeed;
+  if(!confirm(enabled?"确认使用真实 IB 行情目录？开启信号前请完成只读网关登录。此操作不会启动委托。":
+    "已核对券商记录、未结委托与持仓，确认停用策略专用 IB 行情？本机账本会保留。")) return;
+  await request("strategy-source",{enabled});
+  return enabled?"已选择 IB 行情，启动信号时接入只读网关":"策略行情已停用，本机账本保留";
+});
+click("gatewayLogin",async()=>{
+  const retry=["needs_attention","waiting_for_2fa"].includes(state.gateway);
+  if(!confirm((retry?"仅在上次登录已经结束、账户持有人已准备好时重试。":"")+
+    "使用已保存的 "+state.mode.toUpperCase()+" 登录只读行情网关？请在手机上核对。此操作不授权委托。"))return;
+  await request(retry?"retry-gateway":"login-gateway",{mode:state.mode});
+  return "已请求登录，请留意手机验证和网关状态";
+});
+click("gatewayStop",async()=>{await request("stop-gateway");return "已停止本页启动的只读网关";});
+submit("libraryForm",async data=>{
+  await request("library",{profile:await file(data,"profile")});return "已保存独立策略库连接";
+});
+click("pull",async()=>{await request("pull");return "拉取和回读校验完成";});
+submit("selectPlan",async data=>{
+  await request("select",{asset:data.get("asset"),binding:await file(data,"binding",4096),
+    grant:await file(data,"grant",4096),policy:await file(data,"policy",65536)});
+  return "已固定计划，行情权限和委托限额将在启动前分别验证";
+});
+click("sdk",async()=>{await request("sdk");return "已安装并校验执行 SDK";});
+click("start",async()=>{await request("start",{auto:$("auto").checked});return "已启动信号进程，等待分钟行情与预热";});
+click("stop",async()=>{await request("stop");$("auto").checked=false;return "策略进程已停止，请核对未结委托及持仓";});
+for(const id of ["stopOrders","quickStop"]) click(id,async()=>{
+  await request("stop-orders");return "已停止执行进程，请核对未结委托及持仓";
+});
+for(const action of ["probe","reconcile"]) click(action,async()=>{
+  const field=$("orderForm").elements.namedItem("account");
+  const account=field.value;
+  field.value="";
+  if(!account) throw new Error("account");
+  if(action==="reconcile" && !confirm("仅对账会更新本地未决记录。请先在券商端核对账户、委托和持仓。"))return;
+  await request(action,{mode:state.mode,account,confirm:action==="reconcile"?"RECONCILE":""});
+  return action==="probe"?"只读检查通过，90 秒内可另行授权委托":"对账完成，未提交新委托";
+});
+submit("orderForm",async data=>{
+  const mode=state.mode;
+  if(!confirm((mode==="live"?"确认启用真实资金委托？授权最长 8 小时，关闭页面不会停止委托。":"确认启用 IBKR Paper 模拟委托？")+
+    "\n"+state.summary.target+" · "+state.summary.plan+"\n"+$("risk").textContent))return;
+  await request("orders",{...Object.fromEntries(data),mode});
+  return "已启动执行进程，请独立核对账本和券商回报";
+});
+setInterval(()=>{if(document.visibilityState==="visible") refresh(true);},6000);
