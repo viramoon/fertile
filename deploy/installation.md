@@ -104,6 +104,8 @@ sudo fertile doctor
 
 `check-update` 只查询，不修改指针。升级由运维显式执行。切换前先在外部保留经验证的灾备副本。全局操作锁与实例控制锁拒绝并发，签名、摘要、平台、服务身份与 PostgreSQL 迁移校验不通过时不切换。HTTP 写入口暂停后最多等待 90 秒排空排队和执行中的回测。超时恢复入口，不主动重投任务。正常路径停止整组服务，校验停机后的 `data`、`config`、`secrets` 拷贝并保存在 `backups/upgrade-<id>`，原子更新 current，重装与该提交对应的 unit，启动并验证后才记录成功。快照含机密，须限制访问与保留周期。
 
+新版回测工作进程与[备份恢复工具](../ops/backup.md)只按同一提交整包切换。启用前核对实际执行的 `scripts/backup.py` 已在 `writer_locks` 检查 `lease-*.lock` 和 `publishing-*.lock`，确认独立备份任务也已切到同版工具。禁止单换 worker 或用旧工具恢复新队列。降级先关闭接单，用新版本核对队列并排空任务，确认所有工作进程和子进程退出、执行锁已释放，再切回旧整包。停机或对账不完整时保持新工具并暂停降级。本项不需要数据库迁移。
+
 ~~~bash
 sudo fertile recover
 sudo fertile rollback --dry-run

@@ -1061,9 +1061,10 @@ def writer_locks(box):
     yield box.catalog / ".finance-collector/writer.lock", fcntl.LOCK_EX
     yield state / "collector/writer.lock", fcntl.LOCK_EX
     yield state / "backtests/worker.lock", fcntl.LOCK_EX
-    # A child can outlive its worker with an inherited lease descriptor.
+    # The same inode is renamed before COMMIT. A child can retain its
+    # inherited descriptor under either name after the worker exits.
     for entry in existing_entries(state / "backtests"):
-        if entry.match("lease-*.lock"):
+        if entry.match("lease-*.lock") or entry.match("publishing-*.lock"):
             yield entry, fcntl.LOCK_EX
     # Execution holds flock on the SQLite ledger itself, not on a sidecar.
     for entry in existing_entries(state / "decisions"):
