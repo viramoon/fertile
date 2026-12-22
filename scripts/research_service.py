@@ -57,7 +57,11 @@ def arguments():
             "--home", type=Path, required=True, help="absolute, private role directory"
         )
         if op == "init":
-            sub.add_argument("--role", choices=sorted(ROLES), required=True)
+            selection = sub.add_mutually_exclusive_group(required=True)
+            selection.add_argument(
+                "--mode", choices=["research"], help="candidate work only, using this private home"
+            )
+            selection.add_argument("--role", choices=sorted(ROLES))
             for field in (
                 "release",
                 "source",
@@ -270,8 +274,7 @@ def report(role):
 
 def execute(args):
     if args.operation == "init":
-        initialize(args)
-        return {"status": "configured", "role": args.role}
+        return {"status": "configured", "role": initialize(args)}
     op = args.operation
     role = load(args.home, control_only=op in {"status", "stop", "uninstall"})
     if op == "status":

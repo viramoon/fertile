@@ -263,15 +263,25 @@ def reconcile(role, ex):
                 with audit_db(charges) as db:
                     claims = {}
                     attempts = set()
-                    for name, payload, sha, sent in db.execute(
-                        "SELECT name,payload,hash,sent FROM outbox WHERE digest=?", (key,)
+                    for name, payload, sha, sent, failures, after in db.execute(
+                        "SELECT name,payload,hash,sent,failures,after FROM outbox WHERE digest=?",
+                        (key,),
                     ):
                         check(
-                            digest(payload) == sha and name.endswith(sha + ".json"),
+                            digest(payload) == sha
+                            and name.endswith(sha + ".json")
+                            and type(sent) is int
+                            and sent in (-1, 0, 1)
+                            and type(failures) is int
+                            and failures >= 0
+                            and type(after) is int
+                            and after >= 0,
                             "audit_conflict",
                         )
+                        expired = False
                         if name.startswith("v2-event-"):
                             event = research("events").Event.load(decode(payload))
+                            expired = event.kind == "accepted" and sent == -1
                             check(
                                 name == f"v2-event-{key}-{event.key}.json"
                                 and event.job.release == m.key
@@ -288,6 +298,7 @@ def reconcile(role, ex):
                                     event.device,
                                     event.job.experiment,
                                 )
+                        check(sent != -1 or expired, "audit_conflict")
                         other = ex.outputs.get(name)
                         check(
                             (other is None and sent != 1) or other == payload,

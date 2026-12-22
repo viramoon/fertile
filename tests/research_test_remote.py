@@ -12,7 +12,16 @@ root = Path(__file__).parent
 args = sys.argv[1:]
 assert (root / "synthetic-only").is_file()
 assert (
-    not {"FERTILE_DATA_ROOT", "IB_ACCOUNT_MODE", "OTHER_TOKEN", "RCLONE_CONFIG"} & os.environ.keys()
+    not {
+        "FERTILE_DATA_ROOT",
+        "FERTILE_PROFILE",
+        "FERTILE_RESEARCH_ROOT",
+        "FINANCE_RESEARCH_DRIVE_CONFIG",
+        "IB_ACCOUNT_MODE",
+        "OTHER_TOKEN",
+        "RCLONE_CONFIG",
+    }
+    & os.environ.keys()
 )
 if args == ["--config", "/dev/null", "backend", "help", "drive"]:
     print("### copyid")

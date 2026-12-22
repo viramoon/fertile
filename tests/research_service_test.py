@@ -201,6 +201,119 @@ class Boundary(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "installation_changed"):
             load(role.home)
 
+    def test_research_mode_is_private_to_the_selected_home_and_has_no_ambient_access(self):
+        home = self.base / "study"
+        selection = ["init", "--mode", "research", "--home", str(home)]
+        ambient = {
+            "FERTILE_PROFILE": "production",
+            "FERTILE_DATA_ROOT": str(self.base / "unavailable-production"),
+            "FERTILE_RESEARCH_ROOT": str(self.base / "unavailable-inbox"),
+            "FINANCE_RESEARCH_DRIVE_CONFIG": str(self.base / "unavailable-drive"),
+            "RCLONE_CONFIG": str(self.base / "unavailable-rclone"),
+            "IB_ACCOUNT_MODE": "forbidden",
+            "PATH": str(self.base),
+        }
+
+        def cli(*options):
+            return service.execute(service.arguments().parse_args(list(options)))
+
+        with patch.dict(os.environ, ambient), patch.object(service, "systemctl") as controller:
+            for extra in (
+                [],
+                ["--offline-host", "--role", "worker"],
+                ["--offline-host", "--role", "evaluator"],
+                ["--offline-host", "--signals", str(self.base / "signals.json")],
+                ["--offline-host", "--source", str(self.base / "inputs")],
+                ["--offline-host", "--registry", str(self.base / "inbox")],
+                ["--offline-host", "--coordination", str(self.base)],
+                ["--offline-host", "--replica"],
+                ["--offline-host", "--observe-only"],
+            ):
+                with self.assertRaisesRegex(Blocked, "arguments|role_scope"):
+                    cli(*selection, *extra)
+                self.assertFalse(home.exists())
+            with self.assertRaisesRegex(Blocked, "arguments"):
+                cli("init", "--mode", "production", "--offline-host", "--home", str(home))
+            self.assertEqual(cli(*selection, "--offline-host")["role"], "worker")
+            self.assertEqual(cli(*selection, "--offline-host")["role"], "worker")
+            node = load(home)
+            self.assertTrue(node.offline_host)
+            self.assertIsNone(node.registry)
+            self.assertIsNone(node.source)
+            self.assertIsNone(node.projection)
+            self.assertEqual(node.drive, home / "rclone.conf")
+            self.assertFalse(node.drive.exists())
+            self.assertEqual(node.approvals(), [])
+            self.assertFalse(cli("status", "--home", str(home))["enabled"])
+            with self.assertRaises(FileNotFoundError):
+                cli("start", "--home", str(home))
+            self.assertEqual(cli("stop", "--home", str(home))["status"], "stopped")
+            controller.assert_not_called()
+            self.config(node)
+            for use in (["publish"], ["research", "holdout"], ["report"]):
+                self.grant(node, purposes=use)
+                with self.assertRaisesRegex(Blocked, "grant_scope"):
+                    node.approve(self.key, self.ids)
+            self.grant(node)
+            with patch.object(cycle, "invoke", return_value={}) as invoke:
+                cycle.bridge(node, "runtime")
+            _, env = invoke.call_args.args[1]
+            self.assertFalse((ambient.keys() - {"PATH"}) & env.keys())
+
+    def test_research_mode_on_shared_host_requires_current_approved_signals(self):
+        shared = self.mkdir("monitor")
+        shared.chmod(0o2750)
+        signal = shared / "signals.json"
+        home = self.base / "study"
+
+        def command(op, *options):
+            args = [op, "--home", str(home), *options]
+            return service.execute(service.arguments().parse_args(args))
+
+        command(
+            "init",
+            "--mode",
+            "research",
+            "--rclone",
+            str(self.binary),
+            "--signals",
+            str(signal),
+            "--signals-owner",
+            str(os.getuid()),
+        )
+        node = load(home)
+        self.config(node)
+        self.grant(node)
+        self.assertFalse(node.offline_host)
+        self.assertEqual(node.signals_owner, os.getuid())
+        self.assertEqual(node.writes(), {"research-out"})
+        producer = replace(node, signals=self.base / "producer.json")
+        self.allow(producer, schema="research-signals.v2")
+        sample = record(producer.signals)
+        with patch.object(cycle, "bridge") as bridge, patch.object(service, "user_units") as units:
+            with self.assertRaisesRegex(Blocked, "signals_missing"):
+                command("start")
+            exporter.publish(shared, exporter.veto("permission"))
+            with self.assertRaisesRegex(Blocked, "permission"):
+                command("start")
+            exporter.publish(shared, {**sample, "valid_until": int(time.time())})
+            with self.assertRaisesRegex(Blocked, "signals_stale"):
+                command("start")
+            units.assert_not_called()
+            self.assertNotIn("connect", [call.args[1] for call in bridge.call_args_list])
+            exporter.publish(shared, {**sample, "valid_until": int(time.time()) + 30})
+            self.assertEqual(command("start")["status"], "timer_enabled")
+            self.assertTrue(command("status")["enabled"])
+            self.assertEqual(command("stop")["status"], "stopped")
+            self.assertFalse(command("status")["enabled"])
+            self.assertEqual(
+                [call.args[1] for call in units.call_args_list], ["install", "enable", "stop"]
+            )
+            rendered = service.unit_files(node)
+            self.assertEqual(len(rendered), 2)
+            self.assertTrue(all(name.startswith("fertile-research-") for name in rendered))
+            self.assertIn("tick --home " + str(home), next(iter(rendered.values())))
+
     def test_separate_inputs_and_roles(self):
         for role, extra in (
             ("worker", ["--offline-host", "--source", str(self.base / "private")]),
@@ -1380,6 +1493,169 @@ print("{}")
         self.assertEqual(record(marker)["history"]["charges"][0], 1)
         self.assertFalse(cycle.connected(node))
         ex.outputs.put.assert_not_called()
+
+    def test_ledger_delivery_retry_survives_power_loss_only_with_matching_receipt(self):
+        for point in ("before_summary", "after_summary", "acceptance"):
+            with self.subTest(point=point):
+                self.check_delivery_retry(point)
+
+    def test_pending_delivery_cannot_skip_a_record_or_change_another_request(self):
+        node = self.bound_worker("queued")
+        from fertile_finance.runtime.research.events import Event, Job
+        from fertile_finance.runtime.research.exchange import Exchange
+        from fertile_finance.runtime.research.ledger import Ledger
+        from fertile_finance.runtime.research.storage import Local
+
+        other = "f" * 64
+        self.grant(node, key=other)
+        job = Job("e" * 64, 1, "d" * 64, 2, "candidate", "f" * 64)
+        with closing(Ledger(Exchange.connect(Local(node.root), node.drive, None), None)) as ledger:
+            for key in (self.key, other, self.key):
+                ledger.event(key, Event.claim(job, "b" * 32, 0, int(time.time()), 30, "cpu"))
+        node.account(bind=True, runtime=True)
+        accounting.begin(node, self.key)
+        db = node.root / "charges.sqlite"
+        original = db.read_bytes()
+        with patch.object(recovery, "bridge") as bridge:
+            for index in (2, 3):
+                with closing(sqlite3.connect(db)) as handle, handle:
+                    handle.execute("UPDATE outbox SET sent=1 WHERE id=?", (index,))
+                with self.assertRaisesRegex(Blocked, "account_changed"):
+                    recovery.reconcile(node)
+                self.assertTrue(service.report(node)["accounting_pending"])
+                db.write_bytes(original)
+            bridge.assert_not_called()
+
+    def check_delivery_retry(self, point):
+        node = self.bound_worker(point)
+        from fertile_finance.runtime.research.events import Event, Job, View
+        from fertile_finance.runtime.research.ledger import Ledger
+        from fertile_finance.runtime.research.storage import Local
+
+        now = int(time.time())
+        self.grant(node, snapshot="synthetic")
+        request = SimpleNamespace(key=self.key, snapshot="synthetic", expires_at=now + 600)
+        job = Job("e" * 64, 1, "d" * 64, 2, "candidate", "f" * 64)
+        manifest = SimpleNamespace(
+            key=job.release, request=request, plan=SimpleNamespace(attempt_seconds=30)
+        )
+        remote = Local(self.base / (point + "-remote"))
+        ex = SimpleNamespace(
+            state=Local(node.root),
+            inputs=SimpleNamespace(),
+            outputs=remote,
+            authorized=Mock(return_value=nullcontext()),
+            manifests=Mock(return_value={self.key: manifest}),
+            directive=Mock(return_value=SimpleNamespace(revision=0)),
+        )
+        event = Event.claim(job, "b" * 32, 0, now, 30, "cpu")
+        accounting.begin(node, self.key)
+        with closing(Ledger(ex, None)) as ledger:
+            ledger.event(self.key, event)
+            if point == "acceptance":
+                for kind in ("checkpoint", "completed"):
+                    event = event.step(kind, now, result="a" * 64)
+                    ledger.event(self.key, event)
+                self.assertTrue(ledger.flush(manifest, now))
+                event = event.step("accepted", now, result="a" * 64)
+                ledger.event(self.key, event)
+                # A lost acceptance is already present before the retry. Even
+                # without admission to new work, Finance can read it back.
+                remote.put(f"v2-event-{self.key}-{event.key}.json", config.encode(asdict(event)))
+            else:
+                real_put = remote.put
+
+                def no_reply(name, payload):
+                    real_put(name, payload)
+                    raise OSError("lost reply")
+
+                with patch.object(remote, "put", side_effect=no_reply):
+                    self.assertFalse(ledger.flush(manifest, now))
+            retry = ledger.db.execute("SELECT after FROM outbox WHERE sent=0").fetchone()[0]
+        accounting.commit(node, accounting.interrupted(node), node.account(runtime=True))
+        confirmed = record(node.home / "account.json")
+        name = f"v2-event-{self.key}-{event.key}.json"
+        snapshot = {p.name: p.read_bytes() for p in remote.root.iterdir()}
+        self.assertEqual(len(snapshot), 4 if point == "acceptance" else 1)
+
+        def replay():
+            os.chdir(node.home)
+            process.accounting(begin=True, key=self.key)
+            with closing(Ledger(ex, None)) as ledger:
+                assert ledger.flush(manifest, max(now, retry))
+            if point == "after_summary":
+
+                def saving(path, value):
+                    save(path, value)
+                    if path == node.home / "accounting.json" and "after" in value:
+                        os._exit(78)
+
+                with patch.object(accounting, "save", side_effect=saving):
+                    process.accounting()
+            os._exit(77)
+
+        worker = multiprocessing.get_context("fork").Process(target=replay)
+        worker.start()
+        worker.join(timeout=10)
+        self.assertEqual(worker.exitcode, 78 if point == "after_summary" else 77)
+        self.assertEqual(record(node.home / "account.json"), confirmed)
+        self.assertTrue(service.report(node)["accounting_pending"])
+        db = node.root / "charges.sqlite"
+        original = db.read_bytes()
+        service.stop(node)
+
+        def operation(role, name):
+            return research_bridge.reconcile(role, ex) if name == "reconcile" else {}
+
+        with (
+            patch.object(View, "read", return_value=SimpleNamespace(status="queued")),
+            patch.object(recovery, "bridge", side_effect=operation),
+            patch.object(remote, "put", side_effect=AssertionError("unexpected upload")),
+        ):
+            if point == "after_summary":
+                accounting.recover_confirmed(node)
+            else:
+                with self.assertRaisesRegex(Blocked, "account_unsealed"):
+                    accounting.recover_confirmed(node)
+                (remote.root / name).unlink()
+                with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                    recovery.reconcile(node)
+                (remote.root / name).write_bytes(b"other")
+                with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                    recovery.reconcile(node)
+                (remote.root / name).write_bytes(snapshot[name])
+                mutations = [
+                    "UPDATE outbox SET failures=failures+1",
+                    "UPDATE outbox SET after=after+1",
+                    "UPDATE outbox SET sent=-1",
+                    "UPDATE charges SET state='expired'",
+                    "UPDATE charges SET cpu_ms=0",
+                ]
+                if point == "acceptance":
+                    mutations.append("UPDATE outbox SET sent=0 WHERE id=1")
+                for sql in mutations:
+                    with closing(sqlite3.connect(db)) as handle, handle:
+                        handle.execute(sql)
+                    with self.assertRaisesRegex(Blocked, "account_changed"):
+                        recovery.reconcile(node)
+                    self.assertTrue(service.report(node)["accounting_pending"])
+                    self.assertEqual(record(node.home / "account.json"), confirmed)
+                    db.write_bytes(original)
+                self.assertEqual(recovery.reconcile(node)["status"], "reconciled")
+
+        self.assertFalse(cycle.connected(node))
+        self.assertFalse(service.report(node)["accounting_pending"])
+        self.assertEqual(db.read_bytes(), original)
+        self.assertEqual({p.name: p.read_bytes() for p in remote.root.iterdir()}, snapshot)
+        with closing(sqlite3.connect(db)) as handle:
+            self.assertEqual(handle.execute("SELECT count(*) FROM charges").fetchone()[0], 1)
+            self.assertEqual(handle.execute("SELECT count(*) FROM reveals").fetchone()[0], 0)
+            self.assertEqual(
+                handle.execute("SELECT count(*) FROM outbox WHERE sent<>1").fetchone()[0], 0
+            )
+        self.assertEqual(
+            record(node.home / "account.json"), node.account(runtime=True, strict=True)
+        )
 
     def test_initialization_replays_only_same_transaction_across_atomic_renames(self):
         ctx = multiprocessing.get_context("fork")

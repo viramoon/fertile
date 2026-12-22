@@ -10,6 +10,7 @@ from research_service_config import (
     Blocked,
     KEY,
     check,
+    decode,
     digest,
     encode,
     external,
@@ -72,6 +73,12 @@ def begin(role, key):
     check(not os.path.lexists(pending), "account_unsealed")
     confirmed = role.account(runtime=True, strict=True)
     check(confirmed == record(role.home / "account.json"), "account_unsealed")
+    # Ledger.flush visits the pending suffix of one request in id order and
+    # stops on its first unsuccessful delivery. Keep its original boundary.
+    with readonly(role.root / "charges.sqlite") as db:
+        first = db.execute(
+            "SELECT min(id) FROM outbox WHERE digest=? AND sent=0", (key,)
+        ).fetchone()[0]
     save(
         pending,
         {
@@ -80,6 +87,7 @@ def begin(role, key):
             "checkpoint": digest(encode(checkpoint(role))),
             "exchange": digest(encode([role.role, role.transport()])),
             "request": key,
+            "pending_from": first,
             "before": digest(encode(confirmed)),
         },
     )
@@ -131,12 +139,66 @@ def recover_confirmed(role, *, home_locked=False):
             intent["exchange"] == digest(encode([role.role, role.transport()])),
             "drive_changed",
         )
-        current = role.account(runtime=True, strict="after" not in intent)
+        # The full summary includes mutable fields. A changed delivery needs
+        # explicit reconciliation even when its immutable prefix is intact.
+        current = role.account(runtime=True)
         check(
             digest(encode(current)) == intent.get("after", intent["before"]),
             "account_unsealed",
         )
         commit(role, intent, current)
+
+
+def audit(role, intent):
+    """Verify the settled prefix and only a provable FIFO delivery advance.
+
+    Called under the Finance root lock before and after the independent
+    remote read. This never writes SQLite, retries uploads or creates jobs.
+    """
+    current = role.account(runtime=True)
+    if "after" in intent:
+        check(digest(encode(current)) == intent["after"], "account_unsealed")
+        return current
+    prior = record(role.home / "account.json")["history"]
+    first = intent["pending_from"]
+    check(first is None or type(first) is int and first > 0, "account_changed")
+    key = intent["request"]
+    delivered = set()
+    with readonly(role.root / "charges.sqlite") as db:
+        previous = hashlib.sha256()
+        gap = False
+        for index, request, sent, failures, after, name, data in db.execute(
+            "SELECT id,digest,sent,failures,after,name,payload FROM outbox ORDER BY id LIMIT ?",
+            (prior["outbox"][0],),
+        ):
+            # Reconstruct the exact old delivery digest. All previously sent
+            # rows, failed-attempt metadata and other requests stay unchanged.
+            if request == key and first is not None and index >= first:
+                check(sent in (0, 1) and not (gap and sent), "account_changed")
+                if sent and name.startswith("v2-event-"):
+                    event = decode(data)
+                    if event["kind"] == "accepted":
+                        check(event["attempt"] not in delivered, "account_changed")
+                        delivered.add(event["attempt"])
+                gap = sent == 0
+                sent = 0
+            previous.update(encode([sent, failures, after]))
+        check(previous.hexdigest() == prior["outbox"][2], "account_changed")
+
+        # A delivered acceptance also finishes its matching local reservation
+        # atomically. No other change of a settled charge is permitted.
+        previous = hashlib.sha256()
+        for request, attempt, state in db.execute(
+            "SELECT digest,attempt,state FROM charges ORDER BY rowid LIMIT ?",
+            (prior["charges"][0],),
+        ):
+            if attempt in delivered:
+                check(request == key and state == "accepted", "account_changed")
+                delivered.remove(attempt)
+                state = "pending_acceptance"
+            previous.update(encode([state]))
+        check(not delivered and previous.hexdigest() == prior["charges"][2], "account_changed")
+    return current
 
 
 def history(db, table, prior, writing):
@@ -169,8 +231,9 @@ def history(db, table, prior, writing):
     return [count, value.hexdigest(), delivery.hexdigest()]
 
 
-def validate(ledger, previous, *, runtime, writing):
-    check(ledger.stat().st_size >= 512, "account_changed")
+@contextmanager
+def readonly(ledger):
+    check(private(ledger).st_size >= 512, "account_changed")
     for suffix in ("-wal", "-shm", "-journal"):
         sidecar = Path(str(ledger) + suffix)
         if os.path.lexists(sidecar):
@@ -178,23 +241,27 @@ def validate(ledger, previous, *, runtime, writing):
     try:
         with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
             db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
-            schema = db.execute(
-                "SELECT type,name,sql FROM sqlite_schema ORDER BY type,name"
-            ).fetchall()
-            tables = {name for kind, name, _ in schema if kind == "table"}
-            check(tables & HISTORY.keys(), "account_changed")
-            if runtime:
-                check(HISTORY.keys() <= tables and "development_cache" in tables, "account_changed")
-            signature = digest(encode(schema))
-            if previous:
-                check(signature == previous["schema"], "account_changed")
-            check(db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "account_changed")
-            prefix = {
-                name: history(db, name, previous["history"][name] if previous else None, writing)
-                for name in HISTORY
-                if name in tables
-            }
+            yield db
     except sqlite3.Error:
         raise Blocked("account_changed") from None
+
+
+def validate(ledger, previous, *, runtime, writing):
+    with readonly(ledger) as db:
+        schema = db.execute("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name").fetchall()
+        tables = {name for kind, name, _ in schema if kind == "table"}
+        check(tables & HISTORY.keys(), "account_changed")
+        if runtime:
+            check(HISTORY.keys() <= tables and "development_cache" in tables, "account_changed")
+        signature = digest(encode(schema))
+        if previous:
+            check(signature == previous["schema"], "account_changed")
+        check(db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "account_changed")
+        prefix = {
+            name: history(db, name, previous["history"][name] if previous else None, writing)
+            for name in HISTORY
+            if name in tables
+        }
     return {"schema": signature, "history": prefix}

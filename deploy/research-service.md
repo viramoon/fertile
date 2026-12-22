@@ -1,10 +1,16 @@
-# 双机研究服务
+# 研究模式与双机接续
 
 [角色入口](../scripts/research_service.py)默认关闭，安装、诊断、备份和恢复均不会启动研究或交易。操作前检查[数据政策](../docs/data-policy.md)与[分权决策](../docs/adr/ADR-008-research-service.md)。只在获准的研究账户中运行。不要向服务、日志、仓库或工单复制交易数据根、个人 Google 配置、实际授权、原始数据、标识或报告。
 
-## 选定主机与目录
+## 选择研究模式
 
-建议在开发机使用发布者与独立评价者两个系统身份。计算机只需一个 worker。开发机空闲时也可另设 worker。每个运行身份各有一个独立的系统用户、持久私有目录、审批和凭据。操作系统必须拒绝它访问其他用户的状态和留出。命令行检查无法代替账户、挂载和服务端权限隔离。
+同一套代码可以在同一台机器上只运行研究。初始化时的选择只作用于指定的私有 `--home`。使用 `--mode research` 后，`status` 中的角色为 `worker`，只领取开发分区的候选任务。它不能读取主收件箱或留出分区，也不能发布控制。机器没有永久角色，停用研究也会保留历史和已用额度。再次启用时使用原目录。
+
+研究入口不会切换 `FERTILE_PROFILE`，不会启动或停用主管、Web、交易、采集和账户服务。运行研究不要求先启动业务服务。若机器已有其他工作，须按原有管理流程单独处理。即使暂时停了交易，共用机器仍需接入获准的健康信号。缺信号或授权时保持禁用。专门获准的发布、评价、观察进程使用独立配置 `--role`，不能与 `--mode` 同时传入。
+
+## 选定目录与权限
+
+只运行研究计算时只需研究用户和私有目录。若还承担发布与独立评价，建议在开发机使用两个独立的系统身份。每个运行身份各有自己的系统用户、持久私有目录、审批和凭据。操作系统必须拒绝它访问其他用户的状态和留出。命令行检查无法代替账户、挂载和服务端权限隔离。
 
 | 角色 | 逐摘要许可用途 | research-in | research-out | 本机范围 |
 | --- | --- | --- | --- | --- |
@@ -22,7 +28,7 @@
 - `COORDINATION` 是发布者和分置评价者同机可打开的空目录，只用于目录锁。可由部署方预建为两者可读、不可写的本地目录。不要使用共享网络盘。
 - `ROLE_HOME` 使用工作树、发布、数据、普通备份、云同步目录之外的空目录。下文所有操作都在对应身份下使用自己的变量值。默认 `state` 是私有 `--root`，包含锁、SQLite、见证、检查点、缓存和证据。可改传另一个预建空目录。目录权限 0700，文件 0600。只使用本地持久文件系统，不得有符号链接或文件硬链接。临时目录也要私有，不能通过 rclone 同步整个根。独立挂载的状态盘要将策略中的 `require_mount` 设为真。
 
-## 两类主机的最短路径
+## 安装与首次配置
 
 先配置目录、角色、资源信号和审批，最后接入专用 rclone。使用 Linux x86_64、Git、Bash、curl、CA 证书、GNU 工具、tar、gzip、flock 和 cmp。各身份在同一审核提交的总仓执行。研究节点只初始化 Finance 子模块，无需递归检出、编译交易引擎、安装 Web 或管理员凭据。
 
@@ -36,15 +42,35 @@ bash scripts/dev.sh doctor research-node
 
 安装从锁定的 Finance 依赖准备托管 Python、交易日历及其依赖和 rclone。安装仅访问软件源。裸 Python 缺日历时不能放宽交易保护。先检查锁定源码和 `doctor research-node`。最小节点的环境不包含 GPU、回测引擎或 Colab。
 
-**研究机**在此处运行一次初始化。只有专用、无交易进程、仅处理获批且有到期时间的历史快照的主机才使用 `--offline-host`。其他主机改传下节的 `--signals`。
+**只做研究计算**时，无须安装整栈或给机器指定固定身份。先选自己的目录与命令入口。
 
 ```bash
 export ROLE_HOME="$HOME/study-worker"
 SERVICE="$PWD/scripts/research_service.py"
-python3 -I -B "$SERVICE" init --home "$ROLE_HOME" --role worker --offline-host
 ```
 
-**开发机**先由部署方提供上述只读构建、私有输入与对应访问边界。发布身份运行下面的命令。先[配置巡检导出器](#在共用开发机接入现有巡检)，按部署方提供的 `SIGNALS` 和 `MONITOR_UID` 接入。
+共用机器在[接入获准的巡检信号](#在共用开发机接入现有巡检)后运行一次以下命令。已有同身份独立受信源时，按下节使用私有信号。
+
+```bash
+python3 -I -B "$SERVICE" init --home "$ROLE_HOME" --mode research \
+  --signals "$SIGNALS" --signals-owner "$MONITOR_UID"
+```
+
+只有专用、无交易和其他业务、只处理获批且有到期时间的历史快照的主机才可改用以下命令。该选项仍需本地授权和专用交换配置。
+
+```bash
+python3 -I -B "$SERVICE" init --home "$ROLE_HOME" --mode research --offline-host
+```
+
+以上两种配置选其一。接下来按[一次性批准、连接和启停](#一次性批准连接和启停)核准每个请求、配置两个研究交换根并诊断。之后只需用同一个目录启停和查看状态。
+
+```bash
+python3 -I -B "$SERVICE" start --home "$ROLE_HOME"
+python3 -I -B "$SERVICE" status --home "$ROLE_HOME"
+python3 -I -B "$SERVICE" stop --home "$ROLE_HOME"
+```
+
+**另外承担发布或评价**时，由部署方提供上述只读构建、私有输入与对应访问边界。发布身份运行下面的命令。先[配置巡检导出器](#在共用开发机接入现有巡检)，按部署方提供的 `SIGNALS` 和 `MONITOR_UID` 接入。
 
 ```bash
 export ROLE_HOME="$HOME/study-publisher"
@@ -141,7 +167,7 @@ systemctl --user enable --now fertile-research-signals.service
 ## 一次性批准、连接和启停
 
 1. 从 Web 预览或同版 `scripts/research.py --release "$CANDIDATE" preview` 核对摘要。每个角色从审批方私下取得对应的 `study-grant.v2`，原子安装到 `$ROLE_HOME/grants/<请求摘要>.json`。上限 64 份。文件的 `request`、`snapshot`、`cohort`、`input`、`output` 必须与批准的计划、分区范围和两端目录一致。`expires_at` 必须覆盖请求有效期。`purposes` 恰为角色表中的用途，`sole_evaluator` 只给唯一评价者。`derive_non_display`、`retain_outputs`、`cross_device` 为真，`redistribute` 为假。OAuth 不授予任何研究许可。
-2. 分别批准两处独立的专用 Drive 根，核对服务端 ACL 与目录身份，仅给表内权限。配置使用恰好两个 `type=drive` 的 remote，名为 `research-in` 和 `research-out`，不同 `root_folder_id`。只读端使用独立的 `drive.readonly` 授权，可写端使用符合目录访问需要的 `drive.file` 或 `drive`。不得复用拥有额外范围的身份。配置文字不能缩减既有令牌在服务端的权限。只在本机交互完成 OAuth，先授权再放置凭据，不接受计划传来的命令。可在初始化前指定环境变量 `FINANCE_RESEARCH_DRIVE_CONFIG`。显式 `--drive-config` 优先，默认使用 `$ROLE_HOME/rclone.conf`。
+2. 分别批准两处独立的专用 Drive 根，核对服务端 ACL 与目录身份，仅给表内权限。配置使用恰好两个 `type=drive` 的 remote，名为 `research-in` 和 `research-out`，不同 `root_folder_id`。只读端使用独立的 `drive.readonly` 授权，可写端使用符合目录访问需要的 `drive.file` 或 `drive`。不得复用拥有额外范围的身份。配置文字不能缩减既有令牌在服务端的权限。只在本机交互完成 OAuth，先授权再放置凭据，不接受计划传来的命令。`--mode research` 仅使用 `$ROLE_HOME/rclone.conf` 或显式 `--drive-config`，忽略环境里其他角色的配置。使用 `--role` 初始化时仍允许指定 `FINANCE_RESEARCH_DRIVE_CONFIG`，显式参数优先。
 3. 在各身份下连接、核对并启用。下面的 `rclone config` 只在需要创建专用配置时运行。不要向自动化日志输出配置。
 
 ```bash
@@ -187,6 +213,7 @@ python3 -I -B "$SERVICE" uninstall --home "$ROLE_HOME"
 | warming、observing、sample_cadence | 健康预热独立于失败退避。窗口短于连续定时器采样需要时，在本轮补采有界样本。确保 `max_sample_age` 至少为 5 秒且大于两倍的额外样本数，生产者必须及时刷新原始时间 |
 | waiting、idle、offline、operation_timeout | 同一请求退避最长 900 秒，其他请求按队列轮换。发布者仍优先检查停止控制 |
 | backup_in_progress、backup_source_changed | 保留原目录和暂存文件，按下节同参重试。源历史已变化时保持停机，核对前序历史 |
+| busy | 有进程仍在占用角色、状态卷、检查点或协调目录。检查同一 `--coordination` 的发布者和评价者是否均已停稳，退出后按原参数重试，不要删锁或清空历史 |
 | account_unsealed | 仍有未确认支出。先停用，在原角色执行下节的对账 |
 | account_missing、account_changed、audit_conflict、registry_missing | 账本、发件证据或主收件箱缺失或不一致。保留原件，不能删标记、重建库或回滚额度 |
 | reconciliation_required、checkpoint_mismatch、restored_history_changed、control_conflict、exposure_conflict | 保持禁用，核对独立备份、远端修订和揭示历史 |
@@ -203,11 +230,17 @@ python3 -I -B "$SERVICE" reconcile --home "$ROLE_HOME"
 python3 -I -B "$SERVICE" status --home "$ROLE_HOME"
 ```
 
-对账只读核验账本与远端证据，保留新增的本地见证、已发生但尚未上传的尝试和待发记录。不会领取、揭示、上传或启用角色。对账前后都核验已确认历史、请求与权限，按每次领取核对计费，确认投递内容、控制修订及揭示史。成功后 `accounting_pending` 与 `enabled` 均为假，另行明确 `start` 才能恢复。对账本身中断时，在停机状态重跑同一命令。若历史已变化、证据缺失、揭示冲突或原机不再持有有效检查点，保持隔离并交负责人核查，禁止删除待核对记录或把旧冷备当作最新支出。
+对账只读核验账本与远端证据，保留新增的本地见证、已发生但尚未上传的尝试和待发记录。不会领取、揭示、上传或启用角色。对账前后都核验已确认历史、请求与权限，按每次领取核对计费，确认投递内容、控制修订及揭示史。
+
+若远端写入后丢失回执，重试已读回相同内容，随后本机在提交记账结果前中断，仍按以上步骤停机对账。服务从本次请求原本第一条待发记录开始，按顺序核对确已送达的记录和对应接受状态，重建原投递摘要。每条已送达记录都须能从远端按名称和文件 ID 读回相同内容。跳过待发项、回退既有送达、改变其他请求、费用或重试记录均阻断。无法证明的投递不会被补标成功。
+
+成功后 `accounting_pending` 与 `enabled` 均为假，另行明确 `start` 才能恢复。对账本身中断时，在停机状态重跑同一命令。若历史已变化、证据缺失、揭示冲突或原机不再持有有效检查点，保持隔离并交负责人核查，禁止删除待核对记录或把旧冷备当作最新支出。
 
 ## 专用冷备、恢复和回退
 
 [通用备份](../ops/backup.md)排除收件箱。先传播暂停或取消，核对所有租约和待传事件，停止本角色及所有会写入相关收件箱或状态的进程。各角色分别备份。快照和独立检查点的父目录须预建为私有目录，位于不同的受保护存储，均不能位于角色目录、输入、发行、凭据或源码下。远离机器保存时另作获批加密。专用快照本身包含敏感历史。
+
+即使分置评价者的投影尚未创建，也须在冷备、恢复及对账前停稳共用同一 `--coordination` 的发布者与评价者。逐个执行 `stop` 并确认成功，不能仅凭 `status` 显示禁用判断传输已结束。若收到 `busy`，确认共享目录的其他写入者都已退出，再用相同参数重试。交接和对账完成后，只显式启动仍需运行的发布者和获准的接替角色，原评价者保持停机。
 
 ```bash
 python3 -I -B "$SERVICE" backup --home "$ROLE_HOME" \
@@ -241,4 +274,4 @@ python3 -I -B tests/research_service_test.py
 python3 -I -B tests/research_service_acceptance.py --release "$CANDIDATE"
 ```
 
-最后一项要求集成后具备上述能力的同版候选。使用一次登记、多进程、独立空根、真实 Rust 和 CPU、合成保护分区和本地 rclone 替身。核对丢回执后重试、父进程中断、停机确认本地新增支出、候选前及暂停后的评价者恢复、信号到期、账本原地截断、候选接续、独立揭示、回写、只读回读、冷恢复、撤权时拒绝对账、不同节点的支出归属及慢速汇总与撤权后的取消。其他跨仓浏览器与 Finance 并发故障测试见[整体验收](../docs/distributed-research.md)。合成结果不证明真机 ACL、Google 可用性或真实输入有效。
+最后一项要求集成后具备上述能力的同版候选。使用一次登记、多进程、独立空根、真实 Rust 和 CPU、合成保护分区和本地 rclone 替身。核对同机研究模式和专用信号、丢回执后重试、父进程中断、停机确认本地新增支出、共享目录占锁时拒绝备份和恢复、候选前及暂停后的评价者恢复、信号到期、账本原地截断、候选接续、独立揭示、回写、只读回读、冷恢复、撤权时拒绝对账、不同节点的支出归属及慢速汇总与撤权后的取消。其他跨仓浏览器与 Finance 并发故障测试见[整体验收](../docs/distributed-research.md)。合成结果不证明真机 ACL、Google 可用性或真实输入有效。

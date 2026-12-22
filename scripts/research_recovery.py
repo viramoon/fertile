@@ -437,7 +437,7 @@ def reconcile_account(role):
             intent = research_account.interrupted(role)
             check(intent["exchange"] == connection(role, ids), "drive_changed")
             check(intent["request"] in keys, "history_grant_missing")
-            current = role.account(runtime=True, strict=True)
+            current = research_account.audit(role, intent)
             before = {name: fingerprint(source(role, name)) for name in inventory(role)}
             authorization(role, keys, ids)
         # The bridge owns Finance's root lock for its complete read-only
@@ -449,7 +449,7 @@ def reconcile_account(role):
         with locked(role.home / "active"), locked(role.root):
             check(research_account.interrupted(role) == intent, "account_unsealed")
             check(
-                current == role.account(runtime=True, strict=True)
+                current == research_account.audit(role, intent)
                 and all(fingerprint(source(role, name)) == stamp for name, stamp in before.items()),
                 "account_changed",
             )

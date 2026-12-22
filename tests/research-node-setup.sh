@@ -25,3 +25,11 @@ assert get_calendar("XNYS").is_session("2025-03-03")
 PY
 python3 -I -B scripts/research.py demo
 python3 -I -B scripts/research_service.py --help
+study_home="$HOME/study-worker"
+python3 -I -B scripts/research_service.py init --mode research --home "$study_home" --offline-host
+python3 -I -B scripts/research_service.py status --home "$study_home" | python3 -I -B -c '
+import json, sys
+status = json.load(sys.stdin)
+assert status["role"] == "worker" and not status["enabled"]
+'
+[[ ! -e $study_home/rclone.conf && ! -e $HOME/.config/systemd/user ]]

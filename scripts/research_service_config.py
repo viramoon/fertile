@@ -530,16 +530,26 @@ class Profile:
 
 def initialize(args):
     home = external(args.home)
+    # A choice for this home, never an automatic assignment based on a
+    # machine's deployment profile, other services or ambient credentials.
+    research = args.mode == "research"
+    check(not research or args.role is None, "role_scope")
+    drive = args.drive_config
+    if (
+        not drive
+        and not research
+        and (configured := os.environ.get("FINANCE_RESEARCH_DRIVE_CONFIG"))
+    ):
+        drive = Path(configured)
     binary = args.rclone or shutil.which("rclone")
     if not binary or not Path(binary).is_absolute():
         raise Blocked("rclone_path")
     role = Profile(
         home,
-        args.role,
+        "worker" if research else args.role,
         args.root or home / "state",
         args.grants or home / "grants",
-        args.drive_config
-        or Path(os.environ.get("FINANCE_RESEARCH_DRIVE_CONFIG") or home / "rclone.conf"),
+        drive or home / "rclone.conf",
         Path(binary).resolve(strict=True),
         args.policy or home / "policy.json",
         args.signals,
@@ -576,7 +586,7 @@ def initialize(args):
                 check(record(pending) == expected, "already_configured")
                 pending.unlink()
                 flush(home)
-            return
+            return role.role
         retry = pending.exists()
         if retry:
             check(record(pending) == expected, "initialization_in_progress")
@@ -655,6 +665,7 @@ def initialize(args):
         save(profile, expected)
         pending.unlink()
         flush(home)
+        return role.role
 
 
 def load(home, *, verify=True, control_only=False):

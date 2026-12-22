@@ -81,6 +81,7 @@ def exercise(release, base, entry, *, paused_backup=False):
         "FERTILE_DATA_ROOT": "forbidden",
         "IB_ACCOUNT_MODE": "forbidden",
     }
+    shared = {"worker-one", "worker-expiry"}
 
     def registry(op, body=None):
         return json.loads(
@@ -98,11 +99,20 @@ def exercise(release, base, entry, *, paused_backup=False):
 
     def service(role, op, *options, expected=0):
         argv = [sys.executable, "-I", "-B", entry, op, "--home", base / role, *options]
+        child_env = env
+        if role in shared:
+            child_env = {
+                **env,
+                "FERTILE_PROFILE": "production",
+                "FERTILE_RESEARCH_ROOT": "forbidden",
+                "FINANCE_RESEARCH_DRIVE_CONFIG": "forbidden",
+                "RCLONE_CONFIG": "forbidden",
+            }
         if op == "start" and expected == 0:
             return subprocess.Popen(
-                argv, cwd=base, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                argv, cwd=base, env=child_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
             )
-        result = subprocess.run(argv, capture_output=True, cwd=base, env=env, timeout=60)
+        result = subprocess.run(argv, capture_output=True, cwd=base, env=child_env, timeout=60)
         require(
             result.returncode == expected and not result.stderr,
             "service command failed: " + role + " " + op + " " + result.stdout.decode()[:200],
@@ -114,7 +124,8 @@ def exercise(release, base, entry, *, paused_backup=False):
 
     def initialize(role):
         kind = role.split("-")[0]
-        args = ["--role", kind, "--release", release, "--rclone", rclone]
+        selector = ["--mode", "research"] if role in shared else ["--role", kind]
+        args = [*selector, "--release", release, "--rclone", rclone]
         if role == "publisher":
             args.extend(
                 [
@@ -129,8 +140,8 @@ def exercise(release, base, entry, *, paused_backup=False):
         if kind == "evaluator":
             args.extend(["--source", final.root, "--replica", "--coordination", coordination.root])
         home = base / role
-        if role == "worker-expiry":
-            producer = base / "monitor"
+        if role in shared:
+            producer = base / ("monitor" if role == "worker-expiry" else "shared-monitor")
             producer.mkdir(mode=0o700)
             producer.chmod(0o2750)
             args.extend(
@@ -138,7 +149,19 @@ def exercise(release, base, entry, *, paused_backup=False):
             )
         elif role != "observer":
             args.extend(["--signals", home / "signals.json"])
-        service(role, "init", *args)
+        configured = service(role, "init", *args)
+        require(configured["role"] == kind, "incorrect local role")
+        if role in shared:
+            profile = read(home / "profile.json")["profile"]
+            require(
+                profile["role"] == "worker"
+                and not profile["offline_host"]
+                and not any(
+                    profile[key] for key in ("source", "registry", "replica", "coordination")
+                )
+                and profile["drive"] == str(home / "rclone.conf"),
+                "research mode inherited another service",
+            )
         policy = replace(
             fixture_policy(),
             max_cpu_bps=10000,
@@ -199,8 +222,8 @@ def exercise(release, base, entry, *, paused_backup=False):
                 + "\n"
             )
         (home / "rclone.conf").write_text(config)
-        if role == "worker-expiry":
-            signal = base / "monitor/signals.json"
+        if role in shared:
+            signal = producer / "signals.json"
             signal.write_bytes(
                 encode(
                     {
@@ -247,6 +270,15 @@ def exercise(release, base, entry, *, paused_backup=False):
             print("role state", role, status(role), flush=True)
             raise
 
+    def resume_publisher():
+        start("publisher")
+        wait(
+            "publisher",
+            lambda: read(base / "publisher/enabled.json").get("enabled"),
+            45,
+            "publisher activation",
+        )
+
     try:
         start("publisher")
         wait("publisher", lambda: status("publisher").get("status") == "blocked", 90, "lost reply")
@@ -277,17 +309,41 @@ def exercise(release, base, entry, *, paused_backup=False):
                 90,
                 "published pause",
             )
+        stop("publisher")
         stop("evaluator-early")
         projection = "projection/research-v2/requests.sqlite"
         require(not (base / "evaluator-early" / projection).exists(), "premature projection")
         early = Local(base / "archives").root / "earliest"
         anchor = Local(base / "anchors").root / "latest"
         early_options = ["--snapshot", early, "--checkpoint", anchor]
+        # A busy participant must block the transfer without changing state.
+        # Each test holds the real directory lock across the separate CLI.
+        with coordination.locked():
+            refused = service("evaluator-early", "backup", *early_options, expected=2)
+            require(
+                refused["reason"] == "busy" and not early.exists() and not anchor.exists(),
+                "backup published during lock contention",
+            )
         service("evaluator-early", "backup", *early_options)
         # A newly configured replacement must get its own observation after
         # the snapshot. An older signal is correctly rejected as stale.
         initialize("evaluator")
+        with coordination.locked():
+            refused = service("evaluator", "restore", *early_options, expected=2)
+            require(
+                refused["reason"] == "busy"
+                and not service("evaluator", "status")["reconciliation_required"]
+                and not (base / "evaluator/state/charges.sqlite").exists(),
+                "partial restore during lock contention",
+            )
         service("evaluator", "restore", *early_options)
+        with coordination.locked():
+            refused = service("evaluator", "reconcile", expected=2)
+            require(
+                refused["reason"] == "busy"
+                and service("evaluator", "status")["reconciliation_required"],
+                "recovery cleared during lock contention",
+            )
         service("evaluator", "reconcile")
         require(
             not (base / "evaluator" / projection).exists()
@@ -298,6 +354,7 @@ def exercise(release, base, entry, *, paused_backup=False):
         if paused_backup:
             print("PASS paused pre-candidate evaluator recovery without disclosure")
             return
+        resume_publisher()
         # Terminate only the synthetic scheduler while a claimed event is
         # still in rclone. No transfer may outlive successful stop.
         start("worker-crash")
@@ -449,6 +506,7 @@ def exercise(release, base, entry, *, paused_backup=False):
         require(refused.get("reason") == "checkpoint_mismatch", "forked a cold checkpoint")
         # Take a cold snapshot. Simulate loss of the evaluator and require a
         # successful transport reconciliation before any new activation.
+        stop("publisher")
         stop("evaluator")
         archive = Local(base / "archives").root / "snapshot"
         checkpoint = Local(base / "anchors").root / "latest"
@@ -477,11 +535,13 @@ def exercise(release, base, entry, *, paused_backup=False):
                 >= 1,
                 "lost verification or exposure history",
             )
-        # Removal of ordinary approvals and a stale health source must not delay a stop.
-        (base / "publisher/grants" / (spec.key + ".json")).unlink()
-        (base / "publisher/signals.json").unlink()
-        # Hold the same lock as a slow evaluator summary throughout the stop.
+        # Hold the same lock as a slow evaluator summary before the publisher's
+        # first new turn. Activation must finish before revoking work authority.
         with coordination.locked():
+            resume_publisher()
+            # Removal of ordinary approvals and a stale health source must not delay a stop.
+            (base / "publisher/grants" / (spec.key + ".json")).unlink()
+            (base / "publisher/signals.json").unlink()
             registry(
                 "control",
                 {"digest": spec.key, "expected_revision": 0, "action": "cancel", "value": 0},
