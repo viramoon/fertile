@@ -13,6 +13,7 @@ import time
 
 from e2e_smoke import require
 from published_queue_readback import ephemeral_port
+from research_evidence import exercise_library
 from t3b_integration import child, gateway, local_env, postgres, verify_release
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -452,6 +453,22 @@ def main():
             prefix="research-ui.", dir="/tmp"
         ) as directory:
             exercise(release, Path(directory), browser=True)
+    with tempfile.TemporaryDirectory(prefix="research-card.") as directory:
+        work = Path(directory).resolve()
+        subprocess.run(
+            [
+                release / "runtime/venv/bin/python",
+                "-I",
+                "-B",
+                ROOT / "tests/research_components.py",
+                release,
+            ],
+            cwd=work,
+            env={**local_env(work), "TMPDIR": str(work)},
+            timeout=360,
+            check=True,
+        )
+        exercise_library(release, work, read_only_catalog)
 
 
 if __name__ == "__main__":

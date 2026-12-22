@@ -99,7 +99,7 @@ def web_listening(log, port):
 
 
 @contextmanager
-def gateway(release, work, database, finance_origin, *, port=None):
+def gateway(release, work, database, finance_origin, *, port=None, library=None):
     port = ephemeral_port() if port is None else port
     token = secrets.token_hex(32)
     token_file = work / "web-token"
@@ -122,6 +122,10 @@ def gateway(release, work, database, finance_origin, *, port=None):
     }
     binary = release / "bin/web"
     subprocess.run([binary, "migrate"], cwd=work, env=env, check=True, timeout=30)
+    if library is not None:
+        require(library.resolve(strict=True) == library and library.is_relative_to(work),
+                "the synthetic reading copy must be local to this drill")
+        env["WEB_RESEARCH_LIBRARY_FILE"] = str(library)
     with child([binary, "serve"], work, env, "web", lambda log: web_listening(log, port)):
         http = HTTP(f"http://127.0.0.1:{port}", local=True)
         deadline = time.monotonic() + 15
