@@ -496,6 +496,90 @@ class Services(unittest.TestCase):
             web.chmod(0o640)
             self.assertEqual(self.plan()[name]["skip"], "invalid_database_configuration")
 
+    def test_all_strategy_modes_require_an_unambiguous_sqlx_target(self):
+        self.secret("paper-strategies.conf", "fixture")
+        reserved = "web_rollback_" + "d" * 40
+        endpoint = "postgresql://localhost/web"
+        valid = [
+            endpoint, endpoint + "?user=" + reserved,
+            f"postgresql://{reserved}@localhost/",
+            "postgresql:///web?host=%2Fopt%2Frun&port=5544",
+            "postgresql://%2Ftmp/web",
+            "postgres://%E4%B8%AD:%40%3F@localhost:5433/web?port=5434&sslmode=verify-full",
+            "postgresql://[::1]:5432/web?ssl-mode=Prefer",
+            "postgresql://localhost/?%64bname=%77eb",
+            endpoint + "?hostaddr=127.0.0.1&statement-cache-capacity=0",
+            endpoint + "?hostaddr=::1&port=5433&port=5432",
+        ]
+        invalid = [
+            f"postgresql://{reserved}@localhost/web?dbname=",
+            "postgresql://%FF@localhost/web",
+            "postgresql://user:%FF@localhost/web",
+            "postgresql://%2F%FF/web",
+            "postgresql://localhost:bad/web",
+            "postgresql://localhost:0/web",
+            "postgresql://localhost:70000/web",
+            "postgresql://?unrelated=value",
+            "postgresql://[v1.fake]/web",
+            "postgresql://bad|host/web",
+            endpoint + "/%2e%2e",
+            endpoint + "%00",
+        ]
+        invalid.extend(endpoint + "?" + query for query in (
+            "user=" + reserved + "&dbname=", "user=" + reserved + "&dbname",
+            "user=a&user=" + reserved + "&%64bname=",
+            "dbname=web&dbname=", "dbname=web&dbname=web", "dbname=other",
+            "port=no", "port=0", "%70ort=70000", "port=x&port=5432", "hostaddr=not-an-ip",
+            "sslmode=broken", "ssl-mode=broken&sslmode=prefer", "statement-cache-capacity=-1",
+            "statement-cache-capacity=18446744073709551616", "statement-cache-capacity=x",
+        ))
+        for url in valid + invalid:
+            self.secret("web-database.env", "DATABASE_URL=" + url + "\n")
+            for mode in ("manual", "auto_pull", "pull", "publish"):
+                with self.subTest(url=url, mode=mode):
+                    guarded, skip, _ = ctl.strategy_selection(mode, self.data)
+                    if url in valid:
+                        self.assertEqual((guarded, skip), (mode, ""))
+                    else:
+                        self.assertEqual((guarded, skip), ("unconfirmed", "invalid_database_configuration"))
+
+    def test_invalid_sqlx_target_disables_only_strategy_operations_in_both_managers(self):
+        import systemd_runtime as manager
+
+        self.secret("host-setup.enabled", "enabled")
+        self.secret("web.env", "WEB_ADMIN_TOKEN=fixture\n")
+        self.secret("paper-strategies.conf", "fixture")
+        (self.release / "fertile/scripts/host_setup.py").touch()
+        (self.release / "finance/scripts/finance-strategies").touch()
+        runtime = self.root / "config/runtime.env"
+        with (
+            patch.object(ctl, "SCRIPTS", self.release / "fertile/scripts"),
+            patch.object(manager, "UNIT_DIR", self.root),
+        ):
+            for query in ("user=web_rollback_" + "f" * 40 + "&dbname=", "port=70000"):
+                uri = "postgresql://app:never-disclose@localhost/web?" + query
+                self.secret("web-database.env", "DATABASE_URL=" + uri + "\n")
+                for plan in (ctl.build_plan, manager.plan_for_release):
+                    for sync, publish in (("0", "0"), (None, "0"), ("1", "0"), ("1", "1")):
+                        runtime.write_text(
+                            (f"FERTILE_ENABLE_STRATEGY_SYNC={sync}\n" if sync else "")
+                            + f"FERTILE_ENABLE_STRATEGY_PUBLISH={publish}\n"
+                        )
+                        services = plan()["services"]
+                        self.assertNotIn("never-disclose", json.dumps(services))
+                        web = services["web"]
+                        self.assertFalse(web["skip"])
+                        self.assertEqual(ctl.local_environment(web)["DATABASE_URL"], uri)
+                        console = services["host-setup"]
+                        self.assertFalse(console["skip"])
+                        self.assertEqual(console["env"]["FERTILE_HOST_SYNC_MANAGED"], "1")
+                        self.assertNotIn("DATABASE_URL", ctl.local_environment(console))
+                        strategy = services["finance-strategy-sync"]
+                        expected = "disabled" if sync == "0" else "invalid_database_configuration"
+                        self.assertEqual(strategy["skip"], expected)
+                        self.assertIn("--pull-only", strategy["command"])
+                        self.assertNotIn("DATABASE_URL", strategy["env"])
+
     def test_rollback_root_and_persistent_record_isolate_an_implicit_reader(self):
         name = "finance-strategy-sync"
         self.secret("paper-strategies.conf", "private-fixture")

@@ -7,6 +7,7 @@ import ctypes
 import fcntl
 import hashlib
 from http.client import HTTPException
+from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
@@ -288,6 +289,74 @@ def strategy_database_version():
     return version(ROOT)
 
 
+def strategy_database_isolated(web):
+    """Recognize the Web SQLx 0.8.6 PostgreSQL target without connecting or logging it."""
+    target = web.get("DATABASE_URL", "")
+    if not re.match(r"^postgres(?:ql)?://", target, re.IGNORECASE) or re.search(
+        r"[\s#\\\x00-\x1f\x7f]|%(?![0-9a-fA-F]{2})", target
+    ):
+        raise ValueError
+    url = urlsplit(target)
+    authority = url.netloc.rsplit("@", 1)[-1]
+    if (
+        url.netloc.count("@") > 1
+        or (url.netloc and not url.hostname)
+        or re.search(r"[<>^|]", authority)
+        or (authority.startswith("[") and not re.fullmatch(r"\[[^\]]+\](?::[0-9]+)?", authority))
+        or url.port == 0
+    ):
+        raise ValueError
+    if authority.startswith("[") and ip_address(url.hostname or "").version != 6:
+        raise ValueError
+    # The SQLx parser decodes credentials and Unix sockets as UTF-8. A URL
+    # parser can normalize dot segments before selecting the database.
+    if "\0" in unquote(url.netloc, errors="strict"):
+        raise ValueError
+    path = unquote(url.path.lstrip("/"), errors="strict")
+    if path in {".", ".."} or "/" in path or "\0" in path:
+        raise ValueError
+    # The service supplies PGDATABASE=web by default. An explicit empty
+    # dbname overrides it and PostgreSQL then falls back to the user name.
+    default = web.get("PGDATABASE", "web")
+    options = {}
+    for key, value in parse_qsl(url.query, keep_blank_values=True, errors="strict"):
+        if (
+            "\0" in key
+            or "\0" in value
+            or (key in {"dbname", "user"} and (not value.strip() or key in options))
+        ):
+            raise ValueError
+        # Parse every occurrence, including options overridden later in the URI.
+        if key in {"port", "statement-cache-capacity"}:
+            if not re.fullmatch(r"\+?[0-9]+", value):
+                raise ValueError
+            number = int(value)
+            if not (1 <= number <= 65535 if key == "port" else number < 2**64):
+                raise ValueError
+        elif key == "hostaddr":
+            if "%" in value:
+                raise ValueError
+            ip_address(value)
+        elif key in {"sslmode", "ssl-mode"} and value.lower() not in {
+            "disable",
+            "allow",
+            "prefer",
+            "require",
+            "verify-ca",
+            "verify-full",
+        }:
+            raise ValueError
+        options[key] = value
+    database = options.get("dbname", "")
+    if not (authority or path or database or options.get("host") or options.get("hostaddr")):
+        raise ValueError
+    if any(re.fullmatch(r"web_rollback_[0-9a-f]{40}", name) for name in (default, path, database)):
+        return True
+    if not (database or path or default) or (database and path and database != path):
+        raise ValueError
+    return False
+
+
 def external_strategy_guard(mode):
     # A separate systemd restore uses the ordinary web secret, leaving
     # FERTILE_WEB_DATABASE unset. Only the controller interprets its target.
@@ -300,23 +369,10 @@ def external_strategy_guard(mode):
         web = read_env(ROOT / "secrets/web-database.env", secret=True)
         if version != strategy_database_version():
             return "unconfirmed", None
-        target = web.get("DATABASE_URL", "")
-        url = urlsplit(target)
-        if mode == "manual" and (
-            not re.match(r"^postgres(?:ql)?://", target, re.IGNORECASE)
-            or re.search(r"[\s#]|%(?![0-9a-fA-F]{2})", target)
-            or not (url.netloc or url.path.strip("/") or url.query)
-            or url.port == 0
-        ):
-            return "unconfirmed", None
-        names = [
-            web.get("PGDATABASE", ""),
-            *unquote(url.path, errors="strict").split("/"),
-            *(v for k, v in parse_qsl(url.query, errors="strict") if k == "dbname"),
-        ]
+        isolated = strategy_database_isolated(web)
     except (OSError, ValueError):
         return "unconfirmed", None
-    if any(re.fullmatch(r"web_rollback_[0-9a-f]{40}", name) for name in names):
+    if isolated:
         return isolated_strategy_mode(mode), version
     return mode, version
 
