@@ -1,6 +1,7 @@
 """Isolated negative and recovery cases complement the real systemd installations."""
 
-from contextlib import ExitStack, nullcontext, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
+import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO, StringIO
 import hashlib
@@ -645,6 +646,151 @@ class PlatformAndState(Workspace):
         (runtime.snapshot(tx) / "data/business").write_bytes(b"corrupt")
         with self.assertRaisesRegex(ValueError, "backup changed"):
             runtime.restore(tx, expected)
+
+    @contextmanager
+    def surviving_child(self, path):
+        with path.open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            child = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.read()"],
+                stdin=subprocess.PIPE,
+                pass_fds=(lock.fileno(),),
+            )
+        try:
+            self.assertIsNone(child.poll())
+            yield
+        finally:
+            child.communicate(timeout=10)
+            self.assertEqual(child.returncode, 0)
+
+    def test_inherited_execution_lock_fences_drain_backup_and_recovery_after_terminal_jobs(self):
+        queue = self.path / "data/replay/finance-state/backtests"
+        queue.mkdir(parents=True)
+        with sqlite3.connect(queue / "jobs.sqlite3") as db:
+            db.executescript(
+                "CREATE TABLE jobs(status TEXT); CREATE TABLE job_leases(id INT);"
+                "INSERT INTO jobs VALUES ('succeeded'),('failed');"
+            )
+        tx = "a" * 32
+        with patch.object(runtime.os, "sync"), redirect_stdout(StringIO()) as out:
+            runtime.backup(tx)
+            expected = out.getvalue().strip()
+            for filename in ("publishing-1.lock", "publishing-2.lock", "lease-3.lock"):
+                path = queue / filename
+                path.touch()
+                with self.subTest(filename=filename), self.surviving_child(path):
+                    self.assertFalse(runtime.quiescent())
+                    with self.assertRaisesRegex(ValueError, "child processes"):
+                        runtime.backup("b" * 32)
+                    self.assertFalse(runtime.snapshot("b" * 32).exists())
+                    with self.assertRaisesRegex(ValueError, "child processes"):
+                        runtime.restore(tx, expected)
+                    self.assertFalse((runtime.snapshot(tx) / "failed-data").exists())
+                    self.assertTrue(path.exists())
+                self.assertTrue(runtime.quiescent())
+            runtime.backup("b" * 32)
+            runtime.restore(tx, expected)
+            self.assertFalse(path.exists())
+            self.assertEqual(runtime.snapshot_index(runtime.snapshot(tx), ("data",)), expected)
+
+    def test_lifetime_and_execution_locks_held_during_copy_and_exchange(self):
+        queue = self.path / "data/replay/finance-state/backtests"
+        queue.mkdir(parents=True)
+        worker = queue / "worker.lock"
+        job = queue / "publishing-1.lock"
+        worker.touch()
+        job.touch()
+        tx = "e" * 32
+        with worker.open("rb") as idle:
+            fcntl.flock(idle, fcntl.LOCK_SH)
+            self.assertTrue(runtime.quiescent())
+            with self.assertRaisesRegex(ValueError, "stop backtest workers"):
+                runtime.backup(tx)
+
+        def excluded(path):
+            with path.open("rb") as lock, self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        copytree = shutil.copytree
+        rename = Path.rename
+        events = []
+
+        def copying(source, target, *args, **kwargs):
+            if source == self.path / "data":
+                excluded(worker)
+                excluded(job)
+                events.append("copy")
+            return copytree(source, target, *args, **kwargs)
+
+        def exchanging(source, target):
+            if source == self.path / "data" or target == self.path / "data":
+                for guard in (worker, job):
+                    excluded(source / guard.relative_to(self.path / "data"))
+                events.append("rename")
+            return rename(source, target)
+
+        with (
+            patch.object(runtime.os, "sync"),
+            patch.object(shutil, "copytree", copying),
+            patch.object(Path, "rename", exchanging),
+            redirect_stdout(StringIO()) as out,
+        ):
+            runtime.backup(tx)
+            runtime.restore(tx, out.getvalue().strip())
+        self.assertEqual(events, ["copy", "rename", "rename"])
+
+    def test_interrupted_swap_rechecks_failed_staging_and_installed_trees(self):
+        relative = Path("replay/finance-state/backtests/lease-1.lock")
+        current = self.path / "data"
+        (current / relative).parent.mkdir(parents=True)
+        (current / relative).touch()
+        tx = "c" * 32
+        backup = runtime.snapshot(tx)
+        kept = backup / "failed-data"
+        staging = backup / "restore/data"
+        rename = Path.rename
+
+        def interrupt(source, target):
+            if source == staging:
+                raise InterruptedError
+            return rename(source, target)
+
+        with patch.object(runtime.os, "sync"), redirect_stdout(StringIO()) as out:
+            runtime.backup(tx)
+            expected = out.getvalue().strip()
+            (current / "changed").touch()
+            with patch.object(Path, "rename", interrupt), self.assertRaises(InterruptedError):
+                runtime.restore(tx, expected)
+            for tree in (kept, staging, backup / "data"):
+                with self.surviving_child(tree / relative):
+                    with self.assertRaisesRegex(ValueError, "child processes"):
+                        runtime.restore(tx, expected)
+                    self.assertFalse(current.exists())
+            runtime.restore(tx, expected)
+            with self.surviving_child(current / relative):
+                with self.assertRaisesRegex(ValueError, "child processes"):
+                    runtime.restore(tx, expected)
+            runtime.restore(tx, expected)
+            self.assertTrue((kept / "changed").exists())
+            self.assertEqual(runtime.snapshot_index(backup, ("data",)), expected)
+
+    def test_ambiguous_or_unsafe_queue_guards_refuse_maintenance(self):
+        queue = self.path / "data/replay/finance-state/backtests"
+        queue.mkdir(parents=True)
+        guard = queue / "lease-1.lock"
+        for create in (
+            lambda: guard.symlink_to(runtime.CONFIG),
+            lambda: guard.hardlink_to(runtime.CONFIG),
+            lambda: os.mkfifo(guard),
+        ):
+            create()
+            with self.assertRaisesRegex(ValueError, "unsafe backtest lock"):
+                runtime.quiescent()
+            guard.unlink()
+        guard.touch()
+        (queue / "publishing-1.lock").touch()
+        with self.assertRaisesRegex(ValueError, "conflicting backtest locks"):
+            runtime.backup("c" * 32)
 
     def test_incomplete_migration_and_runtime_mutation(self):
         folder = runtime.RELEASES / REV

@@ -1,5 +1,7 @@
 """Only the service UID may unpack, build, access service data or run application code."""
 
+from contextlib import ExitStack, closing, contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -347,14 +349,88 @@ def snapshot_index(base, names):
     return fingerprint(items)
 
 
+def queue_locks(data, stopped):
+    """Find both names of an execution guard, even after the lease row is gone."""
+    directory = data / "replay/finance-state/backtests"
+    require(directory.resolve() == directory, "unsafe queue directory")
+    if os.path.lexists(data):
+        require(data.is_dir() and data.stat().st_uid == os.getuid(), "unsafe data directory")
+    locks = {}
+    if not os.path.lexists(directory):
+        return locks
+    require(
+        directory.is_dir() and directory.stat().st_uid == os.getuid(),
+        "unsafe queue directory",
+    )
+    jobs = set()
+    for path in sorted(directory.iterdir(), key=lambda item: item.name != "worker.lock"):
+        if path.name == "worker.lock":
+            if not stopped:
+                continue  # An idle worker normally holds its shared lifetime lock.
+        elif path.name.endswith(".lock"):
+            match = re.fullmatch(r"(?:lease|publishing)-([1-9][0-9]*)\.lock", path.name)
+            if not match or match[1] in jobs:
+                raise ValueError("unknown or conflicting backtest locks")
+            jobs.add(match[1])
+        else:
+            continue
+        info = path.lstat()
+        require(
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == os.getuid()
+            and info.st_nlink == 1
+            and info.st_dev == data.stat().st_dev,
+            "unsafe backtest lock",
+        )
+        locks[path] = (info.st_dev, info.st_ino)
+    return locks
+
+
+@contextmanager
+def guard_queue(data, *, stopped=True):
+    """Never create, delete or unlock another process's backtest guard."""
+    locks = queue_locks(data, stopped)
+
+    def verify():
+        if queue_locks(data, stopped) != locks:
+            if not stopped:
+                raise BlockingIOError
+            raise ValueError("backtest locks changed during maintenance")
+
+    with ExitStack() as guards:
+        for path, identity in locks.items():
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            guards.callback(os.close, fd)
+            info = os.fstat(fd)
+            require((info.st_dev, info.st_ino) == identity, "backtest lock replaced")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                if not stopped:
+                    raise
+                raise ValueError(
+                    "stop backtest workers and child processes before maintenance"
+                ) from error
+        verify()
+        yield verify
+
+
 def quiescent():
-    config = settings()
-    data = market_data(ROOT, config)[1]
+    data = market_data(ROOT, settings())[1]
+    try:
+        with guard_queue(data.parent, stopped=False):
+            return queue_empty(data)
+    except (BlockingIOError, FileNotFoundError):
+        # A finishing worker may move or remove a guard. Retry during the drain.
+        return False
+
+
+def queue_empty(data):
     path = data / "finance-state/backtests/jobs.sqlite3"
     if not os.path.lexists(path):
         return True
     require(path.resolve() == path and path.is_file(), "unsafe queue path")
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
         require(db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "damaged backtest queue")
         count = db.execute(
             "SELECT count(*) FROM jobs WHERE status IN ('queued','running')"
@@ -404,6 +480,12 @@ def backup(name):
     ensure_clear(drained=True)
     require(not (ROOT / "data/postgres/postmaster.pid").exists(), "PostgreSQL is still active")
     require(not os.path.ismount(ROOT / "data"), "external mount requires manual recovery")
+    with guard_queue(ROOT / "data") as verify:
+        require(queue_empty(ROOT / "data/replay"), "backtests still in flight")
+        copy_backup(name, verify)
+
+
+def copy_backup(name, verify):
     data = ("data", "config", "secrets")
     before = snapshot_index(ROOT, data)
     path = snapshot(name)
@@ -412,6 +494,7 @@ def backup(name):
         shutil.copytree(ROOT / item, path / item, symlinks=True)
     require(snapshot_index(path, data) == before, "backup verification failed")
     checksum = snapshot_index(path, ("data",))
+    verify()
     (path / "checksums.json").write_text(json.dumps({"backup": before, "data": checksum}))
     # Commit the entire stopped snapshot to disk before any migration is attempted.
     os.sync()
@@ -421,23 +504,42 @@ def backup(name):
 def restore(name, expected):
     """Only while stopped. Retain every byte of the failed cluster under a separate name."""
     path = snapshot(name)
-    require(snapshot_index(path, ("data",)) == expected, "backup changed, refusing rollback")
     kept = path / "failed-data"
     current = ROOT / "data"
     staging = path / "restore"
-    if not kept.exists():
+    with ExitStack() as guards:
+        # Re-enter after either rename with the same protections. A child can
+        # still refer to an inode under failed-data even when data is absent.
+        guards.enter_context(guard_queue(path / "data"))
+        guards.enter_context(guard_queue(kept))
+        check_current = guards.enter_context(guard_queue(current))
+        require(snapshot_index(path, ("data",)) == expected, "backup changed, refusing rollback")
         require(not (current / "postgres/postmaster.pid").exists(), "PostgreSQL must be stopped")
-        shutil.copytree(path / "data", staging / "data", symlinks=True, dirs_exist_ok=True)
-        require(snapshot_index(staging, ("data",)) == expected, "restored data verification failed")
-        os.sync()
-        current.rename(kept)
-        sync(path)
-        sync(ROOT)
-    if not current.exists():
-        require(snapshot_index(staging, ("data",)) == expected, "interrupted restore needs review")
-        (staging / "data").rename(current)
-        sync(ROOT)
-    require(snapshot_index(ROOT, ("data",)) == expected, "verify restored state before restart")
+        if not kept.exists() and not os.path.lexists(staging):
+            # Do not overwrite a partially copied tree or the trusted snapshot
+            # on a retry. Only expose a complete, synced copy for the swap.
+            with tempfile.TemporaryDirectory(dir=path) as temp:
+                copied = Path(temp)
+                shutil.copytree(path / "data", copied / "data", symlinks=True)
+                require(snapshot_index(copied, ("data",)) == expected, "restore copy failed")
+                os.sync()
+                copied.rename(staging)
+                sync(path)
+        if not kept.exists() or not current.exists():
+            check_staged = guards.enter_context(guard_queue(staging / "data"))
+            require(
+                snapshot_index(staging, ("data",)) == expected, "interrupted restore needs review"
+            )
+            if not kept.exists():
+                check_current()
+                current.rename(kept)
+                sync(path)
+                sync(ROOT)
+            check_staged()
+            (staging / "data").rename(current)
+            sync(staging)
+            sync(ROOT)
+        require(snapshot_index(ROOT, ("data",)) == expected, "verify restored state before restart")
 
 
 def switch(sha):
