@@ -1347,6 +1347,389 @@ class Boundary(unittest.TestCase):
                 bridge.assert_not_called()
             self.assertTrue((other.home / "recovery.json").exists())
 
+    def primary_history(self, node, journal="delete"):
+        path = node.projection / "research-v2/requests.sqlite"
+        with closing(sqlite3.connect(path)) as db, db:
+            self.assertEqual(
+                db.execute("PRAGMA journal_mode=" + journal).fetchone(), (journal,)
+            )
+            db.executescript((ROOT / "finance/sql/research-requests.sql").read_text())
+            db.execute(
+                "INSERT INTO requests VALUES(?, 'study', 1, 'synthetic-plan', 10)",
+                (self.key,),
+            )
+            db.execute("INSERT INTO controls VALUES(?, 1, 'pause', 0, 11)", (self.key,))
+            db.execute("INSERT INTO summaries VALUES(?, 1, 'progress')", (self.key,))
+        return path
+
+    def sealed_rejects(self, node, anchor, *, reason="sealed_history_changed"):
+        frozen = (
+            anchor,
+            node.home / "checkpoint.json",
+            node.home / accounting.CHECKPOINT_HISTORY,
+        )
+        before = [p.read_bytes() for p in frozen]
+        next_target = self.backups / "never"
+        with patch.object(service, "qualify") as qualify:
+            with self.assertRaisesRegex(Blocked, reason):
+                service.enable(node, True)
+            qualify.assert_not_called()
+        with self.assertRaisesRegex(Blocked, reason):
+            recovery.resume(node, commit=True)
+        with self.assertRaisesRegex(Blocked, reason):
+            recovery.archive(node, "backup", next_target, anchor)
+        self.assertFalse(next_target.exists())
+        self.assertFalse((node.home / "backup.json").exists())
+        self.assertFalse(cycle.connected(node))
+        self.assertEqual([p.read_bytes() for p in frozen], before)
+
+    def test_sealed_registry_rejects_rollback_and_accepts_appends_and_summary_refresh(
+        self,
+    ):
+        for journal in ("delete", "wal"):
+            node = self.make("publisher", journal)
+            path = self.primary_history(node, journal)
+            anchor = self.anchor.with_name(journal)
+            cold = self.backups / journal
+            recovery.archive(node, "backup", cold, anchor)
+            self.assertNotIn(b"synthetic-plan", (cold / "history.json").read_bytes())
+            with (
+                closing(sqlite3.connect(path)) as db,
+                closing(sqlite3.connect(":memory:")) as saved,
+            ):
+                db.backup(saved)
+                for mutation in (
+                    "DELETE FROM controls",
+                    "UPDATE controls SET action='cancel'",
+                    "UPDATE controls SET created=12",
+                    "UPDATE requests SET canonical='changed-plan'",
+                    "UPDATE requests SET research_id='other'",
+                    "DELETE FROM controls; DELETE FROM summaries; DELETE FROM requests",
+                    "INSERT INTO controls SELECT digest,3,'cancel',0,12 FROM requests",
+                    "INSERT INTO controls SELECT digest,3,'cancel',0,13 FROM requests; "
+                    "INSERT INTO controls SELECT digest,2,'resume',0,12 FROM requests",
+                    "INSERT INTO controls SELECT digest,2,'resume',0,10 FROM requests",
+                    "INSERT INTO controls SELECT digest,2,'cancel',0,12 FROM requests; "
+                    "INSERT INTO controls SELECT digest,3,'resume',0,13 FROM requests",
+                    "INSERT INTO controls VALUES('unknown',1,'cancel',0,12)",
+                ):
+                    with self.subTest(journal=journal, mutation=mutation), db:
+                        db.executescript(mutation)
+                        self.sealed_rejects(node, anchor)
+                    saved.backup(db)
+                with db:
+                    db.execute("UPDATE summaries SET snapshot='refreshed'")
+                recovery.archive(
+                    node, "backup", self.backups / (journal + "-refreshed"), anchor
+                )
+                with db:
+                    db.execute(
+                        "INSERT INTO controls VALUES(?, 2, 'resume', 0, 12)",
+                        (self.key,),
+                    )
+                    db.execute(
+                        "INSERT INTO requests VALUES(?, 'study', 2, 'new', 13)",
+                        ("b" * 64,),
+                    )
+                    db.execute("UPDATE summaries SET revision=2,snapshot='updated'")
+                if journal == "wal":
+                    self.assertEqual(
+                        db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0
+                    )
+                recovery.archive(
+                    node, "backup", self.backups / (journal + "-new"), anchor
+                )
+                saved.backup(db)
+                self.sealed_rejects(node, anchor)
+
+    def test_active_or_coordinated_role_rechecks_history_before_checkpoint_claim(self):
+        node = replace(self.make("publisher"), coordination=self.mkdir("sync"))
+        path = self.primary_history(node)
+        cold = self.backups / "bound"
+        recovery.archive(node, "backup", cold, self.anchor)
+        sealed = record(self.anchor)
+        with locked(node.coordination):
+            with self.assertRaisesRegex(Blocked, "busy"):
+                recovery.resume(node, commit=True)
+            with self.assertRaisesRegex(Blocked, "busy"):
+                recovery.archive(node, "backup", self.backups / "busy", self.anchor)
+        with closing(sqlite3.connect(path)) as peer:
+            peer.execute("BEGIN IMMEDIATE")
+            with self.assertRaisesRegex(Blocked, "history_unavailable"):
+                recovery.resume(node, commit=True)
+            peer.rollback()
+
+            def changed(*args, **kwargs):
+                with peer:
+                    peer.execute("DELETE FROM controls")
+
+            with patch.object(service, "qualify", side_effect=changed):
+                with self.assertRaisesRegex(Blocked, "sealed_history_changed"):
+                    service.enable(node, True)
+            self.assertFalse(cycle.connected(node))
+            self.assertEqual(record(self.anchor), sealed)
+            with peer:
+                peer.execute(
+                    "INSERT INTO controls VALUES(?,1,'pause',0,11)", (self.key,)
+                )
+            recovery.resume(node, commit=True)
+            self.assertIn("active", record(self.anchor))
+            changed()
+            self.sealed_rejects(node, self.anchor)
+
+    def test_sealed_account_and_ledger_cannot_revert_together(self):
+        for role in ("worker", "evaluator"):
+            node = self.make(role, role)
+            ex = self.local_exchange(node)
+            from fertile_finance.runtime.research.ledger import Ledger
+
+            with closing(Ledger(ex, None)):
+                pass
+            if role == "evaluator":
+                inbox = self.primary_history(node)
+            anchor = self.anchor.with_name(role)
+            marker = node.home / "account.json"
+            path = node.root / "charges.sqlite"
+            with (
+                closing(sqlite3.connect(path)) as db,
+                closing(sqlite3.connect(":memory:")) as old,
+                closing(sqlite3.connect(":memory:")) as new,
+            ):
+                node.account(bind=True, runtime=True)
+                empty = record(marker)
+                db.backup(old)
+                with db:
+                    db.execute("INSERT INTO inputs VALUES(1, 20, 1, 19)")
+                    db.execute("INSERT INTO seen VALUES('key',1)")
+                    db.execute("INSERT INTO checks VALUES(1,'key',1,2,'ok')")
+                    db.execute(
+                        "INSERT INTO charges VALUES('id','key',1,'cpu',10,'pending_acceptance',0,'e',10,0)"
+                    )
+                    db.execute(
+                        "INSERT INTO outbox VALUES(1,'key','pending',x'1234','hash',0,0,0,'research')"
+                    )
+                    if role == "evaluator":
+                        db.execute("INSERT INTO reveals VALUES('r','c','test','1','2')")
+                node.account(bind=True, runtime=True)
+                latest = record(marker)
+                db.backup(new)
+                recovery.archive(node, "backup", self.backups / role, anchor)
+                old.backup(db)
+                self.sealed_rejects(node, anchor, reason="account_changed")
+                save(marker, empty)
+                node.account(runtime=True, strict=True)
+                self.sealed_rejects(node, anchor)
+                new.backup(db)
+                save(marker, latest)
+                # A matching local marker still cannot replace any immutable record.
+                for table in accounting.HISTORY:
+                    if table == "reveals" and role != "evaluator":
+                        continue
+                    with self.subTest(role=role, table=table):
+                        with db:
+                            db.execute(f"DELETE FROM {table}")
+                        save(marker, empty)
+                        node.account(bind=True, runtime=True)
+                        self.sealed_rejects(node, anchor)
+                        new.backup(db)
+                        save(marker, latest)
+                if role == "evaluator":
+                    with closing(sqlite3.connect(inbox)) as registry, registry:
+                        registry.execute("DELETE FROM controls")
+                    self.sealed_rejects(node, anchor)
+                    with closing(sqlite3.connect(inbox)) as registry, registry:
+                        registry.execute(
+                            "INSERT INTO controls VALUES(?,1,'pause',0,11)", (self.key,)
+                        )
+                # Legitimate retry and settlement need no additional cost or reveal.
+                for step, update in (
+                    ("retry", "UPDATE outbox SET failures=1,after=14"),
+                    (
+                        "settled",
+                        "UPDATE outbox SET sent=1; UPDATE charges SET state='accepted'",
+                    ),
+                ):
+                    with db:
+                        db.executescript(update)
+                    progress = accounting.validate(
+                        path, record(marker), runtime=True, writing=True
+                    )
+                    save(marker, {**record(marker), **progress})
+                    recovery.archive(
+                        node, "backup", self.backups / (role + step), anchor
+                    )
+                    self.assertEqual(
+                        db.execute("SELECT count(*) FROM charges").fetchone(), (1,)
+                    )
+                new.backup(db)
+                save(marker, latest)
+                self.sealed_rejects(node, anchor)
+
+    def test_checkpoint_lock_survives_seal_and_legacy_history_does_not_self_upgrade(
+        self,
+    ):
+        node = self.make("publisher")
+        path = self.primary_history(node, "wal")
+        cold = self.backups / "first"
+        target = self.make("publisher", "other")
+        attempts = []
+
+        def check_locked(name, value):
+            if name == self.anchor:
+                with closing(sqlite3.connect(path, timeout=0)) as writer:
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                        writer.execute("BEGIN IMMEDIATE")
+                attempts.append("seal")
+                if len(attempts) == 1:
+                    raise InterruptedError
+            save(name, value)
+
+        with patch.object(recovery, "save", side_effect=check_locked):
+            with self.assertRaises(InterruptedError):
+                recovery.archive(node, "backup", cold, self.anchor)
+            self.assertTrue((node.home / "backup.json").exists())
+            self.assertFalse(self.anchor.exists())
+            with self.assertRaisesRegex(Blocked, "backup_in_progress"):
+                recovery.resume(node, commit=True)
+            recovery.archive(node, "backup", cold, self.anchor)
+            recovery.resume(node, commit=True)
+        self.assertEqual(len(attempts), 3)
+        newest = self.backups / "new"
+        recovery.archive(node, "backup", newest, self.anchor)
+        manifest = newest / "history.json"
+        history = record(manifest)
+        del history["database_history"]
+        save(manifest, history)
+        legacy = {"latest": recovery.fingerprint(manifest)[1]}
+        save(self.anchor, legacy)
+        save(node.home / accounting.CHECKPOINT_HISTORY, history)
+        save(
+            node.home / "checkpoint.json",
+            {**record(node.home / "checkpoint.json"), **legacy},
+        )
+        self.sealed_rejects(node, self.anchor, reason="checkpoint_history_required")
+        with self.assertRaisesRegex(Blocked, "checkpoint_history_required"):
+            recovery.archive(target, "restore", newest, self.anchor)
+        self.assertFalse((target.home / "recovery.json").exists())
+        self.assertFalse((target.projection / "research-v2/requests.sqlite").exists())
+
+    def test_sealed_history_survives_an_unclean_exit_with_committed_wal(self):
+        node = self.make("publisher")
+        path = self.primary_history(node, "wal")
+        old = self.backups / "first"
+        recovery.archive(node, "backup", old, self.anchor)
+        saved = record(self.anchor)
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                "import os, sqlite3, sys\n"
+                "with sqlite3.connect(sys.argv[1]) as db:\n"
+                "    db.execute(\"INSERT INTO controls SELECT digest,2,'cancel',0,12 FROM requests\")\n"
+                "os._exit(0)",
+                path,
+            ],
+            check=True,
+        )
+        wal = path.with_name(path.name + "-wal")
+        self.assertGreater(wal.stat().st_size, 0)
+        raw = (path.read_bytes(), wal.read_bytes())
+        latest = self.backups / "latest"
+
+        def interrupted(name, value):
+            if name == self.anchor:
+                raise InterruptedError
+            save(name, value)
+
+        with (
+            patch.object(recovery, "save", side_effect=interrupted),
+            self.assertRaises(InterruptedError),
+        ):
+            recovery.archive(node, "backup", latest, self.anchor)
+        self.assertEqual(record(self.anchor), saved)
+        self.assertEqual((path.read_bytes(), wal.read_bytes()), raw)
+        recovery.archive(node, "backup", latest, self.anchor)
+        self.assertNotEqual(record(self.anchor), saved)
+        target = self.make("publisher", "recovered")
+        recovery.archive(target, "restore", latest, self.anchor)
+        with closing(
+            sqlite3.connect(target.projection / "research-v2/requests.sqlite")
+        ) as restored:
+            self.assertEqual(
+                restored.execute(
+                    "SELECT revision,action FROM controls ORDER BY revision"
+                ).fetchall(),
+                [(1, "pause"), (2, "cancel")],
+            )
+
+    def test_coordinated_roles_can_stop_but_not_claim_or_restore_during_seal(self):
+        ctx = multiprocessing.get_context("fork")
+        common = self.mkdir("common-seal")
+        owner = replace(self.make("publisher", "owner"), coordination=common)
+        evaluator = replace(self.replica("original"), coordination=common)
+        replacement = replace(self.replica("replacement"), coordination=common)
+        self.primary_history(owner)
+        self.primary_history(evaluator)
+        anchor = self.mkdir("independent-seal") / "latest"
+        cold = self.backups / "evaluator"
+        recovery.archive(evaluator, "backup", cold, anchor)
+        sealed = anchor.read_bytes()
+        blocked, release = ctx.Event(), ctx.Event()
+
+        def publishing():
+            def pause(path, value):
+                if path == self.anchor:
+                    blocked.set()
+                    if not release.wait(timeout=12):
+                        os._exit(81)
+                save(path, value)
+
+            with patch.object(recovery, "save", side_effect=pause):
+                recovery.archive(owner, "backup", self.backups / "owner", self.anchor)
+
+        child = ctx.Process(target=publishing)
+        child.start()
+        try:
+            self.assertTrue(blocked.wait(timeout=6))
+            self.assertEqual(service.stop(evaluator)["status"], "stopped")
+            with self.assertRaisesRegex(Blocked, "busy"):
+                recovery.resume(evaluator, commit=True)
+            with self.assertRaisesRegex(Blocked, "busy"):
+                recovery.archive(replacement, "restore", cold, anchor)
+            self.assertFalse((replacement.home / "recovery.json").exists())
+            self.assertFalse(
+                (replacement.projection / "research-v2/requests.sqlite").exists()
+            )
+            self.assertEqual(anchor.read_bytes(), sealed)
+        finally:
+            release.set()
+            child.join(timeout=12)
+        self.assertEqual(child.exitcode, 0)
+        recovery.archive(replacement, "restore", cold, anchor)
+        self.assertTrue((replacement.home / "recovery.json").exists())
+        self.assertFalse(cycle.connected(replacement))
+
+    def test_unbound_observer_check_never_creates_accounts_or_permissions(self):
+        node = self.make("observer")
+        (node.root / "observations").write_bytes(b"observation")
+        for grant in node.grants.iterdir():
+            grant.unlink()
+        recovery.archive(node, "backup", self.backups / "observations", self.anchor)
+        original = self.anchor.read_bytes()
+        recovery.resume(node)
+        self.assertEqual(self.anchor.read_bytes(), original)
+        self.assertEqual(list(node.grants.iterdir()), [])
+        self.assertFalse(cycle.connected(node))
+        for path in (
+            node.home / "account.json",
+            node.root / ".account",
+            node.root / "exchange.id",
+            node.root / "charges.sqlite",
+        ):
+            self.assertFalse(path.exists())
+
     def test_checkpointed_history_backup_restores_only_to_an_empty_role(self):
         role = self.make("evaluator")
         self.local_exchange(role)

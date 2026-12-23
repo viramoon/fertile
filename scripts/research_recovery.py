@@ -159,30 +159,189 @@ def inventory(role):
         yield Path("state/witness") / name
 
 
-def database(src, dest):
-    # Use SQLite's own snapshot API, never a live database file or its sidecars.
-    info = src.lstat()
-    check(
-        src.is_file()
-        and not src.is_symlink()
-        and info.st_uid == os.getuid()
-        and info.st_nlink == 1,
-        "database_path",
-    )
+def table_prefix(db, table, previous):
+    """Commit whole rows. Only a previously pending delivery may advance."""
+    # Names are selected from fixed allowlists, never the manifest or the DB.
+    rows = db.execute(f"SELECT rowid,* FROM {table} ORDER BY rowid")
+    names = [c[0] for c in rows.description]
+    mutable = {
+        "charges": ("state",),
+        "outbox": ("sent", "failures", "after"),
+    }.get(table, ())
+    positions = [names.index(name) for name in mutable if name in names]
+    check(not positions or len(positions) == len(mutable), "database_integrity")
+    old = dict(previous["pending"]) if previous is not None else {}
+    pending = {}
+    prefix = hashlib.sha256()
+    current = hashlib.sha256()
+    count = 0
+    for count, row in enumerate(rows, 1):
+        # Exact bytes for payloads, no raw request, result or payload in the seal.
+        fields = [{"sha256": digest(v)} if type(v) is bytes else v for v in row]
+        current.update(encode(fields))
+        if positions:
+            key = str(row[0])
+            state = [row[i] for i in positions]
+            before = old.pop(key, None)
+            if table == "charges":
+                if state[0] == "pending_acceptance":
+                    pending[key] = state
+                if before is not None:
+                    check(
+                        before == ["pending_acceptance"]
+                        and state[0] in ("pending_acceptance", "accepted", "expired"),
+                        "sealed_history_changed",
+                    )
+            else:
+                sent, failures, earliest = state
+                check(
+                    all(type(v) is int for v in state)
+                    and sent in (-1, 0, 1)
+                    and min(failures, earliest) >= 0,
+                    "database_integrity",
+                )
+                if not sent:
+                    pending[key] = state
+                if before is not None:
+                    check(
+                        before[0] == 0
+                        and (
+                            state[1:] == before[1:]
+                            or (failures > before[1] and earliest > before[2])
+                        ),
+                        "sealed_history_changed",
+                    )
+            # Replay the old pending state for comparison only. Terminal
+            # rows, identities, costs and immutable payloads must match as-is.
+            if before is not None:
+                for position, value in zip(positions, before, strict=True):
+                    fields[position] = value
+        if previous is not None and count <= previous["rows"]:
+            prefix.update(encode(fields))
+    if previous is not None:
+        check(
+            not old and count >= previous["rows"] and prefix.hexdigest() == previous["sha256"],
+            "sealed_history_changed",
+        )
+    return {"rows": count, "sha256": current.hexdigest(), "pending": pending}
+
+
+def database_prefix(db, name, previous):
+    schema = db.execute("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name").fetchall()
+    signature = digest(encode(schema))
+    inbox = name == str(INBOX)
+    wanted = {"requests", "controls"} if inbox else set(research_account.HISTORY)
+    tables = wanted & {table for kind, table, _ in schema if kind == "table"}
+    check(tables, "database_integrity")
+    if previous is not None:
+        check(
+            signature == previous["schema"] and tables == previous["tables"].keys(),
+            "sealed_history_changed",
+        )
+    check(db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "database_integrity")
+    if inbox and "controls" in tables:
+        columns = {c[1] for c in db.execute("PRAGMA table_info(controls)")}
+        if "revision" in columns:
+            check(
+                not db.execute(
+                    "SELECT 1 FROM (SELECT digest, revision, created, "
+                    "row_number() OVER w AS expected, lag(created) OVER w AS prior, "
+                    "lag(action) OVER w AS action FROM controls "
+                    "WINDOW w AS (PARTITION BY digest ORDER BY rowid)) c "
+                    "LEFT JOIN requests r ON r.digest=c.digest "
+                    "WHERE r.digest IS NULL OR c.revision<>c.expected OR c.action='cancel' "
+                    "OR c.created<coalesce(c.prior,1) LIMIT 1"
+                ).fetchone(),
+                "sealed_history_changed",
+            )
+    # Summaries are a refreshable projection, never an authority for controls.
+    return {
+        "schema": signature,
+        "tables": {
+            table: table_prefix(db, table, previous["tables"][table] if previous else None)
+            for table in sorted(tables)
+        },
+    }
+
+
+def sealed_databases(data):
+    names = {name for name in data["files"] if name.endswith(".sqlite")}
+    prefixes = data.get("database_history", {})
+    reason = "checkpoint_history_required"
+    check(type(prefixes) is dict and prefixes.keys() == names, reason)
+    for entry in prefixes.values():
+        if type(entry) is not dict or entry.keys() != {"schema", "tables"}:
+            raise Blocked(reason)
+        tables = entry["tables"]
+        if type(tables) is not dict or not tables:
+            raise Blocked(reason)
+        for proof in tables.values():
+            check(
+                type(proof) is dict
+                and proof.keys() == {"rows", "sha256", "pending"}
+                and type(proof["rows"]) is int
+                and proof["rows"] >= 0
+                and type(proof["pending"]) is dict,
+                reason,
+            )
+    return prefixes
+
+
+def reserve_database(stack, path):
+    # Open only an existing private database. An independent caller of the
+    # registration CLI need not use the role's coordination directory.
+    private(path)
     for suffix in ("-wal", "-shm", "-journal"):
-        sidecar = Path(str(src) + suffix)
+        sidecar = Path(str(path) + suffix)
         if os.path.lexists(sidecar):
             private(sidecar)
-    with (
-        closing(sqlite3.connect(src.as_uri() + "?mode=ro", uri=True, timeout=3)) as original,
-        closing(sqlite3.connect(dest)) as copy,
-    ):
-        original.execute("PRAGMA trusted_schema=OFF")
+    try:
+        # ExitStack closes the reservation first. Keep a real read transaction
+        # until then so closing the last writable connection cannot checkpoint
+        # a committed WAL left by an interrupted service and invalidate intent.
+        reader = stack.enter_context(
+            closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0))
+        )
+        db = stack.enter_context(
+            closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0))
+        )
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("PRAGMA query_only=ON")
+        reader.execute("PRAGMA trusted_schema=OFF")
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+        return reader
+    except sqlite3.Error:
+        raise Blocked("history_unavailable") from None
+
+
+def live_databases(role, stack, prefixes, *, exact=False):
+    # Keep the reservations through the independent checkpoint write. All
+    # raw file fingerprints must have been taken before acquiring these locks.
+    databases = {name: reserve_database(stack, source(role, name)) for name in sorted(prefixes)}
+    # A live account may include spending since the last cold point. Neither
+    # the independent seal nor the account's local binding replaces the other.
+    if "state/charges.sqlite" in databases:
+        role.account()
+    for name, db in databases.items():
+        current = database_prefix(db, name, prefixes[name])
+        if exact:
+            check(current == prefixes[name], "backup_source_changed")
+
+
+def database(src, dest, name, previous):
+    # SQLite's snapshot API needs a read connection separate from the
+    # reservation. Validate the exact snapshot against the prior prefix too.
+    with ExitStack() as stack:
+        original = reserve_database(stack, src)
+        copy = stack.enter_context(closing(sqlite3.connect(dest)))
         copy.execute("PRAGMA trusted_schema=OFF")
         original.backup(copy)
-        check(copy.execute("PRAGMA quick_check").fetchall() == [("ok",)], "database_integrity")
         copy.execute("PRAGMA journal_mode=DELETE")
+        prefix = database_prefix(copy, name, previous)
     dest.chmod(0o600)
+    return prefix
 
 
 def transfer(src, dest):
@@ -237,7 +396,7 @@ def check_seal(binding, anchor):
     return current, active
 
 
-def verify_history(role, binding, *, restored=False):
+def verify_history(role, binding, *, restored=False, locks=None):
     # The independent checkpoint authenticates the exact names and bytes,
     # not just a count. Never infer a missing inventory from today's listing.
     manifest = role.home / research_account.CHECKPOINT_HISTORY
@@ -276,6 +435,12 @@ def verify_history(role, binding, *, restored=False):
         check(dest.is_file(), reason)
         if restored or dest.suffix != ".sqlite":
             check(fingerprint(dest) == identity, reason)
+    prefixes = sealed_databases(data)
+    with ExitStack() as reservations:
+        live_databases(role, reservations, prefixes, exact=restored)
+        if locks is not None:
+            locks.enter_context(reservations.pop_all())
+    return prefixes
 
 
 def resume(role, *, commit=False):
@@ -284,9 +449,13 @@ def resume(role, *, commit=False):
         return
     anchor = external(Path(binding["anchor"]))
     private(anchor.parent, directory=True)
-    with locked(anchor.parent), locked(role.root):
+    with locked(anchor.parent), locked(role.root), ExitStack() as locks:
+        if role.projection:
+            locks.enter_context(locked(role.coordination or role.projection / "research-v2"))
         current, active = check_seal(binding, anchor)
-        verify_history(role, binding, restored=bool(binding["restored"] and current != active))
+        verify_history(
+            role, binding, restored=bool(binding["restored"] and current != active), locks=locks
+        )
         if current == active:
             return
         # This cold point is unusable for any further restore as soon as the
@@ -344,13 +513,15 @@ def commit_backup(role, target, anchor):
     for name, expected in data["files"].items():
         source(role, name)
         check(fingerprint(folder / name) == expected, "archive_integrity")
-    if folder != target:
-        staging.rename(target)
-    flush(target.parent)
-    linked(role, binding, target / "history.json")
-    save(anchor, checkpoint)
-    intent.unlink()
-    flush(role.home)
+    with ExitStack() as locks:
+        live_databases(role, locks, sealed_databases(data), exact=True)
+        if folder != target:
+            staging.rename(target)
+        flush(target.parent)
+        linked(role, binding, target / "history.json")
+        save(anchor, checkpoint)
+        intent.unlink()
+        flush(role.home)
     return {"status": "backed_up", "files": len(data["files"])}
 
 
@@ -364,25 +535,30 @@ def backup(role, target, anchor):
     previous = binding_for(role)
     if previous:
         current, active = check_seal(previous, anchor)
-        verify_history(role, previous, restored=bool(previous["restored"] and current != active))
+        prefixes = verify_history(
+            role, previous, restored=bool(previous["restored"] and current != active)
+        )
     else:
         check(not os.path.lexists(anchor), "checkpoint_mismatch")
         current = {}
+        prefixes = {}
     before = source_identity(role)
     folder = Path(tempfile.mkdtemp(dir=target.parent))
     try:
         files = {}
+        histories = {}
         for rel in inventory(role):
             check(len(files) < 65536, "archive_capacity")
             src, dest = source(role, rel), folder / rel
             dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             if rel.suffix == ".sqlite":
-                database(src, dest)
+                histories[str(rel)] = database(src, dest, str(rel), prefixes.get(str(rel)))
             else:
                 transfer(src, dest)
                 check(fingerprint(src) == fingerprint(dest), "file_changed")
             files[str(rel)] = fingerprint(dest)
         check(files, "no_history")
+        check(prefixes.keys() <= histories.keys(), "sealed_history_changed")
         witnesses = witness_names(role)
         manifest = folder / "history.json"
         save(
@@ -395,9 +571,11 @@ def backup(role, target, anchor):
                 "created": int(time.time()),
                 "previous": previous.get("latest", ""),
                 "files": files,
+                "database_history": histories,
                 "witness_files": len(witnesses) if "state/exchange.id" in files else None,
             },
         )
+        check(manifest.stat().st_size <= 32 * 1024**2, "archive_capacity")
         checkpoint = {"latest": fingerprint(manifest)[1]}
         for child in (folder / "state/witness", folder / "state", folder / "inbox", folder):
             if child.is_dir():
@@ -445,6 +623,12 @@ def restore(role, target, anchor):
     for name, identity in files.items():
         source(role, name)
         check(fingerprint(target / name) == identity, "archive_integrity")
+    for name, prefix in sealed_databases(data).items():
+        with closing(
+            sqlite3.connect((target / name).as_uri() + "?mode=ro&immutable=1", uri=True)
+        ) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            check(database_prefix(db, name, prefix) == prefix, "archive_integrity")
     # The pending marker precedes all writes and survives interruption. A repeated
     # restore may finish the same bytes, never replace known history.
     progress = {"checkpoint": checkpoint, "anchor": str(anchor), "restored": str(target)}
