@@ -81,6 +81,8 @@ scripts/release.sh --dry-run
 
 `scripts/check-submodules.sh` 核实各 gitlink 位于对应远端 main 的历史中，并检查嵌套 Nautilus 及各工作树。公开仓库可直接用 HTTPS 取回。正式发布时，Web 的 Finance 来源和前端的 Web 来源都必须与总仓指针精确匹配。通过各消费仓的生成脚本更新来源，见[契约检查](../contracts/README.md)。
 
+研究工具的静态清单见 [release_identity.py](../scripts/release_identity.py) 的 `RESEARCH_MODULES`。核对整包身份后，逐项比对同一检出的源码，包括日线和事件计算包、隔离入口、搜索代码及事件净收益模块 `domain/event_returns.py`。检查器不执行候选中的 Python。在干净递归检出中运行 `python3 -I -B tests/research_launcher_test.py`，按 Finance 实际生成的日线及七个事件模板工作包复核清单和源码。另运行 `python3 -I -B tests/release_gate_test.py` 逐项验证缺失和异版均会阻断。若有不符，停用相关角色，按锁定来源重建同版整包，保留[历史、控制与账本](../deploy/research-service.md#专用冷备恢复和回退)，禁止从其他版本单独补文件。
+
 ## 告警与回测组件升级
 
 将 `finance-collector` 和同一制品内的 `python/fertile_finance/collector_store.py` 一起升级或回退。新版采集器以 `--managed` 启动目录写入进程。整组正常停机时，由采集器排空缓冲、接收写入确认并关闭管道。检查 `finance-state/collector/status.json` 中的 `state` 为 `stopped`、`buffered` 为零。异常断电后先核对目录和回补水位，待本次订阅的心跳发布成功，再核对采集器就绪和 Web 市场摘要。集成 CI 在九标的隔离回放与数据库恢复演练结束后，单独停止采集器，检查终态和缓冲，并从目录逐一核对每个标的从起点至最终写入水位的所有时间戳。

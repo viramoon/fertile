@@ -34,18 +34,42 @@ RESEARCH_TOOLS = {
     "study": "fertile/scripts/research.py",
     "service": "fertile/scripts/research_service.py",
 }
+# Keep this static so inspecting a candidate never executes its Python.
+# The recursive checkout test compares both worker archives and the entry
+# points and search implementation used to bind their engines.
 RESEARCH_MODULES = (
+    "core/macro_event.py",
+    "core/research_decimal.py",
+    "core/research_plan.py",
     "core/study_evidence.py",
     "core/study_request.py",
-    "domain/macro_events.py",
+    "data_layer/event_projection.py",
     "data_layer/macro_archive.py",
     "data_layer/macro_partitions.py",
     "data_layer/macro_seed.py",
+    "data_layer/research_snapshot.py",
+    "domain/daily_ridge.py",
+    "domain/decision_window.py",
+    "domain/event_disclosure.py",
+    "domain/event_returns.py",
+    "domain/event_trial.py",
+    "domain/event_windows.py",
+    "domain/factor_evaluation.py",
+    "domain/macro_events.py",
+    "domain/research_factors.py",
+    "domain/research_search.py",
+    "domain/research_stats.py",
     "runtime/macro.py",
     "runtime/research/distributed.py",
     "runtime/research/event_inputs.py",
+    "runtime/research/exchange.py",
     "runtime/research/factor_store.py",
+    "runtime/research/isolated.py",
+    "runtime/research/isolated_events.py",
     "runtime/research/macro_projection.py",
+    "runtime/research/node.py",
+    "runtime/research/package.py",
+    "runtime/research/worker.py",
 )
 RESEARCH_WHEELS = frozenset({"apsw", "exchange-calendars", "pyarrow", "tzdata"})
 

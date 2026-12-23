@@ -1,5 +1,6 @@
 """Exercise the role boundary with throwaway layout markers and no network."""
 
+from io import BytesIO
 import os
 from pathlib import Path
 import subprocess
@@ -8,10 +9,12 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import research  # noqa: E402
+import release_identity  # noqa: E402
 
 
 class Launcher(unittest.TestCase):
@@ -53,6 +56,52 @@ class Launcher(unittest.TestCase):
         self.assertNotIn("ignored", env.values())
         self.assertNotIn(str(self.current), " ".join(argv))
         return argv, env
+
+    def test_deployment_inventory_covers_the_actual_worker_packages(self):
+        library = ROOT / "finance/python"
+        sys.path.insert(0, str(library))
+        self.addCleanup(sys.path.pop, 0)
+        from fertile_finance.runtime.research import package
+
+        sources = library / "fertile_finance"
+        self.assertEqual(
+            Path(package.__file__), sources / "runtime/research/package.py"
+        )
+        self.assertEqual(set(package.CATEGORIES), research.TEMPLATES)
+        required = {
+            package.DAILY_ENTRY,
+            package.EVENT_ENTRY,
+            package.SEARCH,
+            "runtime/research/package.py",
+            "runtime/research/exchange.py",
+            "runtime/research/node.py",
+        }
+        for template in (package.TEMPLATE, *sorted(research.TEMPLATES)):
+            daily = template == package.TEMPLATE
+            modules = package.WORKER_MODULES if daily else package.EVENT_MODULES
+            with (
+                self.subTest(template=template),
+                ZipFile(BytesIO(package.worker_package(template))) as archive,
+            ):
+                actual = {
+                    name.removeprefix("fertile_finance/")
+                    for name in archive.namelist()
+                    if name != "__main__.py" and not name.endswith("/__init__.py")
+                }
+                self.assertEqual(actual, set(modules))
+                if not daily:
+                    self.assertIn("domain/event_returns.py", actual)
+                for path in actual:
+                    self.assertEqual(
+                        archive.read("fertile_finance/" + path),
+                        (sources / path).read_bytes(),
+                    )
+                required.update(actual)
+        self.assertLessEqual(required, set(release_identity.RESEARCH_MODULES))
+        for name in required:
+            self.assertTrue((sources / name).is_file(), name)
+        for name in (package.SEARCH, package.DAILY_ENTRY, package.EVENT_ENTRY):
+            self.assertEqual(package.checked_source(name), (sources / name).read_bytes())
 
     def test_registry_is_local_and_explicit(self):
         for op in ("list", "preview", "register", "control"):
