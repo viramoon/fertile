@@ -103,6 +103,7 @@ python3 -I -B "$SERVICE" status --home "$ROLE_HOME"
 | `source_changed`、`published_pending_recovery`、`withdrawal_pending` | 停止分发，核对来源、事务与撤回标记。出现 `stop_service_required` 时先停读服务 | 按资料手册恢复或继续撤权。禁止手删标记或单拷快照 |
 | `derivation_denied`、`study_not_permitted` 或 `permission` | 依次核实原表派生权、当前卡和映射、资料期限、投影及角色授权 | 原授权不足时保持停止。重新核准后复查快照与请求，不能复制另一身份的许可 |
 | HTTP 429 `rate_limited` | 核对管理员共享写入限额和 `Retry-After` | 生产默认每分钟 10 次。先查登记状态，待窗口恢复后只执行必要步骤 |
+| `calendar_unavailable` | 核对当前 Python、`exchange_calendars` 和 XNYS。检查是否加载了 `research-node-env.sh` | 按[最小安装](research-workflow.md#先选主机)恢复锁定依赖，执行 `doctor research-node` 和该目录的 `doctor --home`。期间保持市场时段保护 |
 | CLI 有最终报告，Web 读计划报 502 | 核对同版 Finance 与 Web 契约、受限报告字段和三个 gitlink | 运行下列契约与同版回读测试。不要删除回执、放宽验证或再次揭示留出 |
 | `waiting`、`offline`、`warming` | 查资源信号、当日时段、配置归属、策略、余额及授权 | 等新鲜信号与实际额度，不能伪造时间、改离线模式或跳过日历 |
 | `running`、`unverified` 或无最终回执 | 核对实验和修订、冻结、候选、持久评价账本和待发记录 | 取回原回执并独立验算。`blocked/no_score` 查 `event_gaps` 的阶段和排除原因，禁止手改完成 |
@@ -121,6 +122,7 @@ bash scripts/contract-diff.sh --check-pins
 bash scripts/contract-diff.sh --check-integration-pins
 bash scripts/contract-diff.sh --check
 python3 -B tests/research_launcher_test.py
+python3 -I -B -S tests/research_calendar.py
 python3 -I -B scripts/research.py demo
 python3 -B tests/research_acceptance.py --release "$CANDIDATE" --browser
 python3 -I -B tests/research_service_acceptance.py --release "$CANDIDATE"

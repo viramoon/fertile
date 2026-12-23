@@ -1,10 +1,10 @@
 # fertile 发版与集成规则
 
-系统版本由总仓标签确定。v1.0.0 唯一的版本标签位于 fertile，三个子仓由 gitlink 锁定。部署与回滚使用同一总仓提交构建的服务、前端和运行环境。
+系统版本由总仓标签确定。现有历史标签 v1.0.0 位于 fertile，三个子仓由 gitlink 锁定。部署与回滚使用同一总仓提交构建的服务、前端和运行环境。
 
 ## 候选、整机观察与授权
 
-**已批准准备 v1.0.1 的代码和生成记录。** 先等三个子仓目标提交合入主线，核对 Finance 两种 Wheel 和总仓集成，再按下文脚本办理 `VERSION` 和 `RELEASES.md`。本次未获准打标签、发布 GitHub Release、提升候选或部署生产。v1.0.0 保留历史标签，不能走新工作流补发。候选由总仓完整提交、工作流运行与尝试编号、release_id 和清单 SHA256 共同识别。[ADR-005](adr/ADR-005-verified-production-artifacts.md) 记录取舍。
+**已批准准备 v1.0.1 的代码和生成记录。** 三个子仓的目标提交已合入各自主线。核对 Finance 两种 Wheel 和总仓集成后，按下文脚本办理 `VERSION` 和 `RELEASES.md`。本次未获准打标签、发布 GitHub Release、提升候选或部署生产。v1.0.0 保留历史标签，不能走新工作流补发。候选由总仓完整提交、工作流运行与尝试编号、release_id 和清单 SHA256 共同识别。[ADR-005](adr/ADR-005-verified-production-artifacts.md) 记录取舍。
 
 维护候选依次用 `scripts/check-submodules.sh`、`scripts/contract-diff.sh --check-pins`、`scripts/contract-diff.sh --check-integration-pins` 核对已提交的指针，再用 `scripts/contract-diff.sh --check` 重新导出契约。`scripts/release.sh --dry-run` 只预览自上一标签以来的变更。`scripts/release.sh --check` 检查待提交的发版记录，若当前版本号已属于另一个提交，应拒绝通过。不得为了通过这项检查改写历史发布记录或移动旧标签。
 
@@ -51,6 +51,8 @@ python3 -I -B scripts/release_approval.py "$CANDIDATE" --draft "$SUMMARY"
 按批准的合入提交建立全新附注标签。管理员应限制标签写入并为 `production` 环境配置独立审批。仅在该标签手动派发 [release.yml](../.github/workflows/release.yml)，输入 main 验收运行号、所有者审批评论号和 `publish vX.Y.Z <完整提交>`。只读作业校验标签、合入 PR、工作流来源、所有作业结论与每项制品。受限发布作业再次校验摘要，用 GitHub OIDC 和固定版本的 cosign 签署索引。仅创建全新草稿，逐项核对远端七份摘要及标签对象后公开。失败时保留草稿排查，禁止覆盖既有发布、自动重打标签或选择相似版本。发布后按[生产命令](../deploy/installation.md)在受控主机分批安装，升级与生产切换另行授权。
 
 ## 还原发布版本
+
+以下用历史标签 v1.0.0 演示源码还原。该标签没有签名安装资产。验收 v1.0.1 时请使用[同提交候选](../deploy/installation.md#隔离候选)，不要将历史标签作为当前安装目标。
 
 在已有检出中先保存总仓及所有子模块的本地修改，确认工作树干净，再执行以下命令。新检出可直接使用 [README 的递归克隆命令](../README.md#部署与启动)。
 

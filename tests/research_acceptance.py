@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import subprocess
 import shutil
@@ -449,6 +450,18 @@ def main():
     args = parser.parse_args()
     release = args.release.resolve(strict=True)
     verify_release(release)
+    subprocess.run(
+        [
+            release / "runtime/venv/bin/python",
+            "-I",
+            "-B",
+            "-S",
+            ROOT / "tests/research_calendar.py",
+        ],
+        env={"LANG": "C.UTF-8", "PATH": os.defpath},
+        timeout=120,
+        check=True,
+    )
     # Keep all study data outside source checkouts, including builds rooted in /tmp.
     with tempfile.TemporaryDirectory(
         prefix="research-check.", dir="/var/tmp"
