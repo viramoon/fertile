@@ -22,7 +22,7 @@ const errors = {
   policy: "请检查已批准的限额、绑定摘要、SDK 和未决订单。",
   rebind: "账户文件已更换，请核对旧账本，重新导入计划、行情授权和对应账户限额。",
   sync: "拉取失败，请核对独立策略目录和授权。管理页要求关闭后台同步。",
-  sync_mode: "手工拉取已停用。请核对后台同步和发布进程已停止，在 runtime.env 明确设置 FERTILE_ENABLE_STRATEGY_SYNC=0 和 FERTILE_ENABLE_STRATEGY_PUBLISH=0 后重启配置页。",
+  sync_mode: "策略库配置和手工拉取已停用。恢复期间请保持停用。确认使用正常数据库、后台同步和发布已停止，且 runtime.env 设置 FERTILE_ENABLE_STRATEGY_SYNC=0 和 FERTILE_ENABLE_STRATEGY_PUBLISH=0。连接文件变更后，请重启配置服务并重新登录。",
   sdk: "请核对执行 SDK、网络和所选发布中的 uv。",
   ib_source: "行情路径或配置发生变化，请检查只读 IB 行情和订阅。",
   subscriptions: "策略专用采集支持美股和 ETF。需指数等参考行情时请配置完整 IB 采集和市场雷达。",

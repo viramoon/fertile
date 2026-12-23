@@ -731,6 +731,63 @@ time.sleep(120)
                     self.assertFalse(self.app.strategy.children)
             call.assert_not_called()
 
+    def test_manual_sync_requires_the_same_external_target_checked_by_the_controller(self):
+        from runtime_root import host_database_binding, strategy_database_version
+
+        self.runtime.write_text("FERTILE_MARKET_SOURCE=ib\nFERTILE_ENABLE_STRATEGY_SYNC=0\n")
+        self.console()
+        self.invoke("ibkr", value=PAPER)
+        library = self.private / "paper-strategies.conf"
+        original = profile(DRIVE, "strategies")
+        replacement = DRIVE.replace("test-folder-only", "replacement-folder")
+        web = self.private / "web-database.env"
+        normal = b"DATABASE_URL=postgresql://synthetic.invalid/web\n"
+        recovered = normal.rstrip() + b"_rollback_" + b"a" * 40 + b"\n"
+        for change in ("create", "replace", "rewrite", "in-place", "remove", "during-check"):
+            with self.subTest(change=change), patch("host_strategy.command") as call:
+                write(library, original)
+                web.unlink(missing_ok=True)
+                env = {"FERTILE_HOST_SYNC_MANAGED": "0"}
+                if change != "create":
+                    write(web, normal)
+                    env["FERTILE_HOST_SYNC_DB_VERSION"] = host_database_binding(
+                        strategy_database_version(self.root)
+                    )
+                with patch.dict(os.environ, env, clear=True):
+                    self.assertTrue(self.app.status()["manualSync"])
+                    self.invoke("pull")
+                    call.assert_called_once()
+                    self.assertNotIn("FERTILE_HOST_SYNC_DB_VERSION", call.call_args.args[1])
+                    call.reset_mock()
+                    if change == "remove":
+                        web.unlink()
+                    elif change == "rewrite":
+                        write(web, normal)
+                    elif change == "in-place":
+                        web.write_bytes(recovered)
+                    elif change == "during-check":
+                        ready = self.app.strategy.ready
+
+                        def replace_during_check():
+                            result = ready()
+                            write(web, recovered)
+                            return result
+
+                        with patch.object(self.app.strategy, "ready", replace_during_check):
+                            with self.assertRaisesRegex(Refused, "sync_mode"):
+                                self.invoke("pull")
+                    else:
+                        write(web, recovered)
+                    status = self.app.status()
+                    self.assertFalse(status["manualSync"])
+                    self.assertNotIn("synthetic.invalid", json.dumps(status))
+                    with self.assertRaisesRegex(Refused, "sync_mode"):
+                        self.invoke("library", profile=replacement)
+                    with self.assertRaisesRegex(Refused, "sync_mode"):
+                        self.invoke("pull")
+                    self.assertEqual(read(library), original)
+                    call.assert_not_called()
+
     def test_readonly_gateway_requires_explicit_login_and_blocks_account_change(self):
         self.console()
         self.invoke("ibkr", value=LIVE)

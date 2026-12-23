@@ -283,10 +283,9 @@ def strategy_mode(settings):
 
 def strategy_database_version():
     """Launchers may stat the web configuration, but must never receive its values."""
-    try:
-        return radar_version(ROOT / "secrets/web-database.env")
-    except FileNotFoundError:
-        return None
+    from runtime_root import strategy_database_version as version
+
+    return version(ROOT)
 
 
 def external_strategy_guard(mode):
@@ -301,7 +300,15 @@ def external_strategy_guard(mode):
         web = read_env(ROOT / "secrets/web-database.env", secret=True)
         if version != strategy_database_version():
             return "unconfirmed", None
-        url = urlsplit(web.get("DATABASE_URL", ""))
+        target = web.get("DATABASE_URL", "")
+        url = urlsplit(target)
+        if mode == "manual" and (
+            not re.match(r"^postgres(?:ql)?://", target, re.IGNORECASE)
+            or re.search(r"[\s#]|%(?![0-9a-fA-F]{2})", target)
+            or not (url.netloc or url.path.strip("/") or url.query)
+            or url.port == 0
+        ):
+            return "unconfirmed", None
         names = [
             web.get("PGDATABASE", ""),
             *unquote(url.path, errors="strict").split("/"),
@@ -928,12 +935,6 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         env.update({k: expand(v) for k, v in row.get("environment", {}).items()})
         skip = "" if row.get("enabled", True) else "disabled"
         if name == "host-setup":
-            # The console also checks runtime.env. A supervisor override can
-            # suppress manual pulls but never grant one.
-            from runtime_root import restored_strategy_data
-
-            manual = strategy == "disabled" and not restored_strategy_data(ROOT, settings)
-            env["FERTILE_HOST_SYNC_MANAGED"] = "0" if manual else "1"
             marker = check_secret(ROOT / "secrets/host-setup.enabled")
             skip = "disabled" if marker == "needs_credentials" else marker
         setting = row.get("enable_setting")
@@ -1069,6 +1070,18 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             if name != "web-notifier" or local_file != "web-notifier.env":
                 raise ValueError("invalid local_env_file")
             skip = check_secret(ROOT / "secrets" / local_file)
+        if name == "host-setup":
+            # Only an enabled console in manual mode needs the external guard.
+            # It rechecks runtime.env and the approved file identity before use.
+            from runtime_root import host_database_binding, restored_strategy_data
+
+            manual = strategy == "disabled" and not restored_strategy_data(ROOT, settings)
+            if manual and not skip:
+                guarded, version = external_strategy_guard("manual")
+                manual = guarded == "manual"
+                if manual and version is not None:
+                    env["FERTILE_HOST_SYNC_DB_VERSION"] = host_database_binding(version)
+            env["FERTILE_HOST_SYNC_MANAGED"] = "0" if manual else "1"
         metadata = {**contract, **row}
         limits = metadata.get("limits", {})
         nofile = limits.get("nofile", 1024)

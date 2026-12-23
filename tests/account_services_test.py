@@ -226,6 +226,70 @@ class Services(unittest.TestCase):
                     if name != "host-setup":
                         self.assertNotIn(key, row["env"])
 
+    def test_only_enabled_manual_console_needs_the_external_target_guard(self):
+        from runtime_root import host_database_binding, strategy_database_version
+
+        name = "host-setup"
+        managed = "FERTILE_HOST_SYNC_MANAGED"
+        binding = "FERTILE_HOST_SYNC_DB_VERSION"
+        runtime = self.root / "config/runtime.env"
+        runtime.write_text("FERTILE_ENABLE_STRATEGY_SYNC=0\nFERTILE_ENABLE_STRATEGY_PUBLISH=0\n")
+        endpoint = "DATABASE_URL=postgresql://app:synthetic@external.invalid/"
+        target = self.secret("web-database.env", endpoint + "web\n")
+
+        def console():
+            plan = ctl.build_plan(names={name})
+            self.assertNotIn("synthetic", json.dumps(plan))
+            row = plan["services"][name]
+            self.assertNotIn("DATABASE_URL", row["env"])
+            self.assertIsNone(row["env_file"])
+            return row
+
+        deny = AssertionError("unrelated or disabled service read database credentials")
+        with patch.object(ctl, "read_env", side_effect=deny):
+            self.assertEqual(console()["skip"], "disabled")
+            self.secret("host-setup.enabled", "enabled")
+            self.assertEqual(console()["skip"], "missing_configuration")
+            (self.release / "fertile/scripts/host_setup.py").touch()
+            self.secret("web.env", "WEB_ADMIN_TOKEN=fixture\n")
+            ctl.build_plan(names={"finance-api", "finance-strategy-sync"})
+            with patch.dict(os.environ, FERTILE_ENABLE_STRATEGY_SYNC="1"):
+                self.assertEqual(console()["env"][managed], "1")
+        normal = console()
+        self.assertFalse(normal["skip"])
+        self.assertEqual(normal["env"][managed], "0")
+        self.assertEqual(
+            normal["env"][binding], host_database_binding(strategy_database_version(self.root))
+        )
+        self.assertRegex(normal["env"][binding], r"^[a-f0-9]{64}$")
+        for other, row in self.plan().items():
+            if other != name:
+                self.assertNotIn(binding, row["env"])
+        database = "web_rollback_" + "a" * 40
+        for content in (
+            endpoint + database,
+            endpoint + database.replace("_", "%5F"),
+            endpoint + "web?%64bname=" + database,
+            endpoint + "web\nPGDATABASE=" + database,
+            "DATABASE_URL=",
+            "DATABASE_URL=invalid",
+            "DATABASE_URL=postgres://bad host/web",
+            endpoint + "web%ZZ",
+            endpoint + "web#fragment",
+            "DATABASE_URL=postgresql://host:bad/web",
+            "DATABASE_URL=postgresql://[",
+            "broken assignment",
+        ):
+            with self.subTest(content=content):
+                target.write_text(content + "\n")
+                row = console()
+                self.assertFalse(row["skip"])
+                self.assertEqual(row["env"][managed], "1")
+                self.assertNotIn(binding, row["env"])
+        target.write_text(endpoint + "web\n")
+        target.chmod(0o640)
+        self.assertEqual(console()["env"][managed], "1")
+
     def test_systemd_exec_uses_calendar_only_from_the_web_runtime_selection(self):
         import systemd_runtime as manager
 

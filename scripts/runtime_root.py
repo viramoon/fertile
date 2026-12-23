@@ -90,6 +90,22 @@ def restored_strategy_data(root, settings):
     )
 
 
+def strategy_database_version(root):
+    """Only the controller reads the Web credentials. Consumers may check file identity."""
+    try:
+        info = (root / "secrets/web-database.env").lstat()
+    except FileNotFoundError:
+        return None
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def host_database_binding(version):
+    """Bind a manual grant to the controller's metadata snapshot, including absence."""
+    if version is None:
+        return ""
+    return hashlib.sha256(":".join(map(str, version)).encode("ascii")).hexdigest()
+
+
 def account_generation(root, source):
     """A shared service-plan guard over public file metadata only, never credential contents."""
     directory = root / "secrets"
