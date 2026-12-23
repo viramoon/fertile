@@ -210,6 +210,9 @@ python3 -I -B "$SERVICE" uninstall --home "$ROLE_HOME"
 | 现象 | 排查与恢复 |
 | --- | --- |
 | incompatible_runtime、installation_changed | 旧引擎无分阶段、停止或仅复核能力。停止并切换到同版获审构建，禁止回退到无阶段 worker |
+| restart_required | 已加载的计算代码与磁盘内容不再一致。即使本轮没有领取、仍有待发记录或只复核原报告，也按故障退避。先用原 `--home` 停稳角色，保留账本与待发记录，核实受信任的同版整包后再启动。只把文件改回原样不能恢复已失效的进程 |
+| unresolved_mean | 事件收益均值在协议限定的精度与资源内无法确定。保留原始输入版本、请求、失败尝试和待发记录，暂停该请求，交给研究负责人复核。不得用零或近似值代填、追加额度、删除支出或重开留出 |
+| worker_interrupted、runtime_contract | 工作或同步回执不符合预期。核对同版命令、进程退出状态及本地发件记录。状态只列固定的故障分类，不转存外部错误文本 |
 | missing_grant、grant_binding、grant_scope、grant_expired | 核准请求、快照、用途、审批期和两个远端。其余获批请求可继续轮转 |
 | drive_scope、drive_probe、drive_changed | 核对独立令牌和两处 ACL，修复后在原根验收，不得清空本地见证 |
 | signals_missing、signals_stale、clock_error、protection、user_active、pressure、load、disk | 检查可信来源、时钟、挂载与资源。等连续健康样本，禁止补造数据 |

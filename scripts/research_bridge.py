@@ -179,7 +179,11 @@ def verified_replay(ex, manifest, grant, directive):
         return report, verdict
     except PermissionError:
         raise Blocked("permission") from None
-    except (KeyError, ValueError, TypeError, OSError, sqlite3.Error):
+    except (KeyError, ValueError, TypeError, OSError, sqlite3.Error) as error:
+        # A changed installation also stops cached verification. Match only
+        # the pinned runtime's exception type, never a string in the receipt.
+        if type(error) is getattr(research("package"), "EngineChanged", None):
+            raise Blocked("restart_required") from None
         raise Blocked("audit_conflict") from None
 
 

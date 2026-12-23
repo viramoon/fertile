@@ -19,6 +19,7 @@ def require(value, label):
 
 def exercise(release, base):
     sys.path[:0] = [str(release / "fertile/scripts"), str(release / "finance/python")]
+    from fertile_finance.runtime.research import package, reporting
     from fertile_finance.runtime.research.exchange import Exchange
     from fertile_finance.runtime.research.storage import Local
     from research_bridge import prepare_projection
@@ -167,6 +168,23 @@ def exercise(release, base):
     )
     with patch.object(role, "approve", side_effect=Blocked("missing_grant")):
         rejected(ex)
+    # Only a typed signal from the loaded engine can report a restart.
+    class EngineChanged(ValueError):
+        pass
+
+    changed = getattr(package, "EngineChanged", EngineChanged)
+    with patch.object(package, "EngineChanged", changed, create=True):
+        for error, reason in (
+            (changed("synthetic"), "restart_required"),
+            (ValueError("restart_required"), "audit_conflict"),
+        ):
+            with patch.object(reporting, "verify_final", side_effect=error):
+                try:
+                    prepare_projection(role, ex, key)
+                except Blocked as refusal:
+                    require(str(refusal) == reason, "incorrect verification diagnosis")
+                else:
+                    raise AssertionError("failed replay accepted")
     (marker,) = evaluator.glob("replayed-*.json")
     proof = evaluator / f"report-{report}.json"
     receipt = ex.outputs.root / (

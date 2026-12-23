@@ -461,6 +461,117 @@ class Boundary(unittest.TestCase):
             self.assertIn(role.source, cmd.call_args.args)
             verify.assert_not_called()
 
+    def test_worker_reasons_preserve_retry_and_never_publish_failed_work(self):
+        node = self.make("evaluator")
+        save(
+            node.home / "enabled.json",
+            {"enabled": True, "exchange": cycle.connection(node, self.ids)},
+        )
+        now = int(time.time())
+        response = {}
+
+        def command(_, op, *args, **kwargs):
+            self.assertIn(op, {"worker", "measure"})
+            return response if op == "worker" else {}
+
+        with (
+            patch.object(cycle, "finance", side_effect=command),
+            patch.object(cycle, "observe", return_value=node.signals),
+            patch.object(cycle, "admission", return_value=None),
+            patch.object(cycle, "bridge", return_value={"action": "accept"}),
+            patch.object(cycle, "publication") as verify,
+            patch.object(time, "time", side_effect=lambda: now),
+        ):
+            save(node.root / "sample.json", {})
+            for attempt, (outcome, waiting) in enumerate(
+                (
+                    ("idle", "restart_required"),
+                    ("failed", "restart_required"),
+                    ("pending", "restart_required"),
+                    ("failed", "unresolved_mean"),
+                    ("pending", "unresolved_mean"),
+                    ("idle", "permission"),
+                    ("failed", "untrusted-text"),
+                    ("idle", "untrusted-text"),
+                )
+            ):
+                response = {"outcomes": {outcome: 1}, "waiting": {waiting: 1}}
+                state = cycle.cycle(node)
+                reason = (
+                    "worker_interrupted" if waiting == "untrusted-text" else waiting
+                )
+                self.assertEqual(
+                    (state["status"], state["reason"]), ("blocked", reason)
+                )
+                self.assertNotIn("last_success", state)
+                self.assertNotIn(
+                    "untrusted-text", (node.home / "status.json").read_text()
+                )
+                self.assertEqual(state["retry_after"], now + min(900, 15 * 2**attempt))
+                now = state["retry_after"]
+            verify.assert_not_called()
+            response = {"outcomes": {"idle": 1}, "waiting": {"cancelled": 1}}
+            recovered = cycle.cycle(node)
+            self.assertEqual((recovered["status"], recovered["failures"]), ("idle", 0))
+            self.assertIsNone(recovered["reason"])
+            verify.assert_not_called()
+
+    def test_bounded_worker_and_sync_diagnostics(self):
+        for reply in (
+            {"outcomes": {"failed": 1}, "waiting": {"unresolved_mean": 0}},
+            {"outcomes": {"idle": True}, "waiting": {"restart_required": 1}},
+            {
+                "outcomes": {"idle": 1},
+                "waiting": {"restart_required": 1, "complete": 1},
+            },
+            {"outcomes": {"accepted": 1}, "waiting": {"restart_required": 1}},
+            {"outcomes": {"pending": 1}},
+        ):
+            with self.assertRaisesRegex(Blocked, "^worker_interrupted$"):
+                cycle.worker_outcome(reply)
+        self.assertEqual(
+            cycle.worker_outcome({"outcomes": {"accepted": 1}}), "accepted"
+        )
+        for role in ("publisher", "evaluator"):
+            node = self.make(role, label=role)
+            with patch.object(cycle, "finance") as command:
+
+                def publish(result):
+                    command.return_value = {"studies": {self.key: result}}
+                    return cycle.publication(node, self.key, (), lambda: False, None)
+
+                for code in (
+                    "restart_required",
+                    "permission",
+                    "conflict",
+                    "verification_deferred",
+                ):
+                    with self.assertRaisesRegex(Blocked, f"^{code}$"):
+                        publish(code)
+                with self.assertRaisesRegex(Blocked, "^runtime_contract$"):
+                    publish("untrusted-text")
+                self.assertEqual(publish("complete"), "complete")
+                if role == "publisher":
+                    self.assertEqual(publish("cancelled"), "cancelled")
+
+    def test_projection_bridge_forwards_only_bounded_reason_codes(self):
+        node = self.make()
+        for reason, expected in (
+            ("restart_required", "restart_required"),
+            ("audit_conflict", "audit_conflict"),
+            ("untrusted-text", "transport_or_inputs"),
+        ):
+            reply = json.dumps({"blocked": reason})
+            command = [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                f"print({reply!r}); raise SystemExit(2)",
+            ]
+            with self.assertRaisesRegex(Blocked, f"^{expected}$"):
+                cycle.invoke(node, (command, {}), timeout=5, stop=lambda: False)
+
     def test_duplicate_cycle_user_units_and_uninstall_preserve_state(self):
         role = self.make()
         with locked(role.home):

@@ -138,6 +138,7 @@ def invoke(
             if code in {
                 "calendar_unavailable",
                 "incompatible_runtime",
+                "restart_required",
                 "sample_cadence",
                 "rclone_copyid",
                 "drive_probe",
@@ -326,7 +327,15 @@ def publication(role, key, options, stop, refresh):
         )
     check(set(receipt["studies"]) == {key}, "registry_mismatch")
     result = receipt["studies"][key]
-    if result in {"permission", "conflict", "review", "verification_deferred", "blocked"}:
+    check(type(result) is str, "runtime_contract")
+    if result in {
+        "permission",
+        "conflict",
+        "review",
+        "verification_deferred",
+        "blocked",
+        "restart_required",
+    }:
         raise Blocked(result)
     check(
         result in {"complete", "queued", "running", "paused", "cancelled", "expired"},
@@ -335,6 +344,66 @@ def publication(role, key, options, stop, refresh):
     if role.role == "evaluator":
         check(result == "complete", "missing_final_receipt")
     return result
+
+
+def worker_outcome(response):
+    # Exactly one --request with --steps 1. Never relay unrecognized worker
+    # text, and never mistake a failed lease with a pending write for success.
+    counts = response.get("outcomes")
+    waits = response.get("waiting", {})
+    check(
+        type(counts) is dict
+        and len(counts) == 1
+        and type(waits) is dict
+        and len(waits) <= 1
+        and all(type(n) is int and n == 1 for n in (*counts.values(), *waits.values())),
+        "worker_interrupted",
+    )
+    outcome = next(iter(counts))
+    reason = next(iter(waits), "publication_missing")
+    if outcome == "accepted":
+        check(not waits, "worker_interrupted")
+        return "accepted"
+    if outcome in {"idle", "failed", "pending"} and reason == "restart_required":
+        raise Blocked("restart_required")
+    if outcome in {"failed", "pending"} and reason == "unresolved_mean":
+        raise Blocked("unresolved_mean")
+    check(outcome == "idle", "worker_interrupted")
+    if reason in {
+        "budget",
+        "incompatible",
+        "permission",
+        "offline",
+        "conflict",
+        "review",
+        "blocked",
+        "stale",
+        "pressure",
+        "protection",
+        "input",
+        "load",
+        "disk",
+        "observing",
+        "policy_changed",
+        "accelerator",
+        "publication_missing",
+    }:
+        raise Blocked(reason)
+    check(
+        reason
+        in {
+            "candidate",
+            "holdout",
+            "queued",
+            "running",
+            "paused",
+            "cancelled",
+            "expired",
+            "complete",
+        },
+        "worker_interrupted",
+    )
+    return "complete" if reason == "complete" else "idle"
 
 
 def turn(role, key, path, ids, stop):
@@ -416,30 +485,9 @@ def turn(role, key, path, ids, stop):
         stop=stop,
         heartbeat=measure,
     )
-    outcomes = response["outcomes"]
-    check(outcomes in ({"idle": 1}, {"accepted": 1}), "worker_interrupted")
-    if outcomes == {"idle": 1}:
-        reason = next(iter(response["waiting"]), "publication_missing")
-        if reason in {
-            "budget",
-            "incompatible",
-            "permission",
-            "offline",
-            "conflict",
-            "review",
-            "blocked",
-            "stale",
-            "pressure",
-            "protection",
-            "input",
-            "load",
-            "disk",
-            "observing",
-            "publication_missing",
-        }:
-            raise Blocked(reason)
-        if not evaluator or reason != "complete":
-            return "idle"
+    outcome = worker_outcome(response)
+    if outcome == "idle" or (not evaluator and outcome == "complete"):
+        return "idle"
     if evaluator:
         # Recover a crash between the final receipt and the independently verified
         # projection. Verification never leases a candidate or publishes controls.
