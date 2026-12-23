@@ -1730,6 +1730,291 @@ class Boundary(unittest.TestCase):
         ):
             self.assertFalse(path.exists())
 
+    def crash_database(self, path, statement, *, commit=False):
+        # Spill dirty pages in DELETE mode, or leave committed WAL frames.
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                "import os,sqlite3,sys\n"
+                "db=sqlite3.connect(sys.argv[1])\n"
+                "db.execute('PRAGMA cache_size=2')\n"
+                "db.execute('BEGIN IMMEDIATE')\n"
+                "db.execute(sys.argv[2])\n"
+                "if sys.argv[3]=='commit': db.commit()\n"
+                "os._exit(0)",
+                path,
+                statement,
+                "commit" if commit else "abandon",
+            ],
+            check=True,
+        )
+
+    def test_hot_delete_journal_is_recovered_before_first_inbox_or_account_seal(self):
+        for worker in (False, True):
+            with self.subTest(worker=worker):
+                if worker:
+                    role = self.bound_worker("bound")
+                    path = role.root / "charges.sqlite"
+                    statement = "INSERT INTO development_cache VALUES(printf('%.*c',180000,'x'),3,4)"
+                    query = "SELECT count(*) FROM development_cache"
+                else:
+                    role = self.make("publisher")
+                    path = self.primary_history(role)
+                    statement = (
+                        "UPDATE summaries SET snapshot=printf('%.*c',180000,'x')"
+                    )
+                    query = "SELECT snapshot FROM summaries"
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(
+                        db.execute("PRAGMA journal_mode=DELETE").fetchone(), ("delete",)
+                    )
+                    expected = db.execute(query).fetchall()
+                self.crash_database(path, statement)
+                journal = path.with_name(path.name + "-journal")
+                self.assertGreater(journal.stat().st_size, 512)
+                self.assertNotEqual(journal.read_bytes()[:8], bytes(8))
+                destination = self.backups / role.role
+                result = recovery.archive(
+                    role, "backup", destination, self.anchor.with_name(role.role)
+                )
+                self.assertEqual(result["status"], "backed_up")
+                self.assertFalse((role.home / "backup.json").exists())
+                self.assertFalse(journal.exists())
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(db.execute(query).fetchall(), expected)
+                if worker:
+                    role.account(runtime=True, strict=True)
+
+    def interrupted_seal(self, node, latest, anchor):
+        def crash(name, value):
+            if name == anchor:
+                raise InterruptedError
+            save(name, value)
+
+        saved = anchor.read_bytes()
+        with (
+            patch.object(recovery, "save", side_effect=crash),
+            self.assertRaises(InterruptedError),
+        ):
+            recovery.archive(node, "backup", latest, anchor)
+        self.assertEqual(anchor.read_bytes(), saved)
+        self.assertTrue((node.home / "backup.json").exists())
+
+    def test_retry_compares_rows_after_query_checkpoint_or_mode_change(self):
+        for operation in ("select", "truncate", "delete"):
+            with self.subTest(operation=operation):
+                node = self.make("publisher", operation)
+                path = self.primary_history(node, "wal")
+                anchor = self.anchor.with_name(operation)
+                current = self.backups / operation
+                recovery.archive(
+                    node, "backup", self.backups / (operation + "-old"), anchor
+                )
+                self.crash_database(
+                    path,
+                    "INSERT INTO controls SELECT digest,2,'cancel',0,12 FROM requests",
+                    commit=True,
+                )
+                self.assertGreater(path.with_name(path.name + "-wal").stat().st_size, 0)
+                self.interrupted_seal(node, current, anchor)
+                saved = anchor.read_bytes()
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(
+                        db.execute("SELECT count(*) FROM controls").fetchone(), (2,)
+                    )
+                    if operation == "truncate":
+                        self.assertEqual(
+                            db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0],
+                            0,
+                        )
+                    if operation == "delete":
+                        self.assertEqual(
+                            db.execute("PRAGMA journal_mode=DELETE").fetchone(),
+                            ("delete",),
+                        )
+                result = recovery.archive(node, "backup", current, anchor)
+                self.assertEqual(result["status"], "backed_up")
+                self.assertNotEqual(anchor.read_bytes(), saved)
+                self.assertFalse((node.home / "backup.json").exists())
+
+    def test_retry_needs_the_original_files_and_all_committed_state(self):
+        node = self.make("publisher")
+        path = self.primary_history(node)
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("""
+                CREATE TABLE tracking(id INTEGER PRIMARY KEY AUTOINCREMENT, value);
+                CREATE TABLE extra(k TEXT PRIMARY KEY, tag BLOB) WITHOUT ROWID;
+            """)
+            with db:
+                db.execute("INSERT INTO tracking(value) VALUES(?)", (1,))
+                db.execute(
+                    "INSERT INTO extra VALUES(?,?)", ("synthetic", bytes((0, 18)))
+                )
+                db.execute("ANALYZE")
+        recovery.archive(node, "backup", self.backups / "first", self.anchor)
+        saved = self.anchor.read_bytes()
+        latest = self.backups / "latest"
+        self.interrupted_seal(node, latest, self.anchor)
+        pending = node.home / "backup.json"
+        original = record(pending)
+
+        def refused(reason="backup_source_changed"):
+            intent = pending.read_bytes()
+            with self.assertRaisesRegex(Blocked, reason):
+                recovery.archive(node, "backup", latest, self.anchor)
+            self.assertEqual(self.anchor.read_bytes(), saved)
+            self.assertEqual(pending.read_bytes(), intent)
+            self.assertFalse(cycle.connected(node))
+
+        with (
+            closing(sqlite3.connect(path)) as db,
+            closing(sqlite3.connect(":memory:")) as baseline,
+        ):
+            db.backup(baseline)
+            for mutation in (
+                "INSERT INTO controls SELECT digest,2,'cancel',0,12 FROM requests",
+                "UPDATE summaries SET snapshot='progress2'",
+                "DELETE FROM summaries",
+                "INSERT INTO tracking(value) VALUES(1); DELETE FROM tracking WHERE id=2",
+                "UPDATE tracking SET value=1.0",
+                "UPDATE sqlite_stat1 SET stat=stat || ' unordered'",
+                "UPDATE extra SET tag=x'0013'",
+                "ALTER TABLE extra ADD COLUMN another TEXT",
+                "PRAGMA user_version=42",
+            ):
+                with self.subTest(mutation=mutation):
+                    db.executescript(mutation)
+                    refused()
+                    baseline.backup(db)
+        kept = path.with_name("kept.sqlite")
+        path.rename(kept)
+        refused()
+        shutil.copy2(kept, path)
+        self.assertNotEqual(path.stat().st_ino, kept.stat().st_ino)
+        self.assertEqual(path.read_bytes(), kept.read_bytes())
+        refused()
+        kept.replace(path)
+        save(pending, {**original, "source": "f" * 64})
+        refused("backup_history_required")
+        save(pending, original)
+        copy = latest / "inbox/requests.sqlite"
+        exact = copy.read_bytes()
+        copy.write_bytes(exact + bytes(1))
+        refused("archive_integrity")
+        copy.write_bytes(exact)
+        self.assertEqual(
+            recovery.archive(node, "backup", latest, self.anchor)["status"], "backed_up"
+        )
+
+    def test_same_bytes_at_a_new_inode_cannot_enter_the_backup_intent(self):
+        node = self.make("publisher")
+        path = self.primary_history(node)
+        original = path.with_name("original")
+        recovery.archive(node, "backup", self.backups / "prior", self.anchor)
+        saved = self.anchor.read_bytes()
+        latest = self.backups / "latest"
+        copy = recovery.database
+
+        def swap(*args):
+            result = copy(*args)
+            path.rename(original)
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    "import shutil,sys;shutil.copy2(sys.argv[1],sys.argv[2])",
+                    original,
+                    path,
+                ],
+                check=True,
+            )
+            return result
+
+        with patch.object(recovery, "database", side_effect=swap):
+            with self.assertRaisesRegex(Blocked, "backup_source_changed"):
+                recovery.archive(node, "backup", latest, self.anchor)
+        self.assertEqual(path.read_bytes(), original.read_bytes())
+        self.assertNotEqual(path.stat().st_ino, original.stat().st_ino)
+        self.assertEqual(saved, self.anchor.read_bytes())
+        self.assertFalse((node.home / "backup.json").exists())
+        self.assertFalse(latest.exists())
+        original.replace(path)
+        recovery.archive(node, "backup", latest, self.anchor)
+
+    def test_retry_reserves_both_databases_and_checks_cache_and_account_changes(self):
+        node = self.make("evaluator")
+        inbox = self.primary_history(node)
+        exchange = self.local_exchange(node)
+        from fertile_finance.runtime.research.ledger import Ledger
+
+        ledger = node.root / "charges.sqlite"
+        with closing(Ledger(exchange, None)) as instance, instance.db:
+            instance.db.execute("INSERT INTO inputs VALUES(1,20,1,19)")
+        node.account(bind=True, runtime=True)
+        first, latest = self.backups / "old", self.backups / "next"
+        recovery.archive(node, "backup", first, self.anchor)
+        prior = self.anchor.read_bytes()
+        events = []
+
+        def write(name, value):
+            if name in {node.home / "backup.json", self.anchor}:
+                # A different process avoids SQLite's in-process mutexes.
+                for path in (inbox, ledger):
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            "-c",
+                            "import sqlite3,sys\n"
+                            "db=sqlite3.connect(sys.argv[1],timeout=0)\n"
+                            "try: db.execute('BEGIN IMMEDIATE')\n"
+                            "except sqlite3.OperationalError as e:\n"
+                            "    assert e.sqlite_errorcode==sqlite3.SQLITE_BUSY\n"
+                            "else: raise AssertionError\n"
+                            "finally: db.close()",
+                            path,
+                        ],
+                        check=True,
+                    )
+                events.append(name)
+                if name == self.anchor and len(events) == 2:
+                    raise InterruptedError
+            save(name, value)
+
+        with patch.object(recovery, "save", side_effect=write):
+            with self.assertRaises(InterruptedError):
+                recovery.archive(node, "backup", latest, self.anchor)
+            with closing(sqlite3.connect(ledger)) as db:
+                for addition, undo in (
+                    (
+                        "INSERT INTO development_cache VALUES('temporary',5,2)",
+                        "DELETE FROM development_cache",
+                    ),
+                    (
+                        "INSERT INTO inputs VALUES(2,10,3,4)",
+                        "DELETE FROM inputs WHERE id=2",
+                    ),
+                ):
+                    with db:
+                        db.execute(addition)
+                    with self.assertRaisesRegex(Blocked, "backup_source_changed"):
+                        recovery.archive(node, "backup", latest, self.anchor)
+                    self.assertTrue((node.home / "backup.json").exists())
+                    self.assertEqual(prior, self.anchor.read_bytes())
+                    with db:
+                        db.execute(undo)
+            self.assertEqual(
+                recovery.archive(node, "backup", latest, self.anchor)["status"],
+                "backed_up",
+            )
+        self.assertEqual(events, [node.home / "backup.json", self.anchor, self.anchor])
+
     def test_checkpointed_history_backup_restores_only_to_an_empty_role(self):
         role = self.make("evaluator")
         self.local_exchange(role)

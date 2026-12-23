@@ -109,6 +109,7 @@ python3 -I -B "$SERVICE" status --home "$ROLE_HOME"
 | `running`、`unverified` 或无最终回执 | 核对实验和修订、冻结、候选、持久评价账本和待发记录 | 取回原回执并独立验算。`blocked/no_score` 查 `event_gaps` 的阶段和排除原因，禁止手改完成 |
 | `account_unsealed`、`checkpoint_mismatch`、`exposure_conflict`、`registry_missing` | 保持停机，保留数据库、见证、独立检查点与原卷 | 按最近有效授权核实最新支出、揭示史和控制修订。缺证据时交数据负责人，不建空账替代 |
 | `sealed_history_changed`、`history_unavailable`、`checkpoint_history_required` | 停稳共用收件箱或协调目录的全部角色，保留各卷及日志、独立点和快照 | 按[专用冷备](../deploy/research-service.md#专用冷备恢复和回退)核对登记、控制、计费及揭示。旧清单缺证据时不得用现库补签 |
+| `backup_source_changed`、`backup_history_required`、`archive_integrity` | 停机保留意向、原卷和快照，核对独立点是否已推进 | 按[中断处理](../deploy/research-service.md#专用冷备恢复和回退)排除错误挂载或实际写入。仅日志整理可原参数续做，真实变化须独立对账 |
 | 日历 `stale` 或 `budget_exhausted` | 核对[三项配置和预算](configuration.md#外部日历)，检查最后成功时间 | 默认关。保留缓存和预算，授权后等可用额度，不能改账重试 |
 
 ## 改动和交接清单

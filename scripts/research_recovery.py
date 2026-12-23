@@ -2,6 +2,7 @@
 
 from contextlib import closing, ExitStack
 import hashlib
+from itertools import zip_longest
 import os
 from pathlib import Path
 import re
@@ -41,10 +42,16 @@ WITNESS = re.compile(r"v[23]-[a-z0-9-]{1,153}\.json(?:\.seen)?")
 INBOX = Path("inbox/requests.sqlite")
 
 
-def unchanged(role, target, anchor):
+def unchanged(role, target, anchor, *, backup=False):
     check(not connected(role), "stop_before_archive")
     check(not (role.home / "accounting.json").exists(), "account_unsealed")
-    role.locations()
+    if backup:
+        # First establish ownership, without opening a hot rollback journal
+        # read-only. The account audit follows SQLite recovery under lock.
+        role.volumes()
+        role.account_identity()
+    else:
+        role.locations()
     private(target.parent, directory=True)
     private(anchor.parent, directory=True)
     external(target)
@@ -227,11 +234,20 @@ def table_prefix(db, table, previous):
 
 
 def database_prefix(db, name, previous):
-    schema = db.execute("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name").fetchall()
-    signature = digest(encode(schema))
     inbox = name == str(INBOX)
     wanted = {"requests", "controls"} if inbox else set(research_account.HISTORY)
-    tables = wanted & {table for kind, table, _ in schema if kind == "table"}
+    # Stream the canonical schema array too. Keep only the known table names.
+    tables = set()
+    schema = hashlib.sha256(b"[")
+    rows = db.execute("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name")
+    for index, row in enumerate(rows):
+        if index:
+            schema.update(b",")
+        schema.update(encode(row))
+        if row[0] == "table" and row[1] in wanted:
+            tables.add(row[1])
+    schema.update(b"]")
+    signature = schema.hexdigest()
     check(tables, "database_integrity")
     if previous is not None:
         check(
@@ -316,10 +332,8 @@ def reserve_database(stack, path):
         raise Blocked("history_unavailable") from None
 
 
-def live_databases(role, stack, prefixes, *, exact=False):
-    # Keep the reservations through the independent checkpoint write. All
-    # raw file fingerprints must have been taken before acquiring these locks.
-    databases = {name: reserve_database(stack, source(role, name)) for name in sorted(prefixes)}
+def check_databases(role, databases, prefixes, *, exact=False):
+    check(databases.keys() == prefixes.keys(), "backup_source_changed")
     # A live account may include spending since the last cold point. Neither
     # the independent seal nor the account's local binding replaces the other.
     if "state/charges.sqlite" in databases:
@@ -330,12 +344,10 @@ def live_databases(role, stack, prefixes, *, exact=False):
             check(current == prefixes[name], "backup_source_changed")
 
 
-def database(src, dest, name, previous):
+def database(original, dest, name, previous):
     # SQLite's snapshot API needs a read connection separate from the
     # reservation. Validate the exact snapshot against the prior prefix too.
-    with ExitStack() as stack:
-        original = reserve_database(stack, src)
-        copy = stack.enter_context(closing(sqlite3.connect(dest)))
+    with closing(sqlite3.connect(dest)) as copy:
         copy.execute("PRAGMA trusted_schema=OFF")
         original.backup(copy)
         copy.execute("PRAGMA journal_mode=DELETE")
@@ -436,8 +448,14 @@ def verify_history(role, binding, *, restored=False, locks=None):
         if restored or dest.suffix != ".sqlite":
             check(fingerprint(dest) == identity, reason)
     prefixes = sealed_databases(data)
+    if prefixes:
+        role.volumes()
+        role.account_identity()
     with ExitStack() as reservations:
-        live_databases(role, reservations, prefixes, exact=restored)
+        databases = {
+            name: reserve_database(reservations, source(role, name)) for name in sorted(prefixes)
+        }
+        check_databases(role, databases, prefixes, exact=restored)
         if locks is not None:
             locks.enter_context(reservations.pop_all())
     return prefixes
@@ -465,25 +483,102 @@ def resume(role, *, commit=False):
             save(anchor, active)
 
 
-def source_identity(role):
-    # SQLite backup creates a logical copy and may change page headers. Bind
-    # the original bytes separately, including any write-ahead or undo log.
-    items = {}
-    for name in inventory(role):
+def storage_identity(role):
+    def identity(path, *, directory=False):
+        info = private(path, directory=directory)
+        return [info.st_dev, info.st_ino]
+
+    volumes = {"state": identity(role.root, directory=True)}
+    names = [Path("state/charges.sqlite")]
+    if role.projection:
+        names.append(INBOX)
+        volumes["inbox"] = identity(role.projection / "research-v2", directory=True)
+    databases = {}
+    for name in names:
         path = source(role, name)
-        items[str(name)] = fingerprint(path)
-        if path.suffix == ".sqlite":
-            for suffix in ("-wal", "-journal"):
-                if os.path.lexists(str(path) + suffix):
-                    stamp = fingerprint(Path(str(path) + suffix))
-                    # A read-only SQLite snapshot of a closed WAL database
-                    # may create an empty WAL and its volatile shared index.
-                    if stamp[0]:
-                        items[str(name) + suffix] = stamp
-    return digest(encode(items))
+        if os.path.lexists(path):
+            databases[str(name)] = identity(path)
+    return {"volumes": volumes, "databases": databases}
 
 
-def commit_backup(role, target, anchor):
+def source_identity(role):
+    # Never open SQLite as a raw file while holding a transaction. The intent
+    # binds the original inodes and the exact bytes of all other files. The
+    # authenticated SQLite copies are the reference for every committed row.
+    items = {
+        str(name): fingerprint(source(role, name))
+        for name in inventory(role)
+        if name.suffix != ".sqlite"
+    }
+    return {
+        "schema": "research-source.v2",
+        "storage": storage_identity(role),
+        "files": digest(encode(items)),
+    }
+
+
+def reserve_sources(role, locks, storage):
+    databases = {
+        name: reserve_database(locks, source(role, name)) for name in sorted(storage["databases"])
+    }
+    check(storage_identity(role) == storage, "backup_source_changed")
+    return databases
+
+
+def quoted(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+def ordered_rows(db, name):
+    # Include sqlite_sequence, statistics, and tables outside the immutable
+    # accounting prefix. Only ordinary tables have a stable local definition.
+    kind, without_rowid = db.execute(
+        "SELECT type,wr FROM pragma_table_list WHERE schema='main' AND name=?", (name,)
+    ).fetchone()
+    check(kind == "table", "database_integrity")
+    columns = db.execute(
+        "SELECT name,pk FROM pragma_table_xinfo(?) ORDER BY pk", (name,)
+    ).fetchall()
+    if without_rowid:
+        order = ",".join(quoted(column) for column, rank in columns if rank)
+        check(order, "database_integrity")
+        return f"SELECT * FROM {quoted(name)} ORDER BY {order}"
+    reserved = {column.lower() for column, _ in columns}
+    for alias in ("rowid", "_rowid_", "oid"):
+        if alias not in reserved:
+            return f"SELECT {alias},* FROM {quoted(name)} ORDER BY {alias}"
+    raise Blocked("database_integrity")
+
+
+def check_snapshot(db, path):
+    # SQLite can checkpoint a WAL, recover an undo journal or rewrite page
+    # headers without a committed change. Stream typed rows from the locked
+    # source and the byte-verified snapshot, never log or collect a table.
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as archived:
+        archived.execute("PRAGMA trusted_schema=OFF")
+
+        def matching(sql):
+            for row, original in zip_longest(db.execute(sql), archived.execute(sql)):
+                check(
+                    row is not None
+                    and row == original
+                    and all(type(a) is type(b) for a, b in zip(row, original, strict=True)),
+                    "backup_source_changed",
+                )
+                yield row
+
+        for setting in ("application_id", "user_version", "encoding"):
+            for _ in matching(f"PRAGMA {setting}"):
+                pass
+        for kind, name, _, _ in matching(
+            "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name"
+        ):
+            if kind == "table":
+                for _ in matching(ordered_rows(db, name)):
+                    pass
+
+
+def commit_backup(role, target, anchor, databases=None):
     intent = role.home / "backup.json"
     plan = record(intent)
     binding = plan["binding"]
@@ -493,7 +588,12 @@ def commit_backup(role, target, anchor):
         and plan["owner"] == role.marker(),
         "backup_in_progress",
     )
-    check(plan["source"] == source_identity(role), "backup_source_changed")
+    expected_source = plan.get("source")
+    check(
+        isinstance(expected_source, dict) and expected_source.get("schema") == "research-source.v2",
+        "backup_history_required",
+    )
+    check(expected_source["storage"] == storage_identity(role), "backup_source_changed")
     checkpoint = {"latest": binding["latest"]}
     current = stored(anchor, {})
     local = stored(role.home / "checkpoint.json", {})
@@ -514,11 +614,20 @@ def commit_backup(role, target, anchor):
         source(role, name)
         check(fingerprint(folder / name) == expected, "archive_integrity")
     with ExitStack() as locks:
-        live_databases(role, locks, sealed_databases(data), exact=True)
+        if databases is None:
+            databases = reserve_sources(role, locks, expected_source["storage"])
+        check(expected_source == source_identity(role), "backup_source_changed")
+        prefixes = sealed_databases(data)
+        check(prefixes.keys() == databases.keys(), "backup_source_changed")
+        for name, db in databases.items():
+            check_snapshot(db, folder / name)
+        check_databases(role, databases, prefixes, exact=True)
+        check(expected_source["storage"] == storage_identity(role), "backup_source_changed")
         if folder != target:
             staging.rename(target)
         flush(target.parent)
         linked(role, binding, target / "history.json")
+        check(expected_source["storage"] == storage_identity(role), "backup_source_changed")
         save(anchor, checkpoint)
         intent.unlink()
         flush(role.home)
@@ -526,7 +635,7 @@ def commit_backup(role, target, anchor):
 
 
 def backup(role, target, anchor):
-    unchanged(role, target, anchor)
+    unchanged(role, target, anchor, backup=True)
     check(not (role.home / "recovery.json").exists(), "reconciliation_required")
     intent = role.home / "backup.json"
     if intent.exists():
@@ -540,9 +649,22 @@ def backup(role, target, anchor):
         )
     else:
         check(not os.path.lexists(anchor), "checkpoint_mismatch")
+        # Do not let SQLite recover an orphaned ledger from an unbound root.
+        witness_names(role)
         current = {}
         prefixes = {}
+    with ExitStack() as locks:
+        storage = storage_identity(role)
+        databases = reserve_sources(role, locks, storage)
+        role.account()
+        prepare_backup(role, target, anchor, previous, current, prefixes, storage, databases)
+        return commit_backup(role, target, anchor, databases)
+
+
+def prepare_backup(role, target, anchor, previous, current, prefixes, storage, databases):
+    intent = role.home / "backup.json"
     before = source_identity(role)
+    check(before["storage"] == storage, "backup_source_changed")
     folder = Path(tempfile.mkdtemp(dir=target.parent))
     try:
         files = {}
@@ -552,7 +674,10 @@ def backup(role, target, anchor):
             src, dest = source(role, rel), folder / rel
             dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             if rel.suffix == ".sqlite":
-                histories[str(rel)] = database(src, dest, str(rel), prefixes.get(str(rel)))
+                check(str(rel) in databases, "backup_source_changed")
+                histories[str(rel)] = database(
+                    databases[str(rel)], dest, str(rel), prefixes.get(str(rel))
+                )
             else:
                 transfer(src, dest)
                 check(fingerprint(src) == fingerprint(dest), "file_changed")
@@ -583,6 +708,7 @@ def backup(role, target, anchor):
         flush(target.parent)
         # Commit intent before publishing any externally visible snapshot
         # or advancing either side of the custody binding.
+        check(before == source_identity(role), "backup_source_changed")
         save(
             intent,
             {
@@ -598,7 +724,6 @@ def backup(role, target, anchor):
     finally:
         if not intent.exists():
             shutil.rmtree(folder)
-    return commit_backup(role, target, anchor)
 
 
 def restore(role, target, anchor):
