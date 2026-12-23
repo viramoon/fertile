@@ -5,7 +5,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
+from tempfile import NamedTemporaryFile
 import time
 
 root = Path(__file__).parent
@@ -46,6 +48,7 @@ if args[0] == "lsjson":
         print('{"IsDir":true}')
     else:
         pattern = args[args.index("--include") + 1].removeprefix("/")
+        assert "/" not in pattern and pattern != ".."
         if role == "worker-expiry" and pattern.startswith("v2-release-"):
             (root / "slow-listing").touch()
             time.sleep(20)
@@ -72,6 +75,7 @@ else:
     assert args[0] == "copyto" and args[2].startswith(remote)
     assert "--immutable" in args and "--ignore-existing" in args
     name = args[2].removeprefix(remote)
+    assert "/" not in name and name != ".."
     if role == "publisher":
         assert remote == "research-in:"
     elif role.startswith("worker"):
@@ -95,8 +99,22 @@ else:
             time.sleep(0.05)
     target = folder / name
     if not target.exists():
-        with target.open("xb") as out:
-            out.write(Path(args[1]).read_bytes())
-    if name.startswith("v2-release-") and (root / "interrupt-once").exists():
-        (root / "interrupt-once").unlink()
-        raise SystemExit(1)
+        # Stage outside both listings. Even a killed writer must not leave a
+        # partial object that later --ignore-existing transfers would skip.
+        with NamedTemporaryFile(dir=root, prefix=".upload-") as staged:
+            with Path(args[1]).open("rb") as source:
+                shutil.copyfileobj(source, staged)
+            staged.flush()
+            try:
+                os.link(staged.name, target)
+            except FileExistsError:
+                # Another writer won. Drive.put still verifies its bytes by ID.
+                if not target.is_file():
+                    raise
+    if name.startswith("v2-release-"):
+        try:
+            (root / "interrupt-once").unlink()
+        except FileNotFoundError:
+            pass
+        else:
+            raise SystemExit(1)

@@ -1,13 +1,16 @@
 """Local research service boundaries. All examples use isolated synthetic state."""
 
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
+import errno
+import hashlib
 import json
 import multiprocessing
 import os
 import signal
 from pathlib import Path
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -75,6 +78,146 @@ class Boundary(unittest.TestCase):
         path = self.base / name
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    def test_service_acceptance_keeps_only_bounded_exit_codes(self):
+        checks = runpy.run_path(str(ROOT / "tests/research_service_acceptance.py"))
+        receipt = b'{"reason": "drive_probe", "status": "blocked"}\n'
+        self.assertEqual(
+            checks["exit_summary"](2, receipt, b""),
+            "rc=2 stdout_bytes=47 stderr_bytes=0 status=blocked reason=drive_probe",
+        )
+        self.assertEqual(
+            checks["checked_reply"]("worker", "start", 2, receipt, b"", 2),
+            {"status": "blocked", "reason": "drive_probe"},
+        )
+        for data, marker in (
+            (b"", "response=empty"),
+            (b"synthetic-private", "response=invalid"),
+            (b"synthetic-private" * 5000, "response=oversized"),
+            (
+                b'{"reason":["synthetic-private"],"status":"private"}',
+                "status=unknown reason=unknown",
+            ),
+            (
+                b'{"status":"blocked","reason":"drive_probe","extra":"private"}',
+                "reason=drive_probe",
+            ),
+        ):
+            with self.subTest(marker=marker):
+                with self.assertRaises(AssertionError) as failure:
+                    checks["checked_reply"]("worker", "start", 2, data, b"synthetic-private")
+                message = str(failure.exception)
+                self.assertIn("worker start rc=2", message)
+                self.assertIn(marker, message)
+                self.assertNotIn("private", message)
+                self.assertLess(len(message), 160)
+
+    def test_synthetic_copy_is_invisible_until_complete_and_never_replaces_a_winner(self):
+        root = self.mkdir("synthetic")
+        (root / "synthetic-only").touch()
+        folder = self.mkdir("synthetic/exampleOutput")
+        binary = root / "rclone"
+        shutil.copyfile(ROOT / "tests/research_test_remote.py", binary)
+        binary.chmod(0o700)
+        config = self.mkdir("worker-one") / "rclone.conf"
+        config.touch()
+        flags = [
+            "--config",
+            config,
+            "--drive-root-folder-id",
+            folder.name,
+            "--drive-skip-shortcuts",
+        ]
+        remote = "research-out:"
+        target = folder / ("research-access-" + "4" * 32 + ".json")
+        dest = self.base / "download"
+
+        def copy(source):
+            return [
+                binary,
+                "copyto",
+                source,
+                remote + target.name,
+                "--immutable",
+                "--ignore-existing",
+                *flags,
+            ]
+
+        def listing():
+            return json.loads(
+                subprocess.check_output(
+                    [binary, "lsjson", remote, "--include", "/*", *flags], timeout=10
+                )
+            )
+
+        def download(identity):
+            return subprocess.run(
+                [binary, "backend", "copyid", remote, identity, dest, *flags],
+                capture_output=True,
+                timeout=10,
+            ).returncode
+
+        @contextmanager
+        def held(label):
+            fifo = self.base / label
+            os.mkfifo(fifo, 0o600)
+            with subprocess.Popen(copy(fifo)) as child:
+                try:
+                    # Wait for the reader's actual open, then keep it short of EOF.
+                    until = time.monotonic() + 10
+                    while True:
+                        try:
+                            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                            break
+                        except OSError as exc:
+                            if exc.errno != errno.ENXIO or time.monotonic() >= until:
+                                raise
+                            self.assertIsNone(child.poll())
+                            time.sleep(0.01)
+                    with os.fdopen(fd, "wb", buffering=0) as pipe:
+                        pipe.write(b"partial")
+                        yield child, pipe
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
+        absent = self.base / "absent"
+        failed = subprocess.run(copy(absent), timeout=10, capture_output=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertFalse(target.exists())
+        self.assertFalse(list(root.glob(".upload-*")))
+        with held("interrupted") as (child, _):
+            (stage,) = root.glob(".upload-*")
+            self.assertEqual(stage.stat().st_mode & 0o777, 0o600)
+            identity = hashlib.sha256(str(stage.stat().st_ino).encode()).hexdigest()
+            self.assertFalse(target.exists())
+            self.assertEqual(listing(), [])
+            self.assertNotEqual(download(identity), 0)
+            self.assertFalse(dest.exists())
+            child.kill()
+            self.assertEqual(child.wait(timeout=10), -signal.SIGKILL)
+        self.assertEqual(listing(), [])
+        self.assertNotEqual(download(identity), 0)
+        self.assertFalse(dest.exists())
+
+        # The first retry and a competing transfer both reach the read before
+        # either sees a destination. The later link must preserve bytes and ID.
+        with held("first") as (first, one), held("second") as (second, two):
+            self.assertEqual(listing(), [])
+            one.write(b"-complete")
+            one.close()
+            self.assertEqual(first.wait(timeout=10), 0)
+            (winner,) = listing()
+            self.assertEqual(winner["Path"], target.name)
+            self.assertEqual(target.read_bytes(), b"partial-complete")
+            two.write(b"-different")
+            two.close()
+            self.assertEqual(second.wait(timeout=10), 0)
+        subprocess.run(copy(absent), timeout=10, check=True)
+        self.assertEqual(listing(), [winner])
+        self.assertEqual(download(winner["ID"]), 0)
+        self.assertEqual(dest.read_bytes(), b"partial-complete")
+        self.assertEqual(target.read_bytes(), dest.read_bytes())
 
     def config(self, role):
         lines = []
