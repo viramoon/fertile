@@ -7,7 +7,7 @@
 [总仓源码](https://github.com/viramoon/fertile/tree/v1.0.1) · [构建](deploy/build.md) · [兼容性与回退](docs/release.md)
 比较基线 v1.0.0
 
-### finance · `1baabce6c7187687efeb40a007c2481594d64ca7`
+### finance · `7f75f6f6ac8e9ffc685c9241db4551a8d393ab07`
 
 - https://github.com/viramoon/finance/pull/193 (merged) · https://github.com/viramoon/finance/issues/192
 - https://github.com/viramoon/finance/pull/195 (merged) · https://github.com/viramoon/finance/issues/194
@@ -18,8 +18,9 @@
 - https://github.com/viramoon/finance/pull/205 (merged) · https://github.com/viramoon/finance/issues/203
 - https://github.com/viramoon/finance/pull/207 (merged) · https://github.com/viramoon/finance/issues/206
 - https://github.com/viramoon/finance/pull/209 (merged) · https://github.com/viramoon/finance/issues/208
+- https://github.com/viramoon/finance/pull/211 (merged) · https://github.com/viramoon/finance/issues/210
 
-### web · `daf934ffbfc2e1139b289e021e401b0cb9a528b3`
+### web · `d4ba98a666bd40ab7f4b7804bce8099efaef3a6a`
 
 - https://github.com/viramoon/web/pull/141 (merged) · https://github.com/viramoon/web/issues/140
 - https://github.com/viramoon/web/pull/143 (merged) · https://github.com/viramoon/web/issues/142
@@ -28,8 +29,9 @@
 - https://github.com/viramoon/web/pull/149 (merged) · https://github.com/viramoon/web/issues/144
 - https://github.com/viramoon/web/pull/152 (merged) · https://github.com/viramoon/web/issues/150
 - https://github.com/viramoon/web/pull/153 (merged) · https://github.com/viramoon/web/issues/151
+- https://github.com/viramoon/web/pull/155 (merged) · https://github.com/viramoon/web/issues/154
 
-### frontend · `c2923b48c9067dffd66fcfa4704e2ee159ee54a7`
+### frontend · `65e672fb55d601d357ebeadf6c5a499b105ed764`
 
 - https://github.com/viramoon/frontend/pull/135 (merged) · https://github.com/viramoon/frontend/issues/134
 - https://github.com/viramoon/frontend/pull/137 (merged) · https://github.com/viramoon/frontend/issues/136
@@ -38,6 +40,7 @@
 - https://github.com/viramoon/frontend/pull/144 (merged) · https://github.com/viramoon/frontend/issues/143
 - https://github.com/viramoon/frontend/pull/145 (merged) · https://github.com/viramoon/frontend/issues/140
 - https://github.com/viramoon/frontend/pull/147 (merged) · https://github.com/viramoon/frontend/issues/146
+- https://github.com/viramoon/frontend/pull/149 (merged) · https://github.com/viramoon/frontend/issues/148
 
 ## v1.0.0
 
