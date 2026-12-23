@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, closing, contextmanager
 import fcntl
+from itertools import zip_longest
 import json
 import os
 from pathlib import Path
@@ -434,8 +435,12 @@ def quiescent():
         return False
 
 
+JOBS = Path("finance-state/backtests/jobs.sqlite3")
+QUEUES = (JOBS, Path("replay") / JOBS)
+
+
 def queue_empty(data):
-    path = data / "finance-state/backtests/jobs.sqlite3"
+    path = data / JOBS
     if not os.path.lexists(path):
         return True
     require(path.resolve() == path and path.is_file(), "unsafe queue path")
@@ -446,6 +451,89 @@ def queue_empty(data):
         ).fetchone()[0]
         leases = db.execute("SELECT count(*) FROM job_leases").fetchone()[0]
         return count == 0 and leases == 0
+
+
+def queue_identity(path):
+    database = None
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        file = path.with_name(path.name + suffix)
+        if not os.path.lexists(file):
+            continue
+        info = file.lstat()
+        require(
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == os.getuid()
+            and info.st_nlink == 1
+            and info.st_dev == path.parent.stat().st_dev,
+            "unsafe backtest database or sidecar",
+        )
+        if not suffix:
+            database = (info.st_dev, info.st_ino)
+        require(database, "orphan backtest journal, reconcile manually")
+    return database
+
+
+def job_history(db):
+    if db is None:
+        return 0, ()
+    require(not db.execute("SELECT 1 FROM job_leases LIMIT 1").fetchone(), "active backtest lease")
+    watermark = 0
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'").fetchone():
+        rows = db.execute("SELECT seq FROM sqlite_sequence WHERE name='jobs' LIMIT 2").fetchall()
+        if rows:
+            watermark = rows[0][0]
+            require(
+                len(rows) == 1 and type(watermark) is int and watermark >= 0, "invalid job sequence"
+            )
+    # Stream in primary key order, without scanning the large review tables.
+    return watermark, db.execute("SELECT rowid,* FROM jobs ORDER BY rowid")
+
+
+@contextmanager
+def archived_jobs(path):
+    if not path.exists():
+        yield None
+        return
+    # A trusted snapshot must never acquire a journal or a shared-memory file.
+    # Only a nonempty durable journal requires a separate working copy.
+    journals = [path.with_name(path.name + suffix) for suffix in ("-wal", "-journal")]
+    with ExitStack() as stack:
+        mode = "ro&immutable=1"
+        if any(p.exists() and p.stat().st_size for p in journals):
+            temp = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=ROOT / "backups")))
+            for file in (path, *journals):
+                if file.exists():
+                    shutil.copy2(file, temp)
+            path = temp / path.name
+            mode = "rw"
+        with closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=0)) as db:
+            yield db
+
+
+@contextmanager
+def unchanged_jobs(data, archive):
+    """Keep both stopped queues write-locked through the first directory swap."""
+    with ExitStack() as locks:
+        try:
+            for relative in QUEUES:
+                path = data / relative
+                current = None
+                if path.exists():
+                    current = locks.enter_context(
+                        closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0))
+                    )
+                    current.execute("BEGIN IMMEDIATE")
+                with archived_jobs(archive / relative) as original:
+                    previous, expected = job_history(original)
+                    latest, actual = job_history(current)
+                    require(
+                        latest == previous
+                        and all(a == b for a, b in zip_longest(expected, actual)),
+                        "backtest jobs changed, reconcile manually",
+                    )
+        except sqlite3.Error as error:
+            raise ValueError("stop backtest writers and reconcile both queues") from error
+        yield
 
 
 def ensure_clear(*, drained=False):
@@ -525,6 +613,7 @@ def inbox_identity(data):
 @contextmanager
 def guard_data(data):
     with guard_queue(data) as verify_queue, ExitStack() as guards:
+        databases = [queue_identity(data / path) for path in QUEUES]
         identity = inbox_identity(data)
         if identity:
             fd = os.open(data / INBOX, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -538,6 +627,10 @@ def guard_data(data):
 
         def verify():
             verify_queue()
+            require(
+                [queue_identity(data / path) for path in QUEUES] == databases,
+                "backtest queue replaced, reconcile manually",
+            )
             require(inbox_identity(data) == identity, "research inbox changed, reconcile manually")
 
         verify()
@@ -638,13 +731,16 @@ def restore(name, expected):
         # Re-enter after either rename with the same protections. A child can
         # still refer to an inode under failed-data even when data is absent.
         guards.enter_context(guard_data(path / "data"))
-        guards.enter_context(guard_data(kept))
+        check_kept = guards.enter_context(guard_data(kept))
         check_current = guards.enter_context(guard_data(current))
         require(snapshot_index(path, ("data",)) == expected, "backup changed, refusing rollback")
         inbox = archived_inbox(path / "data")
         require(not (current / "postgres/postmaster.pid").exists(), "PostgreSQL must be stopped")
+        old = guards.enter_context(ExitStack())
+        old.enter_context(unchanged_jobs(kept if kept.exists() else current, path / "data"))
         if kept.exists():
             require(archived_inbox(kept) == inbox, "research inbox changed, reconcile manually")
+            check_kept()
             if current.exists():
                 with inbox_version(current) as latest:
                     require(latest == inbox, "research inbox changed, reconcile manually")
@@ -655,7 +751,6 @@ def restore(name, expected):
                         "verify restored state before restart",
                     )
                 return
-        old = guards.enter_context(ExitStack())
         if not kept.exists():
             latest = old.enter_context(inbox_version(current))
             require(latest == inbox, "research inbox changed, reconcile manually")

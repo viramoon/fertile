@@ -878,6 +878,171 @@ class PlatformAndState(Workspace):
             self.assertFalse((runtime.snapshot(tx) / "failed-data").exists())
             self.assertFalse(runtime.snapshot("b" * 32).exists())
 
+    def backtest_database(self, relative):
+        path = self.path / "data" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        schema = REPO / "finance/sql/backtest-queue.sql"
+        # The source-only host checks have no submodules.
+        sql = (
+            schema.read_text()
+            if schema.is_file()
+            else """
+            CREATE TABLE jobs(id INTEGER PRIMARY KEY AUTOINCREMENT,idem TEXT UNIQUE,
+                request TEXT,status TEXT DEFAULT 'queued',attempt INTEGER DEFAULT 0,
+                summary TEXT,error TEXT,created_at TEXT);
+            CREATE TABLE job_leases(job_id INTEGER PRIMARY KEY,expires_at_ms INTEGER);
+        """
+        )
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript(sql)
+        return path
+
+    def test_rollback_refuses_new_jobs_cancellations_and_reused_numbers_on_either_root(self):
+        data = self.path / "data"
+        inode = data.stat().st_ino
+        changes = (
+            "UPDATE jobs SET idem='other'",
+            "UPDATE jobs SET request='changed'",
+            "UPDATE jobs SET status='succeeded',summary='{}'",
+            "UPDATE jobs SET attempt=2",
+            "UPDATE jobs SET status='failed',error='job_cancelled',summary=NULL",
+            "INSERT INTO jobs(idem,request,status,error) VALUES('second','{}','failed','job_cancelled')",
+            "DELETE FROM jobs WHERE id=2",
+            "INSERT INTO jobs(idem,request) VALUES('removed','{}'); DELETE FROM jobs WHERE id=3",
+            "INSERT INTO jobs(idem,request) VALUES('pending','{}')",
+        )
+        for root, relative in enumerate(runtime.QUEUES):
+            path = self.backtest_database(relative)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("INSERT INTO jobs(idem,request,status) VALUES('initial','{}','failed')")
+            for case, sql in enumerate(changes):
+                tx = f"{root * 100 + case:032x}"
+                with (
+                    self.subTest(path=relative, change=case),
+                    patch.object(runtime.os, "sync"),
+                    redirect_stdout(StringIO()) as out,
+                ):
+                    runtime.backup(tx)
+                    expected = out.getvalue().strip()
+                    with closing(sqlite3.connect(path)) as db:
+                        db.executescript(sql)
+                        rows = db.execute("SELECT * FROM jobs ORDER BY id").fetchall()
+                    with self.assertRaisesRegex(ValueError, "backtest jobs changed"):
+                        runtime.restore(tx, expected)
+                    self.assertEqual(data.stat().st_ino, inode)
+                    with closing(sqlite3.connect(path)) as db:
+                        self.assertEqual(
+                            db.execute("SELECT * FROM jobs ORDER BY id").fetchall(), rows
+                        )
+                    self.assertFalse((runtime.snapshot(tx) / "failed-data").exists())
+                    self.assertEqual(
+                        runtime.snapshot_index(runtime.snapshot(tx), ("data",)), expected
+                    )
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute(
+                    "UPDATE jobs SET status='failed',error='job_cancelled' WHERE status='queued'"
+                )
+
+    def test_empty_queue_initialization_and_wal_checkpoint_allow_an_unchanged_restore(self):
+        tx = "a" * 32
+        path = self.backtest_database(runtime.JOBS)
+        with patch.object(runtime.os, "sync"), redirect_stdout(StringIO()) as out:
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+                with db:
+                    db.execute("INSERT INTO jobs(idem,request,status) VALUES('same','{}','failed')")
+                self.assertGreater(Path(str(path) + "-wal").stat().st_size, 0)
+                runtime.backup(tx)
+                expected = out.getvalue().strip()
+                empty = self.backtest_database(Path("replay") / runtime.JOBS)
+                db.execute("BEGIN IMMEDIATE")
+                with self.assertRaisesRegex(ValueError, "stop backtest writers"):
+                    runtime.restore(tx, expected)
+                db.rollback()
+                with db:
+                    db.execute("INSERT INTO job_leases VALUES(1,1)")
+                with self.assertRaisesRegex(ValueError, "active backtest lease"):
+                    runtime.restore(tx, expected)
+                with db:
+                    db.execute("DELETE FROM job_leases")
+                self.assertEqual(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0)
+            rename = Path.rename
+
+            def swap(source, target):
+                if source == self.path / "data":
+                    for file in (path, empty):
+                        with closing(sqlite3.connect(file, timeout=0)) as writer:
+                            with self.assertRaises(sqlite3.OperationalError):
+                                writer.execute("BEGIN IMMEDIATE")
+                return rename(source, target)
+
+            with patch.object(Path, "rename", swap):
+                runtime.restore(tx, expected)
+            runtime.restore(tx, expected)
+        self.assertFalse(empty.exists())
+        self.assertEqual(runtime.snapshot_index(runtime.snapshot(tx), ("data",)), expected)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(
+                db.execute("SELECT idem,status FROM jobs").fetchall(), [("same", "failed")]
+            )
+
+    def test_recovery_halts_before_switch_even_after_first_rename(self):
+        tx = "b" * 32
+        data = self.path / "data"
+        path = self.backtest_database(runtime.JOBS)
+        archive = runtime.snapshot(tx)
+        rename = Path.rename
+
+        def interrupt(source, target):
+            if target == data:
+                raise InterruptedError
+            return rename(source, target)
+
+        with patch.object(runtime.os, "sync"), redirect_stdout(StringIO()) as out:
+            runtime.backup(tx)
+            expected = out.getvalue().strip()
+            with patch.object(Path, "rename", interrupt), self.assertRaises(InterruptedError):
+                runtime.restore(tx, expected)
+        self.assertFalse(data.exists())
+        prior = archive / "failed-data" / path.relative_to(data)
+        with closing(sqlite3.connect(prior)) as db, db:
+            db.execute(
+                "INSERT INTO jobs(idem,request,status,error) VALUES('new','{}','failed','job_cancelled')"
+            )
+        change = dict(
+            id=tx, phase="restoring", previous=OLD, target=REV, new_schema=True, backup=expected
+        )
+        events = []
+        self.replace(
+            trx,
+            PENDING=self.path / "pending.json",
+            verify=lambda *_: None,
+            systemctl=lambda action, *_: events.append(action),
+            barrier=lambda *_: None,
+        )
+
+        def helper(action, *args):
+            events.append(action)
+            self.assertEqual(action, "restore")
+            runtime.restore(*args)
+
+        # Simulate only the privileged journal sink on the unprivileged test host.
+        self.replace(
+            host,
+            helper=helper,
+            save=lambda path, body, mode: path.write_text(json.dumps(body)),
+        )
+        with (
+            redirect_stdout(StringIO()),
+            self.assertRaisesRegex(ValueError, "backtest jobs changed"),
+        ):
+            trx.recover(change)
+        self.assertEqual(events, ["stop", "restore"])
+        self.assertEqual(json.loads(trx.PENDING.read_bytes())["phase"], "restoring")
+        self.assertFalse(data.exists())
+        self.assertTrue(prior.exists())
+        self.assertEqual(runtime.snapshot_index(archive, ("data",)), expected)
+
     def research_inbox(self):
         path = self.path / "data" / runtime.REQUESTS
         path.touch(mode=0o600)
