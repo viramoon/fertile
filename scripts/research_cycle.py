@@ -58,8 +58,31 @@ def wait_idle(role):
             time.sleep(0.1)
 
 
+def pending_controls(receipt):
+    if receipt == {"stops": "synchronized"}:
+        return 0
+    check(
+        type(receipt) is dict
+        and set(receipt) == {"stops", "pending"}
+        and receipt["stops"] == "requires_publication"
+        and type(receipt["pending"]) is int
+        and receipt["pending"] > 0,
+        "stop_unconfirmed",
+    )
+    return receipt["pending"]
+
+
 def invoke(
-    role, command, *, timeout, stop, heartbeat=None, interval=10, authorize=None, account=False
+    role,
+    command,
+    *,
+    timeout,
+    stop,
+    heartbeat=None,
+    interval=10,
+    authorize=None,
+    account=False,
+    control_scan=False,
 ):
     argv, env = command
     due = time.monotonic() + interval
@@ -132,6 +155,13 @@ def invoke(
         check(raw, "transport_or_inputs")
         data = decode(raw)
         check(type(data) is dict, "runtime_contract")
+        # Exit 1 usually means an incomplete operation. Only the publisher's
+        # unscoped scan can hand mixed controls to ordinary authorized turns.
+        if control_scan:
+            expected_exit = 1 if pending_controls(data) else 0
+            check(child.returncode == expected_exit, "stop_unconfirmed")
+        else:
+            check(data.get("stops") != "requires_publication", "stop_unconfirmed")
         if child.returncode not in (0, 1):
             # Only pass through bounded reason codes from our own bridge.
             code = data.get("blocked")
@@ -200,6 +230,11 @@ def bridge(role, op, key="", stop=lambda: False):
 
 
 def finance(role, op, *args, stop, heartbeat=None):
+    control_scan = (
+        role.role == "publisher"
+        and op == "sync"
+        and args == ("--registry", role.registry, "--stops-only")
+    )
     flags = ["--release", str(role.release)] if role.release else []
     if op in research.TRANSFER_OPS:
         flags.extend(["--rclone", str(role.rclone)])
@@ -230,6 +265,7 @@ def finance(role, op, *args, stop, heartbeat=None):
         interval=interval,
         authorize=authorize,
         account=account,
+        control_scan=control_scan,
     )
 
 
@@ -506,13 +542,17 @@ def select(role, ids, state, stop):
         # Stop-only writes are serialized by this publisher's turn and Finance
         # root. They never wait for another role's projection or summary lock.
         receipt = finance(role, "sync", "--registry", role.registry, "--stops-only", stop=stop)
-        check(receipt.get("stops") == "synchronized", "stop_unconfirmed")
-        state["last_controls"] = int(time.time())
+        pending_count = pending_controls(receipt)
+        if not pending_count:
+            state.update(last_controls=int(time.time()), pending_controls=0)
         view = finance(role, "list", role.registry, stop=stop)
         for entry in view["items"]:
             key = entry["plan"]["digest"]
             check(KEY.fullmatch(key) and key not in plans, "registry_mismatch")
             plans[key] = entry
+        check(pending_count <= len(plans), "stop_unconfirmed")
+        if pending_count:
+            state["pending_controls"] = pending_count
         state["registered"] = len(plans)
     role.locations()
     keys = sorted(plans) if role.role == "publisher" else role.approvals()

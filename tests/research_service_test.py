@@ -436,6 +436,153 @@ class Boundary(unittest.TestCase):
         self.assertEqual(state["status"], "blocked")
         self.assertIn("last_controls", state)
 
+    def test_only_global_stop_scan_accepts_a_typed_partial_receipt_with_exit_one(self):
+        node = self.make("publisher")
+        scan = ("--registry", node.registry, "--stops-only")
+        complete = '{"stops":"synchronized"}'
+        partial = '{"stops":"requires_publication","pending":2}'
+
+        def invoke(output, status, args=scan, role=node):
+            command = [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                f"import sys; sys.stdout.write({output!r}); raise SystemExit({status})",
+            ]
+            with patch.object(research, "command", return_value=(command, {})):
+                return cycle.finance(role, "sync", *args, stop=lambda: False)
+
+        self.assertEqual(invoke(complete, 0), json.loads(complete))
+        self.assertEqual(invoke(partial + "\n", 1), json.loads(partial))
+        for output, status in (
+            (partial, 0),
+            (partial, 2),
+            (complete, 1),
+            (complete, 2),
+            ('{"stops":"synchronized","pending":1}', 0),
+            ('{"stops":"requires_publication"}', 1),
+            ('{"stops":"requires_publication","pending":1,"pending":1}', 1),
+            ('{"stops":"requires_publication","pending":1,"other":"private"}', 1),
+            ('{"stops":"untrusted-text","pending":1}', 1),
+            ("", 1),
+            ("", 2),
+            (partial + "\n" + complete, 1),
+            *(
+                (partial.replace("2", bad), 1)
+                for bad in ("0", "-1", "true", "1.0", '"1"', "[]", "null")
+            ),
+        ):
+            with (
+                self.subTest(output=output, status=status),
+                self.assertRaises((Blocked, ValueError)),
+            ):
+                invoke(output, status)
+        with self.assertRaisesRegex(Blocked, "^stop_unconfirmed$"):
+            invoke(partial, 1, scan[:-1])
+        with self.assertRaisesRegex(Blocked, "^stop_unconfirmed$"):
+            invoke(partial, 1, role=replace(node, role="observer"))
+        with (
+            patch.object(cycle, "authorization", return_value=int(time.time()) + 60),
+            self.assertRaisesRegex(Blocked, "^stop_unconfirmed$"),
+        ):
+            invoke(partial, 1, (*scan, "--request", self.key))
+
+    def test_mixed_controls_keep_approvals_monitor_retry_and_last_full_confirmation(self):
+        node = self.make("publisher")
+        other = "b" * 64
+        (node.registry / "research-v2/requests.sqlite").touch()
+        now = int(time.time())
+        confirmed = now - 60
+        save(node.home / "status.json", {"last_controls": confirmed})
+        save(
+            node.home / "enabled.json",
+            {"enabled": True, "exchange": cycle.connection(node, self.ids)},
+        )
+        save(node.root / "sample.json", {})
+        spec = json.dumps({"snapshot": "c" * 64, "expires_at": now + 600})
+        plans = [{"plan": {"digest": key, "canonical": spec}} for key in (self.key, other)]
+        path = node.grants / (self.key + ".json")
+        path.unlink()
+        self.grant(node, other)
+        publications = []
+        scans = []
+
+        def command(_, op, *args, **kwargs):
+            if op == "list":
+                return {"items": plans}
+            if op == "measure":
+                return {}
+            self.assertEqual(op, "sync")
+            if "--stops-only" in args:
+                self.assertEqual(args, ("--registry", node.registry, "--stops-only"))
+                scans.append(now)
+                if self.key in publications:
+                    return {"stops": "synchronized"}
+                return {"stops": "requires_publication", "pending": 1}
+            key = args[args.index("--request") + 1]
+            self.assertEqual(args[args.index("--grant") + 1], node.grants / (key + ".json"))
+            self.assertEqual(args[args.index("--health") + 1], node.root / "sample.json")
+            self.assertEqual(args[args.index("--policy") + 1], node.policy)
+            self.assertTrue(callable(kwargs["heartbeat"]))
+            publications.append(key)
+            return {"studies": {key: "paused" if key == other else "queued"}}
+
+        with (
+            patch.object(cycle, "finance", side_effect=command),
+            patch.object(cycle, "observe", return_value=node.signals),
+            patch.object(cycle, "admission", return_value=None) as admit,
+            patch.object(cycle, "bridge", return_value={"action": "accept"}),
+            patch.object(time, "time", side_effect=lambda: now),
+        ):
+            state = cycle.cycle(node)
+            self.assertEqual(state["status"], "paused")
+            self.assertEqual(state["denied"], {"missing_grant": 1})
+            self.assertEqual(state["last_controls"], confirmed)
+            self.assertEqual(service.report(node)["pending_controls"], 1)
+            self.assertEqual(publications, [other])
+            self.grant(node)
+            now += 15
+            admit.return_value = "permission"
+            state = cycle.cycle(node)
+            self.assertEqual((state["status"], state["reason"]), ("blocked", "permission"))
+            self.assertEqual((state["pending_controls"], state["last_controls"]), (1, confirmed))
+            self.assertEqual(state["retry_after"], now + 15)
+            admit.return_value = None
+            now += 14
+            self.assertEqual(cycle.cycle(node)["status"], "blocked")
+            self.assertEqual(len(scans), 2)
+            self.assertEqual(publications, [other])
+            now += 1
+            state = cycle.cycle(node)
+            self.assertEqual(publications, [other, self.key])
+            self.assertEqual(state["status"], "queued")
+            self.assertEqual((state["pending_controls"], state["last_controls"]), (1, confirmed))
+            now += 15
+            state = cycle.cycle(node)
+            self.assertEqual((state["pending_controls"], state["last_controls"]), (0, now))
+            self.assertEqual(len(scans), 4)
+
+    def test_pending_count_cannot_exceed_registered_plans(self):
+        node = self.make("publisher")
+        (node.registry / "research-v2/requests.sqlite").touch()
+        state = {}
+        with (
+            patch.object(
+                cycle,
+                "finance",
+                side_effect=[
+                    {"stops": "requires_publication", "pending": 2},
+                    {"items": [{"plan": {"digest": self.key}}]},
+                ],
+            ),
+            patch.object(cycle, "turn") as dispatch,
+            self.assertRaisesRegex(Blocked, "^stop_unconfirmed$"),
+        ):
+            cycle.select(node, self.ids, state, lambda: False)
+        self.assertNotIn("last_controls", state)
+        dispatch.assert_not_called()
+
     def test_missing_final_receipt_cannot_be_verified(self):
         role = self.make("evaluator")
         (role.root / "sample.json").write_text(

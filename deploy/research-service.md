@@ -193,7 +193,9 @@ python3 -I -B "$SERVICE" uninstall --home "$ROLE_HOME"
 
 ## 接续、复核和诊断
 
-获准后在 Web 或同版 CLI 确认并登记一次。无需反复运行 `sync` 或 `worker`。发布者先执行 `sync --stops-only`，不等待评价投影或摘要锁。即使普通审批或数据源已移除，仍向正确交换区传播暂停、取消及零预算。再轮转有效请求，发布获批的开发输入和清单、汇总进度及近七天周报。普通节点只执行 `worker --phase candidate --steps 1 --request`。每次执行由 Finance 记录支出和发件箱，上传后按 ID 回读。中断、租约过期或回执丢失后由下一轮对账。重复尝试计费，按实验身份去重，异文或重算分歧须人工复核。
+获准后在 Web 或同版 CLI 确认并登记一次。无需反复运行 `sync` 或 `worker`。发布者先执行 `sync --stops-only`，不等待评价投影或摘要锁。即使普通审批或数据源已移除，仍向正确交换区传播能连续核对的暂停、取消及降额。再轮转有效请求，发布获批的开发输入和清单、汇总进度及近七天周报。普通节点只执行 `worker --phase candidate --steps 1 --request`。每次执行由 Finance 记录支出和发件箱，上传后按 ID 回读。中断、租约过期或回执丢失后由下一轮对账。重复尝试计费，按实验身份去重，异文或重算分歧须人工复核。
+
+若同一请求未送达的控制里既有降额或停止，又有恢复或调整优先级，停止扫描不能代发需要审批的指令，也不能跳过中间修订。其他请求独立的停止仍可送达。仅当发布者未指定 `--request` 的全局扫描退出码为 1，且回执恰为 `{"stops":"requires_publication","pending":N}` 时，才将这类请求留给普通轮转。`N` 是待授权发布的请求数，必须是正整数且不超过登记数。每个请求仍需通过原有审批、监控和重试检查。不得为清除待办而放宽权限或另起手工发布。
 
 计算与评价节点在可写开库前只读核对账本的设备、文件身份、SQLite 结构及上次确认的历史。监护进程在每次执行前记录待核对状态，结束并收回子进程后确认新的计费、传输、复核和揭示历史。文件原地清空、换回旧内容或缺表都会阻塞接单。不要在该根上另起单次任务或手工编辑账本。该检查依赖本机私有目录和独立检查点均受保护，不能代替可信备份或防止多个存储同时回滚。
 
@@ -207,12 +209,15 @@ python3 -I -B "$SERVICE" uninstall --home "$ROLE_HOME"
 
 `status` 中的 `last_controls`、`last_success`、`next_attempt` 为 UTC 秒，`registered`、`approved`、`denied`、`outbox` 表示计划、批准、阻塞分类和待传数量。`sample_age_s`、`feed_age_ms` 反映观测时间与数据时延。未采样时没有有效读数。检查 `reason` 并依据下表处理。
 
+发布者的 `pending_controls` 记录全局扫描报告的待办请求数。非零时核对 `denied`、`reason` 及 `next_attempt`。此时 `last_controls` 仍是上次完整确认停止控制的时间，首次完整确认前没有该字段。即使单项已成功发布，也要等全局扫描以退出码 0 返回 `{"stops":"synchronized"}`，才清零待办并刷新完整确认时间。若降额、暂停都已送达，仅剩恢复或调整优先级，扫描可正常完成。仍需核对普通授权发布后的修订和额度，不能从 `last_controls` 推断已恢复。
+
 | 现象 | 排查与恢复 |
 | --- | --- |
 | incompatible_runtime、installation_changed | 旧引擎无分阶段、停止或仅复核能力。停止并切换到同版获审构建，禁止回退到无阶段 worker |
 | restart_required | 已加载的计算代码与磁盘内容不再一致。即使本轮没有领取、仍有待发记录或只复核原报告，也按故障退避。先用原 `--home` 停稳角色，保留账本与待发记录，核实受信任的同版整包后再启动。只把文件改回原样不能恢复已失效的进程 |
 | unresolved_mean | 事件收益均值在协议限定的精度与资源内无法确定。保留原始输入版本、请求、失败尝试和待发记录，暂停该请求，交给研究负责人复核。不得用零或近似值代填、追加额度、删除支出或重开留出 |
 | worker_interrupted、runtime_contract | 工作或同步回执不符合预期。核对同版命令、进程退出状态及本地发件记录。状态只列固定的故障分类，不转存外部错误文本 |
+| stop_unconfirmed | 停止扫描回执、待办数或退出码不符。轮转已阻断。核对同版命令、控制修订与交换区记录，保留现有状态等待复验 |
 | missing_grant、grant_binding、grant_scope、grant_expired | 核准请求、快照、用途、审批期和两个远端。其余获批请求可继续轮转 |
 | drive_scope、drive_probe、drive_changed | 核对独立令牌和两处 ACL，修复后在原根验收，不得清空本地见证 |
 | signals_missing、signals_stale、clock_error、protection、user_active、pressure、load、disk | 检查可信来源、时钟、挂载与资源。等连续健康样本，禁止补造数据 |
