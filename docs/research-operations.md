@@ -129,4 +129,6 @@ python3 -I -B tests/research_service_acceptance.py --release "$CANDIDATE"
 ~~~
 
 3. 按[验收说明](distributed-research.md)核对两条权限路径、同卡预览与登记、分根执行、失败接续、报告回读和撤权。`tests/research_evidence.py` 保留待数据卡的合成模拟，另用未改配置的独立 Web 核实前 10 次错误卡返回 403、第 11 次为 429、收件箱仍为空。`tests/research_projection.py` 的密集权限反例单用临时配置（每秒 96 次）。`tests/research_browser.mjs` 点验两条路径和退出清理。另核对双模式构建及两系统安装、重启、升级与回退。各自留存同版任务链接、公开制品身份和缺口。
+
+浏览器验收按已显示的表名定位行号框和明细，在同版原表上核对原始数值。JSON 导入和原生表单分别使用独立收件箱。若出现 `history-filter` 或 `prediction-filter`，先核实页面已显示对应表名，再查原表行号。`history-row` 和 `prediction-row` 表示核对展开行或原值时失败。`preview`、`revoke`、`register` 分别对应预览、撤权拦截和确认登记。只记录验收路径和阶段码，禁止复制认证数据、请求原文和浏览器堆栈。
 4. 真实只读核账、专用交换区、交易、付费与正式发布授权互相独立。合成、私有环境、生产主机分别记录。缺授权时写明未测范围。遵守[发版规则](release.md)，提交版本准备不授予打标签或发布权限。

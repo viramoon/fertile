@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -356,6 +357,46 @@ class Launcher(unittest.TestCase):
         self.assertEqual(out.returncode, 2)
         self.assertFalse(out.stdout)
         self.assertNotIn(b"untrusted-value", out.stderr)
+
+
+class BrowserDiagnostics(unittest.TestCase):
+    def test_only_fixed_stage_codes_survive_exit_timeout_and_missing_handshake(self):
+        with patch.object(sys, "path", [str(ROOT / "tests"), *sys.path]):
+            import research_acceptance as acceptance
+
+        private = b"untrusted payload and stack"
+        failed = subprocess.CompletedProcess(
+            [], 1, stdout=b"login\nprediction-row\n" + private, stderr=private
+        )
+        timeout = subprocess.TimeoutExpired(
+            ["node"], 150, output=b"history-filter\n" + private, stderr=private
+        )
+        missing = subprocess.CompletedProcess([], 0, stdout=private, stderr=private)
+        for outcome, native, stage in (
+            (failed, False, "prediction-row"),
+            (failed, True, "prediction-row"),
+            (timeout, True, "history-filter"),
+            (missing, True, "startup"),
+        ):
+            with (
+                self.subTest(native=native, stage=stage),
+                patch.object(acceptance.shutil, "which", return_value="browser"),
+                patch.object(subprocess, "run", side_effect=[outcome]) as launch,
+                self.assertRaises(acceptance.BrowserFailure) as error,
+            ):
+                acceptance.browser_step(
+                    ROOT,
+                    SimpleNamespace(origin="http://127.0.0.1:1"),
+                    "synthetic-token",
+                    change_permission=self.fail if native else None,
+                    card={"study_ready": True},
+                )
+            case = "native" if native else "projection"
+            self.assertEqual(
+                str(error.exception), f"isolated {case} browser registration failed at {stage}"
+            )
+            self.assertEqual(launch.call_args.kwargs["stderr"], subprocess.DEVNULL)
+            self.assertEqual(launch.call_args.kwargs["timeout"], 150)
 
 
 if __name__ == "__main__":

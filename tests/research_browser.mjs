@@ -14,6 +14,9 @@ const session = "/api/v1/admin/session";
 const logout = "DELETE " + session;
 const native = Number.isInteger(input.permissionFd);
 
+// Only fixed progress codes go to the parent. Never report DOM or request data.
+const stage = (code) => writeSync(1, code + "\n");
+
 function permission(message) {
   const ack = Buffer.alloc(1);
   assert.equal(writeSync(input.permissionFd, message), 1);
@@ -32,6 +35,7 @@ async function checkCard(page, writes, button, click) {
   const text = (scope, value) =>
     scope.getByText(value, { exact: true }).waitFor();
   const article = async () => {
+    stage("article");
     await page.getByLabel("检索正文与文内表").fill("未结算");
     await page.getByLabel("第 1 节第 1 段").waitFor();
     await text(page, "合成观点仅用于验收。未结算的预测暂不计分。");
@@ -42,24 +46,47 @@ async function checkCard(page, writes, button, click) {
     await text(current, card.as_of_ns);
     assert.equal(await action("预填真实研究计划").count(), projected ? 1 : 0);
   };
-  const row = async (number, ...values) => {
-    await page.getByLabel("原表行号").fill(String(number));
-    await click("展开原表第 " + number + " 行");
-    const detail = page.locator(".lib-detail");
+  const row = async (title, number, ...values) => {
+    // Both tables have a row filter. While React commits navigation, the
+    // previous one can still be visible and editable even after URL change.
+    stage(projected && number === 9 ? "prediction-filter" : "history-filter");
+    const active = page.locator(".lib-content").filter({
+      has: page.getByRole("heading", { name: title, exact: true, level: 2 }),
+    });
+    await active.getByLabel("原表行号", { exact: true }).fill(String(number));
+    stage(projected && number === 9 ? "prediction-row" : "history-row");
+    const records = active.getByRole("region", {
+      name: title + "明细",
+      exact: true,
+    });
+    await records
+      .getByRole("button", {
+        name: "展开原表第 " + number + " 行",
+        exact: true,
+      })
+      .click();
+    const detail = records.locator(".lib-detail");
     for (const v of values) await text(detail, v);
+    assert.equal(await button("确认登记此版本").count(), 0);
+    assert.deepEqual(writes, [session]);
   };
-  const history = () => row(6, "7.500%", "9007199254740993", "=1+1");
-  const predictions = () => row(9, "1672758000000000001", "98.500", "99.500");
+  const history = () =>
+    row("合成核对表", 6, "7.500%", "9007199254740993", "=1+1");
+  const predictions = () =>
+    row("合成区间逐期核对", 9, "1672758000000000001", "98.500", "99.500");
   const study = async (name) => {
+    stage("open-study");
     await action(name).click();
     await page.waitForURL(input.origin + "/strategies?library=studies");
   };
   const linked = () => study("查看关联计划与报告");
   await article();
   if (!input.report) {
+    stage("history-link");
     await action(/原表 · 合成核对表 · A6:D7@5/).click();
     await history();
     if (projected) {
+      stage("prediction-link");
       await action(/原表 · 合成区间逐期核对 · A9:F38@8/).click();
       await predictions();
     }
@@ -72,6 +99,7 @@ async function checkCard(page, writes, button, click) {
       const spec = JSON.parse(input.document.content);
       const field = (name) => page.locator("[name=" + name + "]");
       const form = async () => {
+        stage("native-form");
         for (const key of [
           "cost_bps",
           "version",
@@ -91,6 +119,7 @@ async function checkCard(page, writes, button, click) {
         await field("trials").fill(String(spec.trials));
       };
       const confirmPreview = async () => {
+        stage("preview");
         await click("校验并预览");
         await text(preview, input.digest);
         expected.push(plans + "/preview");
@@ -101,23 +130,28 @@ async function checkCard(page, writes, button, click) {
       };
       await form();
       await confirmPreview();
+      stage("edit-after-preview");
       await field("priority").fill(String((spec.priority + 1) % 10));
       await preview.waitFor({ state: "detached" });
       await field("priority").fill(String(spec.priority));
       await confirmPreview();
+      stage("revoke");
       permission("-");
       await click("确认登记此版本");
       await preview.waitFor({ state: "detached" });
       assert.deepEqual(writes, expected);
+      stage("renew");
       permission("+");
       await page.goto(input.origin + "/research-library?view=opinion");
       await study("预填真实研究计划");
       await form();
     } else {
+      stage("json-import");
       await click("导入 JSON");
       await page.getByLabel("计划原文").fill(input.document.content);
     }
     assert.deepEqual(writes, expected);
+    stage("preview");
     await click("校验并预览");
     await text(
       page.getByRole("region", { name: "已校验的预览" }),
@@ -127,12 +161,14 @@ async function checkCard(page, writes, button, click) {
     assert(await button("确认登记此版本").isDisabled());
     expected.push(plans + "/preview");
     assert.deepEqual(writes, expected);
+    stage("register");
     await consent.check();
     await click("确认登记此版本");
     await page.getByText(/已按摘要回读/).waitFor();
     assert.deepEqual(writes, [...expected, plans]);
   } else {
     await linked();
+    stage("report");
     const report = page.getByRole("region", { name: "事件验收报告" });
     await text(report, input.report);
     await report
@@ -150,6 +186,7 @@ async function checkCard(page, writes, button, click) {
     ]) {
       await text(report, input.finding[field]);
     }
+    stage("return-table");
     await page
       .getByRole("button", {
         name: projected
@@ -160,10 +197,12 @@ async function checkCard(page, writes, button, click) {
     if (projected) await predictions();
     else await history();
     await linked();
+    stage("return-article");
     await page.getByRole("button", { name: /回到原文 · 合成观点/ }).click();
     await article();
     assert.deepEqual(writes, [session]);
   }
+  stage("logout");
   await click("退出管理员会话");
   await text(page, "管理员会话已退出。");
   await page.goBack();
@@ -193,6 +232,7 @@ async function checkCard(page, writes, button, click) {
   );
 }
 
+stage("launch");
 const browser = await chromium.launch({
   executablePath: input.browser,
   args: [
@@ -261,6 +301,7 @@ try {
   });
   const button = (name) => page.getByRole("button", { name, exact: true });
   const click = (name) => button(name).click();
+  stage("login");
   await page.goto(
     input.origin +
       (input.card
@@ -272,6 +313,7 @@ try {
   if (input.card) {
     await checkCard(page, writes, button, click);
   } else if (input.report) {
+    stage("report");
     await page.getByText(input.report, { exact: true }).waitFor();
     await page.getByText(/仅用于核验合成链路/).waitFor();
     assert(
@@ -279,12 +321,14 @@ try {
         .locator(".studies")
         .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
     );
+    stage("control");
     await click("取消计划");
     await click("确认取消");
     await page.getByText(/此版本已取消/).waitFor();
     assert.equal(await button("恢复计划").count(), 0);
     assert.deepEqual(writes, [session, plans + "/control"]);
   } else {
+    stage("json-import");
     await click("创建合成示例");
     await click("导入 JSON");
     await page.getByLabel("选择 JSON 文件").setInputFiles({
@@ -293,10 +337,13 @@ try {
       buffer: Buffer.from(JSON.stringify(input.document)),
     });
     await page.getByLabel("计划原文").waitFor();
+    stage("preview");
     await click("校验并预览");
     await page.getByText(input.digest, { exact: true }).waitFor();
+    stage("register");
     await click("确认登记此版本");
     await page.getByText(/已按摘要回读/).waitFor();
+    stage("control");
     await click("暂停计划");
     await click("确认暂停");
     await page.getByText(/已回读控制记录/).waitFor();

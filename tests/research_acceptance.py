@@ -14,13 +14,23 @@ import sys
 import tempfile
 import time
 
-from e2e_smoke import require
+from e2e_smoke import SmokeError, require
 from published_queue_readback import ephemeral_port
 from research_evidence import exercise_library
 from t3b_integration import child, gateway, local_env, postgres, verify_release
 
 ROOT = Path(__file__).resolve().parents[1]
 PLANS = "/api/v1/research/plans"
+BROWSER_STAGES = frozenset(
+    b"""launch login article history-link history-filter history-row
+        prediction-link prediction-filter prediction-row open-study native-form
+        preview edit-after-preview revoke renew json-import register report
+        return-table return-article logout control""".split()
+)
+
+
+class BrowserFailure(SmokeError):
+    """A bounded diagnostic without a browser trace, session or request body."""
 
 
 def encode(value):
@@ -53,25 +63,40 @@ def permission_channel(change):
 def browser_step(work, http, token, *, change_permission=None, **payload):
     browser = shutil.which("google-chrome") or shutil.which("chromium")
     require(browser is not None, "install the frontend test browser for --browser")
-    with permission_channel(change_permission) as descriptors:
-        if descriptors:
-            payload["permissionFd"] = descriptors[0]
-        result = subprocess.run(
-            ["node", ROOT / "tests/research_browser.mjs"],
-            input=encode(
-                dict(origin=http.origin, synthetic=token, browser=browser, **payload)
-            ),
-            cwd=work,
-            env=local_env(work),
-            pass_fds=descriptors,
-            capture_output=True,
-            timeout=150,
-        )
     phase = "readback" if "report" in payload else "registration"
     case = "daily"
     if "card" in payload:
         case = "projection" if payload["card"].get("study_ready") else "simulation"
-    require(result.returncode == 0, f"isolated {case} browser {phase} failed")
+    if change_permission is not None:
+        case = "native"
+    output = b""
+    try:
+        with permission_channel(change_permission) as descriptors:
+            if descriptors:
+                payload["permissionFd"] = descriptors[0]
+            result = subprocess.run(
+                ["node", ROOT / "tests/research_browser.mjs"],
+                input=encode(
+                    dict(origin=http.origin, synthetic=token, browser=browser, **payload)
+                ),
+                cwd=work,
+                env=local_env(work),
+                pass_fds=descriptors,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=150,
+            )
+            output = result.stdout
+            # Diagnose a premature exit before the test-only channel sees EOF.
+            require(result.returncode == 0, "browser failed")
+    except (SmokeError, OSError, subprocess.SubprocessError) as error:
+        if isinstance(error, subprocess.TimeoutExpired):
+            output = error.stdout or b""
+        stage = next(
+            (s.decode("ascii") for s in reversed(output.splitlines()) if s in BROWSER_STAGES),
+            "startup",
+        )
+        raise BrowserFailure(f"isolated {case} browser {phase} failed at {stage}") from None
 
 
 def verify_search(study):
@@ -551,4 +576,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BrowserFailure as error:
+        raise SystemExit(str(error)) from None
