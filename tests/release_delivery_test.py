@@ -617,7 +617,7 @@ class PlatformAndState(Workspace):
     def test_real_sqlite_drain_and_checked_restore(self):
         base = self.path / "data/replay/finance-state/backtests"
         base.mkdir(parents=True)
-        with sqlite3.connect(base / "jobs.sqlite3") as db:
+        with closing(sqlite3.connect(base / "jobs.sqlite3")) as db, db:
             db.executescript(
                 "CREATE TABLE jobs(status TEXT); CREATE TABLE job_leases(id INT);"
                 "INSERT INTO jobs VALUES ('running');"
@@ -724,7 +724,7 @@ class PlatformAndState(Workspace):
     def test_inherited_execution_lock_fences_drain_backup_and_recovery_after_terminal_jobs(self):
         queue = self.path / "data/replay/finance-state/backtests"
         queue.mkdir(parents=True)
-        with sqlite3.connect(queue / "jobs.sqlite3") as db:
+        with closing(sqlite3.connect(queue / "jobs.sqlite3")) as db, db:
             db.executescript(
                 "CREATE TABLE jobs(status TEXT); CREATE TABLE job_leases(id INT);"
                 "INSERT INTO jobs VALUES ('succeeded'),('failed');"
