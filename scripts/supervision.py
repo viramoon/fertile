@@ -306,7 +306,11 @@ def strategy_database_isolated(web):
         or url.port == 0
     ):
         raise ValueError
-    if authority.startswith("[") and ip_address(url.hostname or "").version != 6:
+    # Python accepts IPv6 zone identifiers. SQLx rejects them in a bracketed
+    # authority. Leave percent-encoded credentials and Unix sockets alone.
+    if authority.startswith("[") and (
+        "%" in authority or ip_address(url.hostname or "").version != 6
+    ):
         raise ValueError
     # The SQLx parser decodes credentials and Unix sockets as UTF-8. A URL
     # parser can normalize dot segments before selecting the database.

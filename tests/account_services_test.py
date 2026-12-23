@@ -507,6 +507,8 @@ class Services(unittest.TestCase):
             "postgresql://%2Ftmp/web",
             "postgres://%E4%B8%AD:%40%3F@localhost:5433/web?port=5434&sslmode=verify-full",
             "postgresql://[::1]:5432/web?ssl-mode=Prefer",
+            "postgresql://user:%25%40@[fe80::1]:5432/web",
+            "postgresql://localhost/web?hostaddr=%3A%3A1",
             "postgresql://localhost/?%64bname=%77eb",
             endpoint + "?hostaddr=127.0.0.1&statement-cache-capacity=0",
             endpoint + "?hostaddr=::1&port=5433&port=5432",
@@ -521,6 +523,9 @@ class Services(unittest.TestCase):
             "postgresql://localhost:70000/web",
             "postgresql://?unrelated=value",
             "postgresql://[v1.fake]/web",
+            "postgresql://[fe80::1%25eth0]/web",
+            "postgresql://[::1%25lo]/web",
+            "postgresql://[::1%25lo]:5432/web",
             "postgresql://bad|host/web",
             endpoint + "/%2e%2e",
             endpoint + "%00",
@@ -556,8 +561,14 @@ class Services(unittest.TestCase):
             patch.object(ctl, "SCRIPTS", self.release / "fertile/scripts"),
             patch.object(manager, "UNIT_DIR", self.root),
         ):
-            for query in ("user=web_rollback_" + "f" * 40 + "&dbname=", "port=70000"):
-                uri = "postgresql://app:never-disclose@localhost/web?" + query
+            for target in (
+                "localhost/web?user=web_rollback_" + "f" * 40 + "&dbname=",
+                "localhost/web?port=70000",
+                "[fe80::1%25eth0]/web",
+                "[::1%25lo]/web",
+                "[::1%25lo]:5432/web",
+            ):
+                uri = "postgresql://app:never-disclose@" + target
                 self.secret("web-database.env", "DATABASE_URL=" + uri + "\n")
                 for plan in (ctl.build_plan, manager.plan_for_release):
                     for sync, publish in (("0", "0"), (None, "0"), ("1", "0"), ("1", "1")):

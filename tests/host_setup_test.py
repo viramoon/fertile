@@ -731,6 +731,36 @@ time.sleep(120)
                     self.assertFalse(self.app.strategy.children)
             call.assert_not_called()
 
+    def test_controller_denies_scoped_ipv6_before_manual_write_or_pull(self):
+        import supervision as ctl
+
+        self.runtime.write_text("FERTILE_MARKET_SOURCE=ib\nFERTILE_ENABLE_STRATEGY_SYNC=0\n")
+        self.console()
+        self.invoke("ibkr", value=PAPER)
+        library = self.private / "paper-strategies.conf"
+        original = profile(DRIVE, "strategies")
+        write(library, original)
+        for host in ("[fe80::1%25eth0]", "[::1%25lo]", "[::1%25lo]:5432"):
+            with self.subTest(host=host), patch.object(ctl, "ROOT", self.root), patch.object(
+                ctl, "RUN", self.root / "run"
+            ):
+                uri = "postgresql://synthetic:never-disclose@" + host + "/web"
+                write(self.private / "web-database.env", f"DATABASE_URL={uri}\n".encode())
+                row = ctl.build_plan(release=self.release, names={"host-setup"})["services"]["host-setup"]
+                self.assertFalse(row["skip"])
+                self.assertFalse(row["env_file"])
+                self.assertNotIn("DATABASE_URL", row["env"])
+                with patch.dict(os.environ, row["env"], clear=True), patch("host_strategy.command") as call:
+                    status = self.app.status()
+                    self.assertFalse(status["manualSync"])
+                    self.assertNotIn("never-disclose", json.dumps(status))
+                    with self.assertRaisesRegex(Refused, "sync_mode"):
+                        self.invoke("library", profile=DRIVE.replace("test-folder-only", "other-folder"))
+                    with self.assertRaisesRegex(Refused, "sync_mode"):
+                        self.invoke("pull")
+                    self.assertEqual(read(library), original)
+                    call.assert_not_called()
+
     def test_manual_sync_requires_the_same_external_target_checked_by_the_controller(self):
         from runtime_root import host_database_binding, strategy_database_version
 
