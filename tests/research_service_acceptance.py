@@ -583,6 +583,11 @@ if __name__ == "__main__":
             [str(python), "-I", "-B", str(Path(__file__).resolve()), "--release", str(release)],
             {"PATH": os.defpath, "LANG": "C.UTF-8", "OPENBLAS_NUM_THREADS": "1"},
         )
+    subprocess.run(
+        [python, "-I", "-B", ROOT / "tests/research_stopped.py", release],
+        timeout=240,
+        check=True,
+    )
     with tempfile.TemporaryDirectory(prefix="role-drill.") as work:
         exercise(release, Path(work), release / "fertile/scripts/research_service.py")
     with tempfile.TemporaryDirectory(prefix="role-paused.") as work:

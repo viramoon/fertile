@@ -201,6 +201,8 @@ python3 -I -B "$SERVICE" uninstall --home "$ROLE_HOME"
 
 分置时 `--replica` 仅按已获准清单和控制前缀构造评价者本地投影。该复核禁止重新发布计划和控制。验证摘要由原发布者按相同修订及证据复核后回写原收件箱，Web 按原请求查看进度及报告引用。原始报告留在评价者 `state/report-<摘要>.json`，周报保留本地证据。观察者以 `inspect --brief` 读取摘要，保存到自己的 `state/inspection-<请求摘要>.json`。无可信样本的区间显示未知。
 
+已有独立核验报告的计划暂停或降额至零后，先前修订的摘要不能证明当前修订已核验。分置评价者仅在授权仍有效、同一计划的本地控制历史与远端前缀一致、冻结选择和最终回执都能重新确认时，才核对本地复算凭据、报告、计费、揭示和发件账本。核对成功后补齐控制前缀，按当前修订回写同一报告。此过程不领取新任务，不首次揭示留出，不增加计算或复核支出。取消、撤权、缺回执或凭据冲突时不复用结果。保留原记录并检查 `missing_final_receipt`、`audit_conflict`、`projection_conflict` 或授权状态，禁止用新根重算来补缺。
+
 如评价者已获准在主收件箱边界运行，使用 `--registry "$FERTILE_RESEARCH_ROOT"` 代替 `--replica --coordination "$COORDINATION"`，普通发布端也省略 `--coordination`。只有直接模式可加 `--observe-only`。该选项仅限制复核阶段上传，评价 worker 仍需写结果。仅本地复核期间不要同时启用第二个主收件箱汇总进程。不得在两个主机共享 SQLite。
 
 `status` 中的 `last_controls`、`last_success`、`next_attempt` 为 UTC 秒，`registered`、`approved`、`denied`、`outbox` 表示计划、批准、阻塞分类和待传数量。`sample_age_s`、`feed_age_ms` 反映观测时间与数据时延。未采样时没有有效读数。检查 `reason` 并依据下表处理。
