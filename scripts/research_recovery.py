@@ -206,9 +206,16 @@ def binding_at(anchor, checkpoint, *, restored=None):
     }
 
 
-def linked(role, binding):
+def linked(role, binding, manifest):
     # Losing the home-side link must not silently opt a previously sealed
-    # ledger out of the cold-recovery protocol.
+    # ledger out of the cold-recovery protocol. Keep just the authenticated
+    # inventory locally. An active node must not need the backup volume.
+    with tempfile.TemporaryDirectory(dir=role.home) as folder:
+        copy = Path(folder) / "history.json"
+        transfer(manifest, copy)
+        check(fingerprint(copy)[1] == binding["latest"], "checkpoint_mismatch")
+        copy.replace(role.home / research_account.CHECKPOINT_HISTORY)
+        flush(role.home)
     save(role.root / ".checkpoint", {"bound": True})
     save(role.home / "checkpoint.json", binding)
 
@@ -230,31 +237,45 @@ def check_seal(binding, anchor):
     return current, active
 
 
-def verify_restored(role, binding):
-    # Never rely on a successful restore from an earlier process. Locking,
-    # validating the trusted manifest again and checking SQLite sidecars guard
-    # against subsequent loss, replacement and partially committed writes.
-    target = Path(binding["restored"])
-    private(target, directory=True)
-    raw = read(target / "history.json", 32 * 1024**2)
+def verify_history(role, binding, *, restored=False):
+    # The independent checkpoint authenticates the exact names and bytes,
+    # not just a count. Never infer a missing inventory from today's listing.
+    manifest = role.home / research_account.CHECKPOINT_HISTORY
+    check(os.path.lexists(manifest), "checkpoint_mismatch")
+    raw = read(manifest, 32 * 1024**2)
     check(digest(raw) == binding["latest"], "checkpoint_mismatch")
     data = decode(raw)
     files = data["files"]
     witnesses = sealed_witnesses(data)
-    databases = [Path("state/charges.sqlite")]
-    if role.projection:
-        databases.append(INBOX)
-    for name in databases:
-        db = source(role, name)
-        check(os.path.lexists(db) == (str(name) in files), "restored_history_changed")
-        check(
-            not any(os.path.lexists(str(db) + suffix) for suffix in ("-wal", "-shm", "-journal")),
-            "restored_history_changed",
-        )
+    reason = "restored_history_changed" if restored else "sealed_history_changed"
+    if restored:
+        # Until first activation the restore must still match the external
+        # snapshot in full, including database presence and clean sidecars.
+        target = Path(binding["restored"])
+        private(target, directory=True)
+        check(read(target / "history.json", 32 * 1024**2) == raw, "checkpoint_mismatch")
+        databases = [Path("state/charges.sqlite")]
+        if role.projection:
+            databases.append(INBOX)
+        for name in databases:
+            db = source(role, name)
+            check(os.path.lexists(db) == (str(name) in files), reason)
+            check(
+                not any(
+                    os.path.lexists(str(db) + suffix) for suffix in ("-wal", "-shm", "-journal")
+                ),
+                reason,
+            )
+    check(witnesses <= witness_names(role), reason)
     for name, identity in files.items():
         dest = source(role, name)
-        check(dest.is_file() and fingerprint(dest) == identity, "restored_history_changed")
-    check(witnesses <= witness_names(role), "restored_history_changed")
+        # SQLite snapshots can differ from the source even when quiescent.
+        # Their live contents have separate audit rules. Measurements grow.
+        if not restored and name == "state/observations":
+            continue
+        check(dest.is_file(), reason)
+        if restored or dest.suffix != ".sqlite":
+            check(fingerprint(dest) == identity, reason)
 
 
 def resume(role, *, commit=False):
@@ -263,13 +284,11 @@ def resume(role, *, commit=False):
         return
     anchor = external(Path(binding["anchor"]))
     private(anchor.parent, directory=True)
-    with locked(anchor.parent):
+    with locked(anchor.parent), locked(role.root):
         current, active = check_seal(binding, anchor)
+        verify_history(role, binding, restored=bool(binding["restored"] and current != active))
         if current == active:
             return
-        if binding["restored"]:
-            with locked(role.root):
-                verify_restored(role, binding)
         # This cold point is unusable for any further restore as soon as the
         # original or one recovered role can incur costs, including offline
         # charges. Only that role may subsequently seal a fresh stopped backup.
@@ -328,7 +347,7 @@ def commit_backup(role, target, anchor):
     if folder != target:
         staging.rename(target)
     flush(target.parent)
-    linked(role, binding)
+    linked(role, binding, target / "history.json")
     save(anchor, checkpoint)
     intent.unlink()
     flush(role.home)
@@ -345,8 +364,7 @@ def backup(role, target, anchor):
     previous = binding_for(role)
     if previous:
         current, active = check_seal(previous, anchor)
-        if previous["restored"] and current != active:
-            verify_restored(role, previous)
+        verify_history(role, previous, restored=bool(previous["restored"] and current != active))
     else:
         check(not os.path.lexists(anchor), "checkpoint_mismatch")
         current = {}
@@ -469,7 +487,7 @@ def restore(role, target, anchor):
         (role.root / "witness").mkdir(mode=0o700, exist_ok=True)
         flush(role.root)
     check(witnesses <= witness_names(role), "restore_conflict")
-    linked(role, binding_at(anchor, checkpoint, restored=target))
+    linked(role, binding_at(anchor, checkpoint, restored=target), target / "history.json")
     save(waiting, {**progress, "ready": True})
     return {"status": "reconciliation_required", "files": len(files)}
 
@@ -510,6 +528,9 @@ def reconcile_account(role):
         keys = [grant["request"] for grant in allowed]
         with locked(role.home / "active"), locked(role.root):
             intent = research_account.interrupted(role)
+            binding = research_account.checkpoint(role)
+            if binding:
+                verify_history(role, binding)
             check(intent["exchange"] == connection(role, ids), "drive_changed")
             check(intent["request"] in keys, "history_grant_missing")
             current = research_account.audit(role, intent)
@@ -562,12 +583,12 @@ def reconcile(role):
 
         approved = approvals(role)
         with locked(role.root):
-            verify_restored(role, marker)
+            verify_history(role, marker, restored=True)
         bridge(role, "runtime")
         result = bridge(role, "reconcile")
         check(result["status"] == "reconciled", "reconciliation_required")
         with locked(role.root):
-            verify_restored(role, marker)
+            verify_history(role, marker, restored=True)
             check(status["checkpoint"] == record(anchor), "checkpoint_mismatch")
             if (role.root / "charges.sqlite").exists():
                 role.account(bind=True)

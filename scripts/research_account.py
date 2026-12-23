@@ -33,6 +33,7 @@ HISTORY = {
     "seen": set(),
     "outbox": {"sent", "failures", "after"},
 }
+CHECKPOINT_HISTORY = "checkpoint-history.json"
 
 
 def checkpoint(role):
@@ -40,9 +41,12 @@ def checkpoint(role):
     witness = role.root / ".checkpoint"
     check(os.path.lexists(path) == os.path.lexists(witness), "checkpoint_mismatch")
     if not os.path.lexists(path):
+        check(not os.path.lexists(role.home / CHECKPOINT_HISTORY), "checkpoint_mismatch")
         return {}
     check(record(witness) == {"bound": True}, "checkpoint_mismatch")
-    return record(path)
+    binding = record(path)
+    check(binding, "checkpoint_mismatch")
+    return binding
 
 
 @contextmanager

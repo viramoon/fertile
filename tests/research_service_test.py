@@ -936,6 +936,149 @@ class Boundary(unittest.TestCase):
             self.assertEqual(db.execute("SELECT transferred FROM inputs").fetchall(), [(5,)])
         self.assertFalse(cycle.connected(target))
 
+    def test_sealed_originals_must_survive_restart_or_replacement_backup(self):
+        node = self.bound_worker("sealed")
+        snapshot, next_copy = self.backups / "trusted", self.backups / "next"
+        cache = node.root / "witness"
+        control = cache / f"v2-control-{self.key}-{'b' * 64}.json"
+        stamp = control.with_name(control.name + ".seen")
+        intent = cache / f"v2-intent-{self.key}-1.json"
+        report = node.root / f"report-{self.key}.json"
+        exchange = node.root / "exchange.id"
+        files = {
+            control: b'{"action":"pause"}',
+            stamp: b"original-id",
+            intent: b"approved",
+            report: b"sealed-report",
+            exchange: exchange.read_bytes(),
+        }
+        for path, raw in files.items():
+            path.write_bytes(raw)
+        recovery.archive(node, "backup", snapshot, self.anchor)
+        binding = node.home / "checkpoint.json"
+        manifest = node.home / accounting.CHECKPOINT_HISTORY
+        files[manifest] = (snapshot / "history.json").read_bytes()
+        self.assertEqual(manifest.read_bytes(), files[manifest])
+        self.assertEqual(manifest.stat().st_mode & 0o777, 0o600)
+        original = self.anchor.read_bytes(), binding.read_bytes()
+
+        def protected(reason="sealed_history_changed"):
+            with patch.object(service, "qualify") as qualify:
+                with self.assertRaisesRegex(Blocked, reason):
+                    service.enable(node, True)
+                qualify.assert_not_called()
+            with self.assertRaisesRegex(Blocked, reason):
+                recovery.resume(node, commit=True)
+            with self.assertRaisesRegex(Blocked, reason):
+                recovery.archive(node, "backup", next_copy, self.anchor)
+            self.assertEqual((self.anchor.read_bytes(), binding.read_bytes()), original)
+            self.assertFalse(cycle.connected(node))
+            self.assertFalse(next_copy.exists() or (node.home / "backup.json").exists())
+
+        for path in files:
+            with self.subTest(original=path.name):
+                path.write_bytes(b"!" * len(files[path]))
+                protected("checkpoint_mismatch" if path == manifest else "sealed_history_changed")
+                path.write_bytes(files[path])
+        manifest.unlink()
+        protected("checkpoint_mismatch")
+        manifest.write_bytes(files[manifest])
+        control.write_bytes(files[control][:-1])
+        protected()
+        control.unlink()
+        stamp.unlink()
+        protected()
+        other = cache / "v2-control-another.json"
+        other.write_bytes(files[control])
+        other_stamp = other.with_name(other.name + ".seen")
+        other_stamp.write_bytes(files[stamp])
+        protected()  # Same count and content, different names.
+        other.unlink()
+        other_stamp.unlink()
+        intent.unlink()
+        protected()  # A readable, empty directory cannot replace a sealed set.
+        target = self.make(label="replacement")
+        recovery.archive(target, "restore", snapshot, self.anchor)
+        for path in (control, stamp, intent):
+            self.assertEqual((target.root / "witness" / path.name).read_bytes(), files[path])
+        self.assertFalse(cycle.connected(target))
+
+    def test_known_witnesses_survive_reconciliation_activation_and_new_seals(self):
+        node = self.bound_worker("source")
+        other = self.make(label="recovered")
+        first, second, third = (self.backups / name for name in ("first", "second", "third"))
+        name = f"v2-intent-{self.key}-1.json"
+        cache = node.root / "witness"
+        (cache / name).write_bytes(b"original")
+        (node.root / "observations").write_text("first")
+        recovery.archive(node, "backup", first, self.anchor)
+        first.rename(self.backups / "offline")
+        (cache / "v2-control-direct.json").write_bytes(b"verified without a stamp")
+        (node.root / "observations").write_text("more")
+        recovery.archive(node, "backup", second, self.anchor)
+        recovery.archive(other, "restore", second, self.anchor)
+        with patch.object(recovery, "bridge", return_value={"status": "reconciled"}):
+            recovery.reconcile(other)
+        evidence = other.root / "witness" / name
+        sealed = self.anchor.read_bytes()
+        with patch.object(service, "qualify", side_effect=lambda *a, **kw: evidence.unlink()):
+            with self.assertRaisesRegex(Blocked, "restored_history_changed"):
+                service.enable(other, True)
+        self.assertEqual(self.anchor.read_bytes(), sealed)
+        evidence.write_bytes(b"original")
+        with patch.object(service, "qualify"):
+            service.enable(other, True)
+        service.stop(other)
+        active = self.anchor.read_bytes()
+        self.assertNotEqual(active, sealed)
+        second.rename(self.backups / "also-offline")
+        evidence.unlink()
+        with self.assertRaisesRegex(Blocked, "sealed_history_changed"):
+            recovery.resume(other, commit=True)
+        with self.assertRaisesRegex(Blocked, "sealed_history_changed"):
+            recovery.archive(other, "backup", third, self.anchor)
+        self.assertEqual(self.anchor.read_bytes(), active)
+        with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+            recovery.resume(node, commit=True)
+        evidence.write_bytes(b"original")
+        fresh = other.root / "witness/v2-control-new.json"
+        fresh.write_bytes(b"next revision")
+        (other.root / "observations").write_text("later")
+        recovery.resume(other)
+        recovery.archive(other, "backup", third, self.anchor)
+        fresh.unlink()
+        with self.assertRaisesRegex(Blocked, "sealed_history_changed"):
+            recovery.resume(other)
+
+    def test_checkpoint_inventory_install_can_resume_only_under_the_original_intent(self):
+        node, other = self.make(), self.make(label="restored")
+        (node.root / "observations").write_text("original")
+        snapshot = self.backups / "verified"
+        transfer = recovery.transfer
+
+        def interrupt(src, dest):
+            transfer(src, dest)
+            if src.name == "history.json":
+                raise OSError("interrupted")
+
+        for role, command, pending in (
+            (node, "backup", "backup.json"),
+            (other, "restore", "recovery.json"),
+        ):
+            with patch.object(recovery, "transfer", side_effect=interrupt):
+                with self.assertRaises(OSError):
+                    recovery.archive(role, command, snapshot, self.anchor)
+            self.assertTrue((role.home / pending).exists())
+            self.assertFalse((role.home / accounting.CHECKPOINT_HISTORY).exists())
+            with self.assertRaises(Blocked):
+                service.enable(role, True)
+            recovery.archive(role, command, snapshot, self.anchor)
+            self.assertEqual(
+                (role.home / accounting.CHECKPOINT_HISTORY).read_bytes(),
+                (snapshot / "history.json").read_bytes(),
+            )
+        self.assertFalse(cycle.connected(other))
+
     def test_unbound_ledger_sidecars_and_review_history_block_backup_and_old_manifests(self):
         node, target = self.make(), self.make(label="other")
         snapshot = self.backups / "new"
@@ -2111,6 +2254,8 @@ print("{}")
 
     def test_unconfirmed_costs_require_stopped_reconciliation_and_previous_history(self):
         node = self.bound_worker("worker")
+        witness = node.root / "witness/v2-control-pause.json"
+        witness.write_bytes(b"confirmed")
         snapshot = self.backups / "snapshot"
         recovery.archive(node, "backup", snapshot, self.anchor)
         recovery.resume(node, commit=True)
@@ -2131,6 +2276,13 @@ print("{}")
                 recovery.reconcile(node)
             bridge.assert_not_called()
         self.allow(node)
+        witness.unlink()
+        with patch.object(recovery, "bridge") as bridge:
+            with self.assertRaisesRegex(Blocked, "sealed_history_changed"):
+                recovery.reconcile(node)
+            bridge.assert_not_called()
+        self.assertTrue(pending.exists())
+        witness.write_bytes(b"confirmed")
         with patch.object(recovery, "bridge", side_effect=Blocked("audit_conflict")):
             with self.assertRaisesRegex(Blocked, "audit_conflict"):
                 recovery.reconcile(node)
