@@ -9,9 +9,10 @@ source scripts/runtime-root.sh
 usage() {
   cat <<'HELP'
 用法：bash scripts/dev.sh <命令>
-  doctor [all|finance|frontend|colab]  只读检查所选环境
+  doctor [all|finance|frontend|colab|research-node]  只读检查所选环境
   setup                           安装全栈开发依赖
   setup-finance                   安装回测和研究依赖
+  setup-research-node             安装独立计算节点的 Python、交易日历和 rclone，不连接远端
   setup-colab                     只安装 Colab 研究控制端，不登录 Google
   setup-frontend                  安装前端依赖
   build [--ref SHA] [--stage-only] 按总仓提交构建，默认切换 current
@@ -31,8 +32,8 @@ case "${1:-}" in
   -h|--help) usage; exit 0 ;;
   doctor)
     scope=${2-all}
-    [[ $# -le 2 && $scope =~ ^(all|finance|frontend|colab)$ ]] || { usage >&2; exit 2; } ;;
-  setup|setup-finance|setup-frontend|setup-colab)
+    [[ $# -le 2 && $scope =~ ^(all|finance|frontend|colab|research-node)$ ]] || { usage >&2; exit 2; } ;;
+  setup|setup-finance|setup-frontend|setup-colab|setup-research-node)
     [[ $# == 1 ]] || { usage >&2; exit 2; }
     scope=${1#setup-}
     if [[ $scope == setup ]]; then scope=all; fi ;;
@@ -61,8 +62,8 @@ fi
 export FINANCE_BUILD_ROOT="${FINANCE_BUILD_ROOT:-$root/cache/finance}"
 export FINANCE_RESEARCH_TOOLCHAIN_ROOT="${FINANCE_RESEARCH_TOOLCHAIN_ROOT:-$root/tools/research}"
 env_file="$root/env.sh"
-if [[ $scope == colab ]]; then
-  env_file="$root/colab-env.sh"
+if [[ $scope == colab || $scope == research-node ]]; then
+  env_file="$root/$scope-env.sh"
 elif [[ $scope != frontend ]]; then
   outside_checkout "$FINANCE_BUILD_ROOT" FINANCE_BUILD_ROOT
   outside_checkout "$FINANCE_RESEARCH_TOOLCHAIN_ROOT" FINANCE_RESEARCH_TOOLCHAIN_ROOT
@@ -96,11 +97,20 @@ ensure_checkout() {
 
 # 大型的 Nautilus 检出留到系统依赖和工具链就绪之后。
 case $scope in
-  colab)
+  colab|research-node)
     ensure_checkout . finance
     source deploy/toolchain.env
     source scripts/colab-tools.sh
-    install_colab
+    if [[ $scope == research-node ]]; then
+      if [[ $(git -C finance rev-parse HEAD) != "$(git rev-parse HEAD:finance)" ]] ||
+          ! git -C finance diff --quiet HEAD -- python pyproject.toml uv.lock .python-version; then
+        fail '请用已审核提交锁定的 Finance 源码准备计算节点'
+      fi
+      install_research_tools
+      printf '计算节点依赖已安装，尚未启用同步。请在当前终端执行\n  source %q\n' "$env_file"
+      exit 0
+    fi
+    install_research_tools
     printf '控制端安装完成。Google 授权须手动进行。请在当前终端执行\n  source %q\n' "$env_file"
     exit 0 ;;
   frontend)

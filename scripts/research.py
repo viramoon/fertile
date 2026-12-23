@@ -44,9 +44,12 @@ OPTIONS = {
     "measure": {"root", "signals", "policy"},
     "qualify": {"root"},
     "weekly": {"root"} | WEEK,
-    "worker": TRANSPORT | WORK | {"steps", "proof"},
+    "worker": TRANSPORT | WORK | {"steps", "proof", "request", "phase"},
     "inspect": TRANSPORT | {"brief", "request"},
-    "sync": TRANSPORT | WORK | WEEK | {"request", "registry", "observe-only", "verify"},
+    "sync": TRANSPORT
+    | WORK
+    | WEEK
+    | {"request", "registry", "observe-only", "verify", "verify-existing", "stops-only"},
     "drill": set(),
     "compare": {"plan", "feed", "triage", "grant", "details", "revisions"},
     "check": {"manifest", "approval", "objects", "seats", "weekly", "previous"},
@@ -64,12 +67,14 @@ offline evidence: paper drill | coverage drill | coverage check
 approved replay: --release DIR --mirror DIR paper compare ...
 synthetic comparison: benchmark [--details]
 approved package: preview ROOT | register ROOT | list ROOT | control ROOT | sync | coverage match
+Opt-in role service: python3 -I -B scripts/research_service.py --help
 Documents and controls use standard input. Pass --help after a peer operation for its options.
 """
 
 
 def flags(operation: str, tail: list[str]) -> set[str]:
     seen: set[str] = set()
+    phase = None
     values = iter(tail)
     for word in values:
         if word in {"-h", "--help"} and len(tail) == 1:
@@ -81,7 +86,7 @@ def flags(operation: str, tail: list[str]) -> set[str]:
         if key in seen and key not in {"previous", "paper"}:
             raise ValueError
         seen.add(key)
-        if key in {"brief", "verify", "observe-only"}:
+        if key in {"brief", "verify", "observe-only", "verify-existing", "stops-only"}:
             if eq:
                 raise ValueError
         else:
@@ -99,11 +104,21 @@ def flags(operation: str, tail: list[str]) -> set[str]:
                     raise ValueError
             # argparse's default conversion diagnostics include the raw value.
             # Reject malformed scalar inputs before handing over to the CLI.
+            if key == "phase":
+                if value not in {"candidate", "holdout"}:
+                    raise ValueError
+                phase = value
             if key == "request" and not re.fullmatch(r"[0-9a-f]{64}", value):
                 raise ValueError
             if key in {"start", "end", "cadence", "steps", "expires-at"}:
                 if not re.fullmatch(r"[0-9]{1,19}", value):
                     raise ValueError
+    if phase and ("request" not in seen or (phase == "holdout") != ("source" in seen)):
+        raise ValueError
+    if "verify-existing" in seen and not {"verify", "request"} <= seen:
+        raise ValueError
+    if "stops-only" in seen and seen & {"verify", "observe-only", "verify-existing"}:
+        raise ValueError
     return seen
 
 

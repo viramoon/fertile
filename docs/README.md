@@ -36,6 +36,8 @@ fertile 以 git submodule 引入 finance、web、frontend；agent 是独立仓�
 
 - [系统架构](architecture.md)
 - [分布式研究、Paper 回放与周报验收](distributed-research.md)
+- [双机自动研究的部署、授权与恢复](../deploy/research-service.md)
+- [本地调度与独立评价的决策](adr/ADR-008-research-service.md)
 - [按角色运行研究工具的决策](adr/ADR-007-research-tools.md)
 - [部署与迁移边界](deploy-topology.md)
 - [唯一发版规则](release.md)

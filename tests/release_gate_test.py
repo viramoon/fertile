@@ -643,6 +643,49 @@ class Readiness(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
+    def test_full_audit_is_fresh_read_only_and_outside_the_builder(self):
+        workflow = (ROOT / ".github/workflows/release-validation.yml").read_text()
+        validation = yaml.safe_load(workflow)
+        job = validation["jobs"]["candidate"]
+        steps = job["steps"]
+        self.assertNotIn("env", validation)
+        self.assertNotIn("env", job)
+        self.assertEqual(workflow.count("${{ github.token }}"), 2)
+        auth = [step for step in steps if "GH_TOKEN" in step.get("env", {})]
+        scan, wheels = auth
+        self.assertEqual(scan["env"], {"GH_TOKEN": "${{ github.token }}"})
+        self.assertEqual(
+            scan["run"],
+            'BASH_ENV="$GITHUB_WORKSPACE/tests/candidate-audit-env.sh" '
+            'exec bash finance/scripts/nautilus-audit.sh "$RUNNER_TEMP/nautilus-audit"',
+        )
+        self.assertIn("approved_wheels.py fetch", wheels["run"])
+        setup, bind = (
+            next(s for s in steps if s.get("id") == key) for key in ("audit_setup", "audit")
+        )
+        checks = next(s for s in steps if "check-submodules.sh" in s.get("run", ""))
+        build = next(s for s in steps if "docker run" in s.get("run", ""))
+        order = [steps.index(s) for s in (checks, setup, scan, bind, wheels, build)]
+        self.assertEqual(order, sorted(order))
+        for text in (
+            "tests/candidate_audit_test.py",
+            "tests/candidate-audit-tools.sh",
+            "tests/candidate_audit.py tools",
+            'mkdir -m 700 "$RUNNER_TEMP/nautilus-audit"',
+        ):
+            self.assertIn(text, setup["run"])
+        self.assertEqual(
+            bind["env"], {"AUDIT_STARTED": "${{ steps.audit_setup.outputs.started }}"}
+        )
+        self.assertIn('tests/candidate_audit.py bind "$RUNNER_TEMP/nautilus-audit"', bind["run"])
+        self.assertEqual(build["env"], {"AUDIT_DIGEST": "${{ steps.audit.outputs.digest }}"})
+        self.assertIn('-v "$RUNNER_TEMP/nautilus-audit:/audit:ro" -e AUDIT_DIGEST', build["run"])
+        self.assertNotIn("TOKEN", build["run"])
+        builder = (ROOT / "scripts/validate-candidate.sh").read_text()
+        self.assertEqual(builder.count("tests/candidate_audit.py verify /audit"), 2)
+        self.assertIn("--audit /audit --output /output/candidate", builder)
+        self.assertNotIn("nautilus-audit.sh", builder)
+
     def test_lightweight_review_cannot_replace_the_complete_artifact(self):
         work = ROOT / ".github/workflows"
         validation = yaml.safe_load((work / "release-validation.yml").read_text())

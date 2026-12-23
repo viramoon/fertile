@@ -1,0 +1,2370 @@
+"""Local research service boundaries. All examples use isolated synthetic state."""
+
+from contextlib import closing, nullcontext
+from dataclasses import asdict, replace
+from datetime import datetime, timezone
+import json
+import multiprocessing
+import os
+import signal
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import research
+import research_bridge
+import research_account as accounting
+import research_process as process
+import research_service_config as config
+import research_signal_export as exporter
+import research_cycle as cycle
+import research_recovery as recovery
+import research_service as service
+from research_service_config import Blocked, ROLES, initialize, load, locked, record, save
+from research_signals import observe
+from release_identity import digest, fingerprint, tree_digest
+
+
+class Boundary(unittest.TestCase):
+    def setUp(self):
+        previous = os.umask(0o077)
+        self.addCleanup(os.umask, previous)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.ids = ["syntheticInput", "syntheticOutput"]
+        self.key = "a" * 64
+        self.binary = self.base / "rclone"
+        self.binary.write_text("#!/bin/sh\nexit 27\n")
+        self.binary.chmod(0o700)
+        self.release = self.base / "release"
+        for item in ("bin", "runtime/venv/bin", "finance/python"):
+            (self.release / item).mkdir(parents=True)
+        module = self.release / "finance/python/fertile_finance/runtime/research/distributed.py"
+        module.parent.mkdir(parents=True)
+        module.touch()
+        (self.release / "bin/finance-api").write_text("simulation")
+        (self.release / "runtime/venv/bin/python").symlink_to(sys.executable)
+        (self.release / "fertile/scripts").mkdir(parents=True)
+        for path in (ROOT / "scripts").glob("research*.py"):
+            shutil.copyfile(path, self.release / "fertile/scripts" / path.name)
+        manifest = {
+            "format": 2,
+            "python_binary_sha256": digest(Path(sys.executable)),
+            "sha256": {
+                name: tree_digest(self.release / name) for name in ("finance", "bin", "fertile")
+            },
+        }
+        save(self.release / "manifest.json", {**manifest, "release_id": fingerprint(manifest)})
+        self.backups = self.mkdir("backups")
+        self.anchor = self.mkdir("seals") / "latest"
+        env = patch.dict(os.environ, {"PATH": os.defpath}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
+    def mkdir(self, name):
+        path = self.base / name
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def config(self, role):
+        lines = []
+        for name, folder in zip(("research-in", "research-out"), self.ids):
+            lines.extend(
+                [
+                    f"[{name}]",
+                    "type=drive",
+                    "root_folder_id=" + folder,
+                    "scope=" + ("drive" if name in role.writes() else "drive.readonly"),
+                    "token="
+                    + json.dumps(dict.fromkeys(["access_token", "refresh_token"], "fixture")),
+                ]
+            )
+        role.drive.write_text("\n".join(lines))
+
+    def grant(self, role, key=None, **change):
+        key = key or self.key
+        path = role.grants / (key + ".json")
+        save(
+            path,
+            {
+                "schema": "study-grant.v2",
+                "request": key,
+                "snapshot": "c" * 64,
+                "expires_at": int(time.time()) + 3600,
+                "input": self.ids[0],
+                "output": self.ids[1],
+                "purposes": sorted(ROLES[role.role]),
+                "derive_non_display": True,
+                "retain_outputs": True,
+                "cross_device": True,
+                "redistribute": False,
+                "cohort": "1" * 64,
+                "sole_evaluator": role.role == "evaluator",
+                **change,
+            },
+        )
+        return path
+
+    def args(self, role, label, extra=()):
+        home = self.base / label
+        return service.arguments().parse_args(
+            [
+                "init",
+                "--home",
+                str(home),
+                "--role",
+                role,
+                "--rclone",
+                str(self.binary),
+                "--release",
+                str(self.release),
+                *extra,
+            ]
+        )
+
+    def make(self, role="worker", label="node"):
+        extra = [] if role == "observer" else ["--signals", str(self.base / label / "signals.json")]
+        if role in ("publisher", "evaluator"):
+            inbox = self.mkdir(label + "-inbox/research-v2")
+            extra.extend(
+                ["--registry", str(inbox.parent), "--source", str(self.mkdir(label + "-source"))]
+            )
+        args = self.args(role, label, extra)
+        initialize(args)
+        initialize(args)
+        node = load(args.home)
+        self.config(node)
+        self.grant(node)
+        return node
+
+    def test_scoped_cli_requires_an_explicit_phase_and_verify_is_not_a_stop(self):
+        args = ["--release", str(self.release)]
+        for invalid in (
+            ["worker", "--phase", "both"],
+            ["worker", "--phase", "candidate"],
+            ["worker", "--phase", "holdout", "--request", self.key],
+            ["worker", "--phase", "candidate", "--request", self.key, "--source", "/private"],
+            ["worker", "--phase", "holdout", "--request", "unknown"],
+            ["sync", "--verify-existing", "--verify"],
+            ["sync", "--verify-existing", "--request", self.key],
+            ["sync", "--verify", "--stops-only"],
+            ["sync", "--observe-only", "--stops-only"],
+        ):
+            with self.assertRaises(ValueError):
+                research.command(args + invalid)
+        argv, env = research.command(
+            [*args, "sync", "--request", self.key, "--verify-existing", "--verify"]
+        )
+        self.assertNotIn("FERTILE_DATA_ROOT", env)
+        self.assertIn("--verify-existing", argv)
+
+    def test_legacy_engine_negotiation_must_fail_before_transport(self):
+        role = self.make()
+
+        class Legacy:
+            @staticmethod
+            def parser():
+                class Parser:
+                    def parse_args(self, _):
+                        raise SystemExit(2)
+
+                return Parser()
+
+        with (
+            patch.object(research_bridge, "research", return_value=Legacy),
+            patch.object(research_bridge.subprocess, "check_output") as call,
+        ):
+            with self.assertRaisesRegex(Blocked, "incompatible_runtime"):
+                research_bridge.check_runtime(role)
+            call.assert_not_called()
+
+    def test_empty_configuration_does_not_start_and_fails_closed(self):
+        role = self.make()
+        self.assertEqual(service.report(role)["status"], "disabled")
+        self.assertEqual(cycle.cycle(role), {"status": "disabled"})
+        self.assertEqual(role.transport(), self.ids)
+        self.assertEqual(role.approvals(), [self.key])
+        (role.root / ".role-volume").unlink()
+        with self.assertRaises(FileNotFoundError):
+            role.locations()
+        self.binary.write_text("changed")
+        with self.assertRaisesRegex(Blocked, "installation_changed"):
+            load(role.home)
+
+    def test_research_mode_is_private_to_the_selected_home_and_has_no_ambient_access(self):
+        home = self.base / "study"
+        selection = ["init", "--mode", "research", "--home", str(home)]
+        ambient = {
+            "FERTILE_PROFILE": "production",
+            "FERTILE_DATA_ROOT": str(self.base / "unavailable-production"),
+            "FERTILE_RESEARCH_ROOT": str(self.base / "unavailable-inbox"),
+            "FINANCE_RESEARCH_DRIVE_CONFIG": str(self.base / "unavailable-drive"),
+            "RCLONE_CONFIG": str(self.base / "unavailable-rclone"),
+            "IB_ACCOUNT_MODE": "forbidden",
+            "PATH": str(self.base),
+        }
+
+        def cli(*options):
+            return service.execute(service.arguments().parse_args(list(options)))
+
+        with patch.dict(os.environ, ambient), patch.object(service, "systemctl") as controller:
+            for extra in (
+                [],
+                ["--offline-host", "--role", "worker"],
+                ["--offline-host", "--role", "evaluator"],
+                ["--offline-host", "--signals", str(self.base / "signals.json")],
+                ["--offline-host", "--source", str(self.base / "inputs")],
+                ["--offline-host", "--registry", str(self.base / "inbox")],
+                ["--offline-host", "--coordination", str(self.base)],
+                ["--offline-host", "--replica"],
+                ["--offline-host", "--observe-only"],
+            ):
+                with self.assertRaisesRegex(Blocked, "arguments|role_scope"):
+                    cli(*selection, *extra)
+                self.assertFalse(home.exists())
+            with self.assertRaisesRegex(Blocked, "arguments"):
+                cli("init", "--mode", "production", "--offline-host", "--home", str(home))
+            self.assertEqual(cli(*selection, "--offline-host")["role"], "worker")
+            self.assertEqual(cli(*selection, "--offline-host")["role"], "worker")
+            node = load(home)
+            self.assertTrue(node.offline_host)
+            self.assertIsNone(node.registry)
+            self.assertIsNone(node.source)
+            self.assertIsNone(node.projection)
+            self.assertEqual(node.drive, home / "rclone.conf")
+            self.assertFalse(node.drive.exists())
+            self.assertEqual(node.approvals(), [])
+            self.assertFalse(cli("status", "--home", str(home))["enabled"])
+            with self.assertRaises(FileNotFoundError):
+                cli("start", "--home", str(home))
+            self.assertEqual(cli("stop", "--home", str(home))["status"], "stopped")
+            controller.assert_not_called()
+            self.config(node)
+            for use in (["publish"], ["research", "holdout"], ["report"]):
+                self.grant(node, purposes=use)
+                with self.assertRaisesRegex(Blocked, "grant_scope"):
+                    node.approve(self.key, self.ids)
+            self.grant(node)
+            with patch.object(cycle, "invoke", return_value={}) as invoke:
+                cycle.bridge(node, "runtime")
+            _, env = invoke.call_args.args[1]
+            self.assertFalse((ambient.keys() - {"PATH"}) & env.keys())
+
+    def test_research_mode_on_shared_host_requires_current_approved_signals(self):
+        shared = self.mkdir("monitor")
+        shared.chmod(0o2750)
+        signal = shared / "signals.json"
+        home = self.base / "study"
+
+        def command(op, *options):
+            args = [op, "--home", str(home), *options]
+            return service.execute(service.arguments().parse_args(args))
+
+        command(
+            "init",
+            "--mode",
+            "research",
+            "--rclone",
+            str(self.binary),
+            "--signals",
+            str(signal),
+            "--signals-owner",
+            str(os.getuid()),
+        )
+        node = load(home)
+        self.config(node)
+        self.grant(node)
+        self.assertFalse(node.offline_host)
+        self.assertEqual(node.signals_owner, os.getuid())
+        self.assertEqual(node.writes(), {"research-out"})
+        producer = replace(node, signals=self.base / "producer.json")
+        self.allow(producer, schema="research-signals.v2")
+        sample = record(producer.signals)
+        with patch.object(cycle, "bridge") as bridge, patch.object(service, "user_units") as units:
+            with self.assertRaisesRegex(Blocked, "signals_missing"):
+                command("start")
+            exporter.publish(shared, exporter.veto("permission"))
+            with self.assertRaisesRegex(Blocked, "permission"):
+                command("start")
+            exporter.publish(shared, {**sample, "valid_until": int(time.time())})
+            with self.assertRaisesRegex(Blocked, "signals_stale"):
+                command("start")
+            units.assert_not_called()
+            self.assertNotIn("connect", [call.args[1] for call in bridge.call_args_list])
+            exporter.publish(shared, {**sample, "valid_until": int(time.time()) + 30})
+            self.assertEqual(command("start")["status"], "timer_enabled")
+            self.assertTrue(command("status")["enabled"])
+            self.assertEqual(command("stop")["status"], "stopped")
+            self.assertFalse(command("status")["enabled"])
+            self.assertEqual(
+                [call.args[1] for call in units.call_args_list], ["install", "enable", "stop"]
+            )
+            rendered = service.unit_files(node)
+            self.assertEqual(len(rendered), 2)
+            self.assertTrue(all(name.startswith("fertile-research-") for name in rendered))
+            self.assertIn("tick --home " + str(home), next(iter(rendered.values())))
+
+    def test_separate_inputs_and_roles(self):
+        for role, extra in (
+            ("worker", ["--offline-host", "--source", str(self.base / "private")]),
+            ("worker", ["--offline-host", "--registry", str(self.base / "inbox")]),
+            ("observer", ["--offline-host"]),
+            ("evaluator", ["--offline-host", "--replica"]),
+            ("publisher", ["--offline-host"]),
+            ("worker", ["--offline-host", "--observe-only"]),
+            ("worker", ["--signals", str(self.base / "alerts"), "--offline-host"]),
+        ):
+            with self.assertRaisesRegex(Blocked, "role_scope"):
+                initialize(self.args(role, "blocked", extra))
+        for path in (self.base / "node/state", self.base / "node", self.base):
+            with self.assertRaises(Blocked):
+                initialize(self.args("worker", "node", ["--offline-host", "--grants", str(path)]))
+        node = self.make()
+        with self.assertRaisesRegex(Blocked, "state_not_empty"):
+            initialize(self.args("worker", "alias", ["--offline-host", "--root", str(node.root)]))
+
+    def test_only_valid_owner_only_grants_on_matching_distinct_roots(self):
+        node = self.make()
+        for change, why in (
+            ({"input": "different"}, "grant_binding"),
+            ({"request": "b" * 64}, "grant_binding"),
+            ({"sole_evaluator": True}, "grant_scope"),
+            ({"purposes": ["research", "holdout"]}, "grant_scope"),
+            ({"cross_device": False}, "grant_scope"),
+            ({"derive_non_display": 1}, "grant_scope"),
+            ({"redistribute": True}, "grant_scope"),
+            ({"expires_at": 1}, "grant_expired"),
+        ):
+            self.grant(node, **change)
+            with self.assertRaisesRegex(Blocked, why):
+                node.approve(self.key, self.ids)
+        file = self.grant(node)
+        file.chmod(0o644)
+        with self.assertRaisesRegex(Blocked, "permissions"):
+            node.approve(self.key, self.ids)
+        file.chmod(0o600)
+        file.write_text('{"request":0,"request":1}')
+        with self.assertRaisesRegex(Blocked, "duplicate"):
+            node.approve(self.key, self.ids)
+        config = node.drive.read_text()
+        for previous, new in (
+            ("drive.readonly", "drive"),
+            ("research-in", "setup"),
+            (self.ids[0], self.ids[1]),
+        ):
+            node.drive.write_text(config.replace(previous, new))
+            with self.assertRaises(Blocked):
+                node.transport()
+
+    def test_freshness_veto_and_authority(self):
+        role = self.make()
+        now = int(time.time())
+        feed = {
+            "schema": "research-signals.v1",
+            "observed": now - 3,
+            "user_active": True,
+            "fresh": False,
+            "protected": True,
+            "authorized": False,
+            "clock_error": 0,
+            "backlog": 0,
+            "decision_ms": 2,
+            "feed_age_ms": 12,
+        }
+        save(role.signals, feed)
+        supplied = record(observe(role, self.key, self.ids))
+        self.assertGreaterEqual(supplied["feed_age_ms"], 3012)
+        self.assertTrue(supplied["user_active"] and supplied["protected"])
+        self.assertFalse(supplied["fresh"] or supplied["authorized"])
+        self.assertEqual(supplied["observed"], now - 3)
+        for change in ({"observed": now - 1000}, {"observed": now + 60}, {"cpu_bps": 0}):
+            save(role.signals, {**feed, **change})
+            with self.assertRaises(Blocked):
+                observe(role, self.key, self.ids)
+
+    def test_two_plans_rotate_after_interruption_and_bad_grant(self):
+        role = self.make()
+        self.grant(role, key="b" * 64)
+        self.grant(role, key="c" * 64, purposes=["report"])
+        state = {}
+        attempts = []
+
+        def try_one(_, key, *args):
+            attempts.append(key)
+            if len(attempts) == 1:
+                raise Blocked("offline")
+            return "accepted"
+
+        with patch.object(cycle, "turn", side_effect=try_one):
+            with self.assertRaisesRegex(Blocked, "offline"):
+                cycle.select(role, self.ids, state, lambda: False)
+            self.assertEqual(cycle.select(role, self.ids, state, lambda: False), "accepted")
+            self.assertEqual(cycle.select(role, self.ids, state, lambda: False), "waiting")
+        self.assertEqual(attempts, [self.key, "b" * 64])
+        self.assertEqual(state["denied"], {"grant_scope": 1})
+
+    def test_stops_before_invalid_policy_and_missing_authorization(self):
+        role = self.make("publisher")
+        (role.registry / "research-v2/requests.sqlite").touch()
+        role.policy.unlink()
+        (role.grants / (self.key + ".json")).unlink()
+        save(
+            role.home / "enabled.json",
+            {"enabled": True, "exchange": cycle.connection(role, self.ids)},
+        )
+        calls = []
+
+        def capture(_, op, *args, **kwargs):
+            calls.append([op, *args])
+            if op == "list":
+                return {"items": []}
+            return {"stops": "synchronized"}
+
+        with patch.object(cycle, "finance", side_effect=capture):
+            state = cycle.cycle(role)
+        self.assertEqual(calls[0], ["sync", "--registry", role.registry, "--stops-only"])
+        self.assertEqual(state["status"], "blocked")
+        self.assertIn("last_controls", state)
+
+    def test_missing_final_receipt_cannot_be_verified(self):
+        role = self.make("evaluator")
+        (role.root / "sample.json").write_text(
+            json.dumps(
+                dict(authorized=True, protected=False, user_active=False, fresh=True, clock_error=0)
+            )
+        )
+        with (
+            patch.object(cycle, "observe", return_value=role.signals),
+            patch.object(cycle, "bridge", return_value={"action": "accept"}),
+            patch.object(
+                cycle,
+                "finance",
+                return_value={"outcomes": {"idle": 1}, "waiting": {"candidate": 1}},
+            ) as cmd,
+            patch.object(cycle, "publication") as verify,
+        ):
+            status = cycle.turn(
+                role, self.key, role.grants / (self.key + ".json"), self.ids, lambda: False
+            )
+            self.assertEqual(status, "idle")
+            self.assertIn("holdout", cmd.call_args.args)
+            self.assertIn(role.source, cmd.call_args.args)
+            verify.assert_not_called()
+
+    def test_duplicate_cycle_user_units_and_uninstall_preserve_state(self):
+        role = self.make()
+        with locked(role.home):
+            with self.assertRaisesRegex(Blocked, "busy"):
+                cycle.cycle(role)
+        units = service.unit_files(role)
+        self.assertIn("NoNewPrivileges=yes", next(iter(units.values())))
+        self.assertIn("OnUnitInactiveSec=", list(units.values())[1])
+        fake_home = self.mkdir("user")
+        with (
+            patch.object(Path, "home", return_value=fake_home),
+            patch.object(service, "systemctl") as control,
+            patch.object(service, "qualify"),
+        ):
+            service.enable(role, False)
+            self.assertTrue(cycle.connected(role))
+            service.stop(role, remove=True)
+            self.assertFalse(cycle.connected(role))
+            self.assertTrue((role.root / ".role-volume").is_file())
+            self.assertTrue((role.home / "profile.json").is_file())
+            self.assertFalse(any((fake_home / ".config/systemd/user").iterdir()))
+            self.assertIn("enable", [call.args[0] for call in control.call_args_list])
+
+    def test_user_timer_interrupted_install_and_uninstall_remain_recoverable(self):
+        for point, visible in (
+            ("intent", 0),
+            ("service", 1),
+            ("reload", 2),
+            ("enable", 2),
+            ("remove", 1),
+        ):
+            with self.subTest(point=point):
+                role = self.make(label="role-" + point)
+                user = self.mkdir("user-" + point)
+                directory = self.mkdir("user-" + point + "/.config/systemd/user")
+                unrelated = directory / "unrelated.service"
+                unrelated.write_text("untouched")
+                marker = role.home / "units.json"
+                profile = (role.home / "profile.json").read_bytes()
+                publish, unlink = service.publish_unit, Path.unlink
+
+                def child():
+                    def saving(path, data):
+                        save(path, data)
+                        if path == marker and data["files"] and point == "intent":
+                            os._exit(79)
+
+                    def publishing(*args):
+                        publish(*args)
+                        if point == "service":
+                            os._exit(79)
+
+                    def manager(operation, *args):
+                        if (operation, point) in (
+                            ("daemon-reload", "reload"),
+                            ("enable", "enable"),
+                        ):
+                            os._exit(79)
+
+                    def removing(path, *args, **kwargs):
+                        unlink(path, *args, **kwargs)
+                        if point == "remove" and path.parent == directory:
+                            os._exit(79)
+
+                    with (
+                        patch.object(service, "save", side_effect=saving),
+                        patch.object(service, "publish_unit", side_effect=publishing),
+                        patch.object(service, "systemctl", side_effect=manager),
+                        patch.object(Path, "unlink", removing),
+                    ):
+                        service.enable(role, False)
+                        service.stop(role, remove=True)
+
+                with (
+                    patch.object(Path, "home", return_value=user),
+                    patch.object(service, "qualify"),
+                ):
+                    job = multiprocessing.get_context("fork").Process(target=child)
+                    job.start()
+                    job.join(timeout=10)
+                    self.assertEqual(job.exitcode, 79)
+                    self.assertFalse(cycle.connected(role))
+                    self.assertEqual(len(list(directory.iterdir())), visible + 1)
+                    with self.assertRaisesRegex(Blocked, "uninstall_timer_first"):
+                        service.enable(role, True)
+                    with patch.object(
+                        service, "systemctl", side_effect=Blocked("user_systemd_unavailable")
+                    ):
+                        with self.assertRaisesRegex(Blocked, "user_systemd_unavailable"):
+                            service.stop(role, remove=True)
+                    self.assertTrue(marker.exists())
+                    self.assertFalse(cycle.connected(role))
+                    with patch.object(service, "systemctl") as manager:
+                        self.assertEqual(service.stop(role, remove=True)["status"], "uninstalled")
+                        self.assertEqual(manager.call_args.args, ("daemon-reload",))
+                        manager.reset_mock()
+                        service.stop(role, remove=True)
+                        manager.assert_not_called()
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(list(directory.iterdir()), [unrelated])
+                    self.assertEqual(unrelated.read_text(), "untouched")
+                    self.assertEqual((role.home / "profile.json").read_bytes(), profile)
+
+    def test_user_timer_does_not_adopt_preexisting_or_replaced_files(self):
+        role = self.make(label="timer")
+        other = self.make(label="other")
+        user = self.mkdir("user")
+        units = self.mkdir("user/.config/systemd/user")
+        files = service.unit_files(role)
+        unit, timer = [units / name for name in files]
+        unit.write_text(files[unit.name])
+        with (
+            patch.object(Path, "home", return_value=user),
+            patch.object(service, "qualify"),
+            patch.object(service, "systemctl") as manager,
+        ):
+            with self.assertRaisesRegex(Blocked, "unit_conflict"):
+                service.enable(role, False)
+            service.stop(role, remove=True)
+            manager.assert_not_called()
+            self.assertEqual(unit.read_text(), files[unit.name])
+            unit.unlink()
+            service.enable(other, False)
+            service.enable(role, False)
+            original = timer.rename(self.base / "original")
+            timer.write_bytes(original.read_bytes())
+            manager.reset_mock()
+            with self.assertRaisesRegex(Blocked, "unit_conflict"):
+                service.stop(role, remove=True)
+            self.assertFalse(cycle.connected(role))
+            manager.assert_not_called()
+            self.assertEqual(timer.read_bytes(), original.read_bytes())
+            original.replace(timer)
+
+            def modified(operation, *args):
+                if operation == "disable":
+                    timer.write_text("operator change")
+
+            manager.side_effect = modified
+            with self.assertRaisesRegex(Blocked, "unit_conflict"):
+                service.stop(role, remove=True)
+            self.assertEqual(timer.read_text(), "operator change")
+            self.assertTrue(unit.exists())
+            self.assertTrue(cycle.connected(other))
+            for name, contents in service.unit_files(other).items():
+                self.assertEqual((units / name).read_text(), contents)
+
+    def test_user_manager_reload_failure_leaves_only_a_disabled_installation(self):
+        role = self.make()
+        user = self.mkdir("user")
+        with (
+            patch.object(Path, "home", return_value=user),
+            patch.object(service, "qualify"),
+            patch.object(service, "systemctl") as control,
+        ):
+            control.side_effect = Blocked("user_systemd_unavailable")
+            with self.assertRaisesRegex(Blocked, "user_systemd_unavailable"):
+                service.enable(role, False)
+            self.assertFalse(cycle.connected(role))
+            control.side_effect = None
+            service.stop(role, remove=True)
+            self.assertEqual(
+                [call.args for call in control.call_args_list], [("daemon-reload",)] * 2
+            )
+            self.assertFalse(any((user / ".config/systemd/user").iterdir()))
+            service.enable(role, False)
+            service.stop(role)
+            service.enable(role, False)
+            service.stop(role, remove=True)
+            self.assertEqual(
+                [call.args[0] for call in control.call_args_list[2:]],
+                ["daemon-reload", "enable", "disable", "stop"] * 2 + ["daemon-reload"],
+            )
+            self.assertFalse(cycle.connected(role))
+
+    def test_explicit_stop_during_connect_and_mixed_release(self):
+        role = self.make()
+        with patch.object(service, "qualify", side_effect=lambda *a, **k: service.stop(role)):
+            with self.assertRaisesRegex(Blocked, "stopping"):
+                service.enable(role, True)
+        self.assertFalse(cycle.connected(role))
+        (self.release / "bin/finance-api").write_text("different")
+        with self.assertRaisesRegex(Blocked, "release_identity"):
+            initialize(self.args("worker", "another", ["--offline-host"]))
+
+    def test_checkpointed_history_backup_restores_only_to_an_empty_role(self):
+        role = self.make("evaluator")
+        for path, table in (
+            (role.root / "charges.sqlite", "reveals"),
+            (role.registry / "research-v2/requests.sqlite", "controls"),
+        ):
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute(f"CREATE TABLE {table}(id TEXT)")
+                db.execute(f"INSERT INTO {table} VALUES('synthetic')")
+        (role.root / "observations").write_text("synthetic")
+        (role.root / "part-ignored.bin").write_bytes(b"excluded")
+        first = self.backups / "first"
+        recovery.archive(role, "backup", first, self.anchor)
+        second = self.backups / "second"
+        recovery.archive(role, "backup", second, self.anchor)
+        copied = set(record(second / "history.json")["files"])
+        self.assertEqual(
+            copied, {"state/charges.sqlite", "state/observations", "inbox/requests.sqlite"}
+        )
+        target = self.make("evaluator", "replacement")
+        with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+            recovery.archive(target, "restore", first, self.anchor)
+        with self.assertRaisesRegex(Blocked, "fresh_role"):
+            recovery.archive(role, "restore", second, self.anchor)
+        recovery.archive(target, "restore", second, self.anchor)
+        for path, table in (
+            (target.root / "charges.sqlite", "reveals"),
+            (target.registry / "research-v2/requests.sqlite", "controls"),
+        ):
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute(f"SELECT id FROM {table}").fetchone(), ("synthetic",))
+        with self.assertRaisesRegex(Blocked, "reconciliation"):
+            service.enable(target, True)
+        with patch.object(recovery, "bridge", side_effect=Blocked("exposure_conflict")):
+            with self.assertRaisesRegex(Blocked, "exposure"):
+                recovery.reconcile(target)
+        self.assertTrue((target.home / "recovery.json").exists())
+        with patch.object(recovery, "bridge", return_value={"status": "reconciled"}):
+            recovery.reconcile(target)
+        self.assertFalse((target.home / "recovery.json").exists())
+        (second / "state/observations").write_text("changed")
+        with self.assertRaisesRegex(Blocked, "archive_integrity"):
+            recovery.archive(target, "restore", second, self.anchor)
+
+    def allow(self, node, **extra):
+        save(
+            node.signals,
+            {
+                "schema": "research-signals.v1",
+                "observed": int(time.time()),
+                "clock_error": 0,
+                "user_active": False,
+                "protected": False,
+                "fresh": True,
+                "authorized": True,
+                "backlog": 0,
+                "decision_ms": 0,
+                "feed_age_ms": 0,
+                **extra,
+            },
+        )
+
+    def test_startup_interruption_does_not_commit_activation(self):
+        node = self.make()
+        with patch.object(service, "qualify"):
+            with self.assertRaisesRegex(Blocked, "stopping"):
+                service.enable(node, True, interrupted=lambda: True)
+        self.assertFalse(cycle.connected(node))
+
+    def test_business_denial_stops_even_the_write_challenge(self):
+        node = self.make()
+        self.allow(node, authorized=False)
+        with patch.object(cycle, "bridge") as bridge:
+            for action in (
+                lambda: cycle.qualify(node, online=True),
+                lambda: service.enable(node, True),
+            ):
+                with self.assertRaisesRegex(Blocked, "permission"):
+                    action()
+            self.assertEqual(
+                [call.args[1] for call in bridge.call_args_list], ["runtime", "runtime"]
+            )
+            self.assertFalse(cycle.connected(node))
+            self.allow(node, user_active=True)
+            self.assertEqual(cycle.qualify(node)["work_deferred"], "user_active")
+
+    def test_health_warmup_is_independent_of_backoff(self):
+        # Use Finance's real persisted observation gate with synthetic time.
+        sys.path.insert(0, str(ROOT / "finance/python"))
+        self.addCleanup(sys.path.pop, 0)
+        from fertile_finance.runtime.research.resources import (
+            Monitor,
+            fixture_policy,
+            fixture_sample,
+            record as record_sample,
+        )
+        from fertile_finance.runtime.research.storage import Local
+
+        node = self.make()
+        now = int(time.time())
+        self.grant(node, expires_at=now + 86400)
+        save(node.policy, asdict(replace(fixture_policy(), healthy_samples=2, max_sample_age=60)))
+        save(
+            node.home / "enabled.json",
+            {"enabled": True, "exchange": cycle.connection(node, self.ids)},
+        )
+        state = Local(node.root)
+
+        def command(role, op, *args, **kwargs):
+            if op == "measure":
+                latest = fixture_sample(now)
+                save(role.root / "sample.json", asdict(latest))
+                record_sample(state, latest)
+                return {"status": "observed"}
+            self.assertEqual(op, "worker")
+            return {"outcomes": {"accepted": 1}}
+
+        def gate(role, op, *args, **kwargs):
+            self.assertEqual(op, "gate")
+            return asdict(
+                Monitor(state, role.policy, role.root / "sample.json", isolated=False).check()
+            )
+
+        with (
+            patch.object(cycle, "bridge", side_effect=gate),
+            patch.object(cycle, "finance", side_effect=command),
+            patch.object(time, "time", side_effect=lambda: now),
+        ):
+            for delay in (15, 30, 60):
+                status = cycle.cycle(node)
+                self.assertEqual(status["reason"], "signals_missing")
+                self.assertEqual(status["next_attempt"], now + delay)
+                now += delay
+            self.allow(node)
+            warm = cycle.cycle(node)
+            self.assertEqual(
+                (warm["status"], warm["failures"], warm["next_attempt"]), ("warming", 0, now + 15)
+            )
+            self.assertEqual(record(node.home / "queue.json")["pending"][self.key]["failures"], 0)
+            now += 15
+            self.allow(node)
+            self.assertEqual(cycle.cycle(load(node.home))["status"], "accepted")
+            # A fresh, stricter window cannot span two 15-second timer turns.
+            now += 120
+            save(
+                node.policy, asdict(replace(fixture_policy(), healthy_samples=2, max_sample_age=5))
+            )
+            self.allow(node)
+
+            def advance(_):
+                nonlocal now
+                now += 1
+                self.allow(node)
+
+            with patch.object(time, "sleep", side_effect=advance):
+                self.assertEqual(cycle.cycle(node)["status"], "accepted")
+
+    def test_status_includes_early_installation_failure_but_stop_still_works(self):
+        node = self.make()
+        save(
+            node.home / "enabled.json",
+            {"enabled": True, "mode": "foreground", "exchange": cycle.connection(node, self.ids)},
+        )
+        save(node.home / "status.json", {"status": "accepted", "reason": None, "last_success": 123})
+        self.binary.write_text("different")
+        for action in ("tick", "status"):
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", service.__file__, action, "--home", node.home],
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(json.loads(result.stdout)["reason"], "installation_changed")
+        self.assertEqual(service.report(node)["last_success"], 123)
+        self.binary.unlink()
+        self.binary.symlink_to(sys.executable)
+        self.assertEqual(
+            service.execute(service.arguments().parse_args(["stop", "--home", str(node.home)]))[
+                "status"
+            ],
+            "stopped",
+        )
+
+    def test_grandchild_cannot_upload_after_controller_death(self):
+        node = self.make()
+        save(node.home / "enabled.json", {"enabled": True, "mode": "foreground"})
+        # Synthetic transfer ignores SIGTERM. The guardian must still reap it
+        # before stop returns, even after its scheduler is killed.
+        transfer = """
+import os, signal, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path('started').write_text(str(os.getpid()))
+for _ in range(500):
+    if Path('resume').exists():
+        Path('uploaded').touch()
+        break
+    time.sleep(0.02)
+"""
+        engine = """
+import subprocess, sys
+subprocess.run([sys.executable, '-I', '-B', '-c', sys.argv[1]],check=True)
+"""
+        controller = """
+import os, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0,sys.argv[1])
+from research_cycle import invoke
+invoke(SimpleNamespace(home=Path.cwd()),([sys.executable, '-I', '-B', '-c', *sys.argv[2:]],{'PATH':os.defpath}),timeout=20,stop=lambda:False)
+"""
+        with subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", controller, str(ROOT / "scripts"), engine, transfer],
+            cwd=node.home,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ) as parent:
+            ready = node.home / "started"
+            try:
+                until = time.monotonic() + 7
+                while not ready.exists() and time.monotonic() < until:
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists())
+                pid = int(ready.read_text())
+            finally:
+                parent.kill()
+                parent.wait(timeout=4)
+        self.assertEqual(service.stop(node)["status"], "stopped")
+        (node.home / "resume").touch()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertFalse((node.home / "uploaded").exists())
+        with locked(node.home / "active"):
+            self.assertFalse(cycle.connected(node))
+
+    def test_slow_summary_cannot_block_stops(self):
+        node = replace(self.make("publisher"), coordination=self.mkdir("common"))
+        (node.registry / "research-v2/requests.sqlite").touch()
+        with (
+            locked(node.coordination),
+            patch.object(
+                cycle, "finance", side_effect=[{"stops": "synchronized"}, {"items": []}]
+            ) as commands,
+        ):
+            state = {}
+            self.assertIsNone(cycle.select(node, self.ids, state, lambda: False))
+            self.assertIn("--stops-only", commands.call_args_list[0].args)
+            self.assertIn("last_controls", state)
+
+    def test_spent_checkpoint_cannot_refund_local_charges_or_fork(self):
+        original, restored = self.make(), self.make(label="restored")
+        db = original.root / "charges.sqlite"
+        with closing(sqlite3.connect(db)) as handle, handle:
+            handle.execute("CREATE TABLE charges(id INTEGER)")
+            handle.execute("INSERT INTO charges VALUES (1)")
+        original.account(bind=True)
+        old, newest = self.backups / "first", self.backups / "latest"
+        recovery.archive(original, "backup", old, self.anchor)
+        recovery.archive(restored, "restore", old, self.anchor)
+        moved = original.home / "checkpoint.json"
+        moved.rename(original.home / "missing")
+        with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+            service.enable(original, True)
+        (original.home / "missing").rename(moved)
+        with patch.object(service, "qualify"):
+            service.enable(original, True)
+        with closing(sqlite3.connect(db)) as handle, handle:
+            handle.execute("INSERT INTO charges VALUES (2)")
+        service.stop(original)
+        with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+            recovery.reconcile(restored)
+        another = self.make(label="replacement")
+        with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+            recovery.archive(another, "restore", old, self.anchor)
+        recovery.archive(original, "backup", newest, self.anchor)
+        recovery.archive(another, "restore", newest, self.anchor)
+        with patch.object(recovery, "bridge", return_value={"status": "reconciled"}):
+            recovery.reconcile(another)
+        with closing(sqlite3.connect(another.root / "charges.sqlite")) as handle:
+            self.assertEqual(handle.execute("SELECT count(*) FROM charges").fetchone()[0], 2)
+        with patch.object(service, "qualify"):
+            service.enable(another, True)
+            with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+                service.enable(original, True)
+
+    def test_lost_or_altered_recovered_ledger_stays_blocked(self):
+        original, restored = self.make(), self.make(label="replacement")
+        db = original.root / "charges.sqlite"
+        with closing(sqlite3.connect(db)) as handle, handle:
+            handle.execute("CREATE TABLE charges(id INTEGER)")
+            handle.execute("INSERT INTO charges VALUES (1)")
+        snapshot = self.backups / "case"
+        recovery.archive(original, "backup", snapshot, self.anchor)
+        recovery.archive(restored, "restore", snapshot, self.anchor)
+        ledger = restored.root / "charges.sqlite"
+        pending = restored.home / "recovery.json"
+        pending.rename(restored.home / "missing")
+        with self.assertRaisesRegex(Blocked, "reconciliation_required"):
+            service.enable(restored, True)
+        (restored.home / "missing").rename(pending)
+        actual = ledger.read_bytes()
+        with patch.object(recovery, "bridge", return_value={"status": "reconciled"}) as bridge:
+            ledger.unlink()
+            with self.assertRaisesRegex(Blocked, "restored_history_changed"):
+                recovery.reconcile(restored)
+            self.assertTrue((restored.home / "recovery.json").exists())
+            recovery.archive(restored, "restore", snapshot, self.anchor)
+            ledger.write_bytes(b"replacement")
+            with self.assertRaisesRegex(Blocked, "restored_history_changed"):
+                recovery.reconcile(restored)
+            ledger.write_bytes(actual)
+            sidecar = ledger.with_name("charges.sqlite-wal")
+            sidecar.touch()
+            with self.assertRaisesRegex(Blocked, "restored_history_changed"):
+                recovery.reconcile(restored)
+            bridge.assert_not_called()
+            sidecar.unlink()
+            recovery.reconcile(restored)
+            ledger.rename(restored.root / "lost.sqlite")
+            with self.assertRaisesRegex(Blocked, "account_missing"):
+                restored.locations()
+            with self.assertRaisesRegex(Blocked, "restored_history_changed"):
+                service.enable(restored, True)
+
+    def test_monitor_refresh_preserves_producer_age_and_revocation(self):
+        node = self.make()
+        shared = self.mkdir("export")
+        shared.chmod(0o2750)
+        node = replace(node, signals=shared / "signals.json", signals_owner=os.getuid())
+        auth = self.base / "approval.json"
+        journal = self.base / "samples.jsonl"
+        now = int(time.time())
+        authority = {
+            "schema": "research-monitor.v1",
+            "profile": "development",
+            "authorized": True,
+            "expires_at": now + 300,
+            "max_age": 60,
+            "max_feed_age_ms": 90000,
+        }
+        save(auth, authority)
+        checks = {
+            key: {"state": "ok"}
+            for key in (
+                "healthwatch:runtime",
+                "supervisor:process",
+                "service:finance-api:ready",
+                "service:finance-collector:ready",
+            )
+        }
+        for name in ("finance-live-decision", "ib-gateway", "finance-accounts"):
+            checks["service:" + name + ":process"] = {"state": "skipped", "detail": "disabled"}
+        checks["market:fresh"] = {
+            "state": "ok",
+            "instrument_count": 1,
+            "stale_count": 0,
+            "max_age_seconds": 1,
+        }
+        checks["unrelated"] = {"detail": "private-synthetic-marker"}
+
+        def observed(stamp):
+            report = {
+                "timestamp": datetime.fromtimestamp(stamp, timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z"),
+                "checks": checks,
+                "interval_seconds": 30,
+            }
+            with journal.open("a") as stream:
+                stream.write(json.dumps(report) + "\n")
+
+        with (
+            patch.object(exporter, "active", return_value=False),
+            patch.object(exporter, "clock_error", return_value=0),
+        ):
+            observed(now - 3)
+            self.assertTrue(exporter.refresh(shared, auth, journal))
+            first = record(observe(node, self.key, self.ids))
+            self.assertEqual(first["observed"], now - 3)
+            self.assertGreaterEqual(first["feed_age_ms"], 4000)
+            self.assertNotIn("private-synthetic-marker", node.signals.read_text())
+            observed(now)
+            self.assertTrue(exporter.refresh(shared, auth, journal))
+            self.assertEqual(record(observe(node, self.key, self.ids))["observed"], now)
+            with patch.object(time, "time", return_value=now + 61):
+                with self.assertRaisesRegex(Blocked, "signals_stale"):
+                    observe(node, self.key, self.ids)
+            with self.assertRaisesRegex(Blocked, "monitor_permissions"):
+                observe(replace(node, signals_owner=os.getuid() + 1), self.key, self.ids)
+            checks["service:finance-live-decision:process"]["state"] = "ok"
+            observed(now)
+            self.assertFalse(exporter.refresh(shared, auth, journal))
+            with self.assertRaisesRegex(Blocked, "protection"):
+                observe(node, self.key, self.ids)
+            save(auth, {**authority, "authorized": False})
+            self.assertFalse(exporter.refresh(shared, auth, journal))
+            with self.assertRaisesRegex(Blocked, "permission"):
+                observe(node, self.key, self.ids)
+            node.signals.chmod(0o660)
+            with self.assertRaisesRegex(Blocked, "monitor_permissions"):
+                observe(node, self.key, self.ids)
+
+    def test_same_inode_ledger_rollback_and_missing_tables_never_reopen_for_writes(
+        self,
+    ):
+        node = self.make()
+        self.allow(node)
+        sys.path.insert(0, str(ROOT / "finance/python"))
+        self.addCleanup(sys.path.pop, 0)
+        from fertile_finance.runtime.research.ledger import Ledger
+        from fertile_finance.runtime.research.exchange import Exchange
+        from fertile_finance.runtime.research.storage import Local
+
+        ledger = node.root / "charges.sqlite"
+        with closing(Ledger(Exchange.connect(Local(node.root), node.drive, None), None)) as account:
+            before = ledger.read_bytes()
+            with account.db:
+                account.db.execute(
+                    "INSERT INTO charges VALUES(?,?,?,?,NULL,?,NULL,?,NULL,NULL)",
+                    ("a" * 64, self.key, int(time.time()), "cpu", "claimed", "e" * 64),
+                )
+        node.account(bind=True)
+        accepted = ledger.read_bytes()
+        inode = ledger.stat().st_ino
+        damaged = [b"", before]
+        for statement in (
+            "DROP TABLE checks",
+            "UPDATE charges SET started=0",
+            "UPDATE charges SET state='accepted'",
+        ):
+            with closing(sqlite3.connect(ledger)) as db, db:
+                db.execute(statement)
+            damaged.append(ledger.read_bytes())
+            ledger.write_bytes(accepted)
+        for image in damaged:
+            ledger.write_bytes(image)
+            self.assertEqual(ledger.stat().st_ino, inode)
+            with self.assertRaisesRegex(Blocked, "account_changed"):
+                service.enable(node, True)
+            with self.assertRaisesRegex(Blocked, "account_changed"):
+                research_bridge.launch(node.home, "gate", "")
+            with self.assertRaisesRegex(Blocked, "account_changed"):
+                recovery.archive(node, "backup", self.backups / "lost", self.anchor)
+            self.assertEqual(ledger.read_bytes(), image)
+            self.assertFalse(cycle.connected(node))
+        ledger.write_bytes(accepted)
+        node.locations()
+        (node.home / "account.json").rename(node.home / "lost")
+        with self.assertRaisesRegex(Blocked, "account_missing"):
+            node.locations()
+
+    def test_guardian_loss_reaps_transfers_before_stop_and_restart(self):
+        self.check_supervisor_loss("guardian")
+
+    def test_outer_supervisor_loss_still_waits_for_the_inner_guardian(self):
+        self.check_supervisor_loss("outer")
+
+    def check_supervisor_loss(self, target):
+        node = self.make()
+        save(node.home / "enabled.json", {"enabled": True, "mode": "foreground"})
+        transfer = """
+from pathlib import Path
+import os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path("transfer").write_text(str(os.getpid()))
+for _ in range(500):
+    if Path("resume").exists():
+        Path("uploaded").touch()
+        break
+    time.sleep(0.02)
+"""
+        engine = """
+from pathlib import Path
+import os, subprocess, sys
+Path("guardian").write_text(str(os.getppid()))
+subprocess.run([sys.executable, "-I", "-B", "-c", sys.argv[1]], check=True)
+"""
+        controller = """
+import os, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+from research_cycle import invoke, subprocess
+start = subprocess.Popen
+def capture(*args, **kwargs):
+    child = start(*args, **kwargs)
+    Path("outer").write_text(str(child.pid))
+    return child
+subprocess.Popen = capture
+invoke(SimpleNamespace(home=Path.cwd()), ([sys.executable, "-I", "-B", "-c", *sys.argv[2:]], {"PATH":os.defpath}), timeout=20, stop=lambda: False)
+"""
+        with subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                controller,
+                str(ROOT / "scripts"),
+                engine,
+                transfer,
+            ],
+            cwd=node.home,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ) as parent:
+            ready = node.home / "transfer"
+            try:
+                limit = time.monotonic() + 7
+                while (not ready.exists() or not ready.read_text()) and time.monotonic() < limit:
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists())
+                pid = int(ready.read_text())
+                guardian = int((node.home / target).read_text())
+                self.assertEqual(os.getpgid(guardian), guardian)
+                self.assertNotIn(guardian, (os.getpid(), parent.pid))
+                os.kill(guardian, signal.SIGKILL)
+                parent.wait(timeout=4)
+            finally:
+                if parent.poll() is None:
+                    parent.kill()
+        self.assertEqual(service.stop(node)["status"], "stopped")
+        (node.home / "resume").touch()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertFalse((node.home / "uploaded").exists())
+        with patch.object(service, "qualify"):
+            service.enable(node, True)
+        self.assertEqual(service.stop(node)["status"], "stopped")
+
+    def test_deadline_precedes_heartbeat_and_allows_real_renewal(self):
+        node = self.make()
+        task = """
+from pathlib import Path
+import sys, time
+Path("executing").touch()
+time.sleep(float(sys.argv[1]))
+Path("result").touch()
+print("{}")
+"""
+
+        def run(deadline, seconds):
+            return cycle.invoke(
+                node,
+                (
+                    [sys.executable, "-I", "-B", "-c", task, str(seconds)],
+                    {"PATH": os.defpath},
+                ),
+                timeout=8,
+                stop=lambda: False,
+                interval=10,
+                authorize=deadline,
+            )
+
+        until = int(time.time()) + 2
+        with self.assertRaisesRegex(Blocked, "signals_stale"):
+            run(lambda: until, 3)
+        self.assertTrue((node.home / "executing").exists())
+        self.assertFalse((node.home / "result").exists())
+        self.assertEqual(run(lambda: int(time.time()) + 3, 3.2), {})
+        self.assertTrue((node.home / "result").exists())
+
+    def test_reconciliation_requires_approval_before_read_and_again_before_commit(self):
+        node, restored = self.make(), self.make(label="restored")
+        (node.root / "observations").write_bytes(b"test")
+        snapshot = self.backups / "snapshot"
+        recovery.archive(node, "backup", snapshot, self.anchor)
+        recovery.archive(restored, "restore", snapshot, self.anchor)
+        self.allow(restored, authorized=False)
+        pending = restored.home / "recovery.json"
+        with patch.object(cycle, "invoke", return_value={"status": "compatible"}) as invoke:
+            with self.assertRaisesRegex(Blocked, "permission"):
+                recovery.reconcile(restored)
+            self.assertEqual(invoke.call_count, 1)
+            self.assertIn("runtime", invoke.call_args.args[1][0])
+            self.assertTrue(pending.exists())
+
+        self.allow(restored)
+
+        def revoke(_, cmd, **options):
+            if "reconcile" in cmd[0]:
+                self.allow(restored, authorized=False)
+            return {"status": "reconciled"}
+
+        with patch.object(cycle, "invoke", side_effect=revoke):
+            with self.assertRaisesRegex(Blocked, "permission"):
+                recovery.reconcile(restored)
+            self.assertTrue(pending.exists())
+        self.allow(restored)
+        with patch.object(cycle, "invoke", return_value={"status": "reconciled"}):
+            recovery.reconcile(restored)
+        self.assertFalse(pending.exists())
+        self.assertFalse(cycle.connected(restored))
+
+    def test_cold_backup_replays_each_interrupted_commit_boundary(self):
+        ctx = multiprocessing.get_context("fork")
+        for i, phase in enumerate(("prepared", "volume", "binding", "seal", "committed")):
+            node = self.make(label=f"origin-{i}")
+            other = self.make(label=f"other-{i}")
+            history = node.root / "observations"
+            history.write_text("synthetic")
+            snapshot = self.backups / f"snapshot-{i}"
+            anchor = self.anchor.with_name(f"latest-{i}")
+            stop_at = {
+                "prepared": node.home / "backup.json",
+                "volume": node.root / ".checkpoint",
+                "binding": node.home / "checkpoint.json",
+                "seal": anchor,
+                "committed": anchor,
+            }[phase]
+
+            def crash():
+                def partial(path, value):
+                    if path == stop_at and phase not in {"prepared", "committed"}:
+                        os._exit(77)
+                    save(path, value)
+                    if path == stop_at:
+                        os._exit(77)
+
+                with patch.object(recovery, "save", side_effect=partial):
+                    recovery.archive(node, "backup", snapshot, anchor)
+
+            process = ctx.Process(target=crash)
+            process.start()
+            process.join(timeout=10)
+            self.assertEqual(process.exitcode, 77)
+            self.assertTrue(service.report(node)["backup_in_progress"])
+            with self.assertRaisesRegex(Blocked, "backup_in_progress"):
+                service.enable(node, True)
+            with self.assertRaisesRegex(Blocked, "backup_in_progress"):
+                recovery.archive(node, "backup", self.backups / "different", anchor)
+            history.write_text("altered")
+            with self.assertRaisesRegex(Blocked, "backup_source_changed"):
+                recovery.archive(node, "backup", snapshot, anchor)
+            history.write_text("synthetic")
+            result = recovery.archive(node, "backup", snapshot, anchor)
+            self.assertEqual(result["status"], "backed_up")
+            self.assertFalse(service.report(node)["backup_in_progress"])
+            recovery.archive(other, "restore", snapshot, anchor)
+            self.assertEqual((other.root / "observations").read_text(), "synthetic")
+            recovery.resume(node, commit=True)
+            with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+                recovery.archive(other, "restore", snapshot, anchor)
+
+    def test_closed_wal_database_can_be_backed_up_and_restored(self):
+        node, other = self.make(), self.make(label="other")
+        with closing(sqlite3.connect(node.root / "charges.sqlite")) as db, db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            db.execute("CREATE TABLE charges(id INTEGER)")
+            db.execute("INSERT INTO charges VALUES(1)")
+        snapshot = self.backups / "closed"
+        recovery.archive(node, "backup", snapshot, self.anchor)
+        recovery.archive(other, "restore", snapshot, self.anchor)
+        with closing(sqlite3.connect(other.root / "charges.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT * FROM charges").fetchall(), [(1,)])
+
+    def test_interrupted_rebackup_never_resurrects_consumed_checkpoint(self):
+        node, other = self.make(), self.make(label="other")
+        history = node.root / "observations"
+        history.write_text("first")
+        old, latest = self.backups / "old", self.backups / "new"
+        recovery.archive(node, "backup", old, self.anchor)
+        recovery.resume(node, commit=True)
+        history.write_text("more")
+
+        def fail(path, value):
+            if path == self.anchor:
+                raise OSError("interrupted")
+            save(path, value)
+
+        with patch.object(recovery, "save", side_effect=fail):
+            with self.assertRaises(OSError):
+                recovery.archive(node, "backup", latest, self.anchor)
+        for snap in (old, latest):
+            with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+                recovery.archive(other, "restore", snap, self.anchor)
+        recovery.archive(node, "backup", latest, self.anchor)
+        with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+            recovery.archive(other, "restore", old, self.anchor)
+        recovery.archive(other, "restore", latest, self.anchor)
+        self.assertEqual((other.root / "observations").read_text(), "more")
+
+    def test_external_volume_single_owner_and_interrupted_initialization(self):
+        ctx = multiprocessing.get_context("fork")
+        shared = self.mkdir("shared")
+        args = ["--offline-host", "--root", str(shared)]
+        first = self.args("worker", "first", args)
+        other = self.args("worker", "other", args)
+        checked, release = ctx.Event(), ctx.Event()
+
+        def slow():
+            def pause(path, value):
+                if path == shared / ".role-volume":
+                    checked.set()
+                    if not release.wait(timeout=10):
+                        os._exit(78)
+                save(path, value)
+
+            with patch.object(config, "save", side_effect=pause):
+                initialize(first)
+
+        process = ctx.Process(target=slow)
+        process.start()
+        try:
+            self.assertTrue(checked.wait(timeout=6))
+            with self.assertRaisesRegex(Blocked, "busy"):
+                initialize(other)
+        finally:
+            release.set()
+            process.join(timeout=10)
+        self.assertEqual(process.exitcode, 0)
+        (shared / "observations").write_text("owner")
+        with self.assertRaisesRegex(Blocked, "state_not_empty"):
+            initialize(other)
+        self.assertFalse(any(other.home.iterdir()))
+        load(first.home).locations()
+        self.assertEqual((shared / "observations").read_text(), "owner")
+
+        alternate = self.mkdir("other-state")
+        second = self.args("worker", "other", ["--offline-host", "--root", str(alternate)])
+
+        def interrupted(path, value):
+            if path == second.home / "profile.json":
+                raise OSError("interrupted")
+            save(path, value)
+
+        with patch.object(config, "save", side_effect=interrupted):
+            with self.assertRaises(OSError):
+                initialize(second)
+        initialize(second)
+        load(second.home).locations()
+
+    def test_simultaneous_external_volume_initialization_has_one_winner(self):
+        ctx = multiprocessing.get_context("fork")
+        shared = self.mkdir("shared")
+        barrier = ctx.Barrier(2)
+
+        def start(label):
+            args = self.args("worker", label, ["--offline-host", "--root", str(shared)])
+            barrier.wait(timeout=10)
+            try:
+                initialize(args)
+            except Blocked as exc:
+                if str(exc) not in {"busy", "state_not_empty"}:
+                    raise
+                os._exit(33)
+
+        jobs = [ctx.Process(target=start, args=(label,)) for label in ("first", "second")]
+        for job in jobs:
+            job.start()
+        for job in jobs:
+            job.join(timeout=10)
+        self.assertCountEqual([job.exitcode for job in jobs], [0, 33])
+        winner = "first" if jobs[0].exitcode == 0 else "second"
+        load(self.base / winner).locations()
+
+    def bound_worker(self, label, *, pristine=False):
+        node = self.make(label=label)
+        self.allow(node)
+        sys.path.insert(0, str(ROOT / "finance/python"))
+        self.addCleanup(sys.path.pop, 0)
+        from fertile_finance.runtime.research.ledger import Ledger
+        from fertile_finance.runtime.research.exchange import Exchange
+        from fertile_finance.runtime.research.storage import Local
+
+        with (
+            closing(Ledger(Exchange.connect(Local(node.root), node.drive, None), None)) as ledger,
+            ledger.db,
+        ):
+            # The pre-integration gitlink lacks this cache. It still fails
+            # the CLI capability test. Only the local ledger is used here.
+            ledger.db.execute(
+                "CREATE TABLE IF NOT EXISTS development_cache(sha256 TEXT PRIMARY KEY, bytes INTEGER, touched INTEGER)"
+            )
+            if pristine:
+                return node
+            ledger.db.execute("INSERT INTO inputs(reserved,started,transferred) VALUES(10,1,5)")
+        node.account(bind=True, runtime=True)
+        return node
+
+    def test_interrupted_first_account_binding_only_finishes_for_an_empty_ledger(self):
+        node = self.bound_worker("first", pristine=True)
+        marker, witness = node.home / "account.json", node.root / ".account"
+
+        def crash():
+            def saving(path, value):
+                if path == witness:
+                    os._exit(77)
+                save(path, value)
+
+            with locked(node.root), patch.object(config, "save", side_effect=saving):
+                node.account(bind=True, runtime=True, initial=True)
+
+        child = multiprocessing.get_context("fork").Process(target=crash)
+        child.start()
+        child.join(timeout=8)
+        self.assertEqual(child.exitcode, 77)
+        self.assertTrue(marker.exists())
+        self.assertFalse(witness.exists())
+        before = record(marker)
+        with locked(node.root):
+            self.assertEqual(node.account(bind=True, runtime=True, initial=True), before)
+        self.assertEqual(record(witness), before["identity"])
+        self.assertEqual(node.account(runtime=True, strict=True), before)
+        spent = self.bound_worker("spent")
+        original = record(spent.home / "account.json")
+        (spent.root / ".account").unlink()
+        with self.assertRaisesRegex(Blocked, "account_missing"):
+            spent.account(bind=True, runtime=True, initial=True)
+        self.assertFalse((spent.root / ".account").exists())
+        self.assertEqual(record(spent.home / "account.json"), original)
+
+    def test_exact_accounting_crash_replays_under_all_custody_locks(self):
+        ctx = multiprocessing.get_context("fork")
+        for phase in ("before_launch", "after_outcome", "after_summary", "before_unlink"):
+            node = self.bound_worker(phase)
+            target, anchor = self.backups / phase, self.anchor.with_name(phase)
+            recovery.archive(node, "backup", target, anchor)
+            recovery.resume(node, commit=True)
+            pending = node.home / "accounting.json"
+            confirmed = node.home / "account.json"
+            db = node.root / "charges.sqlite"
+
+            def crash():
+                os.chdir(node.home)
+                process.accounting(begin=True, key=self.key)
+                if phase == "before_launch":
+                    os._exit(77)
+                with closing(sqlite3.connect(db)) as handle, handle:
+                    handle.execute(
+                        "INSERT INTO inputs(reserved,started,transferred) VALUES(10,2,6)"
+                    )
+                original = Path.unlink
+
+                def saving(path, value):
+                    save(path, value)
+                    if (phase == "after_outcome" and path == pending) or (
+                        phase == "after_summary" and path == confirmed
+                    ):
+                        os._exit(77)
+
+                def removing(path, *args, **kwargs):
+                    if path == pending:
+                        os._exit(77)
+                    return original(path, *args, **kwargs)
+
+                with (
+                    patch.object(accounting, "save", side_effect=saving),
+                    patch.object(Path, "unlink", removing),
+                ):
+                    process.accounting()
+
+            worker = ctx.Process(target=crash)
+            worker.start()
+            worker.join(timeout=8)
+            self.assertEqual(worker.exitcode, 77)
+            self.assertTrue(service.report(node)["accounting_pending"])
+            prior, ledger = record(anchor), db.read_bytes()
+            for held in (node.home, node.home / "active", node.root, anchor.parent):
+                with locked(held), self.assertRaisesRegex(Blocked, "busy"):
+                    accounting.recover_confirmed(node)
+            save(anchor, {"latest": prior["latest"]})
+            with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+                accounting.recover_confirmed(node)
+            save(anchor, prior)
+            if phase == "before_launch":
+                save(
+                    node.home / "enabled.json",
+                    {
+                        "enabled": True,
+                        "mode": "foreground",
+                        "exchange": cycle.connection(node, self.ids),
+                    },
+                )
+                with patch.object(cycle, "select", return_value="idle"):
+                    self.assertEqual(cycle.cycle(load(node.home))["status"], "idle")
+                service.stop(node)
+            elif phase == "after_outcome":
+                with patch.object(cycle, "bridge"):
+                    self.assertEqual(service.qualify(load(node.home))["status"], "ready")
+            elif phase == "after_summary":
+                with patch.object(cycle, "bridge"):
+                    service.enable(load(node.home), True)
+                service.stop(node)
+            else:
+                recovery.archive(load(node.home), "backup", self.backups / "next", anchor)
+            self.assertEqual(ledger, db.read_bytes())
+            self.assertFalse(pending.exists())
+            self.assertEqual(
+                record(confirmed)["history"]["inputs"][0], 1 if phase == "before_launch" else 2
+            )
+            accounting.recover_confirmed(node)
+
+    def test_unconfirmed_costs_require_stopped_reconciliation_and_previous_history(self):
+        node = self.bound_worker("worker")
+        snapshot = self.backups / "snapshot"
+        recovery.archive(node, "backup", snapshot, self.anchor)
+        recovery.resume(node, commit=True)
+        accounting.begin(node, self.key)
+        pending = node.home / "accounting.json"
+        db = node.root / "charges.sqlite"
+        with closing(sqlite3.connect(db)) as handle, handle:
+            handle.execute("INSERT INTO inputs(reserved,started) VALUES(8,2)")
+        with self.assertRaisesRegex(Blocked, "account_unsealed"):
+            service.enable(node, True)
+        save(node.home / "enabled.json", {"enabled": True, "mode": "foreground"})
+        with self.assertRaisesRegex(Blocked, "recovery_incomplete"):
+            recovery.reconcile(node)
+        service.stop(node)
+        self.allow(node, authorized=False)
+        with patch.object(recovery, "bridge") as bridge:
+            with self.assertRaisesRegex(Blocked, "permission"):
+                recovery.reconcile(node)
+            bridge.assert_not_called()
+        self.allow(node)
+        with patch.object(recovery, "bridge", side_effect=Blocked("audit_conflict")):
+            with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                recovery.reconcile(node)
+        correct = db.read_bytes()
+        with closing(sqlite3.connect(db)) as handle, handle:
+            handle.execute("UPDATE inputs SET transferred=0 WHERE id=1")
+        with self.assertRaisesRegex(Blocked, "account_changed"):
+            recovery.reconcile(node)
+        self.assertTrue(pending.exists())
+        db.write_bytes(correct)
+        known = record(node.home / "account.json")
+        with patch.object(recovery, "bridge", return_value={"status": "reconciled"}):
+
+            def fail(path, value):
+                if path == node.home / "account.json":
+                    raise OSError("interrupted")
+                save(path, value)
+
+            with patch.object(accounting, "save", side_effect=fail):
+                with self.assertRaises(OSError):
+                    recovery.reconcile(node)
+            self.assertEqual(record(node.home / "account.json"), known)
+            self.assertTrue(pending.exists())
+            recovery.reconcile(node)
+        self.assertFalse(pending.exists())
+        self.assertFalse(cycle.connected(node))
+        self.assertEqual(db.read_bytes(), correct)
+        self.assertEqual(record(node.home / "account.json")["history"]["inputs"][0], 2)
+        with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+            recovery.archive(self.make(label="cold"), "restore", snapshot, self.anchor)
+
+    def test_reconciliation_pairs_actual_claims_with_spend_and_delivery(self):
+        node = self.bound_worker("interrupted")
+        from fertile_finance.runtime.research.events import Event, Job, View
+        from fertile_finance.runtime.research.exchange import Exchange
+        from fertile_finance.runtime.research.ledger import Ledger
+        from fertile_finance.runtime.research.storage import Local
+
+        accounting.begin(node, self.key)
+        job = Job("e" * 64, 1, "d" * 64, 2, "candidate", "f" * 64)
+        event = Event.claim(job, "b" * 32, 0, int(time.time()), 30, "cpu")
+        with closing(Ledger(Exchange.connect(Local(node.root), node.drive, None), None)) as ledger:
+            ledger.event(self.key, event)
+        db = node.root / "charges.sqlite"
+        before = db.read_bytes()
+        marker = node.home / "account.json"
+        original = marker.read_bytes()
+        ex = Mock()
+        ex.authorized.return_value = nullcontext()
+        ex.outputs.get.return_value = None
+        ex.manifests.return_value = {
+            self.key: SimpleNamespace(
+                key=job.release,
+                request=SimpleNamespace(snapshot="c" * 64),
+                plan=SimpleNamespace(attempt_seconds=30),
+            )
+        }
+
+        def operation(role, name):
+            return research_bridge.reconcile(role, ex) if name == "reconcile" else {}
+
+        with (
+            patch.object(View, "read", return_value=SimpleNamespace(status="queued")),
+            patch.object(recovery, "bridge", side_effect=operation),
+        ):
+            for mutation in (
+                "DELETE FROM outbox",
+                "DELETE FROM charges",
+                "UPDATE charges SET elapsed_ms=-1",
+                "UPDATE charges SET started=0",
+                "UPDATE outbox SET sent=1",
+            ):
+                with closing(sqlite3.connect(db)) as handle, handle:
+                    handle.execute(mutation)
+                with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                    recovery.reconcile(node)
+                self.assertEqual(marker.read_bytes(), original)
+                self.assertTrue(service.report(node)["accounting_pending"])
+                db.write_bytes(before)
+            self.assertEqual(recovery.reconcile(node)["status"], "reconciled")
+        self.assertEqual(db.read_bytes(), before)
+        self.assertEqual(record(marker)["history"]["charges"][0], 1)
+        self.assertFalse(cycle.connected(node))
+        ex.outputs.put.assert_not_called()
+
+    def test_ledger_delivery_retry_survives_power_loss_only_with_matching_receipt(self):
+        for point in ("before_summary", "after_summary", "acceptance"):
+            with self.subTest(point=point):
+                self.check_delivery_retry(point)
+
+    def test_pending_delivery_cannot_skip_a_record_or_change_another_request(self):
+        node = self.bound_worker("queued")
+        from fertile_finance.runtime.research.events import Event, Job
+        from fertile_finance.runtime.research.exchange import Exchange
+        from fertile_finance.runtime.research.ledger import Ledger
+        from fertile_finance.runtime.research.storage import Local
+
+        other = "f" * 64
+        self.grant(node, key=other)
+        job = Job("e" * 64, 1, "d" * 64, 2, "candidate", "f" * 64)
+        with closing(Ledger(Exchange.connect(Local(node.root), node.drive, None), None)) as ledger:
+            for key in (self.key, other, self.key):
+                ledger.event(key, Event.claim(job, "b" * 32, 0, int(time.time()), 30, "cpu"))
+        node.account(bind=True, runtime=True)
+        accounting.begin(node, self.key)
+        db = node.root / "charges.sqlite"
+        original = db.read_bytes()
+        with patch.object(recovery, "bridge") as bridge:
+            for index in (2, 3):
+                with closing(sqlite3.connect(db)) as handle, handle:
+                    handle.execute("UPDATE outbox SET sent=1 WHERE id=?", (index,))
+                with self.assertRaisesRegex(Blocked, "account_changed"):
+                    recovery.reconcile(node)
+                self.assertTrue(service.report(node)["accounting_pending"])
+                db.write_bytes(original)
+            bridge.assert_not_called()
+
+    def queued_exchange(self, label):
+        node = self.bound_worker(label)
+        from fertile_finance.core.study_request import Directive
+        from fertile_finance.runtime.research.events import Job
+        from fertile_finance.runtime.research.storage import Local
+
+        self.grant(node, snapshot="synthetic")
+        request = SimpleNamespace(
+            key=self.key, snapshot="synthetic", expires_at=int(time.time()) + 600
+        )
+        job = Job("e" * 64, 1, "d" * 64, 2, "candidate", "f" * 64)
+        manifest = SimpleNamespace(
+            key=job.release, request=request, plan=SimpleNamespace(attempt_seconds=30)
+        )
+        ex = SimpleNamespace(
+            state=Local(node.root),
+            inputs=SimpleNamespace(),
+            outputs=Local(self.base / (label + "-remote")),
+            authorized=Mock(return_value=nullcontext()),
+            manifests=Mock(return_value={self.key: manifest}),
+            directive=Mock(return_value=Directive(0, "active", 1, 2, ())),
+        )
+        return node, ex, manifest, job
+
+    def check_interrupted_delivery(self, node, flush, mutations):
+        db = node.root / "charges.sqlite"
+        prior = record(node.home / "account.json")
+
+        def interrupted():
+            os.chdir(node.home)
+            process.accounting(begin=True, key=self.key, deadline=int(time.time()) + 120)
+            flush()
+            os._exit(77)
+
+        worker = multiprocessing.get_context("fork").Process(target=interrupted)
+        worker.start()
+        worker.join(timeout=10)
+        self.assertEqual(worker.exitcode, 77)
+        service.stop(node)
+        with self.assertRaisesRegex(Blocked, "account_unsealed"):
+            accounting.recover_confirmed(node)
+        original = db.read_bytes()
+        with patch.object(recovery, "bridge") as bridge:
+            for mutation in mutations:
+                with self.subTest(sql=mutation):
+                    with closing(sqlite3.connect(db)) as handle, handle:
+                        handle.execute(mutation)
+                    with self.assertRaisesRegex(Blocked, "account_changed"):
+                        recovery.reconcile(node)
+                    self.assertEqual(record(node.home / "account.json"), prior)
+                    self.assertTrue(service.report(node)["accounting_pending"])
+                    db.write_bytes(original)
+            bridge.assert_not_called()
+        return original
+
+    def test_new_result_retry_matches_the_two_worker_flushes(self):
+        for case in ("slow", "persistent", "fast", "next_failure", "partial"):
+            with self.subTest(case=case):
+                self.check_same_turn(case)
+
+    def test_only_a_failed_intermediate_step_can_retry_before_the_terminal_event(self):
+        for case in ("renewed", "checkpoint", "completed"):
+            with self.subTest(case=case):
+                self.check_same_turn(case)
+
+    def check_same_turn(self, case):
+        node, ex, manifest, job = self.queued_exchange(case)
+        from fertile_finance.runtime.research.events import Event, View
+        from fertile_finance.runtime.research.ledger import Ledger
+
+        start = int(time.time()) - 8
+        claim = Event.claim(job, "b" * 32, 0, start, 6, "cpu")
+        receipt = config.encode({"experiment": job.experiment, "result": {"synthetic": True}})
+        result_key = config.digest(receipt)
+        name = "v2-result-" + result_key + ".json"
+        terminal = "expired" if case == "completed" else "yielded"
+        put = ex.outputs.put
+        begin = accounting.begin
+
+        def starting(*args, **kwargs):
+            with patch.object(time, "time", return_value=start):
+                begin(*args, **kwargs)
+
+        def worker():
+            with (
+                closing(Ledger(ex, None)) as ledger,
+                patch.object(time, "time", return_value=start) as clock,
+            ):
+                ledger.event(self.key, claim)
+                self.assertTrue(ledger.flush(manifest, start))
+                event = claim
+                clock.return_value = start + 2
+                if case == "renewed":
+                    event = event.step("renewed", start + 2, elapsed_ms=2000)
+                else:
+                    ledger.enqueue(self.key, name, receipt)
+                    event = event.step("checkpoint", start + 2, result=result_key, elapsed_ms=2000)
+                    if case == "completed":
+                        ledger.event(self.key, event)
+                        self.assertTrue(ledger.flush(manifest, start + 2))
+                        event = event.step("completed", start + 2, result=result_key)
+                ledger.event(self.key, event)
+                event_name = f"v2-event-{self.key}-{event.key}.json"
+                target = event_name if case in ("renewed", "checkpoint", "completed") else name
+
+                def first(key, data):
+                    if key == target:
+                        raise OSError("first send failed")
+                    put(key, data)
+
+                with patch.object(ex.outputs, "put", side_effect=first):
+                    self.assertFalse(ledger.flush(manifest, start + 2))
+                clock.return_value = now = start + (2 if case == "fast" else 5)
+                ledger.event(self.key, event.step(terminal, now, elapsed_ms=(now - start) * 1000))
+
+                def second(key, data):
+                    if case == "fast":
+                        raise AssertionError("retry before the original delay")
+                    if case == "persistent" or (case == "next_failure" and key == event_name):
+                        raise OSError("second flush failed")
+                    if case == "partial" and key == event_name:
+                        os._exit(77)
+                    put(key, data)
+
+                with patch.object(ex.outputs, "put", side_effect=second):
+                    self.assertEqual(
+                        ledger.flush(manifest, now),
+                        case not in ("fast", "next_failure", "persistent"),
+                    )
+                ledger.account(claim.attempt, 7, 0)
+
+        mutations = []
+        if case in ("slow", "persistent"):
+            mutations = [
+                "UPDATE outbox SET failures=3 WHERE id=2",
+                "UPDATE outbox SET sent=1,failures=2 WHERE id=2",
+                f"UPDATE outbox SET after={start + 3} WHERE id=2",
+                f"UPDATE outbox SET after={start + 300} WHERE id=2",
+                f"UPDATE outbox SET failures=1,after={start + 4} WHERE id=1",
+                f"UPDATE outbox SET failures=1,after={start + 5} WHERE id=3",
+                "UPDATE outbox SET digest='other' WHERE id=3",
+                "UPDATE outbox SET payload=x'7b7d' WHERE id=2",
+                "DELETE FROM outbox WHERE id=4",
+                "UPDATE charges SET state='claimed'",
+                "UPDATE charges SET elapsed_ms=elapsed_ms+1",
+                "UPDATE charges SET gpu_wall_ms=100",
+                "DELETE FROM charges",
+            ]
+            if case == "persistent":
+                mutations.extend(
+                    [
+                        "UPDATE outbox SET sent=1 WHERE id=3",
+                        f"UPDATE outbox SET after={start + 8} WHERE id=2",
+                    ]
+                )
+        if case == "next_failure":
+            mutations = [f"UPDATE outbox SET after={start + 6} WHERE id=3"]
+        with patch.object(accounting, "begin", side_effect=starting):
+            original = self.check_interrupted_delivery(node, worker, mutations)
+
+        def operation(role, operation):
+            return research_bridge.reconcile(role, ex) if operation == "reconcile" else {}
+
+        with (
+            patch.object(View, "read", return_value=SimpleNamespace(status="queued")),
+            patch.object(recovery, "bridge", side_effect=operation),
+            patch.object(ex.outputs, "put", side_effect=AssertionError("unexpected upload")),
+        ):
+            result = ex.outputs.root / name
+            if case in ("slow", "persistent"):
+                if case == "slow":
+                    result.unlink()
+                    with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                        recovery.reconcile(node)
+                result.write_bytes(b"other")
+                with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                    recovery.reconcile(node)
+                result.unlink()
+                if case == "slow":
+                    result.write_bytes(receipt)
+            self.assertEqual(recovery.reconcile(node)["status"], "reconciled")
+        db = node.root / "charges.sqlite"
+        self.assertEqual(db.read_bytes(), original)
+        with closing(sqlite3.connect(db)) as connection:
+            charges = connection.execute("SELECT state,cpu_ms FROM charges").fetchall()
+            self.assertEqual(charges, [(terminal, None if case == "partial" else 7)])
+            self.assertEqual(connection.execute("SELECT count(*) FROM reveals").fetchone(), (0,))
+            rows = connection.execute(
+                "SELECT sent,failures,after FROM outbox ORDER BY id"
+            ).fetchall()
+            retry = len(rows) - 2 if case in ("renewed", "checkpoint", "completed") else 1
+            expected = [(1, 0, 0)] * len(rows)
+            expected[retry] = (1, 1, start + 4)
+            if case in ("persistent", "fast"):
+                expected[1] = (0, 2, start + 9) if case == "persistent" else (0, 1, start + 4)
+            if case in ("persistent", "fast", "partial", "next_failure"):
+                expected[2:] = [(0, 0, 0)] * 2
+            if case == "next_failure":
+                expected[2] = (0, 1, start + 7)
+            self.assertEqual(rows, expected)
+        self.assertFalse(cycle.connected(node))
+        self.assertFalse(service.report(node)["accounting_pending"])
+
+    def test_interrupted_retry_can_only_record_one_timed_failure_at_the_head(self):
+        for case in ("again", "mixed"):
+            with self.subTest(case=case):
+                self.check_retry_backoff(case)
+
+    def check_retry_backoff(self, case):
+        node, ex, manifest, job = self.queued_exchange(case)
+        from fertile_finance.runtime.research.events import Event, View
+        from fertile_finance.runtime.research.ledger import Ledger
+
+        now = int(time.time())
+        claim = Event.claim(job, "b" * 32, 0, now - 5, 30, "cpu")
+        put = ex.outputs.put
+
+        def lost(name, payload):
+            put(name, payload)
+            raise OSError("lost reply")
+
+        with closing(Ledger(ex, None)) as ledger:
+            ledger.event(self.key, claim)
+            with (
+                patch.object(time, "time", return_value=now - 4),
+                patch.object(ex.outputs, "put", side_effect=lost),
+            ):
+                self.assertFalse(ledger.flush(manifest, now - 4))
+            ledger.event(self.key, claim.step("yielded", now - 3))
+            data = config.encode({"synthetic": True})
+            ledger.enqueue(self.key, "v2-result-" + config.digest(data) + ".json", data)
+        node.account(bind=True, runtime=True)
+        first = f"v2-event-{self.key}-{claim.key}.json"
+        row = 1 if case == "again" else 2
+
+        def retry():
+            def offline(name, payload):
+                if name == first and case == "mixed":
+                    return put(name, payload)
+                raise OSError("offline")
+
+            with (
+                closing(Ledger(ex, None)) as ledger,
+                patch.object(ex.outputs, "put", side_effect=offline),
+            ):
+                self.assertFalse(ledger.flush(manifest, int(time.time())))
+
+        original = self.check_interrupted_delivery(
+            node,
+            retry,
+            [
+                f"UPDATE outbox SET failures=failures+1 WHERE id={row}",
+                f"UPDATE outbox SET failures=failures-1 WHERE id={row}",
+                f"UPDATE outbox SET after={now - 5} WHERE id={row}",
+                f"UPDATE outbox SET after={now + 300} WHERE id={row}",
+                f"UPDATE outbox SET sent=1 WHERE id={row}",
+                "UPDATE outbox SET sent=1 WHERE id=3",
+                f"UPDATE outbox SET after={now + 2},failures=1 WHERE id=3",
+                "UPDATE outbox SET payload=x'01' WHERE id=1",
+                "UPDATE charges SET cpu_ms=0",
+            ],
+        )
+        intent = record(node.home / "accounting.json")
+        self.assertEqual(intent["pending"], [1, 1, now - 2])
+        self.assertLessEqual(intent["deadline"] - intent["started"], 120)
+
+        def operation(role, name):
+            return research_bridge.reconcile(role, ex) if name == "reconcile" else {}
+
+        with (
+            patch.object(View, "read", return_value=SimpleNamespace(status="queued")),
+            patch.object(recovery, "bridge", side_effect=operation),
+            patch.object(ex.outputs, "put", side_effect=AssertionError("unexpected send")),
+        ):
+            receipt = ex.outputs.root / first
+            raw = receipt.read_bytes()
+            receipt.write_bytes(b"other")
+            with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                recovery.reconcile(node)
+            receipt.write_bytes(raw)
+            self.assertEqual(recovery.reconcile(node)["status"], "reconciled")
+        db = node.root / "charges.sqlite"
+        self.assertEqual(db.read_bytes(), original)
+        with closing(sqlite3.connect(db)) as handle:
+            rows = handle.execute("SELECT sent,failures FROM outbox ORDER BY id").fetchall()
+            self.assertEqual(
+                rows, [(0, 2), (0, 0), (0, 0)] if row == 1 else [(1, 1), (0, 1), (0, 0)]
+            )
+            self.assertEqual(handle.execute("SELECT state FROM charges").fetchall(), [("yielded",)])
+            self.assertEqual(handle.execute("SELECT count(*) FROM reveals").fetchone(), (0,))
+        self.assertFalse(cycle.connected(node))
+        self.assertFalse(service.report(node)["accounting_pending"])
+
+    def test_retry_before_the_previous_delay_or_on_another_request_is_refused(self):
+        node, ex, manifest, job = self.queued_exchange("early")
+        from fertile_finance.runtime.research.events import Event
+        from fertile_finance.runtime.research.ledger import Ledger
+
+        now = int(time.time())
+        with (
+            closing(Ledger(ex, None)) as ledger,
+            patch.object(ex.outputs, "put", side_effect=OSError("offline")),
+        ):
+            ledger.event(self.key, Event.claim(job, "b" * 32, 0, now, 30, "cpu"))
+            self.assertFalse(ledger.flush(manifest, now + 120))
+            ledger.event("f" * 64, Event.claim(job, "b" * 32, 0, now, 30, "cpu"))
+        node.account(bind=True, runtime=True)
+        accounting.begin(node, self.key)
+        intent = accounting.interrupted(node)
+        db = node.root / "charges.sqlite"
+        original = db.read_bytes()
+        for index in (1, 2):
+            with closing(sqlite3.connect(db)) as handle, handle:
+                handle.execute(
+                    "UPDATE outbox SET failures=failures+1,after=? WHERE id=?",
+                    (int(time.time()) + (4 if index == 1 else 2), index),
+                )
+            with self.assertRaisesRegex(Blocked, "account_changed"):
+                accounting.audit(node, intent)
+            db.write_bytes(original)
+
+    def test_expired_acceptance_needs_the_actual_lease_or_control_and_absent_receipt(self):
+        for case in ("lease", "pause"):
+            with self.subTest(case=case):
+                self.check_expired_acceptance(case)
+
+    def check_expired_acceptance(self, case):
+        node, ex, manifest, job = self.queued_exchange(case)
+        from fertile_finance.core.study_request import Control, Directive
+        from fertile_finance.runtime.research.events import Event, View
+        from fertile_finance.runtime.research.ledger import Ledger
+
+        now = int(time.time())
+        renewed = now - (47 if case == "lease" else 8)
+        claim = Event.claim(job, "b" * 32, 0, renewed - 26, 30, "cpu")
+        with closing(Ledger(ex, None)) as ledger:
+            ledger.event(self.key, claim)
+            event = claim.step("renewed", renewed)
+            ledger.event(self.key, event)
+            for kind in ("checkpoint", "completed"):
+                event = event.step(kind, renewed + 1, result="a" * 64, elapsed_ms=12)
+                ledger.event(self.key, event)
+            self.assertTrue(ledger.flush(manifest, now))
+            event = event.step("accepted", renewed + 1, result="a" * 64)
+            ledger.event(self.key, event)
+            ledger.account(event.attempt, 7, 0)
+        node.account(bind=True, runtime=True)
+        active = ex.directive.return_value
+        change = Control(1, "pause", 0, now)
+        paused = Directive(1, "paused", 1, 2, (change,))
+        if case == "pause":
+            ex.directive.return_value = paused
+
+        def retry():
+            with closing(Ledger(ex, None)) as ledger:
+                self.assertTrue(ledger.flush(manifest, int(time.time())))
+
+        original = self.check_interrupted_delivery(
+            node,
+            retry,
+            [
+                "UPDATE charges SET state='pending_acceptance'",
+                "UPDATE charges SET state='accepted'",
+                "UPDATE charges SET cpu_ms=0",
+                "UPDATE charges SET elapsed_ms=0",
+                "UPDATE outbox SET sent=0 WHERE id=5",
+                "UPDATE outbox SET sent=1 WHERE id=5",
+                "UPDATE outbox SET sent=0 WHERE id=2",
+                "UPDATE outbox SET after=after+1 WHERE id=5",
+            ],
+        )
+
+        def operation(role, name):
+            return research_bridge.reconcile(role, ex) if name == "reconcile" else {}
+
+        with (
+            patch.object(View, "read", return_value=SimpleNamespace(status="queued")),
+            patch.object(recovery, "bridge", side_effect=operation),
+            patch.object(ex.outputs, "put", side_effect=AssertionError("unexpected send")),
+        ):
+            receipt = ex.outputs.root / f"v2-event-{self.key}-{event.key}.json"
+            for data in (config.encode(asdict(event)), b"other"):
+                receipt.write_bytes(data)
+                with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                    recovery.reconcile(node)
+            receipt.unlink()
+            if case == "pause":
+                # The claim itself expired, but the actual renewal did not.
+                for control in (
+                    active,
+                    replace(paused, changes=(replace(change, created=now + 500),)),
+                    replace(paused, changes=(replace(change, observed=(event.key,)),)),
+                ):
+                    ex.directive.return_value = control
+                    with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                        recovery.reconcile(node)
+                ex.directive.return_value = paused
+            self.assertEqual(recovery.reconcile(node)["status"], "reconciled")
+        db = node.root / "charges.sqlite"
+        self.assertEqual(db.read_bytes(), original)
+        with closing(sqlite3.connect(db)) as handle:
+            self.assertEqual(handle.execute("SELECT sent FROM outbox WHERE id=5").fetchone(), (-1,))
+            self.assertEqual(
+                handle.execute("SELECT state,cpu_ms FROM charges").fetchall(), [("expired", 7)]
+            )
+            self.assertEqual(handle.execute("SELECT count(*) FROM reveals").fetchone(), (0,))
+        self.assertFalse(cycle.connected(node))
+        self.assertFalse(service.report(node)["accounting_pending"])
+
+    def check_delivery_retry(self, point):
+        node = self.bound_worker(point)
+        from fertile_finance.runtime.research.events import Event, Job, View
+        from fertile_finance.runtime.research.ledger import Ledger
+        from fertile_finance.runtime.research.storage import Local
+
+        now = int(time.time())
+        self.grant(node, snapshot="synthetic")
+        request = SimpleNamespace(key=self.key, snapshot="synthetic", expires_at=now + 600)
+        job = Job("e" * 64, 1, "d" * 64, 2, "candidate", "f" * 64)
+        manifest = SimpleNamespace(
+            key=job.release, request=request, plan=SimpleNamespace(attempt_seconds=30)
+        )
+        remote = Local(self.base / (point + "-remote"))
+        ex = SimpleNamespace(
+            state=Local(node.root),
+            inputs=SimpleNamespace(),
+            outputs=remote,
+            authorized=Mock(return_value=nullcontext()),
+            manifests=Mock(return_value={self.key: manifest}),
+            directive=Mock(return_value=SimpleNamespace(revision=0)),
+        )
+        event = Event.claim(job, "b" * 32, 0, now, 30, "cpu")
+        accounting.begin(node, self.key)
+        with closing(Ledger(ex, None)) as ledger:
+            ledger.event(self.key, event)
+            if point == "acceptance":
+                for kind in ("checkpoint", "completed"):
+                    event = event.step(kind, now, result="a" * 64)
+                    ledger.event(self.key, event)
+                self.assertTrue(ledger.flush(manifest, now))
+                event = event.step("accepted", now, result="a" * 64)
+                ledger.event(self.key, event)
+                # A lost acceptance is already present before the retry. Even
+                # without admission to new work, Finance can read it back.
+                remote.put(f"v2-event-{self.key}-{event.key}.json", config.encode(asdict(event)))
+            else:
+                real_put = remote.put
+
+                def no_reply(name, payload):
+                    real_put(name, payload)
+                    raise OSError("lost reply")
+
+                with patch.object(remote, "put", side_effect=no_reply):
+                    self.assertFalse(ledger.flush(manifest, now))
+            retry = ledger.db.execute("SELECT after FROM outbox WHERE sent=0").fetchone()[0]
+        accounting.commit(node, accounting.interrupted(node), node.account(runtime=True))
+        confirmed = record(node.home / "account.json")
+        name = f"v2-event-{self.key}-{event.key}.json"
+        snapshot = {p.name: p.read_bytes() for p in remote.root.iterdir()}
+        self.assertEqual(len(snapshot), 4 if point == "acceptance" else 1)
+
+        def replay():
+            os.chdir(node.home)
+            process.accounting(begin=True, key=self.key)
+            with closing(Ledger(ex, None)) as ledger:
+                assert ledger.flush(manifest, max(now, retry))
+            if point == "after_summary":
+
+                def saving(path, value):
+                    save(path, value)
+                    if path == node.home / "accounting.json" and "after" in value:
+                        os._exit(78)
+
+                with patch.object(accounting, "save", side_effect=saving):
+                    process.accounting()
+            os._exit(77)
+
+        worker = multiprocessing.get_context("fork").Process(target=replay)
+        worker.start()
+        worker.join(timeout=10)
+        self.assertEqual(worker.exitcode, 78 if point == "after_summary" else 77)
+        self.assertEqual(record(node.home / "account.json"), confirmed)
+        self.assertTrue(service.report(node)["accounting_pending"])
+        db = node.root / "charges.sqlite"
+        original = db.read_bytes()
+        service.stop(node)
+
+        def operation(role, name):
+            return research_bridge.reconcile(role, ex) if name == "reconcile" else {}
+
+        with (
+            patch.object(View, "read", return_value=SimpleNamespace(status="queued")),
+            patch.object(recovery, "bridge", side_effect=operation),
+            patch.object(remote, "put", side_effect=AssertionError("unexpected upload")),
+        ):
+            if point == "after_summary":
+                accounting.recover_confirmed(node)
+            else:
+                with self.assertRaisesRegex(Blocked, "account_unsealed"):
+                    accounting.recover_confirmed(node)
+                (remote.root / name).unlink()
+                with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                    recovery.reconcile(node)
+                (remote.root / name).write_bytes(b"other")
+                with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                    recovery.reconcile(node)
+                (remote.root / name).write_bytes(snapshot[name])
+                mutations = [
+                    "UPDATE outbox SET failures=failures+1",
+                    "UPDATE outbox SET after=after+1",
+                    "UPDATE outbox SET sent=-1",
+                    "UPDATE charges SET state='expired'",
+                    "UPDATE charges SET cpu_ms=0",
+                ]
+                if point == "acceptance":
+                    mutations.append("UPDATE outbox SET sent=0 WHERE id=1")
+                for sql in mutations:
+                    with closing(sqlite3.connect(db)) as handle, handle:
+                        handle.execute(sql)
+                    with self.assertRaisesRegex(Blocked, "account_changed"):
+                        recovery.reconcile(node)
+                    self.assertTrue(service.report(node)["accounting_pending"])
+                    self.assertEqual(record(node.home / "account.json"), confirmed)
+                    db.write_bytes(original)
+                self.assertEqual(recovery.reconcile(node)["status"], "reconciled")
+
+        self.assertFalse(cycle.connected(node))
+        self.assertFalse(service.report(node)["accounting_pending"])
+        self.assertEqual(db.read_bytes(), original)
+        self.assertEqual({p.name: p.read_bytes() for p in remote.root.iterdir()}, snapshot)
+        with closing(sqlite3.connect(db)) as handle:
+            self.assertEqual(handle.execute("SELECT count(*) FROM charges").fetchone()[0], 1)
+            self.assertEqual(handle.execute("SELECT count(*) FROM reveals").fetchone()[0], 0)
+            self.assertEqual(
+                handle.execute("SELECT count(*) FROM outbox WHERE sent<>1").fetchone()[0], 0
+            )
+        self.assertEqual(
+            record(node.home / "account.json"), node.account(runtime=True, strict=True)
+        )
+
+    def test_initialization_replays_only_same_transaction_across_atomic_renames(self):
+        ctx = multiprocessing.get_context("fork")
+        for target in ("initializing.json", ".role-volume", "policy.json", "profile.json"):
+            for before in (True, False):
+                label = f"init-{target}-{before}"
+                root = self.mkdir(f"volume-{label}")
+                args = self.args("worker", label, ["--offline-host", "--root", str(root)])
+
+                def crash():
+                    replace_file = Path.replace
+
+                    def interrupted(path, dest):
+                        if dest.name == target and before:
+                            os._exit(77)
+                        result = replace_file(path, dest)
+                        if dest.name == target:
+                            os._exit(77)
+                        return result
+
+                    with patch.object(Path, "replace", interrupted):
+                        initialize(args)
+
+                p = ctx.Process(target=crash)
+                p.start()
+                p.join(timeout=8)
+                self.assertEqual(p.exitcode, 77)
+                with self.assertRaises(Blocked):
+                    initialize(self.args("worker", label, ["--offline-host"]))
+                if before and target in (".role-volume", "initializing.json"):
+                    directory = root if target == ".role-volume" else args.home
+                    (stage,) = list(directory.glob(".initial-*"))
+                    original = stage.read_bytes()
+                    stage.write_bytes(b"other")
+                    with self.assertRaisesRegex(Blocked, "initialization_conflict"):
+                        initialize(args)
+                    self.assertEqual(stage.read_bytes(), b"other")
+                    stage.write_bytes(original)
+                    foreign = directory / "another-history"
+                    foreign.write_bytes(b"preserve")
+                    with self.assertRaisesRegex(Blocked, "not_empty"):
+                        initialize(args)
+                    self.assertEqual(foreign.read_bytes(), b"preserve")
+                    foreign.unlink()
+                initialize(args)
+                initialize(args)
+                load(args.home).locations()
+                for directory in (args.home, root):
+                    self.assertFalse(list(directory.glob(".initial-*")))
+
+    def replica(self, label):
+        home = self.base / label
+        args = self.args(
+            "evaluator",
+            label,
+            [
+                "--signals",
+                str(home / "signals.json"),
+                "--source",
+                str(self.mkdir(label + "-source")),
+                "--replica",
+                "--coordination",
+                str(self.mkdir(label + "-coordination")),
+            ],
+        )
+        initialize(args)
+        node = load(home)
+        self.config(node)
+        self.grant(node)
+        self.allow(node)
+        return node
+
+    def test_pre_candidate_replica_accepts_empty_prefix_but_never_unwitnessed_exposure(self):
+        node = self.replica("early")
+        (node.root / "observations").write_bytes(b"synthetic")
+        snapshot = self.backups / "pre-final"
+        recovery.archive(node, "backup", snapshot, self.anchor)
+        target = self.replica("target")
+        recovery.archive(target, "restore", snapshot, self.anchor)
+        inbox = target.projection / "research-v2/requests.sqlite"
+        ex = Mock()
+        ex.inputs = SimpleNamespace()
+        ex.outputs = SimpleNamespace()
+        ex.authorized.return_value = nullcontext()
+        request = SimpleNamespace(snapshot="c" * 64)
+        ex.manifests.return_value = {self.key: SimpleNamespace(request=request)}
+        ex.directive.return_value = SimpleNamespace(revision=1, state="paused")
+        api = Mock()
+        api.View.read.return_value = SimpleNamespace(status="paused")
+        api.latest.return_value = None
+
+        def operation(role, name):
+            return research_bridge.reconcile(role, ex) if name == "reconcile" else {}
+
+        with (
+            patch.object(research_bridge, "research", return_value=api),
+            patch.object(recovery, "bridge", side_effect=operation),
+        ):
+            inbox.touch()
+            with self.assertRaisesRegex(Blocked, "restored_history_changed"):
+                recovery.reconcile(target)
+            inbox.unlink()
+            ex.records.return_value = {
+                "other": {"cohort": "other", "partition": "test", "after": 1, "through": 2}
+            }
+            with self.assertRaisesRegex(Blocked, "exposure_conflict"):
+                recovery.reconcile(target)
+            ex.records.return_value = {}
+            self.assertEqual(recovery.reconcile(target)["status"], "reconciled")
+            self.assertFalse(inbox.exists())
+            self.assertFalse((target.root / "charges.sqlite").exists())
+            self.assertFalse(cycle.connected(target))
+
+    def test_declared_replica_projection_cannot_disappear(self):
+        node = self.replica("original")
+        with closing(sqlite3.connect(node.projection / "research-v2/requests.sqlite")) as db, db:
+            db.execute("CREATE TABLE controls(id INTEGER)")
+        snapshot = self.backups / "declared"
+        recovery.archive(node, "backup", snapshot, self.anchor)
+        target = self.replica("recovered")
+        recovery.archive(target, "restore", snapshot, self.anchor)
+        (target.projection / "research-v2/requests.sqlite").unlink()
+        with patch.object(recovery, "bridge") as bridge:
+            with self.assertRaisesRegex(Blocked, "restored_history_changed"):
+                recovery.reconcile(target)
+            bridge.assert_not_called()
+        self.assertTrue(service.report(target)["reconciliation_required"])
+
+    def test_cli_never_echoes_inputs(self):
+        marker = "RESEARCH_UNTRUSTED_ARG"
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                ROOT / "scripts/research_service.py",
+                "init",
+                "--home",
+                self.base,
+                "--role",
+                marker,
+            ],
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn(marker.encode(), result.stdout + result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

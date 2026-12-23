@@ -1,9 +1,11 @@
 """Build once from the accepted deployment and native receipts, never from a mutable ref."""
 
 import argparse
+from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,7 +15,7 @@ import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_control as protocol
-from release_identity import digest, require
+from release_identity import COMMIT, digest, require
 import release_notices
 import release_wheels
 
@@ -140,6 +142,50 @@ def registry_coverage(security):
         )
 
 
+# Match the pinned Finance tag grammar. Only selected releases carry a
+# published_at timestamp. GitHub drafts and unrelated rows are never snapshots.
+PREVIEW_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+-?(?:rc|alpha|beta)\.?[0-9]+")
+PUBLISHED_AT = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:[0-5]\d)",
+    re.ASCII | re.IGNORECASE,
+)
+
+
+def valid_publication_time(value):
+    if not isinstance(value, str) or not PUBLISHED_AT.fullmatch(value):
+        return False
+    try:
+        datetime.fromisoformat(value.upper())
+    except ValueError:
+        return False
+    return True
+
+
+def validate_upstream(upstream):
+    # The pinned Finance script always queries both endpoints. It omits
+    # preview only when the recent releases contain no matching prerelease.
+    for key in ("pinned", "stable", "preview"):
+        if key == "preview" and key not in upstream:
+            continue
+        snapshot = upstream.get(key)
+        tags = PREVIEW_TAG if key == "preview" else protocol.VERSION
+        require(
+            isinstance(snapshot, dict)
+            and isinstance(snapshot.get("tag"), str)
+            and snapshot["tag"].isascii()
+            and tags.fullmatch(snapshot["tag"])
+            and isinstance(snapshot.get("commit"), str)
+            and COMMIT.fullmatch(snapshot["commit"])
+            and (
+                key == "pinned"
+                or isinstance(snapshot.get("diff"), dict)
+                and valid_publication_time(snapshot.get("published_at"))
+            )
+            and (key != "preview" or snapshot.keys() == upstream["stable"].keys()),
+            f"invalid upstream {key} snapshot",
+        )
+
+
 def audit_summary(folder, identity):
     def report(name):
         return json.loads((folder / (name + ".json")).read_bytes())
@@ -156,6 +202,7 @@ def audit_summary(folder, identity):
             "withdrawals differ from scanner output",
         )
     upstream = report("upstream")
+    validate_upstream(upstream)
     finance = report("finance-rustsec")["vulnerabilities"]["list"]
     require(
         upstream["pinned"]["commit"] == identity["nautilus_commit"]
@@ -172,7 +219,12 @@ def audit_summary(folder, identity):
         "security": security,
         "finance_advisories": sorted({item["advisory"]["id"] for item in finance}),
         "adverse": report("uv-audit")["adverse_statuses"],
-        "upstream": {k: upstream[k] for k in ("pinned", "stable", "preview", "auto_upgrade")},
+        "upstream": {
+            "pinned": upstream["pinned"],
+            "stable": upstream["stable"],
+            "preview": upstream.get("preview"),
+            "auto_upgrade": upstream["auto_upgrade"],
+        },
     }
 
 

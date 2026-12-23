@@ -20,6 +20,7 @@ bash scripts/dev.sh doctor frontend
 | --- | --- | --- |
 | `setup-frontend` | 只检出 frontend，安装锁定的 Node.js、pnpm，执行 `pnpm install --frozen-lockfile`。不调用 apt，不安装 Rust 和 PostgreSQL。 | `$FERTILE_ROOT/frontend-env.sh` |
 | `setup-finance` | 检出 finance 和嵌套的 Nautilus 源码，使用研究工具链，预取 Cargo 依赖，构建并验证源码 wheel，在同一虚拟环境同步 `research` 组，另装静态检查工具。 | `$FERTILE_ROOT/finance-env.sh` |
+| `setup-research-node` | 使用锁定的 Finance 源码与交易日历依赖准备[独立计算节点](../deploy/research-service.md)，安装 rclone。执行 `doctor research-node` 离线诊断。无需 apt、sudo、Nautilus、Web 或账户。 | `$FERTILE_ROOT/research-node-env.sh` |
 | `setup-colab` | 只检出 finance，独立准备控制端的 Python、官方 Colab CLI 和 rclone。无需 apt、sudo 或 Nautilus 源码。 | `$FERTILE_ROOT/colab-env.sh` |
 | `setup` | 检出三个子模块和 Nautilus，运行完整 bootstrap，准备前端、Finance 研究依赖、Web 的 Cargo 依赖、rustfmt、Clippy、Supervisor、PyYAML 和静态检查工具。 | `$FERTILE_ROOT/dev-env.sh` |
 

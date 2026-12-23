@@ -28,6 +28,8 @@ API 的队列数据库同时承载作业、策略登记和回放输入快照。w
 
 `ro` 与 `rw` 声明进程的预期读写归属。systemd 使用声明路径生成 `RequiresMountsFor`，核对为这些目录提供存储的文件系统。可选数据子目录可以尚未生成。实际访问沿用宿主文件系统权限。单服务热升级的兼容检查要求 `after` 和卷布局一致，卷布局变化属于整栈维护范围。[热升级边界](hot-upgrade.md#升级与兼容回退)
 
+[双机研究服务](research-service.md)是独立用户可选的本地调度，默认禁用。它不继承下列核心服务环境。启用前核对收件箱、输入、审批、时钟和交换区权限。
+
 使用[研究计划](../docs/distributed-research.md#只在批准环境启用实际输入)前，核对 `FERTILE_RESEARCH_ROOT` 是获准的本地绝对目录并确认挂载就绪。首次安装会在新建的默认研究根内准备 `research-v2`。自定义或已有目录需预建此独立子目录，由 API 运行身份持有，权限为 `0700`，不得使用符号链接。只在此子目录允许 API 写入收件箱及 SQLite 辅助文件。研究根和行情分区仍按只读提供，旧回测 worker 不获得写权限。单独挂载收件箱时依照服务清单重新生成 systemd 依赖。首次引入或回退这个卷均须整栈维护。通用快照不包含该目录，按[备份与恢复边界](../ops/backup.md#数据与位置)核对。
 
 [服务清单](services.yaml)的 `research_tools` 列出与当前制品一起交付的受控入口。它们不随 `fertile.target` 启动。资料发布见[研究与战绩](../docs/configuration.md#研究与战绩)。宏观入口以 `FINANCE_PYTHON="$bundle/runtime/venv/bin/python" "$bundle/finance/scripts/finance-macro" --help` 查看。固定 `bundle=$(readlink -f "${FERTILE_ROOT:-/var/lib/fertile}/current")` 后按同一目录运行 `"$bundle/runtime/venv/bin/python" -I -B "$bundle/fertile/scripts/research.py" --release "$bundle" demo`，应看到 `simulation`。发布核对源文件、命令权限、`pyarrow`、`tzdata`、`exchange-calendars` 和 `apsw`。研究工具不得复用主机页凭据。

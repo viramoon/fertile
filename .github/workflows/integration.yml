@@ -72,11 +72,14 @@ jobs:
           fi
           python3 -B tests/t3c_contract_test.py
           python3 -B tests/research_launcher_test.py
+          python3 -I -B tests/research_service_test.py
           python3 -B tests/component_guard_test.py
           source deploy/toolchain.env
           test "$(git -C finance/vendor/nautilus_trader rev-parse HEAD)" = "$NAUTILUS_COMMIT"
       - name: Verify isolated Colab tools and synthetic research without Google access
         run: bash tests/colab-setup.sh
+      - name: Verify isolated research node and calendar without an account
+        run: bash tests/research-node-setup.sh
       - name: Prepare disposable runner
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc

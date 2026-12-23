@@ -501,6 +501,60 @@ class HealthwatchTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "public_origin must be an HTTPS origin"):
                     watch.settings(self.root)
 
+    def test_research_export_reads_real_journal_without_transferring_service_details(self):
+        import research_signal_export as export
+
+        samples = self.root / "logs/healthwatch/samples.jsonl"
+        approval = self.root / "secrets/monitor.json"
+        shared = self.root / "signals"
+        shared.mkdir()
+        shared.chmod(0o2750)
+        instant = watch.now()
+        permit = {
+            "schema": "research-monitor.v1", "profile": "development", "authorized": True,
+            "expires_at": int(instant.timestamp()) + 600, "max_age": 60, "max_feed_age_ms": 240000,
+        }
+        approval.write_text(json.dumps(permit))
+        approval.chmod(0o600)
+        with serving() as local:
+            address = f"http://127.0.0.1:{local.server_port}/healthz/ready"
+            rows = {
+                name: {"enabled": True, "ready_url": address, "ready": 200,
+                       "state": "RUNNING", "pid": 123}
+                for name in ("finance-api", "finance-collector")
+            }
+            for name in ("ib-gateway", "finance-live-decision", "finance-accounts"):
+                rows[name] = {"enabled": False, "state": "disabled"}
+            checks = watch.service_checks({"supervisor": "RUNNING", "services": rows})
+            checks["healthwatch:runtime"] = watch.result("ok", "sample recorded")
+            checks["market:fresh"] = watch.market(rows, timeout=1)
+            watch.append_records(samples, [{
+                "timestamp": watch.iso(instant), "interval_seconds": 30, "checks": checks,
+            }])
+        before = samples.read_bytes()
+        with patch.object(export, "active", return_value=False), patch.object(export, "clock_error", return_value=0):
+            self.assertTrue(export.refresh(shared, approval, samples))
+            value = json.loads((shared / "signals.json").read_bytes())
+            self.assertEqual(value["schema"], "research-signals.v2")
+            self.assertEqual(value["feed_age_ms"], 120000)
+            self.assertEqual(value["observed"], int(instant.timestamp()))
+            self.assertNotIn("checks", value)
+            self.assertNotIn("source", value)
+            self.assertNotIn("pid", value)
+            with patch.object(export, "clock_error", side_effect=export.Blocked("clock_unsynchronized")):
+                self.assertFalse(export.refresh(shared, approval, samples))
+                self.assertEqual(json.loads((shared / "signals.json").read_bytes())["reason"], "clock_unsynchronized")
+        self.assertEqual(samples.read_bytes(), before)
+        # The installed entry point must replace any previously valid grant by
+        # a veto if the independent business permission is removed.
+        approval.unlink()
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", export.__file__, "--samples", samples, "--approval", approval,
+             "--output", shared], capture_output=True, timeout=10,
+        )
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (2, b"", b""))
+        self.assertFalse(json.loads((shared / "signals.json").read_bytes())["authorized"])
+
     def test_market_age_missing_endpoint_and_disabled_collector(self):
         with serving() as api:
             rows = {"finance-api": {"enabled": True, "state": "RUNNING",

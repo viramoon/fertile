@@ -23,6 +23,8 @@ export RUNNER_TEMP="$HOME/tmp" EVIDENCE="$HOME/evidence"
 mkdir "$RUNNER_TEMP" "$EVIDENCE"
 commit=$(git rev-parse HEAD)
 test "$commit" = "$GITHUB_SHA"
+python3 -ISB tests/candidate_audit.py verify /audit
+cat /audit/{upstream,security}.md
 python3 -I -B scripts/approved_wheels.py verify --directory /native
 python3 -B tests/release_delivery_test.py -v
 bash scripts/check-submodules.sh
@@ -37,8 +39,6 @@ bash scripts/setup-supervisor.sh
 for directory in finance web finance/vendor/nautilus_trader; do
   (cd "$directory" && cargo fetch --locked --target x86_64-unknown-linux-gnu)
 done
-bash finance/scripts/nautilus-audit.sh "$EVIDENCE/audit"
-cat "$EVIDENCE/audit/"{upstream,security}.md
 bash scripts/contract-diff.sh --check
 bash tests/contract-drift.sh
 bash tests/finance-f12.sh
@@ -105,9 +105,10 @@ with open("deploy/nautilus-wheel.json") as pin, open(sys.argv[1]) as comparison:
     if json.load(pin)["result_sha256"] != json.load(comparison)["result_sha256"]:
         raise SystemExit("independent Finance and integrated results differ")
 PY
+python3 -ISB tests/candidate_audit.py verify /audit
 "$common/cache/finance/venv/bin/python" -I -B scripts/release_bundle.py \
     --root "$common" --wheel-dir /native/nautilus-release \
-    --comparison "$EVIDENCE/accepted.json" --audit "$EVIDENCE/audit" --output /output/candidate
+    --comparison "$EVIDENCE/accepted.json" --audit /audit --output /output/candidate
 mkdir "$HOME/standalone"
 tar --zstd -xf /output/candidate/nautilus-source.tar.zst -C "$HOME/standalone"
 FINANCE_BUILD_ROOT="$HOME/library-validation" bash "$HOME/standalone/scripts/rebuild-nautilus.sh" --check
