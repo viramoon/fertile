@@ -69,7 +69,7 @@ source "$FERTILE_ROOT/colab-env.sh"
 )
 ```
 
-最后一行应有 `cpu_verified` 和 `"trials": 4`。真实操作请按[锁定的 finance 研究手册](https://github.com/viramoon/finance/blob/7f75f6f6ac8e9ffc685c9241db4551a8d393ab07/docs/colab-research.md)单独配置持久控制目录，并手动完成 Google 授权、专用 Drive 目录权限和预算核对。仅发布获批的 Parquet 时需要发布端的 PyArrow，可使用现有 finance 锁定环境。GPU 研究要求临时机预装计划指定的 PyTorch 和 CUDA。控制端安装不会引入这两类可选依赖。
+最后一行应有 `cpu_verified` 和 `"trials": 4`。真实操作请按[锁定的 finance 研究手册](https://github.com/viramoon/finance/blob/6a1dc1f911d2dbf8e5a738a466be3ec00a998da6/docs/colab-research.md)单独配置持久控制目录，并手动完成 Google 授权、专用 Drive 目录权限和预算核对。仅发布获批的 Parquet 时需要发布端的 PyArrow，可使用现有 finance 锁定环境。GPU 研究要求临时机预装计划指定的 PyTorch 和 CUDA。控制端安装不会引入这两类可选依赖。
 
 ### 构建与启动
 

@@ -96,9 +96,9 @@ sequenceDiagram
 | 留出有有效观察但还不够一个冻结窗口 | 独立核验后可以是 `complete`。查看 `event_finding` 和有效观察数，`score` 为空，页面显示「观察不足，未评分」。 |
 | 有效留出观察恰好满窗或更多 | 独立核验后查看 `event_finding.score` 及报告，不能由滚动评分推断独立显著性。 |
 
-核对同一修订的 `cost_bps`、`event_finding.mean_net_return` 和 `score`，保留十进制原文和指数。以盘中方向为例，整窗费用只扣一次，费后严格为正才算命中。多笔收益接近抵消时，按[原始净额与入场价](https://github.com/viramoon/finance/blob/7f75f6f6ac8e9ffc685c9241db4551a8d393ab07/docs/math-index.md#事件预测和修订)求均值，最后才舍入。对照 [Web 临界值样例](https://github.com/viramoon/web/blob/d4ba98a666bd40ab7f4b7804bce8099efaef3a6a/docs/studies.md#复核费用临界值)与[页面读数](https://github.com/viramoon/frontend/blob/65e672fb55d601d357ebeadf6c5a499b105ed764/RUNBOOK.md#核对事件费用观察和结论)。真实事件中，评分或平均费后收益任一有值且非正，即构成反证。未评分时仍核对适用的净收益。遇到 `unresolved_mean` 时保留原尝试，不能填零或沿用旧报告。
+核对同一修订的 `cost_bps`、`event_finding.mean_net_return` 和 `score`，保留十进制原文和指数。以盘中方向为例，整窗费用只扣一次，费后严格为正才算命中。多笔收益接近抵消时，按[原始净额与入场价](https://github.com/viramoon/finance/blob/6a1dc1f911d2dbf8e5a738a466be3ec00a998da6/docs/math-index.md#事件预测和修订)求均值，最后才舍入。对照 [Web 临界值样例](https://github.com/viramoon/web/blob/ecbe27103390a4363d374017cbd3fef644f8b26e/docs/studies.md#复核费用临界值)与[页面读数](https://github.com/viramoon/frontend/blob/0744508c27097a7ffc244641a9f6be3b7b51f868/RUNBOOK.md#核对事件费用观察和结论)。真实事件中，评分或平均费后收益任一有值且非正，即构成反证。未评分时仍核对适用的净收益。遇到 `unresolved_mean` 时保留原尝试，不能填零或沿用旧报告。
 
-更新七个事件模板共用的工作包后，按[同版重启和复核](https://github.com/viramoon/finance/blob/7f75f6f6ac8e9ffc685c9241db4551a8d393ab07/docs/study-evidence.md#重启和复核)核对 `plan.runner` 与 `event_finding.code_sha256`。旧报告保留原始字节和原判定。需要重算时重新核准输入、许可和未揭示的独立留出，编译快照并登记新版本。
+更新七个事件模板共用的工作包后，按[同版重启和复核](https://github.com/viramoon/finance/blob/6a1dc1f911d2dbf8e5a738a466be3ec00a998da6/docs/study-evidence.md#重启和复核)核对 `plan.runner` 与 `event_finding.code_sha256`。旧报告保留原始字节和原判定。需要重算时重新核准输入、许可和未揭示的独立留出，编译快照并登记新版本。
 
 ## 从获准原表到独立报告
 
