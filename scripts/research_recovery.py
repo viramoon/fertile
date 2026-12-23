@@ -34,6 +34,9 @@ from research_service_config import (
 STATE = re.compile(
     r"(?:exchange\.id|observations|charges\.sqlite|(?:replayed|report|week)-[a-f0-9]{64}\.json)"
 )
+EXCHANGE_HISTORY = re.compile(
+    r"(?:charges\.sqlite(?:-wal|-shm|-journal)?|(?:verified|replayed|report)-[0-9a-f]{64}\.json)"
+)
 WITNESS = re.compile(r"v[23]-[a-z0-9-]{1,153}\.json(?:\.seen)?")
 INBOX = Path("inbox/requests.sqlite")
 
@@ -105,11 +108,19 @@ def check_witness_names(names, bound):
     )
 
 
+def check_unbound(paths):
+    # Preflight observations and inbox registrations can precede exchange
+    # creation. Even an unarchived verification cache or sidecar proves use.
+    check(not any(EXCHANGE_HISTORY.fullmatch(path.name) for path in paths), "witness_incomplete")
+
+
 def witness_names(role):
     cache = role.root / "witness"
     bound = os.path.lexists(role.root / "exchange.id")
-    if not bound and not os.path.lexists(cache):
-        return set()
+    if not bound:
+        check_unbound(role.root.iterdir())
+        if not os.path.lexists(cache):
+            return set()
     try:
         info = private(cache, directory=True)
         check(info.st_mode & 0o500 == 0o500, "witness_unavailable")
@@ -134,6 +145,7 @@ def sealed_witnesses(data):
         check(type(count) is int and count == len(names), "witness_incomplete")
     else:
         check(count is None, "witness_incomplete")
+        check_unbound(map(Path, files))
     return names
 
 

@@ -147,6 +147,14 @@ class Boundary(unittest.TestCase):
         self.grant(node)
         return node
 
+    def local_exchange(self, node):
+        sys.path.insert(0, str(ROOT / "finance/python"))
+        self.addCleanup(sys.path.pop, 0)
+        from fertile_finance.runtime.research.exchange import Exchange
+        from fertile_finance.runtime.research.storage import Local
+
+        return Exchange.connect(Local(node.root), None, self.base / "isolated-exchange")
+
     def test_scoped_cli_requires_an_explicit_phase_and_verify_is_not_a_stop(self):
         args = ["--release", str(self.release)]
         for invalid in (
@@ -904,6 +912,105 @@ class Boundary(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "release_identity"):
             initialize(self.args("worker", "another", ["--offline-host"]))
 
+    def test_losing_both_exchange_markers_cannot_displace_a_trusted_checkpoint(self):
+        node = self.bound_worker("original")
+        original = self.backups / "trusted"
+        damaged = self.backups / "damaged"
+        recovery.archive(node, "backup", original, self.anchor)
+        binding = node.home / "checkpoint.json"
+        seal = self.anchor.read_bytes(), binding.read_bytes()
+        for name in ("exchange.id", "witness"):
+            (node.root / name).rename(self.base / name)
+        with self.assertRaisesRegex(Blocked, "witness_incomplete"):
+            recovery.archive(node, "backup", damaged, self.anchor)
+        self.assertEqual((self.anchor.read_bytes(), binding.read_bytes()), seal)
+        self.assertFalse(damaged.exists() or (node.home / "backup.json").exists())
+        self.assertFalse((node.root / "exchange.id").exists() or (node.root / "witness").exists())
+        target = self.make(label="spare")
+        result = recovery.archive(target, "restore", original, self.anchor)
+        self.assertEqual(result["status"], "reconciliation_required")
+        self.assertEqual(
+            (target.root / "exchange.id").read_bytes(), (self.base / "exchange.id").read_bytes()
+        )
+        with closing(sqlite3.connect(target.root / "charges.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT transferred FROM inputs").fetchall(), [(5,)])
+        self.assertFalse(cycle.connected(target))
+
+    def test_unbound_ledger_sidecars_and_review_history_block_backup_and_old_manifests(self):
+        node, target = self.make(), self.make(label="other")
+        snapshot = self.backups / "new"
+        (node.root / "observations").write_bytes(b"preflight")
+        prior = self.backups / "prior"
+        recovery.archive(node, "backup", prior, self.anchor)
+        history = record(prior / "history.json")
+        trusted = self.anchor.read_bytes()
+        for name in (
+            "charges.sqlite",
+            "charges.sqlite-wal",
+            "charges.sqlite-shm",
+            "charges.sqlite-journal",
+            f"verified-{self.key}.json",
+            f"replayed-{self.key}.json",
+            f"report-{self.key}.json",
+        ):
+            with self.subTest(name=name):
+                artifact = node.root / name
+                artifact.write_bytes(b"synthetic")
+                with self.assertRaisesRegex(Blocked, "witness_incomplete"):
+                    recovery.archive(node, "backup", snapshot, self.anchor)
+                self.assertFalse(snapshot.exists() or (node.home / "backup.json").exists())
+                self.assertEqual(self.anchor.read_bytes(), trusted)
+                # Construct a separately sealed legacy fixture. A valid digest
+                # does not turn an unbound ledger into a pristine root.
+                legacy = self.mkdir(f"old/{name}/snapshot")
+                shutil.copytree(prior / "state", legacy / "state")
+                member = legacy / "state" / name
+                artifact.rename(member)
+                data = {
+                    **history,
+                    "files": {**history["files"], f"state/{name}": recovery.fingerprint(member)},
+                }
+                manifest = legacy / "history.json"
+                anchor = self.anchor.with_name(f"old-{name}")
+                for with_count in (True, False):
+                    if not with_count:
+                        del data["witness_files"]
+                    save(manifest, data)
+                    save(anchor, {"latest": recovery.fingerprint(manifest)[1]})
+                    with self.assertRaisesRegex(Blocked, "witness_incomplete"):
+                        recovery.archive(target, "restore", legacy, anchor)
+                    self.assertFalse((target.home / "recovery.json").exists())
+                    self.assertFalse((target.root / "observations").exists())
+
+    def test_unbound_initial_measurement_week_input_and_inbox_need_no_exchange(self):
+        for role in ("worker", "publisher"):
+            node = self.make(role, f"original-{role}")
+            target = self.make(role, f"other-{role}")
+            snapshot = self.backups / role
+            anchor = self.anchor.with_name(role)
+            if role == "worker":
+                (node.root / "witness").mkdir()
+                (node.root / f"part-{self.key}.bin").write_bytes(b"synthetic input")
+                with self.assertRaisesRegex(Blocked, "no_history"):
+                    recovery.archive(node, "backup", snapshot, anchor)
+                (node.root / "observations").write_bytes(b"measurement")
+                (node.root / f"week-{self.key}.json").write_bytes(b"{}")
+                expected = {"state/observations", f"state/week-{self.key}.json"}
+            else:
+                inbox = node.registry / "research-v2/requests.sqlite"
+                with closing(sqlite3.connect(inbox)) as db, db:
+                    db.execute("CREATE TABLE requests(digest TEXT)")
+                expected = {"inbox/requests.sqlite"}
+            recovery.archive(node, "backup", snapshot, anchor)
+            history = record(snapshot / "history.json")
+            self.assertEqual(set(history["files"]), expected)
+            self.assertIsNone(history["witness_files"])
+            recovery.archive(target, "restore", snapshot, anchor)
+            self.assertFalse((target.root / "witness").exists())
+            self.assertFalse((target.root / "exchange.id").exists())
+            self.local_exchange(node)
+            self.assertTrue((node.root / "exchange.id").is_file())
+
     def test_cold_backup_never_seals_a_missing_or_incomplete_witness_set(self):
         node = self.make()
         snapshot = self.backups / "history"
@@ -1099,6 +1206,7 @@ class Boundary(unittest.TestCase):
 
     def test_checkpointed_history_backup_restores_only_to_an_empty_role(self):
         role = self.make("evaluator")
+        self.local_exchange(role)
         for path, table in (
             (role.root / "charges.sqlite", "reveals"),
             (role.registry / "research-v2/requests.sqlite", "controls"),
@@ -1114,7 +1222,13 @@ class Boundary(unittest.TestCase):
         recovery.archive(role, "backup", second, self.anchor)
         copied = set(record(second / "history.json")["files"])
         self.assertEqual(
-            copied, {"state/charges.sqlite", "state/observations", "inbox/requests.sqlite"}
+            copied,
+            {
+                "state/charges.sqlite",
+                "state/exchange.id",
+                "state/observations",
+                "inbox/requests.sqlite",
+            },
         )
         target = self.make("evaluator", "replacement")
         with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
@@ -1122,7 +1236,8 @@ class Boundary(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "fresh_role"):
             recovery.archive(role, "restore", second, self.anchor)
         recovery.archive(target, "restore", second, self.anchor)
-        self.assertFalse((target.root / "witness").exists())
+        self.assertTrue((target.root / "witness").is_dir())
+        self.assertEqual(list((target.root / "witness").iterdir()), [])
         for path, table in (
             (target.root / "charges.sqlite", "reveals"),
             (target.registry / "research-v2/requests.sqlite", "controls"),
@@ -1349,6 +1464,7 @@ invoke(SimpleNamespace(home=Path.cwd()),([sys.executable, '-I', '-B', '-c', *sys
 
     def test_spent_checkpoint_cannot_refund_local_charges_or_fork(self):
         original, restored = self.make(), self.make(label="restored")
+        self.local_exchange(original)
         db = original.root / "charges.sqlite"
         with closing(sqlite3.connect(db)) as handle, handle:
             handle.execute("CREATE TABLE charges(id INTEGER)")
@@ -1385,6 +1501,7 @@ invoke(SimpleNamespace(home=Path.cwd()),([sys.executable, '-I', '-B', '-c', *sys
 
     def test_lost_or_altered_recovered_ledger_stays_blocked(self):
         original, restored = self.make(), self.make(label="replacement")
+        self.local_exchange(original)
         db = original.root / "charges.sqlite"
         with closing(sqlite3.connect(db)) as handle, handle:
             handle.execute("CREATE TABLE charges(id INTEGER)")
@@ -1744,6 +1861,7 @@ print("{}")
 
     def test_closed_wal_database_can_be_backed_up_and_restored(self):
         node, other = self.make(), self.make(label="other")
+        self.local_exchange(node)
         with closing(sqlite3.connect(node.root / "charges.sqlite")) as db, db:
             self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
             db.execute("CREATE TABLE charges(id INTEGER)")
