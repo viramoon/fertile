@@ -13,7 +13,7 @@ import tempfile
 import time
 
 import research_account
-from research_account import recover_confirmed
+from research_account import recover_confirmed, reserve_database
 from research_cycle import bridge, connected, connection, stored, wait_idle
 from research_signals import authorization
 from research_service_config import (
@@ -303,35 +303,6 @@ def sealed_databases(data):
     return prefixes
 
 
-def reserve_database(stack, path):
-    # Open only an existing private database. An independent caller of the
-    # registration CLI need not use the role's coordination directory.
-    private(path)
-    for suffix in ("-wal", "-shm", "-journal"):
-        sidecar = Path(str(path) + suffix)
-        if os.path.lexists(sidecar):
-            private(sidecar)
-    try:
-        # ExitStack closes the reservation first. Keep a real read transaction
-        # until then so closing the last writable connection cannot checkpoint
-        # a committed WAL left by an interrupted service and invalidate intent.
-        reader = stack.enter_context(
-            closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0))
-        )
-        db = stack.enter_context(
-            closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0))
-        )
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("PRAGMA query_only=ON")
-        reader.execute("PRAGMA trusted_schema=OFF")
-        reader.execute("BEGIN")
-        reader.execute("SELECT count(*) FROM sqlite_schema").fetchone()
-        return reader
-    except sqlite3.Error:
-        raise Blocked("history_unavailable") from None
-
-
 def check_databases(role, databases, prefixes, *, exact=False):
     check(databases.keys() == prefixes.keys(), "backup_source_changed")
     # A live account may include spending since the last cold point. Neither
@@ -471,6 +442,12 @@ def resume(role, *, commit=False):
         if role.projection:
             locks.enter_context(locked(role.coordination or role.projection / "research-v2"))
         current, active = check_seal(binding, anchor)
+        # History verification itself opens the ledger for recovery. A
+        # previous active turn must retain its pre-rollback evidence limit.
+        if os.path.lexists(role.home / "accounting.json"):
+            check(current == active, "checkpoint_mismatch")
+            with locked(role.home / "active"), ExitStack() as journal:
+                research_account.recover_journal(journal, role, research_account.interrupted(role))
         verify_history(
             role, binding, restored=bool(binding["restored"] and current != active), locks=locks
         )
@@ -831,17 +808,22 @@ def reconcile_account(role):
         stack.enter_context(research_account.custody(role))
         if role.projection:
             stack.enter_context(locked(role.coordination or role.projection / "research-v2"))
-        role.locations()
+        role.volumes()
+        role.account_identity(runtime=True, strict=True)
         allowed = approvals(role)
         ids = role.transport()
         keys = [grant["request"] for grant in allowed]
         with locked(role.home / "active"), locked(role.root):
             intent = research_account.interrupted(role)
+            check(intent["exchange"] == connection(role, ids), "drive_changed")
+            check(intent["request"] in keys, "history_grant_missing")
+            if os.path.lexists(role.root / "charges.sqlite-journal"):
+                authorization(role, keys, ids)
+            with ExitStack() as journal:
+                intent = research_account.recover_journal(journal, role, intent)
             binding = research_account.checkpoint(role)
             if binding:
                 verify_history(role, binding)
-            check(intent["exchange"] == connection(role, ids), "drive_changed")
-            check(intent["request"] in keys, "history_grant_missing")
             current = research_account.audit(role, intent)
             before = {name: fingerprint(source(role, name)) for name in inventory(role)}
             authorization(role, keys, ids)

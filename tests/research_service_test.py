@@ -2883,6 +2883,282 @@ print("{}")
         self.assertFalse((spent.root / ".account").exists())
         self.assertEqual(record(spent.home / "account.json"), original)
 
+    def interrupted_ledger(self, label, *, sealed=False, commit=False):
+        node = self.bound_worker(label)
+        if sealed:
+            anchor = self.anchor.with_name(label)
+            recovery.archive(node, "backup", self.backups / label, anchor)
+            recovery.resume(node, commit=True)
+        with locked(node.root):
+            accounting.begin(node, self.key)
+        path = node.root / "charges.sqlite"
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("delete",))
+            if commit:
+                with db:
+                    db.execute("INSERT INTO inputs(reserved,started) VALUES(8,2)")
+        self.crash_database(
+            path,
+            "INSERT INTO development_cache VALUES(printf('%.*c',180000,'x'),3,4)",
+        )
+        journal = node.root / "charges.sqlite-journal"
+        self.assertGreater(journal.stat().st_size, 512)
+        self.assertNotEqual(journal.read_bytes()[:8], bytes(8))
+        return node
+
+    def test_pending_hot_ledger_recovers_on_service_and_stopped_paths(self):
+        for sealed in (False, True):
+            for operation in ("backup", "doctor", "start", "tick", "reconcile"):
+                with self.subTest(sealed=sealed, operation=operation):
+                    label = f"{operation}-{int(sealed)}"
+                    node = self.interrupted_ledger(label, sealed=sealed)
+                    original = record(node.home / "account.json")
+                    with (
+                        patch.object(cycle, "bridge"),
+                        patch.object(cycle, "select", return_value="idle"),
+                        patch.object(
+                            recovery, "bridge", return_value={"status": "reconciled"}
+                        ),
+                    ):
+                        if operation == "backup":
+                            result = recovery.archive(
+                                node,
+                                operation,
+                                self.backups / (label + "-new"),
+                                self.anchor.with_name(label),
+                            )
+                            self.assertEqual(result["status"], "backed_up")
+                        elif operation == "doctor":
+                            self.assertEqual(cycle.qualify(node)["status"], "ready")
+                        elif operation == "start":
+                            service.enable(node, True)
+                            self.assertTrue(cycle.connected(node))
+                            service.stop(node)
+                        elif operation == "tick":
+                            save(
+                                node.home / "enabled.json",
+                                {
+                                    "enabled": True,
+                                    "mode": "foreground",
+                                    "exchange": cycle.connection(node, self.ids),
+                                },
+                            )
+                            self.assertEqual(cycle.cycle(node)["status"], "idle")
+                            service.stop(node)
+                        else:
+                            self.assertEqual(
+                                recovery.reconcile(node)["status"], "reconciled"
+                            )
+                    self.assertFalse(cycle.connected(node))
+                    self.assertFalse((node.root / "charges.sqlite-journal").exists())
+                    self.assertFalse((node.home / "accounting.json").exists())
+                    self.assertEqual(node.account(runtime=True, strict=True), original)
+                    self.assertEqual(record(node.home / "account.json"), original)
+
+    def test_journal_recovery_requires_intent_identity_locks_and_authority(self):
+        node = self.interrupted_ledger("held", sealed=True)
+        pending = node.home / "accounting.json"
+        account = node.home / "account.json"
+        anchor = self.anchor.with_name("held")
+        ledger = node.root / "charges.sqlite"
+        journal = node.root / "charges.sqlite-journal"
+        original = record(pending)
+        files = [pending, account, anchor, ledger, journal]
+        prior = [p.read_bytes() for p in files]
+
+        def unchanged():
+            self.assertEqual([p.read_bytes() for p in files], prior)
+            self.assertFalse(cycle.connected(node))
+
+        self.assertTrue(service.report(node)["accounting_pending"])
+        with self.assertRaisesRegex(Blocked, "account_changed"):
+            node.account(runtime=True)
+        unchanged()
+        for held in (node.home, node.home / "active", node.root, anchor.parent):
+            with locked(held), self.assertRaisesRegex(Blocked, "busy"):
+                accounting.recover_confirmed(node)
+            unchanged()
+        for cutoff in (False, True, 0, -1, "1", 3.5, original["deadline"] + 1):
+            save(pending, {**original, "rollback_through": cutoff})
+            reason = (
+                "unsupported_number" if type(cutoff) is float else "account_unsealed"
+            )
+            with self.assertRaisesRegex(Blocked, reason):
+                accounting.recover_confirmed(node)
+            save(pending, original)
+            unchanged()
+        active = record(anchor)
+        save(anchor, {"latest": active["latest"]})
+        with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+            accounting.recover_confirmed(node)
+        save(anchor, active)
+        unchanged()
+        other = ledger.with_name("copy.sqlite")
+        ledger.rename(other)
+        shutil.copy2(other, ledger)
+        with self.assertRaisesRegex(Blocked, "account_changed"):
+            accounting.recover_confirmed(node)
+        other.replace(ledger)
+        unchanged()
+        self.allow(node, authorized=False)
+        with self.assertRaisesRegex(Blocked, "permission"):
+            recovery.reconcile(node)
+        unchanged()
+        self.allow(node)
+        with patch.object(accounting, "save", return_value=None):
+            with self.assertRaisesRegex(Blocked, "account_unsealed"):
+                accounting.recover_confirmed(node)
+        unchanged()
+        accounting.recover_confirmed(node)
+        self.assertFalse(pending.exists())
+
+    def test_hot_ledger_crashes_keep_the_original_time_limit_across_recovery(self):
+        node = self.interrupted_ledger("cutoff", sealed=True)
+        pending, ledger = node.home / "accounting.json", node.root / "charges.sqlite"
+        journal = node.root / "charges.sqlite-journal"
+        original = record(pending)
+        prior = record(node.home / "account.json")
+        limit = original["started"]
+        os.utime(ledger, (limit, limit))
+        ctx = multiprocessing.get_context("fork")
+
+        def interrupt(point):
+            def save_then_exit(path, value):
+                save(path, value)
+                if path == pending and (point == "before" or "after" in value):
+                    os._exit(77)
+
+            def recover():
+                if point == "recovered":
+                    with patch.object(
+                        accounting, "commit", side_effect=lambda *_: os._exit(77)
+                    ):
+                        accounting.recover_confirmed(node)
+                with patch.object(accounting, "save", side_effect=save_then_exit):
+                    accounting.recover_confirmed(node)
+
+            proc = ctx.Process(target=recover)
+            proc.start()
+            proc.join(timeout=10)
+            self.assertEqual(proc.exitcode, 77)
+
+        interrupt("before")
+        self.assertEqual(record(pending), {**original, "rollback_through": limit})
+        self.assertTrue(journal.exists())
+        # A crash after sealing the limit must never give a delayed replay
+        # more evidence, even when the source mtime also advanced.
+        later = original["deadline"] + 100
+        os.utime(ledger, (later, later))
+        with patch.object(time, "time", return_value=later):
+            interrupt("recovered")
+            self.assertFalse(journal.exists())
+            self.assertEqual(record(pending), {**original, "rollback_through": limit})
+            self.assertEqual(record(node.home / "account.json"), prior)
+            interrupt("after")
+            self.assertFalse(journal.exists())
+            sealed = accounting.interrupted(node)
+            self.assertEqual(sealed["rollback_through"], limit)
+            self.assertEqual(sealed["after"], original["before"])
+            os.utime(ledger, (later, later))
+            self.assertEqual(accounting.written_by(ledger, sealed), limit)
+            accounting.recover_confirmed(node)
+        self.assertFalse(pending.exists())
+        self.assertEqual(node.account(runtime=True, strict=True), prior)
+
+    def test_live_ledger_writer_keeps_its_intent_and_rollback_journal(self):
+        node = self.bound_worker("live")
+        with locked(node.root):
+            accounting.begin(node, self.key)
+        ledger = node.root / "charges.sqlite"
+        pending = node.home / "accounting.json"
+        original = pending.read_bytes()
+        with closing(sqlite3.connect(ledger)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE inputs SET transferred=4")
+            journal = node.root / "charges.sqlite-journal"
+            before = journal.read_bytes()
+            with self.assertRaisesRegex(Blocked, "history_unavailable"):
+                accounting.recover_confirmed(node)
+            self.assertEqual(journal.read_bytes(), before)
+            self.assertEqual(pending.read_bytes(), original)
+            self.assertFalse(cycle.connected(node))
+            writer.rollback()
+        accounting.recover_confirmed(node)
+        self.assertFalse(pending.exists())
+
+    def test_rollback_cannot_make_an_early_delivery_retry_valid(self):
+        node, ex, manifest, job = self.queued_exchange("early-hot")
+        from fertile_finance.runtime.research.events import Event
+        from fertile_finance.runtime.research.ledger import Ledger
+
+        now = int(time.time())
+        with (
+            closing(Ledger(ex, None)) as ledger,
+            patch.object(ex.outputs, "put", side_effect=OSError("offline")),
+        ):
+            ledger.event(self.key, Event.claim(job, "b" * 32, 0, now, 30, "cpu"))
+            self.assertFalse(ledger.flush(manifest, now))
+        node.account(bind=True, runtime=True)
+        prior = record(node.home / "account.json")
+        with locked(node.root), patch.object(time, "time", return_value=now):
+            accounting.begin(node, self.key)
+        path = node.root / "charges.sqlite"
+        with closing(sqlite3.connect(path)) as writer, writer:
+            writer.execute(
+                "UPDATE outbox SET failures=2,after=? WHERE id=1", (now + 6,)
+            )
+        self.crash_database(
+            path,
+            "INSERT INTO development_cache VALUES(printf('%.*c',180000,'x'),3,4)",
+        )
+        os.utime(path, (now, now))
+        later = now + 10
+        with patch.object(time, "time", return_value=later):
+            with self.assertRaisesRegex(Blocked, "account_unsealed"):
+                accounting.recover_confirmed(node)
+            intent = accounting.interrupted(node)
+            self.assertEqual(intent["rollback_through"], now)
+            # A later file timestamp alone would accept the alleged retry.
+            os.utime(path, (later, later))
+            with accounting.readonly(path) as db:
+                self.assertEqual(
+                    accounting.deliveries(db, prior["history"], intent, later), {}
+                )
+            with patch.object(recovery, "bridge") as bridge:
+                with self.assertRaisesRegex(Blocked, "account_changed"):
+                    recovery.reconcile(node)
+                bridge.assert_not_called()
+        self.assertEqual(accounting.interrupted(node), intent)
+        self.assertEqual(record(node.home / "account.json"), prior)
+        self.assertFalse(cycle.connected(node))
+
+    def test_hot_ledger_committed_cost_still_requires_independent_reconciliation(self):
+        node = self.interrupted_ledger("changed", sealed=True, commit=True)
+        pending, account = node.home / "accounting.json", node.home / "account.json"
+        anchor = self.anchor.with_name("changed")
+        known = account.read_bytes(), anchor.read_bytes()
+        prior = record(pending)
+        for _ in range(2):
+            with self.assertRaisesRegex(Blocked, "account_unsealed"):
+                recovery.archive(node, "backup", self.backups / "next", anchor)
+            self.assertTrue(pending.exists())
+            self.assertFalse((self.backups / "next").exists())
+            self.assertEqual((account.read_bytes(), anchor.read_bytes()), known)
+        self.assertFalse((node.root / "charges.sqlite-journal").exists())
+        intent = record(pending)
+        self.assertGreater(intent.pop("rollback_through"), 0)
+        self.assertEqual(intent, prior)
+        with patch.object(recovery, "bridge", side_effect=Blocked("audit_conflict")):
+            with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                recovery.reconcile(node)
+        self.assertTrue(pending.exists())
+        self.assertEqual((account.read_bytes(), anchor.read_bytes()), known)
+        with patch.object(recovery, "bridge", return_value={"status": "reconciled"}):
+            self.assertEqual(recovery.reconcile(node)["status"], "reconciled")
+        self.assertFalse(pending.exists())
+        self.assertEqual(record(account)["history"]["inputs"][0], 2)
+        self.assertFalse(cycle.connected(node))
+
     def test_exact_accounting_crash_replays_under_all_custody_locks(self):
         ctx = multiprocessing.get_context("fork")
         for phase in ("before_launch", "after_outcome", "after_summary", "before_unlink"):

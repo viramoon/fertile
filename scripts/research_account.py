@@ -120,6 +120,13 @@ def interrupted(role):
         and (intent["request"] == "" or KEY.fullmatch(intent["request"]))
         and type(intent["started"]) is type(intent["deadline"]) is int
         and 0 < intent["started"] <= intent["deadline"] <= intent["started"] + MAX_TURN
+        and (
+            "rollback_through" not in intent
+            or (
+                type(intent["rollback_through"]) is int
+                and 0 < intent["rollback_through"] <= intent["deadline"]
+            )
+        )
         and digest(encode(record(role.home / "account.json")))
         in (intent["before"], intent.get("after")),
         "account_unsealed",
@@ -137,6 +144,71 @@ def commit(role, intent, current):
     save(role.home / "account.json", current)
     pending.unlink()
     flush(role.home)
+
+
+def reserve_database(stack, path):
+    # Open only an existing private database. An independent caller of the
+    # registration CLI need not use the role's coordination directory.
+    private(path)
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(str(path) + suffix)
+        if os.path.lexists(sidecar):
+            private(sidecar)
+    try:
+        # ExitStack closes the reservation first. Keep a real read transaction
+        # until then so closing the last writable connection cannot checkpoint
+        # a committed WAL left by an interrupted service and invalidate intent.
+        reader = stack.enter_context(
+            closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0))
+        )
+        db = stack.enter_context(
+            closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0))
+        )
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("PRAGMA query_only=ON")
+        reader.execute("PRAGMA trusted_schema=OFF")
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+        return reader
+    except sqlite3.Error:
+        raise Blocked("history_unavailable") from None
+
+
+def recover_journal(stack, role, intent):
+    """Under activity, custody and state locks, only SQLite may undo a crashed write."""
+    ledger = role.root / "charges.sqlite"
+    if not os.path.lexists(str(ledger) + "-journal"):
+        return intent
+    role.volumes()
+    role.account_identity(runtime=True, strict=True)
+    check(
+        intent["exchange"] == digest(encode([role.role, role.transport()])),
+        "drive_changed",
+    )
+    # A journal may be cold or still have a writer. Never infer a rollback
+    # from its name or parse journal bytes. Ask SQLite on a read-only handle.
+    hot = False
+    with readonly(ledger) as reader:
+        try:
+            reader.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+        except sqlite3.Error as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_READONLY_ROLLBACK:
+                raise
+            hot = True
+    if hot:
+        # SQLite recovery can advance the ledger mtime. Seal the earlier
+        # evidence cutoff before opening a writable handle, even on retry.
+        through = written_by(ledger, intent)
+        check(through > 0 and interrupted(role) == intent, "account_unsealed")
+        if intent.get("rollback_through") != through:
+            intent = {**intent, "rollback_through": through}
+            save(role.home / "accounting.json", intent)
+    check(interrupted(role) == intent, "account_unsealed")
+    role.account_identity(runtime=True, strict=True)
+    reserve_database(stack, ledger)
+    role.account_identity(runtime=True, strict=True)
+    return intent
 
 
 def recover_confirmed(role, *, home_locked=False):
@@ -157,6 +229,7 @@ def recover_confirmed(role, *, home_locked=False):
             intent["exchange"] == digest(encode([role.role, role.transport()])),
             "drive_changed",
         )
+        intent = recover_journal(stack, role, intent)
         # The full summary includes mutable fields. A changed delivery needs
         # explicit reconciliation even when its immutable prefix is intact.
         current = role.account(runtime=True)
@@ -171,7 +244,12 @@ def written_by(ledger, intent):
     """The interrupted turn cannot acquire new evidence merely by waiting."""
     # Finance uses the synchronous rollback journal. Bound the SQLite write
     # by its file timestamp as well as the scheduler's original cutoff.
-    return min(int(time.time()), private(ledger).st_mtime_ns // 10**9, intent["deadline"])
+    return min(
+        int(time.time()),
+        private(ledger).st_mtime_ns // 10**9,
+        intent["deadline"],
+        intent.get("rollback_through", intent["deadline"]),
+    )
 
 
 def retry_step(db, prior, key, target, earliest, through):
