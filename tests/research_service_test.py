@@ -616,6 +616,50 @@ class Boundary(unittest.TestCase):
             self.assertIn(role.source, cmd.call_args.args)
             verify.assert_not_called()
 
+    def test_enabled_evaluator_yields_on_one_busy_turn_then_retries_publication(self):
+        node = replace(self.make("evaluator"), coordination=self.mkdir("common"))
+        enabled = {"enabled": True, "exchange": cycle.connection(node, self.ids)}
+        save(node.home / "enabled.json", enabled)
+        save(node.root / "sample.json", {})
+        now = int(time.time())
+        commands = []
+
+        def command(_, op, *args, **kwargs):
+            commands.append(op)
+            if op == "worker":
+                return {"outcomes": {"idle": 1}, "waiting": {"complete": 1}}
+            if op == "sync":
+                self.assertIn("--verify-existing", args)
+                return {"studies": {self.key: "complete"}}
+            self.assertEqual(op, "measure")
+            return {}
+
+        with (
+            patch.object(cycle, "finance", side_effect=command),
+            patch.object(cycle, "observe", return_value=node.signals),
+            patch.object(cycle, "admission", return_value=None),
+            patch.object(cycle, "bridge", return_value={"action": "accept"}),
+            patch.object(time, "time", side_effect=lambda: now),
+        ):
+            with locked(node.coordination):
+                denied = cycle.cycle(node)
+            self.assertEqual(
+                (denied["status"], denied["reason"], denied["retry_after"]),
+                ("blocked", "busy", now + 15),
+            )
+            self.assertEqual(cycle.connected(node), enabled)
+            self.assertNotIn("sync", commands)
+            before = commands.copy()
+            now += 14
+            self.assertEqual(cycle.cycle(node), denied)
+            self.assertEqual(commands, before)
+            now += 1
+            result = cycle.cycle(node)
+            self.assertEqual((result["status"], result["failures"]), ("complete", 0))
+            self.assertIsNone(result["reason"])
+            self.assertEqual(commands.count("sync"), 1)
+            self.assertEqual(cycle.connected(node), enabled)
+
     def test_worker_reasons_preserve_retry_and_never_publish_failed_work(self):
         node = self.make("evaluator")
         save(

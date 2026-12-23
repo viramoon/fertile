@@ -351,6 +351,17 @@ def exercise(release, base, entry, *, paused_backup=False):
             and not list(outputs.root.glob("v2-open-*")),
             "early reconciliation created a projection or disclosure",
         )
+        sealed = anchor.read_bytes()
+        with coordination.locked():
+            refused = service("evaluator", "start", "--foreground", expected=2)
+            require(
+                refused.get("reason") == "busy"
+                and not service("evaluator", "status")["enabled"]
+                and anchor.read_bytes() == sealed
+                and not (base / "evaluator" / projection).exists()
+                and not list(outputs.root.glob("v2-open-*")),
+                "contended activation changed custody, projection or disclosure",
+            )
         if paused_backup:
             print("PASS paused pre-candidate evaluator recovery without disclosure")
             return
@@ -450,7 +461,21 @@ def exercise(release, base, entry, *, paused_backup=False):
             progress()["status"] != "complete" and not list(outputs.root.glob("v2-open-*")),
             "ordinary worker disclosed the holdout",
         )
+        # A restored role must claim the checkpoint with all publication
+        # stopped. Do not depend on a gap between two publisher turns.
+        stop("publisher")
         start("evaluator")
+        wait(
+            "evaluator",
+            lambda: read(base / "evaluator/enabled.json").get("enabled"),
+            45,
+            "restored evaluator activation",
+        )
+        require(
+            read(anchor).get("active") == read(base / "evaluator/checkpoint.json")["custodian"],
+            "evaluator did not acquire the cold checkpoint",
+        )
+        resume_publisher()
         wait(
             "evaluator",
             lambda: progress().get("status") == "complete",
