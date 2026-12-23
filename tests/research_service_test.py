@@ -904,6 +904,199 @@ class Boundary(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "release_identity"):
             initialize(self.args("worker", "another", ["--offline-host"]))
 
+    def test_cold_backup_never_seals_a_missing_or_incomplete_witness_set(self):
+        node = self.make()
+        snapshot = self.backups / "history"
+        cache = node.root / "witness"
+        (node.root / "exchange.id").write_bytes(b"e" * 64)
+
+        def refused(reason):
+            with self.assertRaisesRegex(Blocked, reason):
+                recovery.archive(node, "backup", snapshot, self.anchor)
+            self.assertFalse(snapshot.exists())
+            self.assertFalse(self.anchor.exists())
+            self.assertFalse((node.home / "backup.json").exists())
+
+        refused("witness_unavailable")
+        self.assertFalse(cache.exists())
+        cache.symlink_to(node.root / "missing")
+        refused("external_real_path_required")
+        cache.unlink()
+        cache.mkdir()
+        cache.chmod(0o300)
+        try:
+            refused("witness_unavailable")
+        finally:
+            cache.chmod(0o700)
+        original = os.listdir
+
+        def fail_listing(path):
+            if path == cache:
+                raise OSError("synthetic enumeration failure")
+            return original(path)
+
+        with patch.object(os, "listdir", side_effect=fail_listing):
+            refused("witness_unavailable")
+        for name in ("unknown", "v2-control-absent.json.seen"):
+            (cache / name).write_bytes(b"no original")
+            refused("witness_incomplete")
+            (cache / name).unlink()
+        with patch.object(recovery, "commit_backup", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                recovery.archive(node, "backup", snapshot, self.anchor)
+        cache.rmdir()
+        with self.assertRaisesRegex(Blocked, "witness_unavailable"):
+            recovery.archive(node, "backup", snapshot, self.anchor)
+        self.assertTrue(service.report(node)["backup_in_progress"])
+        self.assertFalse(self.anchor.exists())
+        self.assertFalse(snapshot.exists())
+        cache.mkdir()
+        recovery.archive(node, "backup", snapshot, self.anchor)
+
+    def test_only_a_sealed_empty_witness_set_can_restore_an_empty_directory(self):
+        node, other = self.make(), self.make(label="other")
+        snapshot = self.backups / "history"
+        (node.root / "exchange.id").write_bytes(b"e" * 64)
+        (node.root / "witness").mkdir()
+        recovery.archive(node, "backup", snapshot, self.anchor)
+        manifest = snapshot / "history.json"
+        history = record(manifest)
+        self.assertEqual(history["witness_files"], 0)
+        restored = other.root / "witness"
+        pending = other.home / "recovery.json"
+
+        def restore():
+            return recovery.archive(other, "restore", snapshot, self.anchor)
+
+        # An old manifest cannot prove an empty directory. Even a trusted
+        # digest must not authenticate a malformed count or missing evidence.
+        old = dict(history)
+        del old["witness_files"]
+        for data in (old, *({**old, "witness_files": n} for n in (True, False, 1, -1, "0", None))):
+            save(manifest, data)
+            save(self.anchor, {"latest": recovery.fingerprint(manifest)[1]})
+            with self.assertRaisesRegex(Blocked, "witness_incomplete"):
+                restore()
+            self.assertFalse(restored.exists() or pending.exists())
+        save(manifest, history)
+        with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+            restore()
+        self.assertFalse(restored.exists() or pending.exists())
+        save(self.anchor, {"latest": recovery.fingerprint(manifest)[1]})
+        existing = other.root / "observations"
+        existing.write_text("already used")
+        with self.assertRaisesRegex(Blocked, "restore_requires_fresh_role"):
+            restore()
+        self.assertFalse(restored.exists() or pending.exists())
+        existing.unlink()
+        with patch.object(recovery, "linked", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                restore()
+        self.assertIs(record(pending)["ready"], False)
+        with self.assertRaisesRegex(Blocked, "recovery_incomplete"):
+            recovery.reconcile(other)
+        restored.rmdir()
+        self.assertEqual(restore()["status"], "reconciliation_required")
+        self.assertEqual(restored.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(list(restored.iterdir()), [])
+        self.assertFalse(cycle.connected(other))
+        restored.rmdir()
+        with patch.object(recovery, "bridge", return_value={"status": "reconciled"}) as bridge:
+            with self.assertRaisesRegex(Blocked, "witness_unavailable"):
+                recovery.reconcile(other)
+            bridge.assert_not_called()
+            self.assertFalse(restored.exists())
+            binding = other.home / "checkpoint.json"
+            previous = record(binding)
+            save(binding, {**previous, "latest": "d" * 64})
+            with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+                restore()
+            self.assertFalse(restored.exists())
+            save(binding, previous)
+            restore()
+            recovery.reconcile(other)
+            self.assertFalse(cycle.connected(other))
+            restored.rmdir()
+            with self.assertRaisesRegex(Blocked, "witness_unavailable"):
+                service.enable(other, True)
+            self.assertFalse(restored.exists() or cycle.connected(other))
+
+    def test_control_intent_raw_original_and_listing_stamp_survive_interrupted_restore(self):
+        change = {
+            "digest": self.key,
+            "revision": 1,
+            "action": "pause",
+            "created": 1,
+            "value": 0,
+            "observed": [],
+        }
+        raw = config.encode(change)
+        sha = config.digest(raw)
+        control = f"v2-control-{self.key}-{sha}.json"
+        stamp = control + ".seen"
+        intent = f"v2-intent-{self.key}-1.json"
+        items = {
+            intent: config.encode({"exchange": "e" * 64, "record": change, "sha256": sha}),
+            control: raw,
+            stamp: b"b" * 64,
+        }
+        for i, selected in enumerate(
+            ((intent,), (control,), (intent, control), (intent, control, stamp))
+        ):
+            node, other = self.make(label=f"source-{i}"), self.make(label=f"copy-{i}")
+            snapshot = self.backups / f"history-{i}"
+            anchor = self.anchor.with_name(f"point-{i}")
+            (node.root / "exchange.id").write_bytes(b"e" * 64)
+            cache = node.root / "witness"
+            cache.mkdir()
+            for name in selected:
+                (cache / name).write_bytes(items[name])
+            cache.chmod(0o500)
+            try:
+                recovery.archive(node, "backup", snapshot, anchor)
+            finally:
+                cache.chmod(0o700)
+            manifest = snapshot / "history.json"
+            data = record(manifest)
+            self.assertEqual(data["witness_files"], len(selected))
+            if selected == (control,):
+                # An older checkpoint still authenticates its named originals.
+                del data["witness_files"]
+                save(manifest, data)
+                save(anchor, {"latest": recovery.fingerprint(manifest)[1]})
+            member = snapshot / "state/witness" / selected[-1]
+            member.write_bytes(b"changed")
+            with self.assertRaisesRegex(Blocked, "archive_integrity"):
+                recovery.archive(other, "restore", snapshot, anchor)
+            self.assertFalse((other.root / "exchange.id").exists())
+            self.assertFalse((other.home / "recovery.json").exists())
+            member.write_bytes(items[member.name])
+            original = recovery.transfer
+
+            def interrupt(src, dest):
+                if src == member:
+                    raise OSError("interrupted")
+                original(src, dest)
+
+            with patch.object(recovery, "transfer", side_effect=interrupt):
+                with self.assertRaises(OSError):
+                    recovery.archive(other, "restore", snapshot, anchor)
+            self.assertIs(record(other.home / "recovery.json")["ready"], False)
+            with self.assertRaisesRegex(Blocked, "reconciliation_required"):
+                service.enable(other, True)
+            recovery.archive(other, "restore", snapshot, anchor)
+            restored = other.root / "witness"
+            self.assertEqual(
+                {p.name: p.read_bytes() for p in restored.iterdir()},
+                {name: items[name] for name in selected},
+            )
+            (restored / member.name).unlink()
+            with patch.object(recovery, "bridge") as bridge:
+                with self.assertRaisesRegex(Blocked, "restored_history_changed"):
+                    recovery.reconcile(other)
+                bridge.assert_not_called()
+            self.assertTrue((other.home / "recovery.json").exists())
+
     def test_checkpointed_history_backup_restores_only_to_an_empty_role(self):
         role = self.make("evaluator")
         for path, table in (
@@ -929,6 +1122,7 @@ class Boundary(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "fresh_role"):
             recovery.archive(role, "restore", second, self.anchor)
         recovery.archive(target, "restore", second, self.anchor)
+        self.assertFalse((target.root / "witness").exists())
         for path, table in (
             (target.root / "charges.sqlite", "reveals"),
             (target.registry / "research-v2/requests.sqlite", "controls"),

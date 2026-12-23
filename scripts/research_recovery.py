@@ -92,18 +92,59 @@ def fingerprint(path):
         return [info.st_size, hashlib.file_digest(file, "sha256").hexdigest()]
 
 
+def check_witness_names(names, bound):
+    # An intent or directly verified control can exist without a listing
+    # stamp. A stamp alone must never stand in for the immutable original.
+    check(
+        (bound or not names)
+        and all(
+            WITNESS.fullmatch(name) and (not name.endswith(".seen") or name[:-5] in names)
+            for name in names
+        ),
+        "witness_incomplete",
+    )
+
+
+def witness_names(role):
+    cache = role.root / "witness"
+    bound = os.path.lexists(role.root / "exchange.id")
+    if not bound and not os.path.lexists(cache):
+        return set()
+    try:
+        info = private(cache, directory=True)
+        check(info.st_mode & 0o500 == 0o500, "witness_unavailable")
+        # Unlike glob, listdir propagates a failed or interrupted enumeration.
+        names = set(os.listdir(cache))
+    except OSError:
+        raise Blocked("witness_unavailable") from None
+    check_witness_names(names, bound)
+    return names
+
+
+def sealed_witnesses(data):
+    files = data["files"]
+    prefix = "state/witness/"
+    names = {name.removeprefix(prefix) for name in files if name.startswith(prefix)}
+    bound = "state/exchange.id" in files
+    check_witness_names(names, bound)
+    # Older nonempty manifests authenticate each file. An old empty listing
+    # cannot distinguish a lost directory from a successfully enumerated one.
+    count = data.get("witness_files", len(names) or None)
+    if bound:
+        check(type(count) is int and count == len(names), "witness_incomplete")
+    else:
+        check(count is None, "witness_incomplete")
+    return names
+
+
 def inventory(role):
     if role.projection and source(role, INBOX).exists():
         yield INBOX
     for path in role.root.iterdir():
         if STATE.fullmatch(path.name):
             yield Path("state") / path.name
-    cache = role.root / "witness"
-    if cache.exists():
-        private(cache, directory=True)
-        for path in cache.iterdir():
-            if WITNESS.fullmatch(path.name):
-                yield Path("state/witness") / path.name
+    for name in witness_names(role):
+        yield Path("state/witness") / name
 
 
 def database(src, dest):
@@ -185,7 +226,9 @@ def verify_restored(role, binding):
     private(target, directory=True)
     raw = read(target / "history.json", 32 * 1024**2)
     check(digest(raw) == binding["latest"], "checkpoint_mismatch")
-    files = decode(raw)["files"]
+    data = decode(raw)
+    files = data["files"]
+    witnesses = sealed_witnesses(data)
     databases = [Path("state/charges.sqlite")]
     if role.projection:
         databases.append(INBOX)
@@ -199,6 +242,7 @@ def verify_restored(role, binding):
     for name, identity in files.items():
         dest = source(role, name)
         check(dest.is_file() and fingerprint(dest) == identity, "restored_history_changed")
+    check(witnesses <= witness_names(role), "restored_history_changed")
 
 
 def resume(role, *, commit=False):
@@ -265,6 +309,7 @@ def commit_backup(role, target, anchor):
     check(digest(raw) == binding["latest"], "checkpoint_mismatch")
     data = decode(raw)
     check(data["exchange"] == connection(role, role.transport()), "drive_changed")
+    check(sealed_witnesses(data) == witness_names(role), "backup_source_changed")
     for name, expected in data["files"].items():
         source(role, name)
         check(fingerprint(folder / name) == expected, "archive_integrity")
@@ -308,6 +353,7 @@ def backup(role, target, anchor):
                 check(fingerprint(src) == fingerprint(dest), "file_changed")
             files[str(rel)] = fingerprint(dest)
         check(files, "no_history")
+        witnesses = witness_names(role)
         manifest = folder / "history.json"
         save(
             manifest,
@@ -319,6 +365,7 @@ def backup(role, target, anchor):
                 "created": int(time.time()),
                 "previous": previous.get("latest", ""),
                 "files": files,
+                "witness_files": len(witnesses) if "state/exchange.id" in files else None,
             },
         )
         checkpoint = {"latest": fingerprint(manifest)[1]}
@@ -364,6 +411,7 @@ def restore(role, target, anchor):
     waiting = role.home / "recovery.json"
     files = data["files"]
     check(0 < len(files) <= 65536, "archive_capacity")
+    witnesses = sealed_witnesses(data)
     for name, identity in files.items():
         source(role, name)
         check(fingerprint(target / name) == identity, "archive_integrity")
@@ -373,9 +421,18 @@ def restore(role, target, anchor):
     if waiting.exists():
         pending = record(waiting)
         check(all(pending.get(k) == v for k, v in progress.items()), "restore_in_progress")
+        if pending["ready"] or os.path.lexists(role.home / "checkpoint.json"):
+            binding = research_account.checkpoint(role)
+            check(
+                binding
+                and binding["anchor"] == str(anchor)
+                and binding["latest"] == checkpoint["latest"]
+                and binding["restored"] == str(target),
+                "checkpoint_mismatch",
+            )
     else:
         check(
-            not any(inventory(role)) and not (role.home / "checkpoint.json").exists(),
+            not any(inventory(role)) and not research_account.checkpoint(role),
             "restore_requires_fresh_role",
         )
         save(waiting, {**progress, "ready": False})
@@ -394,6 +451,12 @@ def restore(role, target, anchor):
                 temp.replace(dest)
                 flush(dest.parent)
         check(fingerprint(dest) == identity, "restore_conflict")
+    if "state/exchange.id" in files and not witnesses:
+        # Only explicit, authenticated restore may recreate a known empty
+        # witness directory. Never initialize it during backup or reconcile.
+        (role.root / "witness").mkdir(mode=0o700, exist_ok=True)
+        flush(role.root)
+    check(witnesses <= witness_names(role), "restore_conflict")
     linked(role, binding_at(anchor, checkpoint, restored=target))
     save(waiting, {**progress, "ready": True})
     return {"status": "reconciliation_required", "files": len(files)}
@@ -448,6 +511,7 @@ def reconcile_account(role):
         check(result["status"] == "reconciled", "reconciliation_required")
         with locked(role.home / "active"), locked(role.root):
             check(research_account.interrupted(role) == intent, "account_unsealed")
+            witness_names(role)
             check(
                 current == research_account.audit(role, intent)
                 and all(fingerprint(source(role, name)) == stamp for name, stamp in before.items()),
