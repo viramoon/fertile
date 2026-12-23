@@ -26,6 +26,6 @@ OpenAPI 从 finance / web 代码导出（utoipa），快照在 [contracts](../co
 
 ## 分布式研究
 
-[研究工作台](https://github.com/viramoon/frontend/blob/c2923b48c9067dffd66fcfa4704e2ee159ee54a7/src/features/research/README.md#分布式研究计划)通过受保护的 Web 接口访问 Finance 收件箱。Agent 与本地工具使用同一编译器。获准的同步端发布不可变依赖和清单，空缓存节点只需兼容的计算环境、相应数据许可和交换访问。工作节点本地决定领取，任务不依赖收件箱进程在线。共享进度由事件和核验过的结果重建。
+[研究工作台](https://github.com/viramoon/frontend/blob/65e672fb55d601d357ebeadf6c5a499b105ed764/src/features/research/README.md#分布式研究计划)通过受保护的 Web 接口访问 Finance 收件箱。Agent 与本地工具使用同一编译器。获准的同步端发布不可变依赖和清单，空缓存节点只需兼容的计算环境、相应数据许可和交换访问。工作节点本地决定领取，任务不依赖收件箱进程在线。共享进度由事件和核验过的结果重建。
 
 [研究工具](distributed-research.md)与既有回测队列、单机控制端、Paper 和实际执行授权分开。导出报告是复核材料，不能启动交易。总仓提供单次命令和默认关闭的[分角色本地调度](../deploy/research-service.md)。独立评价者生成最终回执后复核，发布者按同修订证据回写主收件箱。节点之间不共享本地数据库。
