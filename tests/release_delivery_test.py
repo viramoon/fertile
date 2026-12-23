@@ -1060,6 +1060,318 @@ class PlatformAndState(Workspace):
             db.execute("INSERT INTO requests VALUES('fixture','synthetic',1,'{}',1)")
         return path
 
+    @contextmanager
+    def sqlite_maintenance(self, journal):
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as controls:
+            root = Path(temp)
+            controls.enter_context(patch.object(self, "path", root))
+            controls.enter_context(
+                patch.multiple(
+                    runtime,
+                    ROOT=root,
+                    CONFIG=root / "config/runtime.env",
+                    ACTIVE=root / "current",
+                    RELEASES=root / "releases",
+                )
+            )
+            controls.enter_context(patch.object(runtime.os, "sync"))
+            runtime.init()
+            for relative in (*runtime.QUEUES, runtime.REQUESTS):
+                path = (
+                    self.research_inbox()
+                    if relative == runtime.REQUESTS
+                    else self.backtest_database(relative)
+                )
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(db.execute("PRAGMA journal_mode=" + journal).fetchone(), (journal,))
+            yield root / "data"
+
+    @contextmanager
+    def sqlite_peer(self, tree, relative):
+        # Opening a connection without executing SQL is not equivalent to a
+        # queried idle connection in WAL mode. Advance only at explicit barriers.
+        sql = (
+            "INSERT INTO controls VALUES('fixture',1,'cancel',0,2)"
+            if relative == runtime.REQUESTS
+            else "INSERT INTO jobs(idem,request,status) VALUES('late','{}','failed')"
+        )
+        client = """
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=0)
+print("opened", flush=True)
+for line in sys.stdin:
+    cmd = line.strip()
+    try:
+        if cmd in ("read", "reader"):
+            if cmd == "reader":
+                db.execute("BEGIN")
+            db.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+        elif cmd in ("begin", "write"):
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(sys.argv[2])
+            if cmd == "write":
+                db.commit()
+        elif cmd == "commit":
+            db.commit()
+        elif cmd == "rollback":
+            db.rollback()
+        else:
+            raise AssertionError
+        print(cmd, flush=True)
+    except sqlite3.Error as error:
+        db.rollback()
+        print(error.sqlite_errorname, flush=True)
+db.close()
+"""
+        with subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", client, tree / relative, sql],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as child:
+            self.assertEqual(child.stdout.readline().strip(), "opened")
+
+            def run(command):
+                child.stdin.write(command + "\n")
+                child.stdin.flush()
+                result = child.stdout.readline().strip()
+                self.assertTrue(result)
+                return result
+
+            try:
+                yield run
+            finally:
+                child.communicate(timeout=10)
+                self.assertEqual(child.returncode, 0)
+
+    def stopped_backup(self, tx):
+        with redirect_stdout(StringIO()) as out:
+            runtime.backup(tx)
+        expected = out.getvalue().strip()
+        self.assertEqual(runtime.snapshot_index(runtime.snapshot(tx), ("data",)), expected)
+        return expected
+
+    def test_sqlite_writers_excluded_across_backup_index_copy_and_sync(self):
+        tx = "d" * 32
+        for journal in ("delete", "wal"):
+            with self.subTest(journal=journal), self.sqlite_maintenance(journal) as data:
+                with ExitStack() as stack:
+                    peers = [
+                        stack.enter_context(self.sqlite_peer(data, relative))
+                        for relative in (*runtime.QUEUES, runtime.REQUESTS)
+                    ]
+                    events = []
+                    index, copytree = runtime.snapshot_index, shutil.copytree
+
+                    def blocked(phase):
+                        events.append(phase)
+                        for peer in peers:
+                            self.assertEqual(peer("read"), "read")
+                            self.assertEqual(peer("write"), "SQLITE_BUSY")
+
+                    def indexing(base, *args, **kwargs):
+                        first = base == runtime.ROOT and not events
+                        if first:
+                            blocked("before")
+                        result = index(base, *args, **kwargs)
+                        if first:
+                            blocked("after")
+                        return result
+
+                    def copying(source, *args, **kwargs):
+                        result = copytree(source, *args, **kwargs)
+                        if source == data:
+                            blocked("copy")
+                        return result
+
+                    with (
+                        patch.object(runtime, "snapshot_index", indexing),
+                        patch.object(shutil, "copytree", copying),
+                        patch.object(runtime.os, "sync", lambda: blocked("sync")),
+                    ):
+                        expected = self.stopped_backup(tx)
+                    self.assertEqual(events, ["before", "after", "copy", "sync"])
+                    for peer in peers:
+                        self.assertEqual(peer("begin"), "begin")
+                        self.assertEqual(peer("rollback"), "rollback")
+                runtime.restore(tx, expected)
+
+    def test_old_handles_before_and_through_rename_cannot_silently_commit(self):
+        tx = "f" * 32
+        for journal in ("delete", "wal"):
+            with self.subTest(journal=journal), self.sqlite_maintenance(journal) as data:
+                expected = self.stopped_backup(tx)
+                kept = runtime.snapshot(tx) / "failed-data"
+                for relative in (*runtime.QUEUES, runtime.REQUESTS):
+                    with self.subTest(relative=relative), self.sqlite_peer(data, relative) as peer:
+                        if journal == "wal":
+                            for queried in (False, True):
+                                if queried:
+                                    self.assertEqual(peer("read"), "read")
+                                with self.assertRaisesRegex(ValueError, "stop .* writers"):
+                                    runtime.restore(tx, expected)
+                                self.assertFalse(kept.exists())
+                        for cmd in ("reader", "begin"):
+                            self.assertEqual(peer(cmd), cmd)
+                            with self.assertRaisesRegex(ValueError, "stop .* writers"):
+                                runtime.restore(tx, expected)
+                            self.assertFalse(kept.exists())
+                            self.assertEqual(peer("rollback"), "rollback")
+
+                rename = Path.rename
+                with ExitStack() as stack:
+                    events, peers = [], []
+
+                    def exchange(source, target):
+                        if source == data:
+                            for relative in (*runtime.QUEUES, runtime.REQUESTS):
+                                peer = stack.enter_context(self.sqlite_peer(data, relative))
+                                peers.append(peer)
+                                self.assertEqual(peer("write"), "SQLITE_BUSY")
+                                # Also retain a connection which has never issued a query.
+                                peers.append(stack.enter_context(self.sqlite_peer(data, relative)))
+                        if source == data or target == data:
+                            events.append("old" if source == data else "new")
+                            for peer in peers[::2]:
+                                self.assertEqual(peer("write"), "SQLITE_BUSY")
+                        result = rename(source, target)
+                        for peer in peers[::2]:
+                            self.assertEqual(peer("write"), "SQLITE_BUSY")
+                        return result
+
+                    with patch.object(Path, "rename", exchange):
+                        if journal == "wal":
+                            with self.assertRaisesRegex(ValueError, "stop .* writers"):
+                                runtime.restore(tx, expected)
+                            self.assertEqual(events, ["old"])
+                            self.assertFalse(data.exists())
+                            with self.assertRaisesRegex(ValueError, "stop .* writers"):
+                                runtime.restore(tx, expected)
+                        else:
+                            runtime.restore(tx, expected)
+                            self.assertEqual(events, ["old", "new"])
+                            for peer in peers:
+                                self.assertRegex(peer("write"), "^SQLITE_READONLY")
+                self.assertTrue(kept.is_dir())
+                runtime.restore(tx, expected)
+                runtime.restore(tx, expected)
+
+    def test_retry_guards_every_retained_db_before_and_after_second_rename(self):
+        tx = "f" * 32
+        for journal in ("delete", "wal"):
+            for after in (False, True):
+                with (
+                    self.subTest(journal=journal, installed=after),
+                    self.sqlite_maintenance(journal) as data,
+                ):
+                    expected = self.stopped_backup(tx)
+                    archive = runtime.snapshot(tx)
+                    kept = archive / "failed-data"
+                    rename = Path.rename
+
+                    def interrupt(source, target):
+                        if target == data:
+                            if after:
+                                rename(source, target)
+                            raise InterruptedError
+                        return rename(source, target)
+
+                    with patch.object(Path, "rename", interrupt), self.assertRaises(InterruptedError):
+                        runtime.restore(tx, expected)
+                    for relative in (*runtime.QUEUES, runtime.REQUESTS):
+                        with self.sqlite_peer(kept, relative) as peer:
+                            self.assertEqual(peer("begin"), "begin")
+                            with self.assertRaisesRegex(ValueError, "stop .* writers"):
+                                runtime.restore(tx, expected)
+                            self.assertEqual(data.exists(), after)
+                            self.assertEqual(peer("rollback"), "rollback")
+                    runtime.restore(tx, expected)
+                    runtime.restore(tx, expected)
+                    with self.sqlite_peer(kept, runtime.REQUESTS) as peer:
+                        self.assertEqual(peer("begin"), "begin")
+                        with self.assertRaisesRegex(ValueError, "stop research writers"):
+                            runtime.restore(tx, expected)
+                        self.assertEqual(peer("commit"), "commit")
+                    with self.assertRaisesRegex(ValueError, "research inbox changed"):
+                        runtime.restore(tx, expected)
+                    self.assertEqual(runtime.snapshot_index(archive, ("data",)), expected)
+
+    def test_database_guard_loss_never_publishes_a_backup_or_completes_a_swap(self):
+        tx = "a" * 32
+        with self.sqlite_maintenance("wal") as data:
+            expected = self.stopped_backup(tx)
+            archive = runtime.snapshot(tx)
+            popen, rename = subprocess.Popen, Path.rename
+            workers = {}
+
+            def launch(command, **kwargs):
+                child = popen(command, **kwargs)
+                if command[-1] in ("backup", "restore"):
+                    workers[Path(command[-2])] = child
+                return child
+
+            def stop_guard():
+                guard = workers[data]
+                guard.kill()
+                self.assertNotEqual(guard.wait(timeout=10), 0)
+
+            def crash(source, target):
+                result = rename(source, target)
+                if source == data:
+                    stop_guard()
+                return result
+
+            with patch.object(subprocess, "Popen", launch):
+                with patch.object(runtime.os, "sync", stop_guard), redirect_stdout(StringIO()) as out:
+                    with self.assertRaisesRegex(ValueError, "database guard exited"):
+                        runtime.backup("b" * 32)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertFalse((runtime.snapshot("b" * 32) / "checksums.json").exists())
+                with patch.object(Path, "rename", crash), self.assertRaisesRegex(
+                    ValueError, "database guard exited"
+                ):
+                    runtime.restore(tx, expected)
+            self.assertFalse(data.exists())
+            self.assertTrue((archive / "failed-data").exists())
+            self.assertEqual(runtime.snapshot_index(archive, ("data",)), expected)
+            runtime.restore(tx, expected)
+            runtime.restore(tx, expected)
+
+    def test_missing_file_leases_only_block_wal_physical_restore(self):
+        with (
+            patch.object(runtime.signal, "signal") as install_handler,
+            patch.object(runtime.fcntl, "fcntl", side_effect=OSError) as unsupported,
+        ):
+            for journal, backup, expected in (
+                ("delete", False, "held"),
+                ("wal", True, "held"),
+                ("wal", False, "lease"),
+            ):
+                with self.sqlite_maintenance(journal) as data, redirect_stdout(StringIO()) as out:
+                    with patch.object(sys, "stdin", StringIO("check\n")):
+                        runtime.hold_databases(data, backup)
+                    self.assertEqual(out.getvalue().strip(), expected)
+            install_handler.assert_called_once_with(runtime.signal.SIGIO, runtime.signal.SIG_IGN)
+            unsupported.assert_called_once()
+
+    def test_reentered_queue_ignores_only_checkpoint_layout(self):
+        with self.sqlite_maintenance("wal") as data:
+            path = data / runtime.JOBS
+            tx = "a" * 32
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE review_log (n INTEGER)")
+                with db:
+                    db.execute("INSERT INTO review_log VALUES (1)")
+                self.assertGreater(Path(str(path) + "-wal").stat().st_size, 0)
+                expected = self.stopped_backup(tx)
+            runtime.restore(tx, expected)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT * FROM review_log").fetchall(), [(1,)])
+                self.assertEqual(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0)
+            runtime.restore(tx, expected)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE review_log SET n=2")
+            with self.assertRaisesRegex(ValueError, "verify restored state before restart"):
+                runtime.restore(tx, expected)
+
     def test_restore_preserves_newer_inbox_including_cancel_pause_and_zero_budget(self):
         path = self.research_inbox()
         before = path.parent.stat().st_ino
