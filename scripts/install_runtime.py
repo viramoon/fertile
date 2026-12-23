@@ -17,7 +17,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from release_control import unpack
 from release_identity import COMMIT, digest, fingerprint, require
-from runtime_root import market_data, read_settings
+from runtime_root import check_release_settings, market_data, read_settings
 
 ROOT = Path(os.environ.get("FERTILE_ROOT", "/var/lib/fertile"))
 RELEASES = ROOT / "releases"
@@ -548,6 +548,7 @@ def switch(sha):
     with tempfile.TemporaryDirectory(dir=ROOT) as temp:
         link = Path(temp) / "current"
         link.symlink_to(Path("releases") / release.name)
+        check_release_settings(ROOT, sha)
         link.replace(ACTIVE)
     sync(ROOT)
 

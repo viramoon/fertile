@@ -121,6 +121,8 @@ sudo fertile doctor
 
 回退只从已登记的兼容目录选择，可用 `sudo fertile rollback --commit "$OLD_SHA"` 或 `sudo fertile rollback --version "$OLD_TAG"` 指定目标。不同提交使用同一版本号时优先用 SHA。若新版本已接受写入且数据库头或迁移校验与旧版不一致，禁止直接降级。先隔离恢复、对账和确认新写入的处置，见 [Ruler 回退](../ops/ruler-runbook.md#从升级前快照回滚并切回新版)。
 
+回到 v1.0.0 前，先受保护地保存新版配置并停用资料阅读和外部日历。将 `WEB_RESEARCH_LIBRARY_FILE`、`WEB_OPENAI_CALENDAR_KEY_FILE`、`WEB_OPENAI_CALENDAR_MODEL`、`WEB_OPENAI_CALENDAR_RESERVE_MICROUSD` 从 `config/runtime.env` 整行移除，留空也不兼容。重新执行 `sudo fertile rollback --commit "$OLD_SHA" --dry-run`。预检、停服前和切换指针前均核对旧版允许的键名，拒绝时不会打印值或自动改写配置。先消除所有未知键并通过预检，再按同一目标回退。切回新版后重新核对授权和额度，再恢复相应配置。
+
 ## 现有 v1.0.0 接管
 
 1. 保留旧标签 `953f5032a37ac2c108bd0d21737a8b66312855e4` 与旧 release、工具、环境文件及完整停写备份。旧版清单不证明 Wheel 优化级别，只作为已核对的回退目标。

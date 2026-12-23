@@ -127,6 +127,8 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 
 ### 外部日历
 
+计划[回退到 v1.0.0](../deploy/installation.md)时，先私下保存新版配置，停用日历和研究资料库，移除三个日历键和 `WEB_RESEARCH_LIBRARY_FILE`。旧版连空值也不能识别。通过目标版本的回退预检后再停服切换。
+
 默认省略以上三项。仅在已获付费授权后同时配置三项并重启 Web。两种守护均只传给 Web 服务。通知、数据库迁移和研究节点不接收这些设置。不要在共享数据库环境文件中设置。管理员通过 `GET /api/v1/market/calendar/external` 查看缓存状态。常规抓取相隔至少四小时，先在 PostgreSQL 的 `app.market_calendar_budget` 按 UTC 月预留，累计上限 100000000 微美元。失败仍占用预留额度。额度不足时暂停至下月，并在响应中标记 `budget_exhausted`。本机预留不代替供应商费用限制。
 
 停止抓取时从 `config/runtime.env` 移除三项，按本节步骤重新加载 Web。无缓存时显示 `disconnected`，启用但尚无结果时为 `empty`。已有结果在关闭、刷新失败、超额或距上次获取满 12 小时时显示 `stale`。保留原有预算和缓存记录，核对供应商授权后再决定是否恢复。`app.market_calendar_external` 是滚动候选缓存。研究使用前需另核实来源、许可和历史可见时间。CI 只使用替身和未启用状态。

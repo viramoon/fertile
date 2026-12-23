@@ -647,6 +647,64 @@ class PlatformAndState(Workspace):
         with self.assertRaisesRegex(ValueError, "backup changed"):
             runtime.restore(tx, expected)
 
+    def test_v1_rollback_checks_key_names_before_stopping_and_replacing_current(self):
+        legacy = trx.LEGACY
+        for sha in (REV, legacy):
+            sql = trx.release(sha) / "finance/sql/backtest-queue.sql"
+            sql.parent.mkdir(parents=True)
+            sql.write_text("identical")
+        runtime.switch(REV)
+        args = cli.parser().parse_args(["rollback", "--commit", legacy, "--dry-run"])
+        self.replace(
+            host,
+            check_os=lambda *_: ("debian", "12"),
+            resources=lambda *args, **kwargs: None,
+            packages=lambda *_: [],
+            helper=lambda *args, **kwargs: "0",
+        )
+        self.replace(
+            trx,
+            verify=lambda *_: None,
+            adopt=lambda *_: None,
+            owned=lambda *_: None,
+            check_running=lambda *_: None,
+            read=lambda *_: {"manifest": {"toolchain": {"postgres": "17.12"}}},
+            ledger=lambda: [],
+            validate_schema=lambda *args, **kwargs: False,
+        )
+        cases = [
+            "WEB_RESEARCH_LIBRARY_FILE=never-print",
+            "WEB_OPENAI_CALENDAR_MODEL=never-print",
+            "WEB_OPENAI_CALENDAR_KEY_FILE=never-print",
+            "WEB_OPENAI_CALENDAR_RESERVE_MICROUSD=",
+            "FUTURE_KEY=never-print",
+        ]
+        with patch.object(trx, "systemctl") as ctl, patch.object(trx, "record") as record:
+            for value in [*cases, "\n".join(cases[1:4])]:
+                config = runtime.ENV + value + "\n"
+                runtime.CONFIG.write_text(config)
+                for check in (
+                    lambda: cli.preflight(args, legacy),
+                    lambda: trx.apply(legacy, rollback=True),
+                    lambda: trx.activate({"target": legacy}),
+                    lambda: runtime.switch(legacy),
+                ):
+                    with self.subTest(value=value), redirect_stdout(StringIO()) as out:
+                        with self.assertRaisesRegex(ValueError, "v1.0.0 unknown keys") as error:
+                            check()
+                        for key in value.splitlines():
+                            self.assertIn(key.split("=")[0], str(error.exception))
+                        self.assertNotIn("never-print", str(error.exception) + out.getvalue())
+                        self.assertEqual(trx.current(), REV)
+                        self.assertEqual(runtime.CONFIG.read_text(), config)
+            record.assert_not_called()
+            ctl.assert_not_called()
+        runtime.CONFIG.write_text(runtime.ENV + "WEB_PUBLIC_ORIGIN=https://synthetic.invalid\n")
+        with redirect_stdout(StringIO()):
+            cli.preflight(args, legacy)
+        runtime.switch(legacy)
+        self.assertEqual(trx.current(), legacy)
+
     @contextmanager
     def surviving_child(self, path):
         with path.open("rb") as lock:

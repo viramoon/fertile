@@ -14,6 +14,7 @@ import uuid
 import admin_host as host
 from release_control import controller_id
 from release_identity import COMMIT, DIGEST, digest, require
+from runtime_root import LEGACY, check_release_settings
 import systemd_units as units
 
 STATE = host.STATE
@@ -22,7 +23,6 @@ HISTORY = STATE / "history.json"
 CORE = ("postgres", "finance-api", "finance-collector", "finance-backtest-worker", "web")
 # The aggregate target can be active before initdb, migrations and first replay tick.
 STARTUP_TIMEOUT = 720
-LEGACY = "953f5032a37ac2c108bd0d21737a8b66312855e4"
 LEGACY_COMPONENTS = {
     "finance": "7a9c6337caec2c123bb0211d6914bf4ef7655e95",
     "web": "b83fd7860d425c015dff2c2fb826d12c1deb0f96",
@@ -280,6 +280,7 @@ def validate_schema(sha, applied, allow_new=False):
 
 
 def check_upgrade(previous, target, rollback):
+    check_release_settings(host.ROOT, target)
     require(
         digest(release(previous) / "finance/sql/backtest-queue.sql")
         == digest(release(target) / "finance/sql/backtest-queue.sql"),
@@ -385,6 +386,7 @@ def recover(change):
 
 def activate(change):
     target = change["target"]
+    check_release_settings(host.ROOT, target)
     barrier(change, True)
     record(change, "switching")
     host.helper("switch", target)
@@ -401,6 +403,7 @@ def apply(target, *, rollback=False):
     verify(target)
     host.helper("safety")
     if previous == target:
+        check_release_settings(host.ROOT, target)
         owned(previous)
         systemctl("start", units.TARGET)
         ready(target)
@@ -431,6 +434,8 @@ def apply(target, *, rollback=False):
         "new_schema": new_schema,
         "rollback": rollback,
     }
+    # Ledger and space checks may have taken time since compatibility preflight.
+    check_release_settings(host.ROOT, target)
     record(change, "prepared")
     try:
         if previous:
