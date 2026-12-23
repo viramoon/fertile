@@ -336,11 +336,15 @@ def raise_error(error):
     raise error
 
 
-def snapshot_index(base, names):
+def snapshot_index(base, names, *, checked_inbox=False):
     items = {}
     for name in names:
         folder = base / name
         for path in tree(folder):
+            if checked_inbox and path.parent == base / "data" / INBOX:
+                # Only on re-entry after a completed swap. The live and archived
+                # databases have already been checked row for row under guard.
+                continue
             info = path.stat()
             items[str(path.relative_to(base))] = [
                 stat.S_IMODE(info.st_mode),
@@ -351,7 +355,12 @@ def snapshot_index(base, names):
 
 def queue_locks(data, stopped):
     """Find both names of an execution guard, even after the lease row is gone."""
-    directory = data / "replay/finance-state/backtests"
+    # The whole data tree moves, including a previous non-replay queue.
+    return queue_members(data, stopped) | queue_members(data / "replay", stopped)
+
+
+def queue_members(data, stopped):
+    directory = data / "finance-state/backtests"
     require(directory.resolve() == directory, "unsafe queue directory")
     if os.path.lexists(data):
         require(data.is_dir() and data.stat().st_uid == os.getuid(), "unsafe data directory")
@@ -419,7 +428,7 @@ def quiescent():
     data = market_data(ROOT, settings())[1]
     try:
         with guard_queue(data.parent, stopped=False):
-            return queue_empty(data)
+            return queue_empty(data) and queue_empty(data.parent)
     except (BlockingIOError, FileNotFoundError):
         # A finishing worker may move or remove a guard. Retry during the drain.
         return False
@@ -476,16 +485,130 @@ def snapshot(name):
     return ROOT / "backups" / ("upgrade-" + name)
 
 
+INBOX = Path("research/research-v2")
+REQUESTS = INBOX / "requests.sqlite"
+
+
+def inbox_identity(data):
+    directory = data / INBOX
+    require(directory.resolve() == directory, "unsafe research inbox")
+    if not os.path.lexists(directory):
+        return None
+    info = directory.lstat()
+    require(
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == os.getuid()
+        and not info.st_mode & 0o077
+        and info.st_dev == data.stat().st_dev,
+        "unsafe research inbox",
+    )
+    database = None
+    files = list(directory.iterdir())
+    for path in files:
+        item = path.lstat()
+        require(
+            re.fullmatch(r"requests\.sqlite(?:-wal|-shm|-journal)?", path.name)
+            and stat.S_ISREG(item.st_mode)
+            and item.st_uid == os.getuid()
+            and item.st_nlink == 1
+            and item.st_dev == info.st_dev
+            and not item.st_mode & 0o077,
+            "unexpected research inbox contents, reconcile manually",
+        )
+        if path.name == REQUESTS.name:
+            require(item.st_size > 0, "empty research database, reconcile manually")
+            database = item.st_ino
+    require(not files or database, "orphan research journal, reconcile manually")
+    return info.st_dev, info.st_ino, database
+
+
+@contextmanager
+def guard_data(data):
+    with guard_queue(data) as verify_queue, ExitStack() as guards:
+        identity = inbox_identity(data)
+        if identity:
+            fd = os.open(data / INBOX, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            guards.callback(os.close, fd)
+            info = os.fstat(fd)
+            require((info.st_dev, info.st_ino) == identity[:2], "research inbox replaced")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ValueError("stop research services before maintenance") from error
+
+        def verify():
+            verify_queue()
+            require(inbox_identity(data) == identity, "research inbox changed, reconcile manually")
+
+        verify()
+        yield verify
+
+
+@contextmanager
+def inbox_version(data):
+    """Exclude SQLite writers even when a publisher uses another coordination directory."""
+    path = data / REQUESTS
+    if not os.path.lexists(path):
+        yield None
+        return
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            require(
+                db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "damaged research inbox"
+            )
+            # Compare schema and actual rows. A checkpoint can change every
+            # physical file without changing any request, control or summary.
+            schema = db.execute(
+                "SELECT type,name,sql FROM sqlite_schema ORDER BY type,name"
+            ).fetchall()
+            tables = {}
+            for kind, name, sql in schema:
+                if kind == "table":
+                    require(
+                        re.fullmatch(r"[a-z][a-z0-9_]*", name) and sql.startswith("CREATE TABLE "),
+                        "unknown research schema, reconcile manually",
+                    )
+                    tables[name] = sorted(
+                        fingerprint(row) for row in db.execute(f'SELECT * FROM "{name}"')
+                    )
+            require(tables, "missing research tables, reconcile manually")
+            yield fingerprint([schema, tables])
+    except sqlite3.Error as error:
+        raise ValueError(
+            "stop research writers and reconcile the inbox before maintenance"
+        ) from error
+
+
+def archived_inbox(data):
+    # Even a read-only SQLite open may touch shared memory. Inspect a private
+    # copy of the database and durable journal, never the trusted snapshot.
+    if not (data / REQUESTS).exists():
+        return None
+    with tempfile.TemporaryDirectory(dir=ROOT / "backups") as temp:
+        private = Path(temp)
+        (private / INBOX).mkdir(parents=True, mode=0o700)
+        for path in (data / INBOX).iterdir():
+            if path.name != "requests.sqlite-shm":
+                shutil.copy2(path, private / INBOX)
+        with inbox_version(private) as version:
+            return version
+
+
 def backup(name):
     ensure_clear(drained=True)
     require(not (ROOT / "data/postgres/postmaster.pid").exists(), "PostgreSQL is still active")
     require(not os.path.ismount(ROOT / "data"), "external mount requires manual recovery")
-    with guard_queue(ROOT / "data") as verify:
-        require(queue_empty(ROOT / "data/replay"), "backtests still in flight")
-        copy_backup(name, verify)
+    with guard_data(ROOT / "data") as verify, inbox_version(ROOT / "data") as inbox:
+        require(
+            queue_empty(ROOT / "data/replay") and queue_empty(ROOT / "data"),
+            "backtests still in flight",
+        )
+        copy_backup(name, verify, inbox)
 
 
-def copy_backup(name, verify):
+def copy_backup(name, verify, inbox):
     data = ("data", "config", "secrets")
     before = snapshot_index(ROOT, data)
     path = snapshot(name)
@@ -495,6 +618,10 @@ def copy_backup(name, verify):
     require(snapshot_index(path, data) == before, "backup verification failed")
     checksum = snapshot_index(path, ("data",))
     verify()
+    require(
+        archived_inbox(ROOT / "data") == inbox == archived_inbox(path / "data"),
+        "research inbox changed, reconcile manually",
+    )
     (path / "checksums.json").write_text(json.dumps({"backup": before, "data": checksum}))
     # Commit the entire stopped snapshot to disk before any migration is attempted.
     os.sync()
@@ -510,11 +637,28 @@ def restore(name, expected):
     with ExitStack() as guards:
         # Re-enter after either rename with the same protections. A child can
         # still refer to an inode under failed-data even when data is absent.
-        guards.enter_context(guard_queue(path / "data"))
-        guards.enter_context(guard_queue(kept))
-        check_current = guards.enter_context(guard_queue(current))
+        guards.enter_context(guard_data(path / "data"))
+        guards.enter_context(guard_data(kept))
+        check_current = guards.enter_context(guard_data(current))
         require(snapshot_index(path, ("data",)) == expected, "backup changed, refusing rollback")
+        inbox = archived_inbox(path / "data")
         require(not (current / "postgres/postmaster.pid").exists(), "PostgreSQL must be stopped")
+        if kept.exists():
+            require(archived_inbox(kept) == inbox, "research inbox changed, reconcile manually")
+            if current.exists():
+                with inbox_version(current) as latest:
+                    require(latest == inbox, "research inbox changed, reconcile manually")
+                    check_current()
+                    require(
+                        snapshot_index(ROOT, ("data",), checked_inbox=True)
+                        == snapshot_index(path, ("data",), checked_inbox=True),
+                        "verify restored state before restart",
+                    )
+                return
+        old = guards.enter_context(ExitStack())
+        if not kept.exists():
+            latest = old.enter_context(inbox_version(current))
+            require(latest == inbox, "research inbox changed, reconcile manually")
         if not kept.exists() and not os.path.lexists(staging):
             # Do not overwrite a partially copied tree or the trusted snapshot
             # on a retry. Only expose a complete, synced copy for the swap.
@@ -525,20 +669,20 @@ def restore(name, expected):
                 os.sync()
                 copied.rename(staging)
                 sync(path)
-        if not kept.exists() or not current.exists():
-            check_staged = guards.enter_context(guard_queue(staging / "data"))
-            require(
-                snapshot_index(staging, ("data",)) == expected, "interrupted restore needs review"
-            )
-            if not kept.exists():
-                check_current()
-                current.rename(kept)
-                sync(path)
-                sync(ROOT)
-            check_staged()
-            (staging / "data").rename(current)
-            sync(staging)
+        check_staged = guards.enter_context(guard_data(staging / "data"))
+        require(snapshot_index(staging, ("data",)) == expected, "interrupted restore needs review")
+        if not kept.exists():
+            # Close the failed cluster's SQLite connection before a new
+            # database can occupy the old path, including any WAL files.
+            check_current()
+            current.rename(kept)
+            old.close()
+            sync(path)
             sync(ROOT)
+        check_staged()
+        (staging / "data").rename(current)
+        sync(staging)
+        sync(ROOT)
         require(snapshot_index(ROOT, ("data",)) == expected, "verify restored state before restart")
 
 

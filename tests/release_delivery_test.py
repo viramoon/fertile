@@ -1,6 +1,6 @@
 """Isolated negative and recovery cases complement the real systemd installations."""
 
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stdout
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO, StringIO
@@ -849,6 +849,101 @@ class PlatformAndState(Workspace):
         (queue / "publishing-1.lock").touch()
         with self.assertRaisesRegex(ValueError, "conflicting backtest locks"):
             runtime.backup("c" * 32)
+
+    def test_entire_data_tree_requires_both_queues_and_exclusive_inbox(self):
+        from research_service_config import locked
+
+        data = self.path / "data"
+        tx = "a" * 32
+        with patch.object(runtime.os, "sync"), redirect_stdout(StringIO()) as out:
+            runtime.backup(tx)
+            expected = out.getvalue().strip()
+            for root in (data, data / "replay"):
+                queue = root / "finance-state/backtests"
+                queue.mkdir(parents=True)
+                for name in ("worker.lock", "lease-1.lock", "publishing-2.lock"):
+                    guard = queue / name
+                    guard.touch()
+                    with self.surviving_child(guard):
+                        self.assertEqual(runtime.quiescent(), name == "worker.lock")
+                        with self.assertRaisesRegex(ValueError, "stop backtest workers"):
+                            runtime.backup("b" * 32)
+                        with self.assertRaisesRegex(ValueError, "stop backtest workers"):
+                            runtime.restore(tx, expected)
+            with locked(data / runtime.INBOX):
+                with self.assertRaisesRegex(ValueError, "stop research services"):
+                    runtime.backup("b" * 32)
+                with self.assertRaisesRegex(ValueError, "stop research services"):
+                    runtime.restore(tx, expected)
+            self.assertFalse((runtime.snapshot(tx) / "failed-data").exists())
+            self.assertFalse(runtime.snapshot("b" * 32).exists())
+
+    def research_inbox(self):
+        path = self.path / "data" / runtime.REQUESTS
+        path.touch(mode=0o600)
+        schema = REPO / "finance/sql/research-requests.sql"
+        # The offline Python job checks out the parent only.
+        sql = schema.read_text() if schema.is_file() else """
+            CREATE TABLE requests(digest TEXT PRIMARY KEY,research_id TEXT,version INTEGER,
+                canonical TEXT,created INTEGER,UNIQUE(research_id,version)) STRICT;
+            CREATE TABLE controls(digest TEXT,revision INTEGER,action TEXT,value INTEGER,
+                created INTEGER,PRIMARY KEY(digest,revision)) STRICT;
+            CREATE TABLE summaries(digest TEXT PRIMARY KEY,revision INTEGER,snapshot TEXT) STRICT;
+        """
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript(sql)
+            db.execute("INSERT INTO requests VALUES('fixture','synthetic',1,'{}',1)")
+        return path
+
+    def test_restore_preserves_newer_inbox_including_cancel_pause_and_zero_budget(self):
+        path = self.research_inbox()
+        before = path.parent.stat().st_ino
+        for revision, action in enumerate(("pause", "resume", "lower_budget", "cancel"), 1):
+            tx = str(revision) * 32
+            with patch.object(runtime.os, "sync"), redirect_stdout(StringIO()) as out:
+                runtime.backup(tx)
+                expected = out.getvalue().strip()
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("INSERT INTO controls VALUES('fixture',?,?,0,?)",
+                               (revision, action, revision))
+                with self.assertRaisesRegex(ValueError, "research inbox changed"):
+                    runtime.restore(tx, expected)
+                self.assertEqual(path.parent.stat().st_ino, before)
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(
+                        db.execute("SELECT revision,action,value FROM controls ORDER BY revision DESC LIMIT 1").fetchone(),
+                        (revision, action, 0),
+                    )
+                self.assertFalse((runtime.snapshot(tx) / "failed-data").exists())
+                self.assertEqual(runtime.snapshot_index(runtime.snapshot(tx), ("data",)), expected)
+
+    def test_inbox_writer_excluded_and_wal_checkpoint_preserves_compatible_restore(self):
+        path = self.research_inbox()
+        tx = "a" * 32
+        with patch.object(runtime.os, "sync"), redirect_stdout(StringIO()) as out:
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+                with db:
+                    db.execute("INSERT INTO summaries VALUES('fixture',0,'{}')")
+                self.assertGreater(Path(str(path) + "-wal").stat().st_size, 0)
+                runtime.backup(tx)
+                expected = out.getvalue().strip()
+                db.execute("BEGIN IMMEDIATE")
+                with self.assertRaisesRegex(ValueError, "stop research writers"):
+                    runtime.backup("b" * 32)
+                with self.assertRaisesRegex(ValueError, "stop research writers"):
+                    runtime.restore(tx, expected)
+                db.rollback()
+                self.assertEqual(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0)
+            runtime.restore(tx, expected)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT snapshot FROM summaries").fetchone(), ("{}",))
+            runtime.restore(tx, expected)
+            self.assertEqual(runtime.snapshot_index(runtime.snapshot(tx), ("data",)), expected)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE summaries SET snapshot='changed'")
+            with self.assertRaisesRegex(ValueError, "research inbox changed"):
+                runtime.restore(tx, expected)
 
     def test_incomplete_migration_and_runtime_mutation(self):
         folder = runtime.RELEASES / REV
