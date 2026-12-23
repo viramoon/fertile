@@ -1,7 +1,7 @@
 // Exercise the built UI against only the throwaway gateway started by
 // research_acceptance.py. No browser state, request contents or logs retained.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const { chromium } = createRequire(
@@ -12,6 +12,14 @@ assert.match(input.origin, /^http:\/\/127\.0\.0\.1:\d+$/);
 const plans = "/api/v1/research/plans";
 const session = "/api/v1/admin/session";
 const logout = "DELETE " + session;
+const native = Number.isInteger(input.permissionFd);
+
+function permission(message) {
+  const ack = Buffer.alloc(1);
+  assert.equal(writeSync(input.permissionFd, message), 1);
+  assert.equal(readSync(input.permissionFd, ack, 0, 1, null), 1);
+  assert.equal(ack.toString(), "K");
+}
 
 async function checkCard(page, writes, button, click) {
   const card = input.card;
@@ -56,22 +64,73 @@ async function checkCard(page, writes, button, click) {
       await predictions();
     }
     await study(projected ? "预填真实研究计划" : "预填合成模拟");
-    await click("导入 JSON");
-    await page.getByLabel("计划原文").fill(input.document.content);
-    assert.deepEqual(writes, [session]);
+    const preview = page.getByRole("region", { name: "已校验的预览" });
+    const consent = page.getByRole("checkbox", { name: /本人已核对/ });
+    const expected = [session];
+    if (native) {
+      assert(projected);
+      const spec = JSON.parse(input.document.content);
+      const field = (name) => page.locator("[name=" + name + "]");
+      const form = async () => {
+        for (const key of [
+          "cost_bps",
+          "version",
+          "research_id",
+          "train",
+          "validation",
+        ]) {
+          assert.equal(await field(key).inputValue(), String(spec[key]));
+          assert(await field(key).evaluate((el) => el.readOnly));
+        }
+        await text(page, spec.card_digest);
+        await field("snapshot").fill(spec.snapshot);
+        await field("expires_at").fill(
+          new Date(spec.expires_at * 1000).toISOString().slice(0, 16),
+        );
+        await field("lookbacks").fill(spec.lookbacks.join(","));
+        await field("trials").fill(String(spec.trials));
+      };
+      const confirmPreview = async () => {
+        await click("校验并预览");
+        await text(preview, input.digest);
+        expected.push(plans + "/preview");
+        assert.deepEqual(writes, expected);
+        assert(!(await consent.isChecked()));
+        assert(await button("确认登记此版本").isDisabled());
+        await consent.check();
+      };
+      await form();
+      await confirmPreview();
+      await field("priority").fill(String((spec.priority + 1) % 10));
+      await preview.waitFor({ state: "detached" });
+      await field("priority").fill(String(spec.priority));
+      await confirmPreview();
+      permission("-");
+      await click("确认登记此版本");
+      await preview.waitFor({ state: "detached" });
+      assert.deepEqual(writes, expected);
+      permission("+");
+      await page.goto(input.origin + "/research-library?view=opinion");
+      await study("预填真实研究计划");
+      await form();
+    } else {
+      await click("导入 JSON");
+      await page.getByLabel("计划原文").fill(input.document.content);
+    }
+    assert.deepEqual(writes, expected);
     await click("校验并预览");
     await text(
       page.getByRole("region", { name: "已校验的预览" }),
       input.digest,
     );
-    const consent = page.getByRole("checkbox", { name: /本人已核对/ });
     assert(!(await consent.isChecked()));
     assert(await button("确认登记此版本").isDisabled());
-    assert.deepEqual(writes, [session, plans + "/preview"]);
+    expected.push(plans + "/preview");
+    assert.deepEqual(writes, expected);
     await consent.check();
     await click("确认登记此版本");
     await page.getByText(/已按摘要回读/).waitFor();
-    assert.deepEqual(writes, [session, plans + "/preview", plans]);
+    assert.deepEqual(writes, [...expected, plans]);
   } else {
     await linked();
     const report = page.getByRole("region", { name: "事件验收报告" });
@@ -125,7 +184,12 @@ async function checkCard(page, writes, button, click) {
     writes,
     input.report
       ? [session, logout]
-      : [session, plans + "/preview", plans, logout],
+      : [
+          session,
+          ...Array(native ? 3 : 1).fill(plans + "/preview"),
+          plans,
+          logout,
+        ],
   );
 }
 
@@ -146,6 +210,7 @@ const context = await browser.newContext({
 
 try {
   const writes = [];
+  let lastPreview;
   let failed = false;
   await context.routeWebSocket("**/*", (socket) => socket.close());
   await context.route("**/*", (route) => {
@@ -167,13 +232,20 @@ try {
           url.pathname,
         )
       ) {
-        if (
-          input.card &&
-          url.pathname !== session &&
-          request.postDataJSON()?.content !== input.document?.content
-        ) {
-          failed = true;
-          return route.abort();
+        if (input.card && url.pathname !== session) {
+          const content = request.postDataJSON()?.content;
+          if (native) {
+            // The form serializes the same typed request in UI field order.
+            assert.deepEqual(
+              JSON.parse(content),
+              JSON.parse(input.document.content),
+            );
+            if (url.pathname === plans + "/preview") lastPreview = content;
+            else assert.equal(content, lastPreview);
+          } else if (content !== input.document?.content) {
+            failed = true;
+            return route.abort();
+          }
         }
         writes.push(url.pathname);
         return route.continue();

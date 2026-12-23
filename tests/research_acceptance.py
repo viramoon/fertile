@@ -1,6 +1,7 @@
 """Finite synthetic exercise of the packaged inbox, gateway and independent peers."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 import json
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import shutil
+import socket
 import sys
 import tempfile
 import time
@@ -25,19 +27,46 @@ def encode(value):
     return json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
 
 
-def browser_step(work, http, token, **payload):
+@contextmanager
+def permission_channel(change):
+    """One local test-only handshake. The browser gets no access to policy files."""
+    if change is None:
+        yield ()
+        return
+    control, worker = socket.socketpair()
+
+    def coordinate():
+        with control:
+            control.settimeout(140)
+            for message, allow in ((b"-", False), (b"+", True)):
+                require(control.recv(1) == message, "unexpected authorization step")
+                change(allow)
+                control.sendall(b"K")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(coordinate)
+        with worker:
+            yield (worker.fileno(),)
+        task.result()
+
+
+def browser_step(work, http, token, *, change_permission=None, **payload):
     browser = shutil.which("google-chrome") or shutil.which("chromium")
     require(browser is not None, "install the frontend test browser for --browser")
-    result = subprocess.run(
-        ["node", ROOT / "tests/research_browser.mjs"],
-        input=encode(
-            dict(origin=http.origin, synthetic=token, browser=browser, **payload)
-        ),
-        cwd=work,
-        env=local_env(work),
-        capture_output=True,
-        timeout=150,
-    )
+    with permission_channel(change_permission) as descriptors:
+        if descriptors:
+            payload["permissionFd"] = descriptors[0]
+        result = subprocess.run(
+            ["node", ROOT / "tests/research_browser.mjs"],
+            input=encode(
+                dict(origin=http.origin, synthetic=token, browser=browser, **payload)
+            ),
+            cwd=work,
+            env=local_env(work),
+            pass_fds=descriptors,
+            capture_output=True,
+            timeout=150,
+        )
     phase = "readback" if "report" in payload else "registration"
     case = "daily"
     if "card" in payload:
@@ -505,6 +534,20 @@ def main():
             projected=True,
             browser_step=browser_step if args.browser else None,
         )
+    if args.browser:
+        # Keep the exact JSON import and exercise the native card editor against
+        # an independent empty registry. No duplicate registration can mask a bug.
+        with tempfile.TemporaryDirectory(
+            prefix="research-form.", dir="/var/tmp"
+        ) as directory:
+            exercise_library(
+                release,
+                Path(directory).resolve(),
+                read_only_catalog,
+                projected=True,
+                native=True,
+                browser_step=browser_step,
+            )
 
 
 if __name__ == "__main__":

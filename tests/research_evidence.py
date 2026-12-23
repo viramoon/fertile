@@ -566,7 +566,7 @@ def check_default_quota(tools, library, database, origin):
     print("PASS unmodified stable Web profile rejects the eleventh study preview")
 
 
-def exercise_library(release, work, catalog, *, browser_step=None, projected=False):
+def exercise_library(release, work, catalog, *, browser_step=None, projected=False, native=False):
     tools = Installed(release, work)
     data = work / "data"
     for directory in (tools.registry, data):
@@ -633,7 +633,7 @@ def exercise_library(release, work, catalog, *, browser_step=None, projected=Fal
         if projected:
             check_default_quota(tools, reading.dest, database, "http://" + address)
             exercise_projection(
-                reading, expected, http, token, read, plans, unavailable, browser_step
+                reading, expected, http, token, read, plans, unavailable, browser_step, native=native
             )
             return
         require(read() == expected, "Web lost the approved reading copy")

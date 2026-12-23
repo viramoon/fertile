@@ -461,7 +461,7 @@ def evaluate_projection(tools, plan, *, readback=None):
 
 
 def exercise_projection(
-    reading, expected, http, token, catalog, plans, unavailable, browser_step
+    reading, expected, http, token, catalog, plans, unavailable, browser_step, *, native=False
 ):
     """Web permission is dynamic. The card, source revision and approved plan remain fixed."""
     tools = reading.tools
@@ -531,6 +531,13 @@ def exercise_projection(
         "renewal changed the approved request",
     )
     if browser_step:
+        def change_permission(allow):
+            require(plans() == {"items": []}, "preview or revoked plan registered")
+            permission(reading, allow)
+            check_allowed(allow)
+            if not allow:
+                denied(document)
+
         browser_step(
             tools.work,
             http,
@@ -538,6 +545,7 @@ def exercise_projection(
             card=ready,
             document=document,
             digest=plan["digest"],
+            change_permission=change_permission if native else None,
         )
     else:
         require(

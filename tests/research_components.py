@@ -1,6 +1,6 @@
 """Replay pinned synthetic Finance cases through the extracted, isolated CLI."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 import json
 import os
@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,6 +22,12 @@ def run(release):
     sys.path[:0] = [str(release / "finance/python"), str(ROOT / "finance/tests")]
     import test_factor_read
     import test_factor_research_catalog
+    from test_distributed_evidence import EvidenceTest, EXPIRY
+    from fertile_finance.core.study_evidence import sample_request
+    from fertile_finance.runtime.research import event_inputs, reporting
+    from fertile_finance.runtime.research.events import View
+    from fertile_finance.runtime.research.exchange import Exchange
+    from fertile_finance.runtime.research.storage import Local
     from test_event_projection import JoinedInput
     from test_factor_store import FactorStoreTests, EMPTY, State
     from test_macro_archive import MacroHistory
@@ -120,8 +127,52 @@ def run(release):
             self.assertFalse(item["tradable"] or item["selectable_for_backtest"])
             self.assertEqual(item["details"]["parameters"]["d"]["value"], "1.000000000000000000001")
 
+    class Coverage(EvidenceTest):
+        def check_window(self, count):
+            request = replace(
+                sample_request("prediction-audit-v1", EXPIRY),
+                lookbacks=(2,), trials=1, batch_size=1,
+            )
+            source = event_inputs._synthetic_rows
+
+            def rows(spec):
+                for i, row in enumerate(source(spec)):
+                    if i >= spec.train + spec.validation + count:
+                        row["observation"] = {"gap": "missing_partition"}
+                    yield row
+
+            with patch.object(event_inputs, "_synthetic_rows", rows):
+                ex = Exchange.connect(Local(self.root / "pub"), None, self.root / "share")
+                manifest = ex.publish(request)
+                self.assertEqual(self.peer("candidate", request).once(), "accepted")
+                evaluator = self.peer("evaluator", request, final=True)
+                pending = View.read(ex, manifest, int(time.time()))
+                self.assertEqual(pending.status, "running")
+                self.assertFalse(pending.final_key)
+                self.assertEqual(evaluator.once(), "accepted")
+                view = View.read(evaluator.ex, manifest, int(time.time()))
+                progress = reporting.snapshot(
+                    evaluator.ex, view, None, monitor=evaluator.monitor, source=self.vault
+                )
+                self.assertEqual(progress["status"], "complete")
+                self.assertTrue(progress["report"])
+                self.assertNotIn("event_gaps", progress)
+                finding = progress["event_finding"]
+                self.assertEqual(finding["evaluated"], count)
+                self.assertIsNotNone(finding["hit_rate"])
+                self.assertEqual(finding["score"] is None, count < 2)
+
+        def test_one_observation(self):
+            self.check_window(1)
+
+        def test_one_complete_window(self):
+            self.check_window(2)
+
     suite = unittest.TestSuite(
         [
+            EvidenceTest("test_unscored_phases_keep_verified_exclusion_counts_without_a_verdict"),
+            Coverage("test_one_observation"),
+            Coverage("test_one_complete_window"),
             History(),
             Factors(),
             unittest.defaultTestLoader.loadTestsFromTestCase(Projection),
