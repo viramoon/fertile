@@ -432,13 +432,15 @@ def deliveries(db, prior, intent, through):
             )
         gap = sent == 0
         if sent:
-            check(earliest <= intent["deadline"], "account_changed")
+            # Finance checks the retry deadline even before reading an old
+            # receipt. Its presence alone cannot date the local settlement.
+            check(
+                max(intent["started"], earliest) <= through <= intent["deadline"],
+                "account_changed",
+            )
             event = decode(data) if name.startswith("v2-event-") else {}
             if sent == -1:
-                check(
-                    event.get("kind") == "accepted" and max(intent["started"], earliest) <= through,
-                    "account_changed",
-                )
+                check(event.get("kind") == "accepted", "account_changed")
             if old and event.get("kind") == "accepted":
                 attempt = event["attempt"]
                 check(attempt not in accepted, "account_changed")

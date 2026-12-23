@@ -3361,6 +3361,116 @@ print("{}")
             with self.subTest(point=point):
                 self.check_delivery_retry(point)
 
+    def test_old_receipt_cannot_settle_before_the_persisted_retry_time(self):
+        for hot in (False, True):
+            for count in (1, 2):
+                for offset in (-2, -1, 0, 1):
+                    with self.subTest(hot=hot, count=count, offset=offset):
+                        self.check_old_receipt_time(hot, count, offset)
+            with self.subTest(hot=hot, missing=True):
+                self.check_old_receipt_time(hot, 1, 0, missing=True)
+
+    def check_old_receipt_time(self, hot, count, offset, *, missing=False):
+        node, ex, manifest, job = self.queued_exchange(
+            f"sent-{int(hot)}-{count}-{offset}-{int(missing)}"
+        )
+        from fertile_finance.runtime.research.events import Event, View
+        from fertile_finance.runtime.research.ledger import Ledger
+
+        stamp = int(time.time()) - 10
+        claim = Event.claim(job, "b" * 32, 0, stamp, 30, "cpu")
+        path = node.root / "charges.sqlite"
+        account = node.home / "account.json"
+        pending = node.home / "accounting.json"
+        remote = ex.outputs
+        put = remote.put
+
+        def lost(name, payload):
+            put(name, payload)
+            raise OSError("reply lost")
+
+        with locked(node.root), patch.object(time, "time", return_value=stamp):
+            accounting.begin(node, self.key)
+            with closing(Ledger(ex, None)) as ledger:
+                ledger.event(self.key, claim)
+                with patch.object(remote, "put", side_effect=lost):
+                    self.assertFalse(ledger.flush(manifest, stamp))
+                if count == 2:
+                    ledger.event(self.key, claim.step("yielded", stamp))
+            accounting.commit(
+                node, accounting.interrupted(node), node.account(runtime=True)
+            )
+        before = account.read_bytes()
+        due = stamp + 2
+        through = due + offset
+        early = through < due
+        start = min(through, due - 1)
+        with locked(node.root), patch.object(time, "time", return_value=start):
+            accounting.begin(node, self.key)
+            self.assertEqual(accounting.interrupted(node)["pending"], [1, 1, due])
+            with closing(Ledger(ex, None)) as ledger:
+                self.assertFalse(ledger.flush(manifest, start))
+                self.assertEqual(ledger.pending(self.key), count)
+        if early:
+            # Simulate an unsupported local success while the real original
+            # is already visible. No envelope, retry count or deadline changes.
+            with closing(sqlite3.connect(path)) as db, db:
+                self.assertEqual(
+                    db.execute("UPDATE outbox SET sent=1 WHERE id=1").rowcount, 1
+                )
+        else:
+            with (
+                patch.object(time, "time", return_value=through),
+                closing(Ledger(ex, None)) as ledger,
+            ):
+                self.assertTrue(ledger.flush(manifest, through))
+                self.assertEqual(ledger.pending(self.key), 0)
+        if missing:
+            (remote.root / f"v2-event-{self.key}-{claim.key}.json").unlink()
+        if hot:
+            self.crash_database(
+                path,
+                "INSERT INTO development_cache VALUES(printf('%.*c',180000,'x'),3,4)",
+            )
+        os.utime(path, (through, through))
+        with self.assertRaisesRegex(Blocked, "account_unsealed"):
+            accounting.recover_confirmed(node)
+        intent = accounting.interrupted(node)
+        self.assertEqual(accounting.written_by(path, intent), through)
+        if hot:
+            self.assertEqual(intent["rollback_through"], through)
+        originals = {p.name: p.read_bytes() for p in remote.root.iterdir()}
+
+        def operation(role, name):
+            return research_bridge.reconcile(role, ex) if name == "reconcile" else {}
+
+        with (
+            patch.object(View, "read", return_value=SimpleNamespace(status="queued")),
+            patch.object(recovery, "bridge", side_effect=operation) as bridge,
+            patch.object(
+                remote, "put", side_effect=AssertionError("unexpected upload")
+            ),
+        ):
+            if early or missing:
+                with self.assertRaisesRegex(
+                    Blocked, "account_changed" if early else "audit_conflict"
+                ):
+                    recovery.reconcile(node)
+                if early:
+                    bridge.assert_not_called()
+                self.assertEqual(account.read_bytes(), before)
+                self.assertEqual(record(pending), intent)
+            else:
+                self.assertEqual(recovery.reconcile(node)["status"], "reconciled")
+                self.assertEqual(
+                    record(account), node.account(runtime=True, strict=True)
+                )
+                self.assertFalse(pending.exists())
+        self.assertEqual(
+            {p.name: p.read_bytes() for p in remote.root.iterdir()}, originals
+        )
+        self.assertFalse(cycle.connected(node))
+
     def test_pending_delivery_cannot_skip_a_record_or_change_another_request(self):
         node = self.bound_worker("queued")
         from fertile_finance.runtime.research.events import Event, Job
@@ -3861,6 +3971,13 @@ print("{}")
         name = f"v2-event-{self.key}-{event.key}.json"
         snapshot = {p.name: p.read_bytes() for p in remote.root.iterdir()}
         self.assertEqual(len(snapshot), 4 if point == "acceptance" else 1)
+
+        # Wait for the actual retry instant. Supplying a future clock only
+        # to Finance cannot move the SQLite commit timestamp into the future.
+        remaining = retry - time.time()
+        if remaining > 0:
+            time.sleep(remaining)
+        self.assertGreaterEqual(int(time.time()), retry)
 
         def replay():
             os.chdir(node.home)
