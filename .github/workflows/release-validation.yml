@@ -40,15 +40,42 @@ jobs:
           if [[ -n $BASE_SHA ]]; then python3 -B scripts/data-guard.py range "$BASE_SHA" HEAD; fi
           bash scripts/check-submodules.sh
           bash tests/runner-resources.sh 30720
+      - name: 在宿主机核对凭据边界、源码与审计工具
+        id: audit_setup
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -ISB tests/candidate_audit_test.py
+          bash tests/candidate-audit-tools.sh
+          python3 -ISB tests/candidate_audit.py tools "$RUNNER_TEMP/audit-tools"
+          git diff --quiet HEAD --ignore-submodules=none
+          mkdir -m 700 "$RUNNER_TEMP/nautilus-audit"
+          echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+      - name: 执行 Finance 完整审计，仅授权上游 Releases 查询
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: BASH_ENV="$GITHUB_WORKSPACE/tests/candidate-audit-env.sh" exec bash finance/scripts/nautilus-audit.sh "$RUNNER_TEMP/nautilus-audit"
+      - name: 绑定同次运行的审计报告并复核构建空间
+        id: audit
+        env:
+          AUDIT_STARTED: ${{ steps.audit_setup.outputs.started }}
+        run: |
+          git diff --quiet HEAD --ignore-submodules=none
+          python3 -ISB tests/candidate_audit.py bind "$RUNNER_TEMP/nautilus-audit" >> "$GITHUB_OUTPUT"
+          rm -rf -- "${RUNNER_TEMP:?}/audit-tools"
+          df -h "$RUNNER_TEMP"
+          (( $(df -Pm "$RUNNER_TEMP" | awk 'END {print $4}') >= 30720 ))
       - name: 获取 Finance 已批准的两份 Wheel 及独立对比凭据
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -I -B scripts/approved_wheels.py fetch --directory "$RUNNER_TEMP/native"
       - name: 在 Debian 12 执行完整双模式构建、契约、T7、Paper、浏览器及恢复验收
+        env:
+          AUDIT_DIGEST: ${{ steps.audit.outputs.digest }}
         run: |
           mkdir "$RUNNER_TEMP/output" "$RUNNER_TEMP/drill"
           docker run --rm --init --shm-size=1g \
             -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP/native:/native:ro" \
+            -v "$RUNNER_TEMP/nautilus-audit:/audit:ro" -e AUDIT_DIGEST \
             -v "$RUNNER_TEMP/output:/output" -v "$RUNNER_TEMP/drill:/drill" \
             -w /src -e GITHUB_SHA -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
             debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6 \

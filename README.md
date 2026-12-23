@@ -35,12 +35,15 @@ sudo ./install.sh --from-source --commit "$(git rev-parse HEAD)"
 | 查看缺失项，不安装 | `just doctor` | `bash scripts/dev.sh doctor` |
 | 完整开发环境 | `just setup` | `bash scripts/dev.sh setup` |
 | 本地回测和研究 | `just setup-finance` | `bash scripts/dev.sh setup-finance` |
+| 独立研究计算节点 | `just setup-research-node` | `bash scripts/dev.sh setup-research-node` |
 | 可选的 Colab 研究控制端 | `just setup-colab` | `bash scripts/dev.sh setup-colab` |
 | 离线检查 Colab 控制端 | `just doctor colab` | `bash scripts/dev.sh doctor colab` |
 | 仅前端 | `just setup-frontend` | `bash scripts/dev.sh setup-frontend` |
 | 按总仓提交构建 | `just build` | `bash scripts/dev.sh build` |
 
 首次使用建议指定独立的 `FERTILE_ROOT`，例如 `export FERTILE_ROOT="$HOME/fertile-dev"`。安装成功后，复制最后一行 `source` 命令加载环境。安装不会启动服务或连接券商。构建默认切换该实例的 `current`，只暂存产物可用 `just build --stage-only`。分仓诊断、空间要求和示例见[开发环境](docs/dev-environment.md)。
+
+[研究服务](deploy/research-service.md)默认关闭。同一台机器可以只运行研究。安装独立节点后执行 `bash scripts/dev.sh doctor research-node`，在私有目录选择一次 `init --mode research`，后续启停只需指定该目录。共用机器须接入可信业务信号。研究模式只计算开发分区，不启动交易、券商、Web 或管理服务。发布、独立评价和观察各自授权。接入前先核准逐计划用途、业务信号与两个研究专用远端。
 
 Colab 工具仅在显式选择 `setup-colab` 时安装。安装和诊断都不登录 Google、不申请算力。可先按[研究控制端说明](docs/dev-environment.md#colab-研究控制端)用合成数据在本机验证。
 

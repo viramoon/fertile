@@ -16,11 +16,15 @@ setup-finance:
 setup-colab:
     @bash scripts/dev.sh setup-colab
 
+# 单独准备不含交易服务和账户的研究计算节点
+setup-research-node:
+    @bash scripts/dev.sh setup-research-node
+
 # 只安装 Node.js、pnpm 和前端依赖
 setup-frontend:
     @bash scripts/dev.sh setup-frontend
 
-# 离线检查 all、finance、frontend 或单独的 colab 环境
+# 离线检查 all、finance、frontend 或单独的 colab、research-node 环境
 doctor scope="all":
     @bash scripts/dev.sh doctor {{ quote(scope) }}
 
