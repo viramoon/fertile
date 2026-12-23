@@ -2249,26 +2249,38 @@ print("{}")
             bridge.assert_not_called()
 
     def queued_exchange(self, label):
-        node = self.bound_worker(label)
-        from fertile_finance.core.study_request import Directive
+        sys.path.insert(0, str(ROOT / "finance/python"))
+        self.addCleanup(sys.path.pop, 0)
+        from fertile_finance.core.study_request import Directive, example
         from fertile_finance.runtime.research.events import Job
+        from fertile_finance.runtime.research.exchange import Release
+        from fertile_finance.runtime.research.publish import prepare
         from fertile_finance.runtime.research.storage import Local
 
-        self.grant(node, snapshot="synthetic")
-        request = SimpleNamespace(
-            key=self.key, snapshot="synthetic", expires_at=int(time.time()) + 600
+        # A pending acceptance must pass the same worker check as a new
+        # delivery. Preserve this fixture's two attempts and 30-second lease.
+        request = replace(
+            example(int(time.time()) + 600), lookbacks=(2,), trials=1, batch_size=1, retries=0
         )
-        job = Job("e" * 64, 1, "d" * 64, 2, "candidate", "f" * 64)
-        manifest = SimpleNamespace(
-            key=job.release, request=request, plan=SimpleNamespace(attempt_seconds=30)
-        )
+        plan = prepare(
+            lookbacks=request.lookbacks,
+            retries=request.retries,
+            attempt_seconds=30,
+            expires_at=request.expires_at,
+        ).plan
+        request.bind(plan)
+        manifest = Release.local(request, plan)
+        self.key = request.key
+        node = self.bound_worker(label)
+        self.grant(node, snapshot=request.snapshot)
+        job = Job(manifest.key, 1, "d" * 64, 2, "candidate", "f" * 64)
         ex = SimpleNamespace(
             state=Local(node.root),
             inputs=SimpleNamespace(),
             outputs=Local(self.base / (label + "-remote")),
             authorized=Mock(return_value=nullcontext()),
             manifests=Mock(return_value={self.key: manifest}),
-            directive=Mock(return_value=Directive(0, "active", 1, 2, ())),
+            directive=Mock(return_value=Directive.replay(request, [])),
         )
         return node, ex, manifest, job
 
@@ -2578,6 +2590,7 @@ print("{}")
         node, ex, manifest, job = self.queued_exchange(case)
         from fertile_finance.core.study_request import Control, Directive
         from fertile_finance.runtime.research.events import Event, View
+        from fertile_finance.runtime.research.exchange import Conflict
         from fertile_finance.runtime.research.ledger import Ledger
 
         now = int(time.time())
@@ -2597,13 +2610,28 @@ print("{}")
         node.account(bind=True, runtime=True)
         active = ex.directive.return_value
         change = Control(1, "pause", 0, now)
-        paused = Directive(1, "paused", 1, 2, (change,))
+        paused = Directive.replay(manifest.request, [change])
         if case == "pause":
             ex.directive.return_value = paused
 
         def retry():
             with closing(Ledger(ex, None)) as ledger:
+                db = node.root / "charges.sqlite"
+                before = db.read_bytes()
+                with self.assertRaises(Conflict):
+                    ledger.flush(replace(manifest, engine="0" * 64), int(time.time()))
+                ex.directive.assert_not_called()
+                with patch.object(
+                    ex, "directive", side_effect=Conflict("unconfirmed")
+                ) as unsettled:
+                    with self.assertRaises(Conflict):
+                        ledger.flush(manifest, int(time.time()))
+                    unsettled.assert_called_once_with(manifest.request, require_settled=True)
+                self.assertEqual(db.read_bytes(), before)
+                self.assertEqual(ledger.pending(self.key), 1)
+                self.assertIsNone(ex.outputs.get(f"v2-event-{self.key}-{event.key}.json"))
                 self.assertTrue(ledger.flush(manifest, int(time.time())))
+                ex.directive.assert_called_once_with(manifest.request, require_settled=True)
 
         original = self.check_interrupted_delivery(
             node,
@@ -2658,27 +2686,12 @@ print("{}")
         self.assertFalse(service.report(node)["accounting_pending"])
 
     def check_delivery_retry(self, point):
-        node = self.bound_worker(point)
-        from fertile_finance.runtime.research.events import Event, Job, View
+        node, ex, manifest, job = self.queued_exchange(point)
+        from fertile_finance.runtime.research.events import Event, View
         from fertile_finance.runtime.research.ledger import Ledger
-        from fertile_finance.runtime.research.storage import Local
 
         now = int(time.time())
-        self.grant(node, snapshot="synthetic")
-        request = SimpleNamespace(key=self.key, snapshot="synthetic", expires_at=now + 600)
-        job = Job("e" * 64, 1, "d" * 64, 2, "candidate", "f" * 64)
-        manifest = SimpleNamespace(
-            key=job.release, request=request, plan=SimpleNamespace(attempt_seconds=30)
-        )
-        remote = Local(self.base / (point + "-remote"))
-        ex = SimpleNamespace(
-            state=Local(node.root),
-            inputs=SimpleNamespace(),
-            outputs=remote,
-            authorized=Mock(return_value=nullcontext()),
-            manifests=Mock(return_value={self.key: manifest}),
-            directive=Mock(return_value=SimpleNamespace(revision=0)),
-        )
+        remote = ex.outputs
         event = Event.claim(job, "b" * 32, 0, now, 30, "cpu")
         accounting.begin(node, self.key)
         with closing(Ledger(ex, None)) as ledger:
@@ -2714,6 +2727,9 @@ print("{}")
             process.accounting(begin=True, key=self.key)
             with closing(Ledger(ex, None)) as ledger:
                 assert ledger.flush(manifest, max(now, retry))
+                if point == "acceptance":
+                    # An existing matching receipt needs no new dispatch.
+                    ex.directive.assert_not_called()
             if point == "after_summary":
 
                 def saving(path, value):
