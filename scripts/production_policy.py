@@ -74,6 +74,15 @@ def folder(value):
     return value
 
 
+def check_folders(cfg):
+    check(
+        FOLDER.fullmatch(cfg["primary"])
+        and FOLDER.fullmatch(cfg["backup"])
+        and cfg["primary"] != cfg["backup"],
+        "drive_folder",
+    )
+
+
 def validate(cfg):
     if "legacy" in cfg:
         fields(cfg, *DEFAULT, "key", "password", "legacy")
@@ -110,12 +119,7 @@ def validate(cfg):
     else:
         check(not any(cfg[k] for k in ("macro_license", "macro_until", "news_text")), "license")
     if cfg["key"] or remote_enabled(cfg):
-        check(
-            FOLDER.fullmatch(cfg["primary"])
-            and FOLDER.fullmatch(cfg["backup"])
-            and cfg["primary"] != cfg["backup"],
-            "drive_folder",
-        )
+        check_folders(cfg)
         check(
             re.fullmatch("[a-f0-9]{64}", cfg["key"])
             and restore.PASSWORD.fullmatch(cfg["password"]),
@@ -162,7 +166,7 @@ def prepare(config, values, *, uploaded=None):
         restore.import_history(cfg, uploaded, CHANNELS, REMOTE, product)
     fresh = remote_enabled(cfg) and not cfg["key"]
     if fresh:
-        check(cfg["primary"] and cfg["backup"], "drive_folder")
+        check_folders(cfg)
         cfg["key"] = secrets.token_hex(32)
         cfg["password"] = (
             subprocess.run(

@@ -34,8 +34,9 @@ outside_checkout() {
 # 只检查当前工作树，保留开发分支和未提交的文件。
 check_checkout() {
   local module=$1 prefix commit
-  prefix=$(git -C "$module" rev-parse --show-prefix) && [[ -z $prefix ]] ||
+  if ! prefix=$(git -C "$module" rev-parse --show-prefix) || [[ -n $prefix ]]; then
     fail "请先初始化 $module 子模块"
+  fi
   commit=$(git -C "$module" rev-parse --verify HEAD)
   printf '%s HEAD %s\n' "$module" "$commit"
   cd "$module"

@@ -279,6 +279,21 @@ class Production(unittest.TestCase):
             with self.assertRaisesRegex(Refused, "drive_folder"):
                 self.policy(ib=True, archive_ib=True, primary="same-folder", backup="same-folder")
 
+    def test_same_folder_link_and_id_are_rejected_before_key_generation(self):
+        write(self.app.drive.path, DRIVE)
+        with (
+            patch.object(policy.secrets, "token_hex", side_effect=AssertionError("no new key")),
+            patch("production_policy.subprocess.run", side_effect=AssertionError("no rclone")),
+            self.assertRaisesRegex(Refused, "drive_folder"),
+        ):
+            self.policy(
+                ib=True,
+                archive_ib=True,
+                primary="https://drive.google.com/drive/folders/same-folder?usp=sharing",
+                backup="same-folder",
+            )
+        self.assertFalse(self.cfg.production.exists())
+
     def test_ledger_licenses_preserved_and_cold_study_count_uses_its_own_receipts(self):
         with sqlite3.connect(self.owner.ledger / "options-v1.sqlite") as db:
             db.executescript("""

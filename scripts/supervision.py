@@ -988,10 +988,12 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                 WEB_ADMIN_TOKEN_FILE=str(ROOT / "secrets/web.env"),
                 FINANCE_BASE_URL=f"http://127.0.0.1:{fields['finance_port']}",
             )
+            production = ROOT / "secrets/production.enabled"
             if (
                 radar != "1"
                 and not options
-                and not check_secret(ROOT / "secrets/production.enabled")
+                and os.path.lexists(production)
+                and not check_secret(production)
             ):
                 env["WEB_PRODUCTION_DIR"] = str(ROOT / "run/production")
             if pin:
