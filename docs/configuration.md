@@ -104,9 +104,9 @@ v1 的固定文档与 v2 的角色模板都按同一套规范字节和摘要同�
 | F13 `finance-backtest-worker` | 原 launcher 读取所选发布的 `FINANCE_BUILD_ROOT`，与 API 使用同一 `FERTILE_DATA_ROOT` 的 SQLite 队列。`FINANCE_WORKER_LEASE_SECONDS` 默认 15 秒，`FINANCE_WORKER_CONCURRENCY` 默认 1，`FINANCE_JOB_TIMEOUT_SECONDS` 默认 600，`FINANCE_JOB_MEMORY_MB` 默认 8192。配置作业通过 `FINANCE_STRATEGY_BIN` 指向同一 finance 制品。替代 worker 模板默认关闭。 |
 | F13 `finance-decision` | 总仓模板默认关闭。独立 launcher 默认 `python3`，`FINANCE_PYTHON` 可指定构建的 Python 解释器。要求 `FERTILE_DATA_ROOT`、`--plan` 和 `--replay`，可用 `--follow` 跟随追加文件。配置策略使用同构建的 `FINANCE_STRATEGY_BIN` 或从 `PATH` 查找。结果写入实例的 `finance-state/decisions/decisions.sqlite3`。 |
 
-独立 `finance-api` 也读取 `FINANCE_BINANCE_CONFIG`，默认读取发布内 `config/binance/<profile>.yaml`。该读取仅报告配置状态。IBKR 期权和场所深度由获授权的 paper 只读行情所有者接入，沿用既有数据根和端口。[Binance 公共行情](https://github.com/viramoon/finance/blob/de3ae5e68554b48380b12c15907896ed3830ef1e/docs/integrations/binance.md) · [期权流](https://github.com/viramoon/finance/blob/de3ae5e68554b48380b12c15907896ed3830ef1e/docs/option-flow.md) · [回测作业](https://github.com/viramoon/finance/blob/de3ae5e68554b48380b12c15907896ed3830ef1e/docs/backtest-jobs.md#worker-运行与恢复) · [实时决策](https://github.com/viramoon/finance/blob/de3ae5e68554b48380b12c15907896ed3830ef1e/docs/decision-process.md)
+独立 `finance-api` 也读取 `FINANCE_BINANCE_CONFIG`，默认读取发布内 `config/binance/<profile>.yaml`。该读取仅报告配置状态。IBKR 期权和场所深度由获授权的 paper 只读行情所有者接入，沿用既有数据根和端口。[Binance 公共行情](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/integrations/binance.md) · [期权流](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/option-flow.md) · [回测作业](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/backtest-jobs.md#worker-运行与恢复) · [实时决策](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/decision-process.md)
 
-Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续为核心采集器选择 IB 或 replay。启用前按产品授权设置落盘、非展示计算和异地备份权限。示例配置只允许进程内展示。启用落盘后，使用发布内 `finance-market-wal` 的 `watermarks` 和 `quality` 检查 `hyperliquid/perp-public`。 [Hyperliquid 运行手册](https://github.com/viramoon/finance/blob/de3ae5e68554b48380b12c15907896ed3830ef1e/RUNBOOK.md#hyperliquid-公共行情)
+Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续为核心采集器选择 IB 或 replay。启用前按产品授权设置落盘、非展示计算和异地备份权限。示例配置只允许进程内展示。启用落盘后，使用发布内 `finance-market-wal` 的 `watermarks` 和 `quality` 检查 `hyperliquid/perp-public`。 [Hyperliquid 运行手册](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/RUNBOOK.md#hyperliquid-公共行情)
 
 ## web 管理会话与集成凭据
 
@@ -123,7 +123,7 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 | `WEB_OPENAI_CALENDAR_MODEL` | 经明确批准的模型名，非空且 UTF-8 编码不超过 100 字节。 |
 | `WEB_OPENAI_CALENDAR_RESERVE_MICROUSD` | 每次外部请求预留的微美元整数，范围 1 至 100000000。按批准的模型和请求上限保守估算。 |
 
-`runtime.env` 只放 origin、期限和路径等非机密值。启用凭据录入后，在 PostgreSQL 备份之外单独保管配套 JWE 密文和接收方私钥。权限、密钥轮换和备份说明见 [web 运行手册](https://github.com/viramoon/web/blob/40af9f3b515c286d49b0dd34e118347085d19793/RUNBOOK.md#集成配置及凭据)。
+`runtime.env` 只放 origin、期限和路径等非机密值。启用凭据录入后，在 PostgreSQL 备份之外单独保管配套 JWE 密文和接收方私钥。权限、密钥轮换和备份说明见 [web 运行手册](https://github.com/viramoon/web/blob/08c371c80fe62b7feacfbd463baa2e815d9eb181/RUNBOOK.md#集成配置及凭据)。
 
 ### 外部日历
 
