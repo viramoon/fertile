@@ -16,7 +16,9 @@ import tempfile
 
 from release_identity import COMMIT, DIGEST, digest, fingerprint, require
 
+NODE_CONTROL = ("scripts/admin_research.py", "scripts/node_runtime.py", "scripts/node_source.sh")
 CONTROL = (
+    *NODE_CONTROL,
     "scripts/fertile_admin.py",
     "scripts/admin_host.py",
     "scripts/admin_transaction.py",
@@ -42,7 +44,12 @@ REPOSITORY = "viramoon/fertile"
 
 
 def controller_id(directory):
-    return fingerprint({name: digest(directory / name) for name in CONTROL})
+    # Receipts from before the two-role installer pin the old controller set.
+    # A partially missing controller is never compatible.
+    files = CONTROL
+    if not any(os.path.lexists(directory / name) for name in NODE_CONTROL):
+        files = tuple(name for name in CONTROL if name not in NODE_CONTROL)
+    return fingerprint({name: digest(directory / name) for name in files})
 
 
 def add(stream, name, path):
@@ -318,7 +325,7 @@ def safe_member(name):
     return rel
 
 
-def unpack(source, destination, expected):
+def unpack(source, destination, expected, *, select=None):
     """No archive paths, executable bits or contents outside the signed file index."""
     pending = set(expected)
     with subprocess.Popen(["zstd", "-qdc"], stdin=source, stdout=subprocess.PIPE) as process:
@@ -337,17 +344,21 @@ def unpack(source, destination, expected):
                     and member.mode in (0o644, 0o755),
                     "incorrect file size or mode",
                 )
+                # Even skipped members must match the signed index.
+                keep = select is None or select(rel)
                 path = destination / rel
-                path.parent.mkdir(parents=True, exist_ok=True)
+                if keep:
+                    path.parent.mkdir(parents=True, exist_ok=True)
                 stream = archive.extractfile(member)
                 if stream is None:
                     raise ValueError("missing payload file")
                 actual = hashlib.sha256()
-                with path.open("xb") as target:
+                with path.open("xb") if keep else open(os.devnull, "wb") as target:
                     while block := stream.read(1024 * 1024):
                         actual.update(block)
                         target.write(block)
-                    os.fchmod(target.fileno(), member.mode & 0o750)
+                    if keep:
+                        os.fchmod(target.fileno(), member.mode & 0o750)
                 require(
                     actual.hexdigest() == item["sha256"], f"file checksum mismatch {member.name}"
                 )

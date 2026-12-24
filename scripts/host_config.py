@@ -135,15 +135,20 @@ def initialize(directory, action, terminal):
         marker.unlink(missing_ok=True)
         sync(directory)
         return
-    check(action in ("initialize", "rotate"))
+    check(action in ("initialize", "rotate", "production"))
     path = directory / "web.env"
     if action == "rotate" or not os.path.lexists(path):
-        check(terminal.isatty(), "tty")
+        check(action == "production" or terminal.isatty(), "tty")
         token = secrets.token_urlsafe(36)
         write(path, f"WEB_ADMIN_TOKEN={token}\n".encode())
-        print(f"请保存管理员密钥（仅本次显示）  {token}", file=terminal, flush=True)
+        if terminal.isatty():
+            print(f"请保存管理员密钥（仅本次显示）  {token}", file=terminal, flush=True)
     admin_token(directory)
-    write(marker, b"primary-v1\n")
+    if action == "production":
+        private_dir(directory.parent / "run/production")
+        write(directory / "production.enabled", b"production-v1\n")
+    if not marker.exists() or read(marker) != b"primary-v1\n":
+        write(marker, b"primary-v1\n")
 
 
 def ibkr_values(values):
@@ -176,7 +181,8 @@ class Config:
         self.directory = private_dir(root / "secrets")
         self.ib = self.directory / "ibkr.env"
         self.theta = private_dir(self.directory / "thetadata") / ".env"
-        self.paths = {"ibkr": self.ib, "theta": self.theta}
+        self.production = self.directory / "production.json"
+        self.paths = {"ibkr": self.ib, "theta": self.theta, "production": self.production}
         self.journal = self.directory / ".setup-rollback"
 
     def available(self):
@@ -198,12 +204,17 @@ class Config:
             key = raw.decode().removeprefix("THETADATA_API_KEY=").rstrip("\n")
             check(theta_value(key) == raw, "theta")
             values["theta"] = key
+        if self.production.exists():
+            values["production"] = decode(read(self.production))
         self.validate(values)
         return values
 
     def validate(self, values):
         check(type(values) is dict and values and values.keys() <= self.paths.keys(), "snapshot")
-        return {k: ibkr_values(v) if k == "ibkr" else theta_value(v) for k, v in values.items()}
+        from production_policy import validate
+
+        serializers = dict(ibkr=ibkr_values, theta=theta_value, production=validate)
+        return {k: serializers[k](v) for k, v in values.items()}
 
     def recover(self):
         if not os.path.lexists(self.journal):
@@ -228,7 +239,7 @@ class Config:
         previous = {}
         for key in changes:
             path = self.paths[key]
-            previous[key] = read(path, 8192).decode() if os.path.lexists(path) else None
+            previous[key] = read(path).decode() if os.path.lexists(path) else None
         write(self.journal, json.dumps(previous, ensure_ascii=False).encode())
         try:
             for key, raw in changes.items():

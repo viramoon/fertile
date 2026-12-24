@@ -988,6 +988,12 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                 WEB_ADMIN_TOKEN_FILE=str(ROOT / "secrets/web.env"),
                 FINANCE_BASE_URL=f"http://127.0.0.1:{fields['finance_port']}",
             )
+            if (
+                radar != "1"
+                and not options
+                and not check_secret(ROOT / "secrets/production.enabled")
+            ):
+                env["WEB_PRODUCTION_DIR"] = str(ROOT / "run/production")
             if pin:
                 env["WEB_AUTO_MIGRATE"] = "false"
         if WEB_ONLY_SETTINGS.intersection(row.get("environment", {})):

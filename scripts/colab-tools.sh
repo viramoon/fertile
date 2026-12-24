@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # 仅由 dev.sh 和 dev-doctor.sh 在 colab 或 research-node 范围内加载，调用方已读取 deploy/toolchain.env。
+source deploy/clients.sh
 : "${scope:?通过 dev.sh 或 dev-doctor.sh 选择环境}"
 colab_base="$FERTILE_ROOT/tools/$scope"
 colab_uv="$colab_base/uv-$UV_VERSION/uv"
@@ -13,7 +14,7 @@ else
   colab_digest=$(sha256sum "$colab_lock")
 fi
 colab_venv="$colab_base/cli-$PYTHON_VERSION-${colab_digest:0:12}"
-rclone_version=1.76.0
+rclone_version=$RCLONE_VERSION
 colab_rclone="$colab_base/rclone-$rclone_version/rclone"
 
 colab_environment() {
@@ -124,7 +125,7 @@ install_research_tools() (
   if ! colab_rclone_ready; then
     archive="rclone-v$rclone_version-linux-amd64"
     colab_download "https://downloads.rclone.org/v$rclone_version/$archive.zip" \
-      "$stage/rclone.zip" b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7
+      "$stage/rclone.zip" "$RCLONE_SHA256"
     "$python_path" -IB -m zipfile -e "$stage/rclone.zip" "$stage"
     chmod 700 "$stage/$archive/rclone"
     mkdir -p "${colab_rclone%/*}"

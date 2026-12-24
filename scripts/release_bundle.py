@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_control as protocol
@@ -70,11 +71,30 @@ def platform_files(root, pg, identity):
     yield from public_files(pg / "share", "platform/postgres/share", ("doc", "man"))
 
 
+def research_transport(scratch):
+    pin = release_notices.transport()
+    version, checksum = pin["version"], pin["archive_sha256"]
+    name = f"rclone-v{version}-linux-amd64"
+    archive = scratch / "rclone.zip"
+    protocol._download_https(
+        f"https://downloads.rclone.org/v{version}/{name}.zip", archive, checksum
+    )
+    binary = scratch / "rclone"
+    with ZipFile(archive) as package:
+        with package.open(name + "/rclone") as source, binary.open("xb") as target:
+            shutil.copyfileobj(source, target)
+        (scratch / "notices/rclone-README.txt").write_bytes(package.read(name + "/README.txt"))
+    require(digest(binary) == pin["binary_sha256"], "rclone binary checksum mismatch")
+    binary.chmod(0o755)
+    return binary
+
+
 def entries(root, pg, release, scratch, identity):
     yield "release/manifest.json", release / "manifest.json"
     yield "release/runtime/nautilus.json", release / "runtime/nautilus.json"
     for name in ("bin", "static", "web", "finance", "fertile"):
         yield from public_files(release / name, "release/" + name)
+    yield "platform/bin/rclone", research_transport(scratch)
     for name in ("wheelhouse", "notices"):
         yield from public_files(scratch / name, name)
     yield from platform_files(root, pg, identity)

@@ -1,4 +1,4 @@
-"""Host management. Only an explicitly selected primary can enable local Web setup."""
+"""Fertile 安装与维护。production 启用本机管理页，research 仅运行离线研究任务。"""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -39,6 +39,12 @@ def parser():
     for name in ("install", "upgrade", "rollback"):
         sub = commands.add_parser(name, epilog=INSTALL_PATHS if name == "install" else None)
         if name == "install":
+            sub.add_argument(
+                "role",
+                nargs="?",
+                choices=("production", "research"),
+                help="生产机选 production，独立研究机选 research。省略角色保留旧版高级安装行为",
+            )
             sub.add_argument("--root", type=Path, help="默认 /var/lib/fertile")
             sub.add_argument(
                 "--setup", action="store_true", help="仅主生产机。安装成功后初始化本机 Web 配置"
@@ -61,12 +67,16 @@ def parser():
             sub.add_argument("--trust-key", type=Path, help="独立配置的候选签名公钥")
     for name in ("check-update", "version", "doctor", "start", "stop", "restart", "recover"):
         commands.add_parser(name)
-    setup = commands.add_parser("setup", help="仅主生产机。初始化本机 Web 配置")
+    setup = commands.add_parser("setup", help="生产机初始化本机 Web，研究机导入 Drive 配置")
+    setup.add_argument("--drive-config", type=Path, help="研究机授权的 rclone 配置文件")
+    setup.add_argument("--grants", type=Path, help="研究机已批准的任务授权目录")
     choice = setup.add_mutually_exclusive_group()
     choice.add_argument("--disable", action="store_true", help="停止管理页及其子进程，保留凭据")
     choice.add_argument("--rotate", action="store_true", help="轮换管理员令牌并重启 Web")
     choice.add_argument("--with-gateway", action="store_true", help="安装只读 IB Gateway，暂不登录")
-    commands.add_parser("logs").add_argument("service", choices=trx.CORE)
+    commands.add_parser("logs").add_argument(
+        "service", choices=(*trx.CORE, "host-setup", "research")
+    )
     commands.add_parser("status").add_argument("--json", action="store_true")
     return cli
 
@@ -232,7 +242,7 @@ def identifier(args):
 
 
 def report(sha):
-    print(f"Fertile {trx.read(sha)['version']} {sha}")
+    print(f"Fertile production {trx.read(sha)['version']} {sha}")
     print(
         f"systemd fertile.target active   http://127.0.0.1:{host.ports(host.public_config())[0]}/"
     )
@@ -297,24 +307,36 @@ def setup_console(args):
     trx.verify(active)
     require(helper.is_file(), "当前版本不包含主机配置页")
     if action != "disable":
-        require(sys.stdout.isatty(), "请在受信终端中执行 sudo fertile setup，勿重定向输出")
+        production = getattr(args, "role", None) == "production" and action == "initialize"
+        require(
+            production or sys.stdout.isatty(), "请在受信终端中执行 sudo fertile setup，勿重定向输出"
+        )
         host.install_dependencies(host.setup_packages(args.with_gateway))
-        if args.with_gateway:
+        if production:
+            # Provider installers run as supervised unprivileged jobs. A provider
+            # outage must not keep an administrator out of the local console.
+            action = "production"
+        elif args.with_gateway:
             require(
                 not os.path.lexists(host.ROOT / "run/ibgateway/process.json"),
                 "请先停止受管只读网关",
             )
             host.user("/bin/bash", helper.with_name("install-ibgateway.sh"), timeout=2700)
-    if action != "initialize":
+    first_production = action == "production" and not os.path.lexists(
+        host.ROOT / "secrets/production.enabled"
+    )
+    if action not in ("initialize", "production") or first_production:
         trx.systemctl("stop", unit)
-    if action == "initialize" and setup_pid(unit) == "0":
+    if action in ("initialize", "production") and setup_pid(unit) == "0":
         host.free_ports([8091])
     refresh = action == "rotate" or not os.path.lexists(host.ROOT / "secrets/web.env")
     host.user(*host.SYSTEM_PYTHON, helper, action, timeout=30)
     if action == "disable":
         print("主机配置页已停用。凭据和 Web 管理员权限保留。请核对未结订单及持仓。")
         return
-    if refresh:
+    if action == "production" and not sys.stdout.isatty():
+        print("密钥不会写入安装日志。首次登录可在受信终端执行 sudo fertile setup --rotate。")
+    if refresh or first_production:
         trx.systemctl("restart", "fertile-web.service")
     trx.systemctl("start", unit)
     # The unprivileged process publishes its own PID only after binding the listener.
@@ -327,6 +349,10 @@ def setup_console(args):
             and host.user(*host.SYSTEM_PYTHON, helper, "ready", capture=True, timeout=10) == pid
         ):
             print("主机配置  http://127.0.0.1:8091/   仅本机或 SSH 转发访问")
+            if action == "production":
+                print(
+                    "production 管理页已就绪。配置账户、许可及历史存储后自动采集。进度见管理后台的接口设置。"
+                )
             return
         time.sleep(0.5)
     raise RuntimeError(
@@ -370,7 +396,10 @@ def preflight(args, selected):
         host.free_ports(values)
     missing = host.packages(from_source)
     if getattr(args, "setup", False):
-        require(args.dry_run or sys.stdout.isatty(), "请在受信终端启用 --setup，勿重定向输出")
+        require(
+            args.dry_run or getattr(args, "role", None) == "production" or sys.stdout.isatty(),
+            "请在受信终端启用 --setup，勿重定向输出",
+        )
         missing.extend(host.setup_packages(args.with_gateway))
     print(f"端口 {values}，待安装依赖 {', '.join(missing) or '无'}")
     if args.action != "rollback" and not args.candidate_dir:
@@ -417,10 +446,7 @@ def operation(args):
     with host.lock(host.STATE / "operation.lock"), ExitStack() as staged:
         binary_inputs = ()
         if ROOT_RECORD.exists():
-            require(
-                json.loads(ROOT_RECORD.read_bytes())["root"] == str(host.ROOT),
-                "本机已有其他安装根，禁止覆盖",
-            )
+            check_role(json.loads(ROOT_RECORD.read_bytes()), "production", host.ROOT)
         if not trx.PENDING.exists():
             # An interrupted switch may have changed current already. Do not
             # resolve the rollback history or contact the network until any
@@ -439,17 +465,25 @@ def operation(args):
             if not trx.PENDING.exists():
                 host.helper("init")
             if not ROOT_RECORD.exists():
-                host.save(ROOT_RECORD, {"root": str(host.ROOT)})
+                host.save(ROOT_RECORD, {"root": str(host.ROOT), "role": "production"})
         with host.lock(host.ROOT / "run/control.lock", service=True):
             yield account, binary_inputs
+
+
+def check_role(record, role, root):
+    require(record["root"] == str(root), "本机已有其他安装根，禁止覆盖")
+    require(record.get("role", "production") == role, "本机已安装另一角色，禁止覆盖")
 
 
 def main():
     os.umask(0o022)
     args = parser().parse_args()
     if args.action == "install":
+        if args.role == "production":
+            args.setup = args.with_gateway = True
+        if args.role == "research":
+            require(not args.setup and not args.with_gateway, "研究机不安装生产管理页和网关")
         require(not args.with_gateway or args.setup, "--with-gateway 仅与 --setup 配合使用")
-    if args.action == "install":
         # An unsupported host must get the platform diagnostic before we inspect its paths.
         host.check_os(platform.freedesktop_os_release(), platform.machine())
         root = args.root or os.environ.get("FERTILE_ROOT") or host.ROOT
@@ -457,6 +491,21 @@ def main():
         require(ROOT_RECORD.exists(), "未注册安装，请使用受信的 install.sh")
         root = json.loads(ROOT_RECORD.read_bytes())["root"]
     host.ROOT = host.safe_root(root)
+    installed = json.loads(ROOT_RECORD.read_bytes()) if ROOT_RECORD.exists() else {}
+    role = (
+        (args.role or "production")
+        if args.action == "install"
+        else installed.get("role", "production")
+    )
+    if installed:
+        check_role(installed, role, host.ROOT)
+    if role == "research":
+        import admin_research
+
+        return admin_research.manage(args, sys.modules[__name__])
+    require(role == "production", "未知安装角色")
+    if args.action == "setup":
+        require(not args.drive_config and not args.grants, "仅研究机导入任务授权")
     if args.action in READ_ONLY:
         diagnostics(args)
         return
@@ -478,6 +527,8 @@ def main():
             report(active)
             if args.action in ("rollback", "upgrade", "install") and active != pending["target"]:
                 raise RuntimeError("已经恢复上一个健康版本。确认原因和运行状态后重新执行请求")
+            if getattr(args, "role", None) == "production":
+                setup_console(args)
             return
         if args.action == "setup":
             setup_console(args)

@@ -4,14 +4,14 @@
 
 ## 候选、整机观察与授权
 
-**当前只做代码集成与验收。** 保持 `VERSION` 和 `RELEASES.md` 与主线一致。后续获准准备版本时再核对三仓来源、双模式 Wheel 和总仓集成结果，按下文脚本生成发布记录。本次未获准打标签、发布 GitHub Release、提升候选或部署生产。v1.0.0 保留历史标签，不能走新工作流补发。候选由总仓完整提交、工作流运行与尝试编号、release_id 和清单 SHA256 共同识别。[ADR-005](adr/ADR-005-verified-production-artifacts.md) 记录取舍。
+普通集成保持 `VERSION` 和 `RELEASES.md` 与主线一致。获准准备版本后，先核对三仓来源、双模式 Wheel 和总仓集成结果，再按下文脚本生成发布记录。版本 PR 全部检查通过并合入后，只有得到打标签授权才能对该合入提交创建附注标签。候选提升、签名发布和生产部署各自需要单独授权。v1.0.0 保留历史标签，不能走新工作流补发。候选由总仓完整提交、工作流运行与尝试编号、release_id 和清单 SHA256 共同识别。[ADR-005](adr/ADR-005-verified-production-artifacts.md) 记录取舍。
 
 维护候选依次用 `scripts/check-submodules.sh`、`scripts/contract-diff.sh --check-pins`、`scripts/contract-diff.sh --check-integration-pins` 核对已提交的指针，再用 `scripts/contract-diff.sh --check` 重新导出契约。`scripts/release.sh --dry-run` 只预览自上一标签以来的变更。`scripts/release.sh --check` 检查待提交的发版记录，若当前版本号已属于另一个提交，应拒绝通过。不得为了通过这项检查改写历史发布记录或移动旧标签。
 
 1. Finance 只读检查上游。版本、工具或补丁变化都需独立审查。Finance 通过全部 PR 检查并合入后，Web 和前端依次从已合入的上游提交重新生成契约，逐仓等待最新提交全部 CI 通过再合入。三个子仓都合入，且 Finance 对应的 main 提交通过双模式 Wheel 验收后，才在总仓 PR 更新 gitlink 和[制品 pin](../deploy/build.md#独立-wheel-的验收与复用)。任何源码变更均须重新核对生成链。
 2. 普通集成仍用 `ci-pr`。触及版本、依赖、脚本、部署、工作流、客户端或 gitlink 的 PR 以及相应 main 推送自动触发[生产验收](../.github/workflows/release-validation.yml)。它要求匿名可取的完整递归源码和来源核验，下载 Finance 已通过独立预期的两份 Wheel。Debian 12 构建机以隔离实例执行双模式、契约与客户端、T3、完整 T7、F 系列、合成 Paper、PostgreSQL 迁移、进程/数据库恢复和真实浏览器。金融字段逐项精确对比，黄金结果见 Finance 的构建文档。此路径不依赖手动启用 T7。
-3. 同一 release 运行目录只打包一次。仅在两种系统的预编译安装、升级、回退、故障恢复及重启均成功，且来源、许可、归档成员、二进制和 Wheel 复核通过后上传 `fertile-candidate`。两种系统的全新源码安装各用一台独立 runner，同样为必需作业。先打印可用 CPU、内存和磁盘，清理一次性托管机无关 SDK 后至少要求 2 CPU、14,000,000 KiB 内存，候选 30 GiB、源码作业 42 GiB 可用空间。资源不足时失败，不回退编译模式。失败须审阅阶段统计，扩容或调整隔离步骤后重验。
-4. 未来发版 PR 按下文维护 VERSION 与 RELEASES.md。合入产生新 SHA 后必须重新验收该 main 提交，不能提升合并前的 PR 包。下载该次完整成功运行的 `fertile-candidate`，核对 Actions 记录的归档摘要并在对应的干净递归 checkout 复核以下六份文件。验收日志中的 `VERIFIED_ASSETS` 提供六个文件的字节数和摘要，`VERIFIED_PAYLOAD` 记录组件目录摘要，`VERIFIED_REPLAY` 按模式列出实测指标。`VERIFIED_BUILD` 与 `VERIFIED_AUDIT` 记录实际制品和安全扫描覆盖。审阅时可下载同次运行的 `fertile-candidate-review`，其中的 `manifest.json`、`SHA256SUMS` 和 `RELEASE-NOTES.md` 直接取自已验收目录。先复核该 ZIP 的 Actions 归档摘要，再核对三个文件与 `VERIFIED_ASSETS` 的摘要。该副本不能安装，也不能用于授权或替换完整候选。它们便于检索，正式提升仍要下载并核验实际文件。候选的临时演练签名另存，生产只增加 `SHA256SUMS.sigstore.json`，不重编、不重新打包。
+3. 同一 release 运行目录只打包一次。仅在两种系统的生产机和研究机预编译安装、角色隔离、升级与重启均成功，生产回退和故障恢复通过，且来源、许可、归档成员、二进制和 Wheel 复核通过后上传 `fertile-candidate`。两种系统的全新源码安装各用一台独立 runner，同样为必需作业。先打印可用 CPU、内存和磁盘，清理一次性托管机无关 SDK 后至少要求 2 CPU、14,000,000 KiB 内存，候选 30 GiB、源码作业 42 GiB 可用空间。资源不足时失败，不回退编译模式。失败须审阅阶段统计，扩容或调整隔离步骤后重验。
+4. 发版 PR 按下文维护 VERSION 与 RELEASES.md。合入产生新 SHA 后必须重新验收该 main 提交，不能提升合并前的 PR 包。下载该次完整成功运行的 `fertile-candidate`，核对 Actions 记录的归档摘要并在对应的干净递归 checkout 复核以下六份文件。验收日志中的 `VERIFIED_ASSETS` 提供六个文件的字节数和摘要，`VERIFIED_PAYLOAD` 记录组件目录摘要，`VERIFIED_REPLAY` 按模式列出实测指标。`VERIFIED_BUILD` 与 `VERIFIED_AUDIT` 记录实际制品和安全扫描覆盖。审阅时可下载同次运行的 `fertile-candidate-review`，其中的 `manifest.json`、`SHA256SUMS` 和 `RELEASE-NOTES.md` 直接取自已验收目录。先复核该 ZIP 的 Actions 归档摘要，再核对三个文件与 `VERIFIED_ASSETS` 的摘要。该副本不能安装，也不能用于授权或替换完整候选。它们便于检索，正式提升仍要下载并核验实际文件。候选的临时演练签名另存，生产只增加 `SHA256SUMS.sigstore.json`，不重编、不重新打包。
 
 | 文件 | 核对内容 |
 | --- | --- |

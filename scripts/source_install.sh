@@ -30,6 +30,11 @@ fi
 for name in finance web frontend; do
   [[ $(git config -f .gitmodules --get "submodule.$name.url") == "https://github.com/viramoon/$name.git" ]]
 done
+if [[ ${3:-} == research ]]; then
+  bash scripts/node_source.sh "$sha"
+  printf '%s\n' "$sha" >"$work/result"
+  exit 0
+fi
 git submodule update --init --recursive
 bash scripts/check-submodules.sh
 unset GIT_ALLOW_PROTOCOL

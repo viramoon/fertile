@@ -92,6 +92,7 @@ ln -sf "$TEST_BIN/venv-python" "$FINANCE_BUILD_ROOT/venv/bin/python"
         self.git(self.base, "clone", str(origin), str(self.repo))
         for file in (
             "deploy/toolchain.env",
+            "deploy/clients.sh",
             "deploy/supervisor-requirements.txt",
             "scripts/dev.sh",
             "scripts/dev-doctor.sh",

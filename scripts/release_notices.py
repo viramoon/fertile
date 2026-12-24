@@ -115,6 +115,14 @@ def javascript(directory):
     return inventory
 
 
+def transport():
+    pins = (REPO / "deploy/clients.sh").read_text()
+    (version,) = re.findall(r"^RCLONE_VERSION=([0-9]+\.[0-9]+\.[0-9]+)$", pins, re.M)
+    (checksum,) = re.findall(r"^RCLONE_SHA256=([0-9a-f]{64})$", pins, re.M)
+    (binary,) = re.findall(r"^RCLONE_BINARY_SHA256=([0-9a-f]{64})$", pins, re.M)
+    return dict(version=version, archive_sha256=checksum, binary_sha256=binary)
+
+
 def build(folder, pg, wheels, proof, identity):
     folder.mkdir()
     shutil.copyfile("/usr/share/common-licenses/GPL-3", folder / "GPL-3")
@@ -139,6 +147,7 @@ def build(folder, pg, wheels, proof, identity):
         require(digest(path) == checksum, "uv license checksum mismatch")
     data = {
         "python_wheels": wheels,
+        "rclone": transport(),
         "cargo": rust(folder, proof),
         "npm": javascript(folder),
         "postgresql": identity["toolchain"]["postgres"],
@@ -155,6 +164,7 @@ def build(folder, pg, wheels, proof, identity):
         "You may replace or modify the library and reverse engineer for debugging modifications.\n"
         "Rebuild the shared extensions using the included source and install your compatible wheel "
         "in an independent environment. Official signatures identify only the official build.\n"
+        "The rclone executable is distributed under the MIT license. See rclone-README.txt.\n"
         "Python licenses are included with the interpreter and installed distributions. "
         "See third-party.json for all selected packages and their respective notices.\n"
     )

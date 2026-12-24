@@ -14,6 +14,8 @@
 
 ## 部署与进程
 
+[安装入口](../deploy/installation.md) → [角色路由](../scripts/fertile_admin.py)。生产机由 [production_service](../scripts/production_service.py) 管理网关、Terminal、采集和归档，Web 经 `/api/v1/system/production` 只读摘要。独立 [research](../scripts/admin_research.py) 节点用 [node_worker](../scripts/node_worker.py) 复用现有计划、缓存与上传。先跑 `tests/production_test.py`、`tests/node_install_test.py`，真实 systemd 隔离演练见 `tests/roles-guest.sh`。
+
 `R` 为 `FERTILE_ROOT`，普通 `stable` 默认 `/var/lib/fertile`，`cloudbox` 默认 `/home/box/fertile`。`B` 是一次解析的 `R/current` 真实目录，`D` 是 `FERTILE_DATA_ROOT`，回放默认 `R/data/replay`，IB 默认 `R/data`。`Q` 是 `FERTILE_RESEARCH_ROOT`，默认 `R/data/research`，与回放根分开。`S` 表示 `D/finance-state`。覆盖顺序与可接受路径见 `scripts/runtime_root.py::{resolve_root,market_data,research_root}`。先看 `R/config/runtime.env`，再看控制器进程的显式覆盖、启用标记、受限文件和实际挂载。卷声明用于依赖与检查，操作系统仍须限制访问。
 
 | 进程与默认状态 | 调用入口、读写和真实消费者 | 合成验证或故障入口 |
