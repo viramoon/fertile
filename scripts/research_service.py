@@ -16,8 +16,9 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from research_recovery import archive, reconcile, resume
+from research_signals import authorization
 from research_account import recover_confirmed
-from research_cycle import connected, connection, cycle, qualify, stored, wait_idle
+from research_cycle import connected, connection, cycle, qualify, stored, valid_grants, wait_idle
 from research_service_config import (
     Blocked,
     ROLES,
@@ -313,10 +314,13 @@ def enable(role, foreground, interrupted=lambda: False):
         resume(role)
         recover_confirmed(role, home_locked=True)
         ids = role.transport()
+        approved, _ = valid_grants(role, ids)
+        key = approved[0]
         qualify(
             role,
             online=True,
             write=True,
+            expected_key=key,
             stop=lambda: interrupted() or stored(path, {}) != previous,
         )
         check(ids == role.transport(), "drive_changed")
@@ -332,19 +336,34 @@ def enable(role, foreground, interrupted=lambda: False):
             )
             if not foreground:
                 user_units(role, "install")
-            resume(role, commit=True)
-            if not foreground:
-                user_units(role, "enable")
-            check(not interrupted(), "stopping")
-            save(
-                path,
-                {
-                    "enabled": True,
-                    "mode": mode,
-                    "exchange": connection(role, ids),
-                    "generation": secrets.token_hex(16),
-                },
-            )
+
+            def authorize_activation():
+                check(not interrupted() and stored(path, {}) == previous, "stopping")
+                authorization(role, [key], ids)
+
+            # A slow unit install, remote challenge or sealed history scan
+            # can outlive the grant. Keep the cold point until all succeed.
+            authorize_activation()
+            try:
+                if not foreground:
+                    user_units(role, "enable")
+                resume(role, commit=True, before_commit=authorize_activation)
+                authorize_activation()
+                save(
+                    path,
+                    {
+                        "enabled": True,
+                        "mode": mode,
+                        "exchange": connection(role, ids),
+                        "generation": secrets.token_hex(16),
+                    },
+                )
+            except Exception:
+                # A timer armed during a slow activation must not keep firing
+                # after a failed final authorization or checkpoint check.
+                if not foreground:
+                    user_units(role, "stop")
+                raise
 
 
 def report(role):

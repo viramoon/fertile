@@ -301,6 +301,7 @@ def audit_db(path):
 
 
 def check_costs(db):
+    check(research("ledger").reservation_usage(db, require_all=True) is not None, "audit_conflict")
     # Unfinished reservations can retain NULL costs. A credit, malformed
     # value or discarded reservation must never enlarge the remaining cap.
     for query in (
@@ -445,6 +446,7 @@ def reconcile(role, ex):
                                     event.at,
                                     event.device,
                                     event.job.experiment,
+                                    event.lease,
                                 )
                             if event.kind == "accepted":
                                 terminal = (chain, event)
@@ -459,9 +461,10 @@ def reconcile(role, ex):
                         if terminal:
                             acceptance(db, *terminal, sent, m, remote, through)
                     charges_by_attempt = {
-                        attempt: (started, device, experiment)
-                        for attempt, started, device, experiment in db.execute(
-                            "SELECT attempt,started,device,experiment FROM charges WHERE digest=?",
+                        attempt: (started, device, experiment, seconds)
+                        for attempt, started, device, experiment, seconds in db.execute(
+                            "SELECT c.attempt,c.started,c.device,c.experiment,r.seconds FROM charges c "
+                            "JOIN reservations r ON c.attempt=r.attempt WHERE c.digest=?",
                             (key,),
                         )
                     }

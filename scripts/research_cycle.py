@@ -269,26 +269,15 @@ def finance(role, op, *args, stop, heartbeat=None):
     )
 
 
-def qualify(role, online=False, *, write=False, stop=lambda: False):
+def qualify(role, online=False, *, write=False, stop=lambda: False, expected_key=None):
     recover_confirmed(role)
     role.locations()
     bridge(role, "runtime", stop=stop)
     ids = role.transport()
-    approved = []
-    blocked = Counter()
-    for key in role.approvals():
-        try:
-            role.approve(key, ids)
-            approved.append(key)
-        except Blocked as reason:
-            blocked[str(reason)] += 1
-        except (ValueError, TypeError, OSError):
-            blocked["grant_invalid"] += 1
-    check(approved, next(iter(blocked), "missing_grant"))
+    approved, blocked = valid_grants(role, ids)
+    check(expected_key is None or approved[0] == expected_key, "grant_binding")
     veto = None
     if role.role != "observer":
-        # Authorization is required even for the remote write challenge. Other
-        # resource vetoes are reported separately and defer actual computation.
         veto = admission(role, sample(role, approved[0], ids))
     if online:
         bridge(role, "connect" if write else "read", approved[0], stop)
@@ -300,6 +289,21 @@ def qualify(role, online=False, *, write=False, stop=lambda: False):
         "work_deferred": veto,
         "online": online,
     }
+
+
+def valid_grants(role, ids):
+    approved = []
+    blocked = Counter()
+    for key in role.approvals():
+        try:
+            role.approve(key, ids)
+            approved.append(key)
+        except Blocked as reason:
+            blocked[str(reason)] += 1
+        except (ValueError, TypeError, OSError):
+            blocked["grant_invalid"] += 1
+    check(approved, next(iter(blocked), "missing_grant"))
+    return approved, blocked
 
 
 def scopes(role, ids, keys, plans):

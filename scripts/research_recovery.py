@@ -271,13 +271,17 @@ def database_prefix(db, name, previous):
                 "sealed_history_changed",
             )
     # Summaries are a refreshable projection, never an authority for controls.
-    return {
+    result = {
         "schema": signature,
         "tables": {
             table: table_prefix(db, table, previous["tables"][table] if previous else None)
             for table in sorted(tables)
         },
     }
+    if not inbox and "checks" in tables:
+        check("reservations" in tables, "account_changed")
+        research_account.check_reservations(db)
+    return result
 
 
 def sealed_databases(data):
@@ -432,9 +436,11 @@ def verify_history(role, binding, *, restored=False, locks=None):
     return prefixes
 
 
-def resume(role, *, commit=False):
+def resume(role, *, commit=False, before_commit=None):
     binding = binding_for(role)
     if not binding:
+        if before_commit:
+            before_commit()
         return
     anchor = external(Path(binding["anchor"]))
     private(anchor.parent, directory=True)
@@ -451,6 +457,8 @@ def resume(role, *, commit=False):
         verify_history(
             role, binding, restored=bool(binding["restored"] and current != active), locks=locks
         )
+        if before_commit:
+            before_commit()
         if current == active:
             return
         # This cold point is unusable for any further restore as soon as the
