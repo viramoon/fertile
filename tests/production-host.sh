@@ -11,7 +11,7 @@ case $host in
 esac
 case $mode in
   source) network=bridge; cases=(source) ;;
-  offline) network=none; cases=(fresh legacy) ;;
+  offline) network=none; cases=(fresh legacy research production) ;;
   *) exit 2 ;;
 esac
 [[ $GITHUB_SHA =~ ^[a-f0-9]{40}$ ]]
@@ -36,6 +36,7 @@ for test in "${cases[@]}"; do
     "$image" /usr/lib/systemd/systemd --unit=multi-user.target --log-target=console)
   wait_manager
   docker exec "$guest" touch /run/fertile-disposable-drill
+  docker cp tests/roles-guest.sh "$guest:/opt/drill/roles-guest.sh"
   docker cp tests/production-guest.sh "$guest:/opt/drill/guest.sh"
   docker cp tests/host_setup_guest.py "$guest:/opt/drill/host_setup_guest.py"
   docker cp tests/production_research.py "$guest:/opt/drill/production_research.py"

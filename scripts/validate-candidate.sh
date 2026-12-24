@@ -82,6 +82,8 @@ for mode in ci-pr release; do
       python3 -B tests/research_launcher_test.py
       python3 -I -B scripts/research.py --release "$release" demo
       python3 -B tests/research_acceptance.py --release "$release" --browser
+      "$release/runtime/venv/bin/python" -I -B tests/production_release.py "$release"
+      "$release/runtime/venv/bin/python" -I -B tests/node_acceptance.py
       python3 -I -B tests/research_service_acceptance.py --release "$release"
       export FINANCE_F3_TEST_PYTHON="$FERTILE_ROOT/current/runtime/venv/bin/python"
       export FINANCE_F8_TEST_PYTHON="$FINANCE_F3_TEST_PYTHON"

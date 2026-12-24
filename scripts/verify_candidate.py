@@ -206,6 +206,13 @@ def payload(directory, metadata):
                     extensions[name] = inspect_stream(lib, name)
         require(extensions and extensions == native["extensions"], "different extensions")
     notices = directory / "notices"
+    pin = release_notices.transport()
+    require(
+        json.loads((notices / "third-party.json").read_bytes())["rclone"] == pin
+        and digest(directory / "platform/bin/rclone") == pin["binary_sha256"]
+        and "Permission is hereby granted" in (notices / "rclone-README.txt").read_text(),
+        "incorrect research transport or missing notice",
+    )
     require(
         digest(notices / "LGPL-3") == digest(REPO / release_notices.UPSTREAM / "LICENSE")
         and "LGPL-3.0-or-later" in (notices / "NOTICE").read_text()

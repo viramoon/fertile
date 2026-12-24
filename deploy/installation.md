@@ -1,6 +1,17 @@
 # 单机安装、升级与回滚
 
-适用于普通 systemd 主机。开发、研究和云盒子继续使用 [dev.sh](../docs/dev-environment.md)、[bootstrap](bootstrap.md) 及原有 [scripts/fertile](../scripts/README.md)。同一台机器只允许一个受管生产根，已有手动部署先读下方迁移步骤。
+适用于普通 systemd 主机。开发机、非 root 研究目录和云盒子继续使用 [dev.sh](../docs/dev-environment.md)、[bootstrap](bootstrap.md) 及原有 [scripts/fertile](../scripts/README.md)。每台机器只安装一个角色，旧实例先读[升级与接管](#升级故障恢复和回滚)。用已验证的安装器在对应主机执行下列命令之一。
+
+~~~bash
+sudo ./install.sh production
+sudo ./install.sh research
+~~~
+
+**生产机**只部署一台。安装器启用数据库、Web、Finance、配置服务及开机自启。管理密钥只在受信终端初次生成时显示，非交互安装可用 `sudo fertile setup --rotate` 在本机终端重新生成。远程使用时用 `ssh -L 8090:127.0.0.1:8090 -L 8091:127.0.0.1:8091 用户@生产机` 转发。进入 [8091 配置页](../ops/host-setup.md) 连接账户、许可和历史盘，或恢复加密快照。随后在 8090 的「系统运维 → 接口设置」查看进度。无需下载证券目录、购买历史种子或逐个启动进程。网关需要人工确认时按提示完成 2FA。
+
+**研究机**可有多台。安装器校验相同发布凭证，只展开离线运行时和研究依赖。无需 Web、数据库服务、券商和行情密钥。运行 `sudo fertile setup`，按提示导入研究专用 Drive 配置和本机已批准的任务目录。缺少其中一项时服务保持等待。每次只执行一项本机获准的任务。见[授权与接收结果](research-service.md)。
+
+两种角色都支持 `sudo fertile status --json`、`sudo fertile doctor`、启停、升级和回滚。同角色重复安装保留配置及进度，角色冲突会拒绝。安装失败先检查网络和磁盘，再用原命令重试。
 
 ## 发布状态与最低条件
 
@@ -21,7 +32,8 @@
 
 ~~~bash
 ./install.sh --help
-sudo ./install.sh --dry-run
+sudo ./install.sh production --dry-run
+sudo ./install.sh research --dry-run
 ~~~
 
 系统缺少 Python 时仅显示引导提示，正式运行由 apt 补齐 Python 和 HTTPS 证书。已有 Python 时，上述预检只查本机平台、资源、端口和缺失包，此步不查询线上版本，不创建服务或切换指针。要核对线上目标，额外指定 `--version "$TAG"` 或 `--from-source --commit "$(git rev-parse HEAD)"`。预检通过 GitHub API 确认正式资产齐全或源码包含构建清单。在线预检不下载完整制品，安装时须逐项验签。指定离线候选时，预检会在临时目录读取实际文件并校验签名和摘要。升级与回退预检另查当前进程、迁移记录、维护条件及备份空间，回退还要复核旧版身份与迁移兼容性。
@@ -36,7 +48,7 @@ cosign verify-blob --bundle SHA256SUMS.sigstore.json \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
 grep -E '^[0-9a-f]{64}  install\.sh$' SHA256SUMS | sha256sum --check --strict -
 chmod 0755 install.sh
-sudo ./install.sh --version "$TAG"
+sudo ./install.sh production --version "$TAG"
 ~~~
 
 可追加 `--root /srv/fertile-replay`。若省略版本，显式执行安装时只选择 GitHub Latest 稳定发布。安装器在受保护的临时目录使用固定摘要的 cosign 再次验证索引，下载本平台包、清单和控制器并核对摘要。下载失败保留原实例，网络恢复后重跑原命令。没有匹配的签名制品时直接停止，源码模式须明确选择。
@@ -48,7 +60,7 @@ sudo ./install.sh --version "$TAG"
 已经发布的新版可用 `sudo ./install.sh --from-source --version "$TAG"`。当前可从已审核且已推送的候选总仓提交进行隔离验收，在对应源码根运行以下命令。
 
 ~~~bash
-sudo ./install.sh --from-source --commit "$(git rev-parse HEAD)" --root /var/lib/fertile
+sudo ./install.sh production --from-source --commit "$(git rev-parse HEAD)" --root /var/lib/fertile
 ~~~
 
 安装器在 `/opt/fertile-src/build` 创建临时 checkout，按指定 tag 或 40 位小写提交检出，检查总仓与所有嵌套 gitlink。临时 checkout 用后清理。工具和缓存依锁定输入隔离，编译使用普通账户。只有本机 release 与 ci-pr 的独立回放均通过固定预期、逐项相等且交付清单与 release 摘要相符，才允许切换。历史标签没有格式 2 的控制脚本，不能用它补造新式签名包。
@@ -58,13 +70,15 @@ sudo ./install.sh --from-source --commit "$(git rev-parse HEAD)" --root /var/lib
 生产授权前仅在无真实数据的实验主机演练。CI 在校验同一验收目录之后生成一次性 Ed25519 密钥，用 `openssl pkeyutl -sign -rawin` 签署 `SHA256SUMS` 为 `SHA256SUMS.sig`。私钥不得进入包，公钥单独放在全路径均由 root 控制的目录。不得从待验证目录取信任根。若已独立验证候选和来源，使用与签名目录相符的版本及完整 SHA。
 
 ~~~bash
-sudo ./install.sh --root /var/lib/fertile --version "$VERSION_TAG" --commit "$SHA" \
+sudo ./install.sh production --root /var/lib/fertile --version "$VERSION_TAG" --commit "$SHA" \
   --candidate-dir /opt/drill/candidate --trust-key /root/drill.pub
 ~~~
 
 此入口只供演练。相同版本号的候选依提交区分。独立签名验证、审批与回放观察见[发布流程](../docs/release.md)。
 
 ## 首次启动和日常操作
+
+以下端口、数据库和回放检查仅用于生产机。研究机只需检查 `fertile-research.service`，用 `sudo fertile logs research` 看运行记录。
 
 root 只管理依赖、账户、系统状态、签名验证和 unit。专用无特权用户和同名组 `fertile` 负责编译、解包应用、数据库与业务进程。无需给运行账户 sudo。首次默认 `stable`、`replay`，策略同步关闭。PostgreSQL 走本地 Unix socket，Web、Finance API、collector 默认监听本地 8090、8081、8082。8080 保留。就绪检查核对进程、实际可执行文件、Web 版本与提交、SQLx 迁移历史、数据库、Finance 熔断和新鲜的非空回放行情。目标 unit 提前 active 时仍会等待，最长约 12 分钟。
 
@@ -89,13 +103,15 @@ sudo fertile start
 sudo fertile restart
 ~~~
 
-主生产机如需 [Web 配置和策略控制](../ops/host-setup.md)，在支持该功能的安装器和目标版本上选择 `sudo ./install.sh --version "$TAG" --setup`。管理密钥只在受信终端首次生成时显示，配置页只监听 `127.0.0.1:8091`。若同时选择 `--with-gateway`，额外安装只读网关及依赖。此选项不会安装可下单的 Gateway。
+生产角色已包括原 `--setup --with-gateway` 能力，按锁定摘要异步安装只读 IB Gateway 和 Theta Terminal，首次下载失败不阻塞 Web。安装不授予策略、Paper 或 Live 权限。旧命令不带角色时仍沿用原组件选择逻辑，未明确启用配置页的旧实例不会自动生成管理令牌。手动管理令牌见[账户与管理令牌](linux-server.md#2-配置行情与管理令牌)。
 
-普通安装会启动主服务，省略 `--setup` 只省去配置页。若只需计算候选，用独立非 root 账户按[研究模式](../docs/research-operations.md#只运行研究计算)操作。研究进程默认关闭，不在 `fertile.target` 中。`FERTILE_PROFILE` 只选择部署环境。
+以下限制指更换主服务的回放行情源，独立采集不要求更换行情源。
 
-默认无管理令牌，不自动启用 IBKR、Paper、Live、通知或公网访问。按 [账户与管理令牌](linux-server.md#2-配置行情与管理令牌) 的格式以运行账户单独生成 `secrets/web.env`，文件 0600，轮换后重启。切换至已授权的只读 IBKR 前必须退出自动维护路径，依照 [Gateway 运维](../ops/ibgateway.md) 核对账户、权限、端口和白名单。交易或执行有未完成任务时先按 [Paper 安全流程](../ops/paper-trial.md) 停机对账。自动升级、自动启停和本流程的 doctor 只覆盖受控 replay 基线，其他配置按[手动 runbook](../ops/ruler-runbook.md)操作。
+切换至已授权的只读 IBKR 前必须退出自动维护路径，依照 [Gateway 运维](../ops/ibgateway.md) 核对账户、权限、端口和白名单。交易或执行有未完成任务时先按 [Paper 安全流程](../ops/paper-trial.md) 停机对账。自动升级、自动启停和本流程的 doctor 只覆盖受控 replay 基线，其他配置按[手动 runbook](../ops/ruler-runbook.md)操作。
 
 ## 升级、故障恢复和回滚
+
+受管旧安装按生产机识别。停写并备份后，使用新安装器的 `production` 命令补齐配置页和客户端。已有手动采集进程先沿用原配置，接管同一账本前先停旧写入端。核对本地数据根、许可标识、历史盘和凭据，勿为已有归档新建密钥。升级后检查覆盖区间、采集进度、任务和历史回执。未确认停机对账时不要切换。原非 root 研究节点可原地沿用原运行方式，先备份原私有目录和任务，再将相同的研究授权导入新节点。禁止让两个进程使用同一工作目录。受管研究机升级仅切换程序和匹配的运行版本，保留 worker 下的策略、许可、缓存与进度。
 
 ~~~bash
 sudo fertile check-update

@@ -12,7 +12,7 @@
 <span class="spacer"></span><span class="badge">本机管理</span><button class="plain" id="logout" hidden>退出</button></div></header>
 <main>
 <section id="login">
-<div class="eyebrow">FERTILE &nbsp; / &nbsp; PRIMARY</div>
+<div class="eyebrow">FERTILE &nbsp; / &nbsp; production</div>
 <h1>验证管理员身份</h1>
 <p>使用主生产机上生成的管理员密钥。会话有效期为 15 分钟。</p>
 <form autocomplete="off" id="auth" method="post">
@@ -25,20 +25,20 @@
 <aside id="activeOrders" hidden role="alert"><div><strong id="orderAlert"></strong>
 <small>退出页面不会停止委托。停止后仍需在券商端核对挂单与持仓。</small></div>
 <button class="danger" id="quickStop">停止新增委托</button></aside>
-<div class="heading"><div><div class="eyebrow">PRIMARY &nbsp; / &nbsp; 01</div><h1>主生产机</h1></div><button id="refresh">刷新状态</button></div>
+<div class="heading"><div><div class="eyebrow">production &nbsp; / &nbsp; 01</div><h1>主生产机</h1></div><button id="refresh">刷新状态</button></div>
 <div class="summary">
 <div>策略行情<strong id="source">—</strong></div>
 <div>IBKR 账户<strong id="mode">—</strong></div>
 <div>策略信号<strong id="signals">—</strong></div>
 <div>委托通道<strong id="orders">—</strong></div>
 </div>
-<nav aria-label="配置分区"><button data-tab="connections" aria-pressed="true">连接与凭据</button><button data-tab="history" aria-pressed="false">备份与恢复</button><button data-tab="strategy" aria-pressed="false">策略执行</button></nav>
+<nav aria-label="配置分区"><button data-tab="connections" aria-pressed="true">连接与凭据</button><button id="collectionTab" data-tab="collection" aria-pressed="false" hidden>采集与存储</button><button data-tab="history" aria-pressed="false">备份与恢复</button><button data-tab="strategy" aria-pressed="false">策略执行</button></nav>
 <section id="connections" class="panel">
 <div class="row"><div><h2>rclone · Google Drive <span id="drive" class="state"></span></h2>
 <p>连接私有配置文件夹后，可在「备份与恢复」选择已有快照。请使用只含一个 Drive 后端的配置文件，包含文件夹 ID 和 OAuth 授权。</p></div>
 <form id="connect" method="post" autocomplete="off"><label>配置盘授权文件<input type="file" name="profile" required></label><button class="primary">连接并查找历史配置</button></form></div>
 <div class="row"><div><h2>IBKR <span id="ibkr" class="state"></span></h2>
-<p>账户类型决定可用的委托通道。保存仅更新本机凭据。受管行情网关始终只读。</p><p>更换账户前，先停策略、对账并关闭原网关。已保存的密码不会回显。</p></div>
+<p>账户类型决定可用的委托通道。已启用采集时，保存后会联系只读网关。受管行情网关始终只读。</p><p>更换账户前，先停策略、对账并关闭原网关。已保存的密码不会回显。</p></div>
 <form id="broker" method="post" autocomplete="off">
 <fieldset><legend>账户类型</legend><div class="switch"><label><input type="radio" name="mode" value="paper" required>Paper · 模拟</label><label><input type="radio" name="mode" value="live" required>Live · 实盘</label></div></fieldset>
 <label>允许的唯一账号<input name="account" type="password" placeholder="Paper 用 DU 加数字，Live 用 U 加数字" required autocomplete="off"></label>
@@ -47,8 +47,67 @@
 <button class="primary">保存 IBKR 凭据</button>
 </form></div>
 <div class="row"><div><h2>ThetaData <span id="theta" class="state"></span></h2>
-<p>供本机 Theta Terminal 使用。更新后需重启已配置的 Terminal。页面不会显示已保存的密钥。</p></div>
+<p>供本机 Theta Terminal 使用。已启用采集时，更新后自动重启受管 Terminal。页面不会显示已保存的密钥。</p></div>
 <form id="thetaForm" method="post" autocomplete="off"><label>API Key<input type="password" name="key" autocomplete="new-password" required></label><button class="primary">保存 API Key</button></form></div>
+</section>
+<section id="collection" class="panel" hidden>
+<form id="collectForm" method="post" autocomplete="off">
+<div class="notice" id="collectHelp">只启用已获准的用途。保存后将自动连接相应数据源，申请或购买订阅仍须在供应商处完成。</div>
+<div class="row"><div><h2>全市场行情</h2>
+<p>使用只读 Gateway 和 Nasdaq Trader 名录。每天更新股票、ETF 和上市状态，先满足实时请求，再回补可用的分钟数据。</p>
+<p>首次登录时请留意手机验证。需要暂停或重试时，前往「策略执行」中的只读 Gateway。</p></div>
+<div><label class="check"><input type="checkbox" name="ib">启用 IBKR 美股全市场采集</label>
+<small>已获 Network A、B、C 的相应显示、记录、名录和非展示计算许可。历史范围与可用行情以券商返回为准。</small>
+<fieldset class="indices"><legend>另有许可的指数</legend>
+<label><input type="checkbox" name="indexes" value="SPX"> SPX</label>
+<label><input type="checkbox" name="indexes" value="XSP"> XSP</label>
+<label><input type="checkbox" name="indexes" value="VIX"> VIX</label>
+<label><input type="checkbox" name="indexes" value="VVIX"> VVIX</label>
+<label><input type="checkbox" name="indexes" value="RUT"> RUT</label>
+<label><input type="checkbox" name="indexes" value="NDX"> NDX</label>
+</fieldset>
+<label class="check"><input type="checkbox" name="vx">CFE Enhanced · VX 月度合约</label>
+</div></div>
+<div class="row"><div><h2>期权与期权流</h2>
+<p>按 ThetaData 权限启动本机 Terminal，持续获取期权目录、持仓量和历史行情。IBKR 的 OPRA 订阅不代替 ThetaData 许可。</p></div>
+<div><label>已授权的 ThetaData Options 档位<select name="theta">
+<option value="off">不采集</option>
+<option value="value">Value · 合约、OI 与分钟 OHLCV</option>
+<option value="standard">Standard · 加历史成交、报价和日终 Greeks</option>
+<option value="pro">Pro · 加实时全市场逐笔和分钟 Greeks</option>
+</select></label><small>选择档位表示允许本机记录、显示和非展示计算。不会把没有返回的数据记为完整覆盖。</small></div></div>
+<div class="row"><div><h2>缓存与长期归档</h2>
+<p>本机留存近期和常用数据。选择云端归档时，先在「连接与凭据」授权 Google Drive，然后选择两个独立私有文件夹，均须与配置盘和策略库分开。</p>
+<p>两份加密副本都通过校验后，才可释放旧数据。首次保存后请创建加密快照，异机恢复需要其中的归档密钥。</p></div>
+<div>
+<label>本地缓存预算（GiB）<input name="budget_gib" type="number" min="1" max="1048576" step="1" value="32" required></label>
+<label>存储位置<select name="location"><option value="">安装盘 · 默认</option><option value="keep" hidden>保留当前独立挂载盘</option><option value="mount">独立挂载盘</option></select></label>
+<label id="mountRow" hidden>挂载点<input name="cache" placeholder="/mnt/history"></label>
+<small>预算适用于可回收缓存。采集中的账本、数据库和未确认的原始数据需另留空间。</small>
+<fieldset class="permissions"><legend>允许双副本加密归档到个人 Drive</legend>
+<label class="check"><input name="archive_ib" type="checkbox">IBKR 行情和名录</label>
+<label class="check"><input name="archive_theta" type="checkbox">ThetaData 逐笔、期权链和研究明细</label>
+</fieldset>
+<div id="historyFolders"><label>历史主目录<input name="primary" placeholder="Google Drive 文件夹链接或 ID"></label>
+<label>历史副本目录<input name="backup" placeholder="另一个文件夹链接或 ID"></label>
+<details><summary>从旧版历史配置恢复</summary>
+<p>已有加密快照时请先到「备份与恢复」。没有快照的旧版部署可选择原来的两个文件，保留目录、密钥和数据版本。旧文件里的连接凭据和本机路径不会导入。</p>
+<label>原历史配置<input type="file" id="legacyHistory" accept=".json"></label>
+<label>原历史归档连接<input type="file" id="legacyRemotes" accept=".conf"></label></details></div>
+<p id="historySaved" hidden>已绑定两个历史目录。关闭归档会保留远端数据和密钥。</p>
+</div></div>
+<div class="row"><div><h2>宏观、日历和新闻</h2>
+<p>可选。定期读取配置盘下 macro/来源标识/ 中的授权事件包。许可到期自动停止。历史内容保留可用时间和修订记录。</p></div>
+<div><label>宏观来源标识<input name="macro_source" placeholder="留空停用"></label>
+<div class="pair"><label>归档许可标识<input name="macro_license"></label><label>有效至（UTC）<input name="macro_until" type="date"></label></div>
+<label class="check"><input type="checkbox" name="news_text">许可允许同时保留新闻正文</label>
+<small>填写以上许可表示允许记录、计算和双副本云端归档。</small></div></div>
+<div class="row"><div><h2>保存与启动</h2><p>不会启动交易或变更账户权限。后台可查看采集、缺口和归档进度。</p></div>
+<div><details><summary>已有账本的许可标识</summary><p>新安装可保留默认值。迁移时应与原始许可一致，勿填密钥或账号。</p>
+<div class="pair"><label>IBKR<input name="ib_license" value="private-underlying" required></label>
+<label>ThetaData<input name="theta_license" value="private-options" required></label></div></details>
+<button class="primary wide">保存许可与存储设置</button></div></div>
+</form>
 </section>
 <section id="history" class="panel" hidden>
 <div class="row"><div><h2>恢复主机配置</h2>
@@ -59,7 +118,7 @@
 <label>独立恢复口令<input name="password" type="password" autocomplete="off" minlength="16" required></label>
 <button class="primary">预览并确认恢复</button></form></div>
 <div class="row"><div><h2>创建加密快照</h2>
-<p>仅备份已保存的 IBKR 凭据、账户类型和 ThetaData 密钥。管理员密钥、云盘授权、策略、委托权限与账本均留在本机。</p><p>请单独保管恢复口令，遗失后无法解密。</p></div>
+<p>备份已保存的 IBKR 凭据、账户类型、ThetaData 密钥，以及本机采集设置和历史归档密钥。管理员密钥、云盘授权、策略、委托权限与账本均留在本机。</p><p>请单独保管恢复口令，遗失后无法解密。</p></div>
 <form id="backup" method="post" autocomplete="off">
 <label>新恢复口令<input type="password" name="password" placeholder="至少 16 位，请勿复用管理员密钥" minlength="16" autocomplete="new-password" required></label>
 <label>重复恢复口令<input type="password" name="repeat" minlength="16" autocomplete="new-password" required></label>

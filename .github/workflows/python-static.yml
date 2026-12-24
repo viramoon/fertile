@@ -38,6 +38,7 @@ jobs:
         run: |
           node --check deploy/setup/setup.js
           node --check tests/host-setup-browser.mjs
+          node --check tests/production-role-browser.mjs
           cd "$RUNNER_TEMP"
           archive=rclone-v1.76.0-linux-amd64.zip
           curl -fsSLo "$archive" --retry 3 "https://downloads.rclone.org/v1.76.0/$archive"
@@ -46,3 +47,5 @@ jobs:
           export PATH="$RUNNER_TEMP/rclone-v1.76.0-linux-amd64:$PATH"
           cd "$GITHUB_WORKSPACE"
           python -I -B tests/host_setup_test.py -v
+          python -I -B tests/production_test.py -v
+          python -I -B tests/node_install_test.py -v

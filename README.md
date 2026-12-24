@@ -14,40 +14,41 @@ fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部�
 
 ## 普通服务器快速安装
 
-新实例使用安装入口 `install.sh`，支持 Debian 12 和 Ubuntu 24.04 的 x86_64、systemd 主机。默认根为 `/var/lib/fertile`，默认只在本机开放 `http://127.0.0.1:8090/`，使用合成 replay 行情。安装器分开处理系统权限与普通账户，完成 PostgreSQL 初始化、迁移、服务自启和行情就绪检查。
-
-源码版本见 [VERSION](VERSION)，签名安装资产以实际获准发布的 GitHub Release 为准。历史标签 v1.0.0 没有签名二进制包。拿到经核对的总仓源码后，在仓库根目录可先执行以下检查。最后一行仅供隔离验收，使用已审核、已推送的完整提交，首次源码构建会花较长时间。
+在 Debian 12 或 Ubuntu 24.04 的 x86_64 systemd 主机上，从已验证的安装器选择一个角色。全局部署一台生产机，按需增加独立研究机。每台机器只执行对应的一条命令。
 
 ~~~bash
-./install.sh --help
-sudo ./install.sh --dry-run
-sudo ./install.sh --from-source --commit "$(git rev-parse HEAD)"
+sudo ./install.sh production
 ~~~
 
-首个签名 Release 获批后，用受信的独立安装器执行 `sudo ./install.sh --version "$TAG"`。已接管的实例用 `sudo fertile upgrade --version "$TAG"`，按需执行 `sudo fertile rollback`。`TAG` 必须是实际已发布的标签。生产服务器使用通过双模式验收的 release Wheel，安装无需 Rust、Node 或应用源码。具体资源、来源核对、现有 v1.0.0 接管和回滚边界见[生产安装与升级](deploy/installation.md)。开发机和无 systemd 的云盒子继续使用原有入口。
+保存终端显示一次的管理密钥。打开 [本机配置页](ops/host-setup.md) `http://127.0.0.1:8091/`，连接 Google Drive，配置 IBKR、ThetaData、许可和存储，或恢复加密快照。打开 `http://127.0.0.1:8090/settings/integrations` 查看自动采集、回补和归档状态。未接入账户时后台即可用。采集不会开启委托。
 
-主生产机可在安装命令末尾加 `--setup`，已安装含此功能的版本也可运行 `sudo fertile setup`。需要同时安装只读 IB Gateway 时加 `--with-gateway`。保存终端仅显示一次的管理员密钥，使用 SSH 转发访问 [本机配置页](ops/host-setup.md)，在浏览器设置 rclone、IBKR、ThetaData、恢复加密快照并控制策略。保存凭据、恢复和开机均不会自动授权委托。
+~~~bash
+sudo ./install.sh research
+~~~
 
-**只运行研究计算**请直接看[非 root 最短路径](docs/research-operations.md#只运行研究计算)。首次初始化用 `--mode research` 选定一个私有目录。后续只凭同一 `--home` 启停。普通安装即使省略 `--setup` 也会启动主服务。系统部署配置与研究目录各自独立。
+用 `sudo fertile setup` 导入研究专用 Drive 配置和本机已有任务许可。研究机会逐个领取、计算、上传，再等待下一项任务。无需券商凭据或生产后台。
+
+默认只使用受信任的稳定签名包。Git 标签和候选不能作为正式安装包。安装可重复执行，保留配置和进度。见[发布条件、升级与回滚](deploy/installation.md)及[研究服务](deploy/research-service.md)。
 
 ## 开发机快速安装
 
-在总仓根目录按任务选择一条命令。新机器没有 `just` 时可直接使用 Bash，安装会按需初始化缺失的子模块。
+在总仓根目录运行 `./scripts/dev.sh` 查看开发命令。安装会按需初始化缺失的子模块。
 
-| 场景 | just 命令 | Bash 命令 |
-| --- | --- | --- |
-| 查看缺失项，不安装 | `just doctor` | `bash scripts/dev.sh doctor` |
-| 完整开发环境 | `just setup` | `bash scripts/dev.sh setup` |
-| 本地回测和研究 | `just setup-finance` | `bash scripts/dev.sh setup-finance` |
-| 独立研究计算节点 | `just setup-research-node` | `bash scripts/dev.sh setup-research-node` |
-| 可选的 Colab 研究控制端 | `just setup-colab` | `bash scripts/dev.sh setup-colab` |
-| 离线检查 Colab 控制端 | `just doctor colab` | `bash scripts/dev.sh doctor colab` |
-| 仅前端 | `just setup-frontend` | `bash scripts/dev.sh setup-frontend` |
-| 按总仓提交构建 | `just build` | `bash scripts/dev.sh build` |
+| 场景 | 开发命令 |
+| --- | --- |
+| 查看缺失项 | `./scripts/dev.sh doctor` |
+| 完整开发环境 | `./scripts/dev.sh setup` |
+| 本地回测和研究 | `./scripts/dev.sh setup-finance` |
+| 独立计算节点的开发依赖 | `./scripts/dev.sh setup-research-node` |
+| 可选的 Colab 研究控制端 | `./scripts/dev.sh setup-colab` |
+| 离线检查 Colab 控制端 | `./scripts/dev.sh doctor colab` |
+| 仅前端 | `./scripts/dev.sh setup-frontend` |
+| 按总仓提交构建 | `./scripts/dev.sh build` |
+| 分仓测试、静态检查与契约核对 | `./scripts/dev.sh test` |
 
-首次使用建议指定独立的 `FERTILE_ROOT`，例如 `export FERTILE_ROOT="$HOME/fertile-dev"`。安装成功后，复制最后一行 `source` 命令加载环境。安装不会启动服务或连接券商。构建默认切换该实例的 `current`，只暂存产物可用 `just build --stage-only`。分仓诊断、空间要求和示例见[开发环境](docs/dev-environment.md)。
+首次使用建议指定独立的 `FERTILE_ROOT`，例如 `export FERTILE_ROOT="$HOME/fertile-dev"`。安装成功后，复制最后一行 `source` 命令加载环境。安装不会启动服务或连接券商。构建默认切换该实例的 `current`，只暂存产物可用 `./scripts/dev.sh build --stage-only`。分仓诊断、空间要求和示例见[开发环境](docs/dev-environment.md)。
 
-[研究服务](deploy/research-service.md)默认关闭。同一台机器可以只运行研究。安装独立节点后执行 `bash scripts/dev.sh doctor research-node`，在私有目录选择一次 `init --mode research`，后续启停只需指定该目录。共用机器须接入可信业务信号。研究模式只计算开发分区，不启动交易、券商、Web 或管理服务。发布、独立评价和观察各自授权。接入前先核准逐计划用途、业务信号与两个研究专用远端。
+开发环境的[研究服务](deploy/research-service.md)默认关闭。开发机安装独立节点依赖后执行 `bash scripts/dev.sh doctor research-node`，在私有目录选择一次 `init --mode research`，后续启停只需指定该目录。共用机器须接入可信业务信号。研究模式只计算开发分区，不启动交易、券商、Web 或管理服务。发布、独立评价和观察各自授权。接入前先核准逐计划用途、业务信号与两个研究专用远端。
 
 Colab 工具仅在显式选择 `setup-colab` 时安装。安装和诊断都不登录 Google、不申请算力。可先按[研究控制端说明](docs/dev-environment.md#colab-研究控制端)用合成数据在本机验证。
 

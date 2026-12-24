@@ -4,6 +4,8 @@
 
 构建脚本在独立目录检出 finance、web、frontend 的 gitlink 和 finance 声明的 Nautilus 提交。finance 按其构建脚本检查工具版本、源码 wheel、SHA256 和本地原生扩展。Rust 二进制以 Cargo.release 和锁文件构建，前端使用冻结的 pnpm 锁文件。每个版本有独立的可移动 Python 运行环境；同一文件系统上的 uv 缓存通过硬链接复用包文件。运行中的版本不会引用下一次构建使用的可写 venv。
 
+提供双角色安装的提交同时锁定 Finance 的 `research` 依赖组。验收会在离线环境加载 SciPy、statsmodels、回测引擎和宏观及期权历史读取模块。研究机只展开所需的模块、解释器、Wheel 和按[客户端清单](clients.sh)校验的 rclone。研究机源码构建只拉取 Finance 及其嵌套源码，沿用两种模式的回放对比，不构建生产服务和前端。
+
 旧版 v1.0.0 目录采用清单格式 1，只用于历史识别和经核验的回滚，新版 stable 构建拒绝用它证明 release 身份。脚本从所选总仓提交的 `VERSION` 读取一行 `主版本.次版本.修订号`，通过 `FERTILE_BUILD_VERSION` 在编译时传给 Web。切换到这个版本后，`/api/v1/system/status` 的 `web.version` 应为 `1.0.0`，`web.commit` 应与 `manifest.json` 的 `components.web` 一致。运行时设置同名环境变量不会改变已编译的身份。发布目录需要整套二进制、静态资源、原生 Python 包和配置。单独复制 Web 可执行文件无法完成部署。
 
 ## 选择原生扩展构建模式

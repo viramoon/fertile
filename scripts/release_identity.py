@@ -71,7 +71,9 @@ RESEARCH_MODULES = (
     "runtime/research/package.py",
     "runtime/research/worker.py",
 )
-RESEARCH_WHEELS = frozenset({"apsw", "exchange-calendars", "pyarrow", "tzdata"})
+RESEARCH_WHEELS = frozenset(
+    {"apsw", "exchange-calendars", "pyarrow", "scipy", "statsmodels", "tzdata"}
+)
 
 
 def require(condition, message):

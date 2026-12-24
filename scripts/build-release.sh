@@ -164,7 +164,9 @@ build_payload() {
     export UV_LINK_MODE=hardlink UV_VENV_RELOCATABLE=true
     cd "$finance"
     uv venv --relocatable --python "$PYTHON_VERSION" "$UV_PROJECT_ENVIRONMENT"
-    uv sync --locked --no-default-groups --no-install-package nautilus-trader --python "$PYTHON_VERSION"
+    research=()
+    if [[ -f $output/fertile/scripts/node_worker.py ]]; then research=(--group research); fi
+    uv sync --locked --no-default-groups "${research[@]}" --no-install-package nautilus-trader --python "$PYTHON_VERSION"
     uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python" --no-index --no-deps "$wheel"
   )
 

@@ -1,6 +1,6 @@
 # 部署与校验命令
 
-主生产机的[配置与策略控制](../ops/host-setup.md)由安装控制器按需启用。运行 `python -I -B tests/host_setup_test.py -v` 验证认证、恢复与子进程，需安装静态检查依赖与 rclone。两种 SDK 离线检查和 systemd 演练分别在 `tests/release-business.sh` 与 `tests/production-guest.sh` 中执行。
+[统一安装器](../install.sh)按 `production` 或 `research` 选择角色。[生产机](production_service.py)接入[配置与策略控制](../ops/host-setup.md)，由 Finance 保管持久进度。[研究机](admin_research.py)用[离线运行时](node_runtime.py)启动原有研究服务。用 `python -I -B tests/production_test.py` 和 `python -I -B tests/node_install_test.py` 验证角色隔离、恢复和升级。运行 `python -I -B tests/host_setup_test.py -v` 验证认证、恢复与子进程，需安装静态检查依赖与 rclone。两种 SDK 离线检查和 systemd 演练分别在 `tests/release-business.sh` 与 `tests/production-guest.sh` 中执行。
 
 ## 生产部署
 
@@ -10,7 +10,7 @@
 
 ## Python 静态检查
 
-使用 `just check-scripts` 或 `python -B scripts/check_python_static.py`。安装时使用 [开发检查依赖](requirements-python-static.txt) 和 [开发环境说明](../docs/dev-environment.md#在开发机运行分仓检查)。
+使用 `./scripts/dev.sh check-scripts` 或 `python -B scripts/check_python_static.py`。安装时使用 [开发检查依赖](requirements-python-static.txt) 和 [开发环境说明](../docs/dev-environment.md#在开发机运行分仓检查)。
 
 [Ruff 配置](ruff.toml) 检查语法、未定义名称和未使用的局部变量，并定义 Python 3.12 格式。 [Pyright 配置](pyrightconfig.json) 对此目录采用 basic 诊断并检查不可到达代码。尚未处理的格式和类型诊断记录在 [静态检查基线](python-static-baseline.json)。类型诊断集中于字典、XML-RPC 和可空值的推断。
 
@@ -18,7 +18,7 @@
 
 ## 开发入口自测
 
-在总仓根目录运行 `python3 -B tests/dev_setup_test.py -v`。测试在临时目录创建本地 Git 子模块，使用替身模拟安装和编译，检查分仓范围、重复执行、错误传播、开发分支保护与只读诊断。有 `just` 时还会运行参数转发测试。CI 会安装已校验的 just 并运行全部用例。系统包选择另用 `bash tests/bootstrap-packages.sh` 验证。
+在总仓根目录运行 `python3 -B tests/dev_setup_test.py -v`。测试在临时目录创建本地 Git 子模块，使用替身模拟安装和编译，检查分仓范围、重复执行、错误传播、开发分支保护与只读诊断。直接执行脚本的参数转发和失败汇总用例在本地与 CI 中始终运行。系统包选择另用 `bash tests/bootstrap-packages.sh` 验证。
 
 已检出 finance 时，可用 `bash tests/colab-setup.sh` 在临时目录验证真实下载、重复安装和离线研究。测试不会连接 Google。Colab CLI 的直接依赖在 [requirements-colab.in](requirements-colab.in) 中指定。更新时须核对 finance 对 CLI 的精确版本要求，用总仓锁定的 uv 按 [requirements-colab.txt](requirements-colab.txt) 文件头的命令重新生成哈希，提交两份文件。更新 uv 或 rclone 发布包时同步核对 [colab-tools.sh](colab-tools.sh) 中的 SHA-256。
 

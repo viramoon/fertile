@@ -47,6 +47,7 @@ PORT = 8091
 AUDITED = frozenset(
     {
         "ibkr",
+        "production",
         "theta",
         "drive",
         "library",
@@ -88,6 +89,11 @@ class Console:
         self.probed_by = None
         self.closing = False
         self.key = self.current_key()
+        self.production = None
+        if (self.config.directory / "production.enabled").exists():
+            from production_service import Production
+
+            self.production = Production(self)
 
     def current_key(self):
         check(read(self.config.directory / "host-setup.enabled") == b"primary-v1\n", "admin")
@@ -132,6 +138,7 @@ class Console:
         strategy["probed"] = strategy["probed"] and self.probed_by == digest(session)
         return {
             **files,
+            "production": self.production.summary() if self.production else None,
             "mode": mode,
             "drive": self.drive.path.exists(),
             "library": (self.config.directory / "paper-strategies.conf").exists(),
@@ -144,6 +151,10 @@ class Console:
 
     def save(self, values):
         self.config.validate(values)
+        if "production" in values:
+            if self.production is None:
+                raise Refused("production")
+            self.production.check_settings(values["production"])
         if "ibkr" in values:
             check(not self.gateway.processes, "gateway")
             runtime = read_settings(self.root / "config/runtime.env")
@@ -167,6 +178,8 @@ class Console:
             self.strategy.permit = None
         else:
             self.config.save(values)
+        if self.production:
+            self.production.changed()
 
     def dispatch(self, action, args, revision, session):
         check(type(args) is dict)
@@ -203,10 +216,16 @@ class Console:
         elif action == "stop-gateway":
             fields(args)
             check(not s.children, "busy")
+            if self.production:
+                self.production.pause_gateway()
             self.gateway.stop()
         elif action in ("login-gateway", "retry-gateway"):
             fields(args, "mode")
-            self.gateway.login(args["mode"], action == "retry-gateway")
+            if self.production and self.production.collect_ib():
+                self.gateway.login(args["mode"], action == "retry-gateway", collection=True)
+                self.production.allow_gateway()
+            else:
+                self.gateway.login(args["mode"], action == "retry-gateway")
         elif action in ("probe", "orders", "reconcile"):
             if action == "orders":
                 key = args.pop("key", None)
@@ -227,6 +246,20 @@ class Console:
             if action in ("ibkr", "theta"):
                 fields(args, "value")
                 self.save({action: args["value"]})
+            elif action == "production":
+                fields(args, "value", *(["restore"] if "restore" in args else []))
+                if self.production is None:
+                    raise Refused("production")
+                check(not self.production.manual, "manual_collection")
+                from production_policy import prepare
+
+                self.save(
+                    {
+                        "production": prepare(
+                            self.config, args["value"], uploaded=args.get("restore")
+                        )
+                    }
+                )
             elif action in ("drive", "library"):
                 fields(args, "profile")
                 name = "setup" if action == "drive" else "strategies"
@@ -235,8 +268,13 @@ class Console:
                 other = library if action == "drive" else self.drive.path
                 if os.path.lexists(other):
                     check(folder_id(read(other)) != folder_id(raw), "drive_folder")
+                if self.production:
+                    self.production.check_drive(raw)
                 if action == "drive":
-                    return {"snapshots": self.drive.listing(raw)}
+                    snapshots = self.drive.listing(raw)
+                    if self.production:
+                        self.production.changed()
+                    return {"snapshots": snapshots}
                 check(self.strategy.manual_sync_allowed(), "sync_mode")
                 write(library, raw)
             elif action == "list":
@@ -262,6 +300,7 @@ class Console:
                             "ticket": ticket,
                             "mode": values.get("ibkr", {}).get("mode"),
                             "theta": "theta" in values,
+                            "production": "production" in values,
                         }
                     }
                 old = self.ticket
@@ -293,6 +332,8 @@ class Console:
                 try:
                     check(self.current_key() == self.key)
                 except Exception:
+                    if self.production:
+                        self.production.close()
                     self.strategy.stop()
                     self.gateway.stop()
                     with self.auth_lock:
@@ -300,6 +341,8 @@ class Console:
                     return
                 self.gateway.poll()
                 self.strategy.poll()
+                if self.production:
+                    self.production.monitor()
             finally:
                 self.lock.release()
 
@@ -437,12 +480,16 @@ def main():
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         ready = app.config.directory / ".host-setup.ready"
         try:
+            if app.production:
+                app.production.start()
             app.strategy.resume()
             write(ready, str(os.getpid()).encode())
             server.serve_forever()
         finally:
             app.closing = True
             ready.unlink(missing_ok=True)
+            if app.production:
+                app.production.close()
             with app.lock:
                 app.strategy.stop(shutdown=True)
                 app.gateway.stop()

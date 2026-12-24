@@ -176,14 +176,14 @@ def platform_env(tools):
     }
 
 
-def runtime_seal(release):
+def runtime_seal(release, *, tools=None):
     """Bind host-specific launchers, libraries and interpreters after relocation.
 
     Application modules and binaries have independent, portable manifest digests.
     Ignore interpreter bytecode generated at first start.
     """
     registered = {}
-    tools = PLATFORM / release.name
+    tools = tools or PLATFORM / release.name
     for folder in (tools, release / "runtime"):
         if folder == tools and not os.path.lexists(folder):
             continue
@@ -282,11 +282,11 @@ def install_offline(manifest):
         sync(RELEASES)
 
 
-def install_environments(stage, release, tools):
+def install_environments(stage, release, tools, *, groups=("venv", "supervisor")):
     env = {**os.environ, **platform_env(tools)}
     executable = tools / "python/bin/python3.12"
     uv = [tools / "bin/uv", "--offline", "--no-cache", "--no-config"]
-    for group in ("venv", "supervisor"):
+    for group in groups:
         venv = release / "runtime" / group
         subprocess.run(
             [*uv, "venv", "--relocatable", "--python", executable, venv], env=env, check=True

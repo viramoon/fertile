@@ -9,7 +9,6 @@ import unittest
 
 
 REPO = Path(__file__).resolve().parents[1]
-JUST = shutil.which("just")
 
 
 def write(path, content, executable=False):
@@ -92,8 +91,8 @@ ln -sf "$TEST_BIN/venv-python" "$FINANCE_BUILD_ROOT/venv/bin/python"
         self.commit(origin)
         self.git(self.base, "clone", str(origin), str(self.repo))
         for file in (
-            "Justfile",
             "deploy/toolchain.env",
+            "deploy/clients.sh",
             "deploy/supervisor-requirements.txt",
             "scripts/dev.sh",
             "scripts/dev-doctor.sh",
@@ -137,8 +136,8 @@ ln -sf "$TEST_BIN/venv-python" "$FINANCE_BUILD_ROOT/venv/bin/python"
         self.git(repo, "add", ".")
         self.git(repo, "commit", "-qm", "local fixture")
 
-    def invoke(self, *args, rc=0, use_just=False, **env):
-        cmd = [JUST] if use_just else ["bash", "scripts/dev.sh"]
+    def invoke(self, *args, rc=0, direct=False, **env):
+        cmd = ["./scripts/dev.sh"] if direct else ["bash", "scripts/dev.sh"]
         result = subprocess.run(
             [*cmd, *args], cwd=self.repo, env=self.env | env, text=True, capture_output=True, timeout=20
         )
@@ -470,18 +469,51 @@ test "$(command -v ruff)" = "$FERTILE_ROOT/tools/checks-all/bin/ruff"
         self.invoke("build", "--ref", "HEAD", "--stage-only")
         self.assertTrue(self.log.read_text().endswith("--ref\nHEAD\n--stage-only\n"))
 
-    @unittest.skipUnless(JUST, "just is optional for the Bash entry point")
-    def test_just_dispatch_and_argument_boundaries(self):
-        self.assertIn("setup-frontend", self.invoke(use_just=True))
+    def test_all_checks_are_native_and_failed_groups_do_not_mask_later_checks(self):
+        self.assertIn("请先初始化", self.invoke("check-web", rc=1))
+        self.invoke("test", "other", rc=2)
+        self.git(self.repo, "submodule", "update", "--init")
+        for exe in ("pnpm", "ruff", "pyright", "cargo", "python"):
+            stub(self.bin / exe, r"""
+echo "${PWD##*/} ${0##*/} $*" >> "$CALLS"
+if [[ $PWD == */finance && ${0##*/} == cargo ]]; then
+  test -d "$FERTILE_DATA_ROOT" && test -d "$FERTILE_RESEARCH_ROOT"
+  echo "$FERTILE_DATA_ROOT" > "$HOME/temporary"
+fi
+if [[ $PWD == */web && ${1:-} == clippy ]]; then test "$SQLX_OFFLINE" = true; fi
+if [[ ${FAIL_STEP:-} == "${0##*/} $1" ]]; then exit 13; fi
+""")
+        stub(self.repo / "scripts/contract-diff.sh", 'echo export >> "$CALLS"; exit "${DIFF_STATUS:-0}"')
+        stub(self.repo / "tests/contract-drift.sh", 'echo drift >> "$CALLS"')
+        out = self.invoke("test", direct=True, rc=1, FAIL_STEP="pnpm lint", DIFF_STATUS="2")
+        for name in ("web", "finance", "frontend"):
+            self.assertIn(f"{name} HEAD " + self.git(self.repo / name, "rev-parse", "HEAD"), out)
+        calls = self.log.read_text()
+        for command in ("frontend pnpm typecheck", "web cargo fmt", "web cargo clippy", "finance cargo build",
+                        "finance cargo test", "finance python -B -m unittest", "finance pyright", "checkout python -B scripts/check_python_static.py"):
+            self.assertIn(command, calls)
+        self.assertTrue(calls.endswith("export\ndrift\n"))
+        self.assertFalse(Path((self.base / "temporary").read_text().strip()).parent.exists())
+        self.assertFalse(self.root.exists())
+        self.log.write_text("")
+        write(self.repo / "finance/scripts/check_python_static.py", "# static checks\n")
+        self.invoke("check-all", direct=True)
+        for command in ("frontend pnpm build", "finance python -B scripts/check_python_static.py types"):
+            self.assertIn(command, self.log.read_text())
+        self.invoke("test", direct=True, rc=1, FAIL_STEP="cargo test")
+        self.assertTrue(self.log.read_text().endswith("export\ndrift\n"))
+
+    def test_executable_dispatch_and_argument_boundaries(self):
+        self.assertIn("setup-frontend", self.invoke(direct=True))
         self.colab_tools()
-        self.invoke("setup-colab", use_just=True)
-        self.invoke("doctor", "colab", use_just=True)
+        self.invoke("setup-colab", direct=True)
+        self.invoke("doctor", "colab", direct=True)
         self.frontend_tools()
-        self.invoke("setup-frontend", use_just=True)
-        self.invoke("doctor", "frontend", use_just=True)
+        self.invoke("setup-frontend", direct=True)
+        self.invoke("doctor", "frontend", direct=True)
         write(self.root / "env.sh", "\n")
         ref = "a; touch should-not-run"
-        self.invoke("build", "--stage-only", "--ref", ref, use_just=True)
+        self.invoke("build", "--stage-only", "--ref", ref, direct=True)
         self.assertTrue(self.log.read_text().endswith(f"--stage-only\n--ref\n{ref}\n"))
         self.assertFalse((self.repo / "should-not-run").exists())
 

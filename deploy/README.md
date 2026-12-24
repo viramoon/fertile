@@ -1,6 +1,6 @@
 # 部署
 
-普通服务器从[统一安装与升级](installation.md)开始。当前历史 v1.0.0 没有签名安装包，新流程按完整提交验收，不改标签。编译与 Wheel 选择见[构建说明](build.md)，对应源码与替换见[重编说明](rebuild-nautilus.md)，发布门禁见[发版规则](../docs/release.md)。
+普通服务器从[统一安装与升级](installation.md)开始。生产机执行 `sudo ./install.sh production`，独立研究机执行 `sudo ./install.sh research`。当前历史 v1.0.0 没有签名安装包，新流程按完整提交验收，不改标签。编译与 Wheel 选择见[构建说明](build.md)，对应源码与替换见[重编说明](rebuild-nautilus.md)，发布门禁见[发版规则](../docs/release.md)。
 
 [系统清单](service.yaml) 记录部署契约、健康端点和持久路径。[服务配置](services.yaml) 同时为 systemd 与 supervisord 提供进程、启用条件、依赖、就绪、卷和运行限额。[普通服务器部署指南](linux-server.md) 包含 Ubuntu 24.04 和 Debian 12 的构建、systemd、tini 与 supervisord 及 HTTPS 反代步骤。Ruler 按[操作手册](../ops/ruler-runbook.md)管理本地压测盒子。
 

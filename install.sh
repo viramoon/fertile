@@ -10,7 +10,9 @@ embedded=''
 if ! command -v python3 >/dev/null; then
   for option in "$@"; do
     case "$option" in --dry-run|-h|--help)
-      echo 'sudo ./install.sh [--version vX.Y.Z] [--root /var/lib/fertile] [--setup [--with-gateway]] [--dry-run]'
+      echo 'sudo ./install.sh production     # 主生产机，安装后通过 Web 配置'
+      echo 'sudo ./install.sh research       # 独立研究机，安装后连接 Google Drive'
+      echo '高级选项  sudo ./install.sh [--version vX.Y.Z] [--root /var/lib/fertile] [--setup [--with-gateway]] [--dry-run]'
       echo "默认需要签名包。隔离验收可在受信、已审核且已推送的总仓根目录运行 sudo ./install.sh --from-source --commit \"\$(git rev-parse HEAD)\"。"
       echo '离线演练须同时指定 --version、--commit、--candidate-dir 和 --trust-key。'
       echo '主生产机可用 --setup 启用本机配置页，--with-gateway 同时准备只读 IB Gateway。'

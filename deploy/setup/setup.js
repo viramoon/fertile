@@ -9,7 +9,12 @@ const errors = {
   changed: "本机配置、快照或策略已变化，请刷新后重新核对。",
   gateway: "请先停止原网关，核对端口、账户采集和未结订单。",
   drive_config: "需专用 Drive 配置，含 root_folder_id、token 和刷新令牌。",
-  drive_folder: "请将配置快照和策略库放在不同的专用 Drive 目录。",
+  drive_folder: "配置盘、历史主目录、副本和策略库须分别使用不同的专用 Drive 文件夹。",
+  production: "请检查生产机组件及采集设置。",
+  archive_exists: "历史目录已有内容。请恢复原加密快照或导入旧版历史配置，勿为已有数据创建新密钥。",
+  storage: "请核对缓存预算及挂载点。挂载点须位于 /mnt、/media 或 /srv，且服务用户可写。",
+  manual_collection: "已有独立的雷达或期权采集任务。请先核对现有账本并按升级说明停用旧写入端。",
+  license: "请核对已启用的来源、档位及许可标识。已有账本必须使用原许可。",
   password: "请使用至少 16 位的独立恢复口令。",
   drive: "云盘读写或回读校验失败，请核对 rclone 授权、目录和网络。",
   snapshot: "恢复口令不匹配、快照损坏或缺少可备份的配置。",
@@ -58,6 +63,7 @@ function lock() {
   polling?.abort();
   clearTimeout(expiry);
   session=""; state=null;
+  delete $("collectForm").dataset.revision;
   for (const form of document.forms) form.reset();
   $("snapshots").replaceChildren(new Option("请先连接配置盘",""));
   for(const id of ["target","planDigest","risk"]) text(id,"");
@@ -66,7 +72,65 @@ function lock() {
   panel("connections");
   $("auth").elements.namedItem("key").focus();
 }
+function renderCollection(s) {
+  const cfg=s.production;
+  $("collectionTab").hidden=!cfg;
+  if(!cfg) return;
+  const form=$("collectForm");
+  form.querySelector('button').disabled=!!(s.orders || s.signals || cfg.invalid || cfg.manual);
+  if(cfg.manual) {
+    text("collectHelp",errors.manual_collection);
+    return;
+  }
+  if(cfg.invalid) {
+    text("collectHelp","本机配置无法通过校验。请核对权限或从加密快照恢复。");
+    return;
+  }
+  if(form.dataset.revision===s.revision) return;
+  form.dataset.revision=s.revision;
+  form.reset(); // Clear pasted paths and folder links on each acknowledged change.
+  for(const input of form.elements) {
+    if(input.name==="indexes") input.checked=cfg.indexes.includes(input.value);
+    else if(Object.hasOwn(cfg,input.name)) {
+      if(input.type==="checkbox") input.checked=cfg[input.name];
+      else input.value=cfg[input.name];
+    }
+  }
+  const location=form.elements.namedItem('location');
+  location.querySelector('[value=keep]').hidden=!cfg.external;
+  location.value=cfg.external?"keep":"";
+  location.onchange=()=>{
+    const mount=location.value==="mount";
+    $("mountRow").hidden=!mount;
+    form.elements.namedItem('cache').required=mount;
+  };
+  location.onchange();
+  $("historyFolders").hidden=cfg.remote;
+  $("historySaved").hidden=!cfg.remote;
+}
+$("collectForm").onsubmit=event=>{
+  event.preventDefault();
+  run(async()=>{
+    const data=new FormData($("collectForm"));
+    const value=Object.fromEntries(data);
+    for(const key of ["ib","vx","archive_ib","archive_theta","news_text"]) value[key]=data.has(key);
+    value.budget_gib=Number(value.budget_gib);
+    value.indexes=data.getAll("indexes");
+    value.cache=value.location==="mount"?value.cache.trim():value.location;
+    delete value.location;
+    if((value.archive_ib||value.archive_theta||value.macro_source)&&!state.drive) throw new Error("drive_config");
+    const history=$("legacyHistory").files[0], remotes=$("legacyRemotes").files[0];
+    if(history||remotes) {
+      if(!history||!remotes||history.size+remotes.size>60000) throw new Error("snapshot");
+      const restore={history:await history.text(), remotes:await remotes.text()};
+      await request("production",{value,restore});
+    } else await request("production",{value});
+    return value.archive_ib||value.archive_theta||value.macro_source?
+      "设置已保存。请在备份与恢复中创建加密快照，保管归档密钥。":"已保存，后台将自动应用新的采集设置。";
+  });
+};
 function render(s) {
+  renderCollection(s);
   state=s;
   const live = s.mode==="live", running=s.signals || s.orders;
   $("login").hidden=true;
@@ -90,12 +154,13 @@ function render(s) {
   text("gatewayState",({external:"外部管理",stopped:"本页未启动",startup:"等待登录",ready:"已就绪",
     waiting_for_2fa:"等待手机验证",needs_attention:"需检查",backoff:"等待重试"})[s.gateway]);
   $("gatewayControl").hidden=s.gateway==="external";
-  text("gatewayHelp",s.gateway==="external" ?
+  text("gatewayHelp",s.gateway==="external" && s.production ?
+    "正在准备受管只读网关。请在管理后台查看安装或重试状态。" : s.gateway==="external" ?
     "可使用已登录的外部只读网关。需要本页管理时，在主机执行 sudo fertile setup --with-gateway 安装。" :
     "登录后请在手机确认二次验证。只管理本页启动的网关，端口固定为 Paper 4002、Live 4001。");
   const retry=["needs_attention","waiting_for_2fa"].includes(s.gateway);
   text("gatewayLogin",retry?"确认后重新登录":"登录只读网关");
-  $("gatewayLogin").disabled=!ib || running || (managed && !retry);
+  $("gatewayLogin").disabled=!(ib || (s.production?.ib && ["paper","live"].includes(s.mode))) || running || (managed && !retry);
   $("gatewayStop").disabled=running || !managed;
   const info = s.summary, limits = info?.limits;
   $("planInfo").hidden=!info;
@@ -216,9 +281,9 @@ submit("connect",async data=>{
 submit("broker",async data=>{
   if(data.get("mode")==="live" && !confirm("将保存 Live 账户凭据。行情网关保持只读，不会发出委托。"))return;
   await request("ibkr",{value:Object.fromEntries(data)});
-  return "IBKR 凭据已保存，网关仍需单独登录";
+  return state.production?"IBKR 凭据已保存，请在采集与存储中确认许可":"IBKR 凭据已保存，网关仍需单独登录";
 });
-submit("thetaForm",async data=>{await request("theta",{value:data.get("key")});return "API Key 已保存，请按需重启 Theta Terminal";});
+submit("thetaForm",async data=>{await request("theta",{value:data.get("key")});return state.production?"API Key 已保存，请在采集与存储中确认档位":"API Key 已保存，请按需重启 Theta Terminal";});
 click("reload",async()=>{await request("list");return "快照清单已更新";});
 submit("backup",async data=>{
   if(data.get("password")!==data.get("repeat")) throw new Error("password");
@@ -229,7 +294,7 @@ submit("backup",async data=>{
 submit("restore",async data=>{
   const args=Object.fromEntries(data);
   const {preview}=await request("preview",args);
-  const items=[preview.mode && "IBKR "+preview.mode.toUpperCase(),preview.theta && "ThetaData API Key"].filter(Boolean);
+  const items=[preview.mode && "IBKR "+preview.mode.toUpperCase(),preview.theta && "ThetaData API Key",preview.production && "采集设置和历史归档密钥"].filter(Boolean);
   if(!confirm("即将从 "+args.name+" 覆盖本机的 "+items.join("、")+"。请确认已备份本机旧值。不会恢复委托授权。")) return;
   await request("restore",{...args,ticket:preview.ticket});
   return "已恢复选定凭据，策略和委托保持关闭";

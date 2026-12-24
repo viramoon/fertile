@@ -54,7 +54,7 @@ def receipt(sha):
     return STATE / (sha + ".json")
 
 
-def register(identity, controller):
+def register(identity, controller, *, runtime_seal=None):
     sha = identity["fertile"]
     path = receipt(sha)
     version = identity.get("fertile_version")
@@ -75,7 +75,9 @@ def register(identity, controller):
         "controller": controller_id(controller),
         "version": "v" + version,
         "manifest": identity,
-        "runtime": host.helper("seal", sha, capture=True),
+        "runtime": runtime_seal
+        if runtime_seal is not None
+        else host.helper("seal", sha, capture=True),
     }
     require(DIGEST.fullmatch(record["runtime"]), "invalid installed runtime digest")
     if path.exists():
@@ -337,7 +339,8 @@ def finish(change, result):
     active = current()
     if active:
         host.launcher(controller(active))
-    barrier(change, False)
+    if change.get("role") != "research":
+        barrier(change, False)
     history = json.loads(HISTORY.read_bytes()) if HISTORY.exists() else []
     if not any(row["id"] == change["id"] for row in history):
         history.append({**change, "result": result, "finished": datetime.now(UTC).isoformat()})

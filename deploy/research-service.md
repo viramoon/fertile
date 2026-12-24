@@ -1,6 +1,23 @@
 # 研究模式与双机接续
 
-[角色入口](../scripts/research_service.py)默认关闭，安装、诊断、备份和恢复均不会启动研究或交易。操作前检查[数据政策](../docs/data-policy.md)与[分权决策](../docs/adr/ADR-008-research-service.md)。只在获准的研究账户中运行。不要向服务、日志、仓库或工单复制交易数据根、个人 Google 配置、实际授权、原始数据、标识或报告。
+## 受管研究机
+
+每台无券商凭据的独立研究机使用[已验证的安装器](installation.md)执行 `sudo ./install.sh research`。安装后 `fertile-research.service` 自动启动，等待配置。使用 `sudo fertile setup`，按提示输入从受信设备导出的研究专用 rclone 配置和本机任务授权目录的绝对路径。回车可保留已导入的一项。也可非交互导入。
+
+~~~bash
+sudo fertile setup --drive-config "$DRIVE_FILE" --grants "$GRANT_DIR"
+sudo fertile status --json
+sudo fertile doctor
+sudo fertile logs research
+~~~
+
+授权文件须由当前用户或 root 持有，权限 0600。沿用下方的 `study-grant.v2`，按请求摘要命名。研究机只从 `research-in` 读计划和授权数据，向独立的 `research-out` 写结果和回执。两端需独立凭据与目录。生产配置盘、原始历史根和券商密钥不要传给研究机。不同主机分配各自的许可，每台串行执行，空闲时等待。网络恢复后按原进度继续。离线指计算和数据来源隔离，Drive 同步需要网络。
+
+`waiting_drive`、`waiting_grant` 表示尚缺授权。程序和工具按提交存放，`/var/lib/fertile/worker` 保留原角色配置、任务和状态。用 `sudo fertile stop` 暂停，`sudo fertile start` 恢复开机自启。受管节点不需要再运行下方的手动初始化。
+
+## 手动角色与非 root 部署
+
+手动[角色入口](../scripts/research_service.py)默认关闭，安装、诊断、备份和恢复均不会启动研究或交易。操作前检查[数据政策](../docs/data-policy.md)与[分权决策](../docs/adr/ADR-008-research-service.md)。只在获准的研究账户中运行。不要向服务、日志、仓库或工单复制交易数据根、个人 Google 配置、实际授权、原始数据、标识或报告。
 
 ## 选择研究模式
 

@@ -1,0 +1,8 @@
+# Theta 官方启动器。系统没有 Java 21 时使用固定的 Temurin JRE。
+THETA_BOOTSTRAP_SHA256=08773e104a6df321f35fdd0d59d455065cac1ed36aa82b9962557dd740fd20b5
+THETA_JRE_URL=https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_x64_linux_hotspot_21.0.13.1_2.tar.gz
+THETA_JRE_SHA256=18f44fab9065217f3ba61d0eef8a7b5f3c3713aa7293001b0d4ac10ede3850f0
+# 独立研究节点使用支持 Drive copyid 的固定二进制。
+RCLONE_VERSION=1.76.0
+RCLONE_SHA256=b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7
+RCLONE_BINARY_SHA256=62e4d3e5432f2c685f1834b8bb342058ff0611c99d048aeb44bb8d8fd611527e

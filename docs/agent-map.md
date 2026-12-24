@@ -14,6 +14,8 @@
 
 ## 部署与进程
 
+[安装入口](../deploy/installation.md) → [角色路由](../scripts/fertile_admin.py)。生产机由 [production_service](../scripts/production_service.py) 管理网关、Terminal、采集和归档，Web 经 `/api/v1/system/production` 只读摘要。独立 [research](../scripts/admin_research.py) 节点用 [node_worker](../scripts/node_worker.py) 复用现有计划、缓存与上传。先跑 `tests/production_test.py`、`tests/node_install_test.py`，真实 systemd 隔离演练见 `tests/roles-guest.sh`。
+
 `R` 为 `FERTILE_ROOT`，普通 `stable` 默认 `/var/lib/fertile`，`cloudbox` 默认 `/home/box/fertile`。`B` 是一次解析的 `R/current` 真实目录，`D` 是 `FERTILE_DATA_ROOT`，回放默认 `R/data/replay`，IB 默认 `R/data`。`Q` 是 `FERTILE_RESEARCH_ROOT`，默认 `R/data/research`，与回放根分开。`S` 表示 `D/finance-state`。覆盖顺序与可接受路径见 `scripts/runtime_root.py::{resolve_root,market_data,research_root}`。先看 `R/config/runtime.env`，再看控制器进程的显式覆盖、启用标记、受限文件和实际挂载。卷声明用于依赖与检查，操作系统仍须限制访问。
 
 | 进程与默认状态 | 调用入口、读写和真实消费者 | 合成验证或故障入口 |
@@ -36,7 +38,7 @@
 
 | 任务与状态 | 入口、关键符号和生成物 | 最小检查与恢复 |
 | --- | --- | --- |
-| 开发环境，可用 | `Justfile` → `dev.sh`、`dev-doctor.sh`、`colab-tools.sh`，读取 `deploy/toolchain.env` 和锁文件。`bootstrap-box.sh`、`setup-supervisor.sh` 在独立根准备工具 | `bash scripts/dev.sh doctor`、`bash tests/bootstrap-packages.sh`。按 [开发机](dev-environment.md)区分全栈、Finance、最小节点与 Colab |
+| 开发环境，可用 | `dev.sh`、`dev-doctor.sh`、`colab-tools.sh`，读取 `deploy/toolchain.env` 和锁文件。`bootstrap-box.sh`、`setup-supervisor.sh` 在独立根准备工具 | `./scripts/dev.sh doctor`、`./scripts/dev.sh test`、`bash tests/bootstrap-packages.sh`。按 [开发机](dev-environment.md)区分全栈、Finance、最小节点与 Colab |
 | 来源和契约，可用 | `check-submodules.sh`、`check-toolchain.sh`、`contract-diff.sh`、`fetch-openapi-generator.sh`。Finance protocol → Web 生成客户端 → Web API → 前端客户端。`contracts/` 保存导出快照，`openapi/*.commit` 标识上游 | `bash scripts/contract-diff.sh --check-pins`，再查 [契约流程](../contracts/README.md)。重生成必须从上游已合入的提交开始 |
 | 安装和切换，需配置 | `install.sh` → `fertile_admin.py::preflight` → `admin_host.py` 系统权限边界 → `install_runtime.py::init` 或 `source_install.sh` → `admin_transaction.py::probe`。保留 `R/config`、`R/data`、`R/secrets` 和事务记录 | `./install.sh --help`、`python3 -B tests/release_delivery_test.py`、[安装手册](../deploy/installation.md)。签名或来源不全时停止 |
 | 构建和发布，需批准 | `build-release.sh`、`approved_wheels.py`、`release-manifest.py`、`release_identity.py` 绑定制品。`release_wheels.py`、`release_notices.py`、`release_bundle.py` 打包。`release_control.py`、`verify_candidate.py` 校验。`rebuild-nautilus.sh` 用于独立重编 | `python3 -B tests/release_gate_test.py`。`release-preview.py`、`release.sh` 管理版本记录，`release_observe.py`、`release_approval.py` 分别记录观察和核验授权。见[发版规则](release.md) |

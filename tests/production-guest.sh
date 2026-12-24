@@ -16,6 +16,9 @@ research() {
   runuser -u fertile -- "$root/current/runtime/venv/bin/python" -I -B \
     /opt/drill/production_research.py "$root" "$commit" "$1"
 }
+if [[ $case == reboot && ( $3 == production || $3 == research ) ]]; then
+  exec bash roles-guest.sh "$3" "$root" "$commit"
+fi
 if [[ $case == reboot ]]; then
   [[ -f /opt/drill/installed && $(cat /opt/drill/installed) == "$commit" ]]
   systemctl is-enabled fertile.target
@@ -58,6 +61,9 @@ else
   openssl pkeyutl -sign -rawin -inkey /root/drill-private.pem \
     -in candidate/SHA256SUMS -out candidate/SHA256SUMS.sig
   args=(--candidate-dir "$candidate" --trust-key /root/drill.pub --version "$version" --commit "$commit")
+  if [[ $case == production || $case == research ]]; then
+    exec bash roles-guest.sh "$case" "$root" "$commit" "${args[@]}"
+  fi
   installer=(bash "$candidate/install.sh" --root "$root" "${args[@]}")
   "${installer[@]}" --dry-run
   test ! -e "$root"
