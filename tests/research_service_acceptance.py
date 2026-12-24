@@ -15,6 +15,57 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+PUBLIC_STATES = (
+    "blocked disabled starting stopped idle accepted observed ready configured reconciled "
+    "complete running warming waiting empty"
+).split()
+PUBLIC_REASONS = (
+    "drive_probe drive_changed drive_root drive_scope busy account_changed account_unsealed "
+    "account_missing checkpoint_mismatch permission protection transport_or_inputs signals_stale "
+    "signals_missing grant_expired missing_grant restart_required check_configuration_or_transport "
+    "observing runtime_contract unresolved_mean shutdown_pending reconciliation_required"
+).split()
+
+
+def public_codes(value):
+    """Only known service codes may appear in the shared test log."""
+    if not isinstance(value, dict):
+        return "response=invalid"
+    status = value.get("status")
+    if status not in PUBLIC_STATES:
+        status = "unknown"
+    reason = value.get("reason")
+    if reason is None:
+        reason = "none"
+    elif reason not in PUBLIC_REASONS:
+        reason = "unknown"
+    return f"status={status} reason={reason}"
+
+
+def exit_summary(code, stdout, stderr):
+    if not stdout:
+        result = "response=empty"
+    elif len(stdout) > 65536:
+        result = "response=oversized"
+    else:
+        try:
+            result = public_codes(json.loads(stdout))
+        except (ValueError, RecursionError):
+            result = "response=invalid"
+    return f"rc={code} stdout_bytes={len(stdout)} stderr_bytes={len(stderr)} {result}"
+
+
+def checked_reply(role, op, code, stdout, stderr, expected=0):
+    if code == expected and not stderr:
+        try:
+            reply = json.loads(stdout)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            if isinstance(reply, dict):
+                return reply
+    summary = exit_summary(code, stdout, stderr)
+    raise AssertionError(f"service command failed {role} {op} {summary}")
 
 
 def require(condition, reason):
@@ -113,11 +164,7 @@ def exercise(release, base, entry, *, paused_backup=False):
                 argv, cwd=base, env=child_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
             )
         result = subprocess.run(argv, capture_output=True, cwd=base, env=child_env, timeout=60)
-        require(
-            result.returncode == expected and not result.stderr,
-            "service command failed: " + role + " " + op + " " + result.stdout.decode()[:200],
-        )
-        return json.loads(result.stdout)
+        return checked_reply(role, op, result.returncode, result.stdout, result.stderr, expected)
 
     def status(role):
         return read(base / role / "status.json")
@@ -249,10 +296,8 @@ def exercise(release, base, entry, *, paused_backup=False):
         service(role, "stop")
         proc = started.pop(role)
         stdout, stderr = proc.communicate(timeout=40)
-        require(
-            proc.returncode == 0 and not stderr and json.loads(stdout)["status"] == "stopped",
-            "exit",
-        )
+        result = checked_reply(role, "foreground", proc.returncode, stdout, stderr)
+        require(result.get("status") == "stopped", f"stop failed {role} {public_codes(result)}")
 
     def progress():
         return registry("list")["items"][0].get("progress", {})
@@ -261,13 +306,17 @@ def exercise(release, base, entry, *, paused_backup=False):
         def condition():
             if started[role].poll() is not None:
                 stdout, stderr = started[role].communicate(timeout=3)
-                raise AssertionError("role exited: " + role + " " + stdout.decode()[:200])
+                summary = exit_summary(started[role].returncode, stdout, stderr)
+                raise AssertionError(f"role exited {role} {why} {summary}")
             return check()
 
         try:
             wait_for(condition, seconds, why)
         except AssertionError:
-            print("role state", role, status(role), flush=True)
+            bound = (base / role / "account.json").is_file()
+            print(
+                "role state", role, why, public_codes(status(role)), f"account={bound}", flush=True
+            )
             raise
 
     def resume_publisher():
@@ -282,15 +331,39 @@ def exercise(release, base, entry, *, paused_backup=False):
     try:
         start("publisher")
         wait("publisher", lambda: status("publisher").get("status") == "blocked", 90, "lost reply")
+        (written,) = inputs.root.glob("v2-release-*")
+        first_id, first_bytes = written.stat().st_ino, written.read_bytes()
+        require(first_bytes and not (remote.root / "interrupt-once").exists(), "ack fault missed")
         wait("publisher", lambda: progress().get("status") == "queued", 120, "publication recovery")
         require(
             len(list(inputs.root.glob("v2-release-*"))) == 1
+            and written.stat().st_ino == first_id
+            and written.read_bytes() == first_bytes
             and not (inputs.root / hidden).exists(),
             "publication dependencies or holdout isolation",
         )
         # Starting the isolated evaluator before a candidate exists is normal.
         # There is no projection yet, and reconciliation must not create one.
         initialize("evaluator-early")
+        if not paused_backup:
+            # An explicitly published bad challenge must still fail the real
+            # read-by-ID check. The transfer fixture must never filter it out.
+            challenge = outputs.root / ("research-access-" + "0" * 32 + ".json")
+            home = base / "evaluator-early"
+            for invalid in (b"", b'{"schema":"research-access.v1","challenge":"wrong"}'):
+                with challenge.open("xb") as item:
+                    item.write(invalid)
+                refused = service("evaluator-early", "start", "--foreground", expected=2)
+                require(
+                    refused.get("reason") == "drive_probe"
+                    and challenge.read_bytes() == invalid
+                    and not service("evaluator-early", "status")["enabled"]
+                    and not (home / "account.json").exists()
+                    and not (home / "state/charges.sqlite").exists()
+                    and not list(outputs.root.glob("v2-open-*")),
+                    "bad challenge admitted or changed",
+                )
+                challenge.unlink()
         start("evaluator-early")
         wait(
             "evaluator-early",
@@ -351,6 +424,17 @@ def exercise(release, base, entry, *, paused_backup=False):
             and not list(outputs.root.glob("v2-open-*")),
             "early reconciliation created a projection or disclosure",
         )
+        sealed = anchor.read_bytes()
+        with coordination.locked():
+            refused = service("evaluator", "start", "--foreground", expected=2)
+            require(
+                refused.get("reason") == "busy"
+                and not service("evaluator", "status")["enabled"]
+                and anchor.read_bytes() == sealed
+                and not (base / "evaluator" / projection).exists()
+                and not list(outputs.root.glob("v2-open-*")),
+                "contended activation changed custody, projection or disclosure",
+            )
         if paused_backup:
             print("PASS paused pre-candidate evaluator recovery without disclosure")
             return
@@ -450,7 +534,21 @@ def exercise(release, base, entry, *, paused_backup=False):
             progress()["status"] != "complete" and not list(outputs.root.glob("v2-open-*")),
             "ordinary worker disclosed the holdout",
         )
+        # A restored role must claim the checkpoint with all publication
+        # stopped. Do not depend on a gap between two publisher turns.
+        stop("publisher")
         start("evaluator")
+        wait(
+            "evaluator",
+            lambda: read(base / "evaluator/enabled.json").get("enabled"),
+            45,
+            "restored evaluator activation",
+        )
+        require(
+            read(anchor).get("active") == read(base / "evaluator/checkpoint.json")["custodian"],
+            "evaluator did not acquire the cold checkpoint",
+        )
+        resume_publisher()
         wait(
             "evaluator",
             lambda: progress().get("status") == "complete",
@@ -583,6 +681,11 @@ if __name__ == "__main__":
             [str(python), "-I", "-B", str(Path(__file__).resolve()), "--release", str(release)],
             {"PATH": os.defpath, "LANG": "C.UTF-8", "OPENBLAS_NUM_THREADS": "1"},
         )
+    subprocess.run(
+        [python, "-I", "-B", ROOT / "tests/research_stopped.py", release],
+        timeout=240,
+        check=True,
+    )
     with tempfile.TemporaryDirectory(prefix="role-drill.") as work:
         exercise(release, Path(work), release / "fertile/scripts/research_service.py")
     with tempfile.TemporaryDirectory(prefix="role-paused.") as work:

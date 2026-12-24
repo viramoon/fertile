@@ -212,6 +212,11 @@ build_payload() {
   local -a identity=()
   if [[ $format == 2 ]]; then
     cp -a "$scratch/web/migrations" "$output/web/"
+    # Use the selected Web revision. Never archive private operator files or
+    # the rest of its development scripts. Historical releases may predate it.
+    if git -C "$scratch/web" cat-file -e HEAD:scripts/research_library.py 2>/dev/null; then
+      git -C "$scratch/web" archive HEAD scripts/research_library.py | tar -x -C "$output/web"
+    fi
     git -C "$vendor_cache" archive "$vendor_sha" LICENSE pyproject.toml | tar -x -C "$output/finance/$vendor"
     # Ship only the two example entry points and nine generated bars.
     python3 -I -B - "$finance" "$output/finance" <<'PY'

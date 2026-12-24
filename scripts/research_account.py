@@ -28,11 +28,13 @@ from research_service_config import (
 HISTORY = {
     "charges": {"state"},
     "checks": set(),
+    "reservations": set(),
     "inputs": set(),
     "reveals": set(),
     "seen": set(),
     "outbox": {"sent", "failures", "after"},
 }
+CHECKPOINT_HISTORY = "checkpoint-history.json"
 
 
 def checkpoint(role):
@@ -40,9 +42,12 @@ def checkpoint(role):
     witness = role.root / ".checkpoint"
     check(os.path.lexists(path) == os.path.lexists(witness), "checkpoint_mismatch")
     if not os.path.lexists(path):
+        check(not os.path.lexists(role.home / CHECKPOINT_HISTORY), "checkpoint_mismatch")
         return {}
     check(record(witness) == {"bound": True}, "checkpoint_mismatch")
-    return record(path)
+    binding = record(path)
+    check(binding, "checkpoint_mismatch")
+    return binding
 
 
 @contextmanager
@@ -77,10 +82,28 @@ def begin(role, key, *, deadline=None):
     check(not os.path.lexists(pending), "account_unsealed")
     confirmed = role.account(runtime=True, strict=True)
     check(confirmed == record(role.home / "account.json"), "account_unsealed")
+    ledger = role.root / "charges.sqlite"
+    # A WAL checkpoint can postdate the actual receipt. Switch only a
+    # fully settled, idle ledger under the role lock, never a pending turn.
+    with readonly(ledger) as db:
+        mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+    if mode != "delete":
+        try:
+            with closing(sqlite3.connect(ledger.as_uri() + "?mode=rw", uri=True, timeout=0)) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
+                check(
+                    db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",),
+                    "history_unavailable",
+                )
+        except sqlite3.Error:
+            raise Blocked("history_unavailable") from None
+        check(role.account(runtime=True, strict=True) == confirmed, "account_changed")
     # Ledger.flush visits the pending suffix of one request in id order and
     # stops on its first unsuccessful delivery. Only the original head can
     # have a previous retry. Later pending rows must still have zero counters.
-    with readonly(role.root / "charges.sqlite") as db:
+    with readonly(ledger) as db:
+        check(db.execute("PRAGMA journal_mode").fetchone() == ("delete",), "account_changed")
+        check_reservations(db)
         first = db.execute(
             "SELECT id,failures,after FROM outbox WHERE digest=? AND sent=0 ORDER BY id LIMIT 1",
             (key,),
@@ -92,7 +115,7 @@ def begin(role, key, *, deadline=None):
     save(
         pending,
         {
-            "schema": "research-accounting.v2",
+            "schema": "research-accounting.v3",
             "owner": role.marker(),
             "checkpoint": digest(encode(checkpoint(role))),
             "exchange": digest(encode([role.role, role.transport()])),
@@ -110,12 +133,19 @@ def interrupted(role):
     check(record(role.root / ".role-volume") == role.marker(), "volume_changed")
     intent = record(role.home / "accounting.json")
     check(
-        intent.get("schema") == "research-accounting.v2"
+        intent.get("schema") in ("research-accounting.v2", "research-accounting.v3")
         and intent["owner"] == role.marker()
         and intent["checkpoint"] == digest(encode(checkpoint(role)))
         and (intent["request"] == "" or KEY.fullmatch(intent["request"]))
         and type(intent["started"]) is type(intent["deadline"]) is int
         and 0 < intent["started"] <= intent["deadline"] <= intent["started"] + MAX_TURN
+        and (
+            "rollback_through" not in intent
+            or (
+                type(intent["rollback_through"]) is int
+                and 0 < intent["rollback_through"] <= intent["deadline"]
+            )
+        )
         and digest(encode(record(role.home / "account.json")))
         in (intent["before"], intent.get("after")),
         "account_unsealed",
@@ -133,6 +163,71 @@ def commit(role, intent, current):
     save(role.home / "account.json", current)
     pending.unlink()
     flush(role.home)
+
+
+def reserve_database(stack, path):
+    # Open only an existing private database. An independent caller of the
+    # registration CLI need not use the role's coordination directory.
+    private(path)
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(str(path) + suffix)
+        if os.path.lexists(sidecar):
+            private(sidecar)
+    try:
+        # ExitStack closes the reservation first. Keep a real read transaction
+        # until then so closing the last writable connection cannot checkpoint
+        # a committed WAL left by an interrupted service and invalidate intent.
+        reader = stack.enter_context(
+            closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0))
+        )
+        db = stack.enter_context(
+            closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0))
+        )
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("PRAGMA query_only=ON")
+        reader.execute("PRAGMA trusted_schema=OFF")
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+        return reader
+    except sqlite3.Error:
+        raise Blocked("history_unavailable") from None
+
+
+def recover_journal(stack, role, intent):
+    """Under activity, custody and state locks, only SQLite may undo a crashed write."""
+    ledger = role.root / "charges.sqlite"
+    if not os.path.lexists(str(ledger) + "-journal"):
+        return intent
+    role.volumes()
+    role.account_identity(runtime=True, strict=True)
+    check(
+        intent["exchange"] == digest(encode([role.role, role.transport()])),
+        "drive_changed",
+    )
+    # A journal may be cold or still have a writer. Never infer a rollback
+    # from its name or parse journal bytes. Ask SQLite on a read-only handle.
+    hot = False
+    with readonly(ledger) as reader:
+        try:
+            reader.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+        except sqlite3.Error as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_READONLY_ROLLBACK:
+                raise
+            hot = True
+    if hot:
+        # SQLite recovery can advance the ledger mtime. Seal the earlier
+        # evidence cutoff before opening a writable handle, even on retry.
+        through = written_by(ledger, intent)
+        check(through > 0 and interrupted(role) == intent, "account_unsealed")
+        if intent.get("rollback_through") != through:
+            intent = {**intent, "rollback_through": through}
+            save(role.home / "accounting.json", intent)
+    check(interrupted(role) == intent, "account_unsealed")
+    role.account_identity(runtime=True, strict=True)
+    reserve_database(stack, ledger)
+    role.account_identity(runtime=True, strict=True)
+    return intent
 
 
 def recover_confirmed(role, *, home_locked=False):
@@ -153,6 +248,7 @@ def recover_confirmed(role, *, home_locked=False):
             intent["exchange"] == digest(encode([role.role, role.transport()])),
             "drive_changed",
         )
+        intent = recover_journal(stack, role, intent)
         # The full summary includes mutable fields. A changed delivery needs
         # explicit reconciliation even when its immutable prefix is intact.
         current = role.account(runtime=True)
@@ -165,9 +261,15 @@ def recover_confirmed(role, *, home_locked=False):
 
 def written_by(ledger, intent):
     """The interrupted turn cannot acquire new evidence merely by waiting."""
+    check(intent.get("schema") == "research-accounting.v3", "account_unsealed")
     # Finance uses the synchronous rollback journal. Bound the SQLite write
     # by its file timestamp as well as the scheduler's original cutoff.
-    return min(int(time.time()), private(ledger).st_mtime_ns // 10**9, intent["deadline"])
+    return min(
+        int(time.time()),
+        private(ledger).st_mtime_ns // 10**9,
+        intent["deadline"],
+        intent.get("rollback_through", intent["deadline"]),
+    )
 
 
 def retry_step(db, prior, key, target, earliest, through):
@@ -350,13 +452,15 @@ def deliveries(db, prior, intent, through):
             )
         gap = sent == 0
         if sent:
-            check(earliest <= intent["deadline"], "account_changed")
+            # Finance checks the retry deadline even before reading an old
+            # receipt. Its presence alone cannot date the local settlement.
+            check(
+                max(intent["started"], earliest) <= through <= intent["deadline"],
+                "account_changed",
+            )
             event = decode(data) if name.startswith("v2-event-") else {}
             if sent == -1:
-                check(
-                    event.get("kind") == "accepted" and max(intent["started"], earliest) <= through,
-                    "account_changed",
-                )
+                check(event.get("kind") == "accepted", "account_changed")
             if old and event.get("kind") == "accepted":
                 attempt = event["attempt"]
                 check(attempt not in accepted, "account_changed")
@@ -376,6 +480,7 @@ def audit(role, intent):
     prior = record(role.home / "account.json")["history"]
     ledger = role.root / "charges.sqlite"
     with readonly(ledger) as db:
+        check(db.execute("PRAGMA journal_mode").fetchone() == ("delete",), "account_changed")
         accepted = deliveries(db, prior, intent, written_by(ledger, intent))
         # Both delivery and expiry close the exact matching reservation in
         # one transaction. Only the bridge can prove the remote disposition.
@@ -393,6 +498,7 @@ def audit(role, intent):
                 state = "pending_acceptance"
             previous.update(encode([state]))
         check(not accepted and previous.hexdigest() == prior["charges"][2], "account_changed")
+        check_reservations(db, reason="audit_conflict")
     return current
 
 
@@ -441,6 +547,27 @@ def readonly(ledger):
             yield db
     except sqlite3.Error:
         raise Blocked("account_changed") from None
+
+
+def check_reservations(db, *, reason="account_changed"):
+    """Mirror the Finance reservation binding in the isolated stdlib supervisor."""
+    # Each debit owns exactly one immutable reservation, including metered
+    # work. Never use the current policy to reconstruct an earlier approval.
+    rows = db.execute("""
+        SELECT c.attempt,NULL,c.digest,c.started,c.device,r.seconds,r.proof
+        FROM charges c LEFT JOIN reservations r ON r.attempt=c.attempt
+        UNION ALL
+        SELECT NULL,c.id,c.request,c.started,'cpu',r.seconds,r.proof
+        FROM checks c LEFT JOIN reservations r ON r.check_id=c.id
+    """)
+    count = 0
+    for row in rows:
+        count += 1
+        check(
+            type(row[5]) is int and 5 <= row[5] <= 1800 and row[6] == digest(encode(row[:6])),
+            reason,
+        )
+    check(db.execute("SELECT count(*) FROM reservations").fetchone() == (count,), reason)
 
 
 def validate(ledger, previous, *, runtime, writing):

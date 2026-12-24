@@ -76,6 +76,7 @@
 <div class="actions" id="gatewayControl"><button id="gatewayLogin">登录只读网关</button><button id="gatewayStop">停止网关</button></div></div>
 <div class="row"><div><h2>策略库与计划 <span id="selected" class="state"></span></h2><p>使用独立策略文件夹。先拉取已发布策略，再导入与历史回测匹配的 v2 绑定和行情授权。只运行信号可以不提供委托限额。</p>
 <p>更换计划要先完成对账和窗口切换。已有行情流不能直接切换计划。</p>
+<p id="syncMode" hidden></p>
 <div id="planInfo" hidden><strong id="target"></strong><p>计划 SHA-256</p><code id="planDigest"></code><p id="risk"></p></div></div>
 <div><form id="libraryForm" method="post"><label>策略库 rclone 文件<input type="file" name="profile" required></label><div class="actions"><button>保存策略库连接</button><button type="button" id="pull">只读拉取策略</button></div></form>
 <form class="second" id="selectPlan" method="post"><label>目标资产<select name="asset"><option value="etf">ETF</option><option value="stock">股票</option></select></label>

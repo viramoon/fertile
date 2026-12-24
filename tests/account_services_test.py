@@ -211,6 +211,122 @@ class Services(unittest.TestCase):
         path.symlink_to(alias)
         self.assertEqual(self.plan(**setting)[name]["skip"], "invalid_credentials_permissions")
 
+    def test_host_manual_pull_cannot_override_a_managed_strategy_service(self):
+        self.secret("paper-strategies.conf", "synthetic-private-material")
+        key = "FERTILE_HOST_SYNC_MANAGED"
+        self.assertEqual(self.plan()["host-setup"]["env"][key], "1")
+        (self.root / "config/runtime.env").write_text("FERTILE_ENABLE_STRATEGY_SYNC=0\n")
+        self.assertEqual(self.plan()["host-setup"]["env"][key], "0")
+        for publish in ("0", "1"):
+            with patch.dict(os.environ, FERTILE_ENABLE_STRATEGY_SYNC="1",
+                            FERTILE_ENABLE_STRATEGY_PUBLISH=publish):
+                services = self.plan()
+                self.assertEqual(services["host-setup"]["env"][key], "1")
+                for name, row in services.items():
+                    if name != "host-setup":
+                        self.assertNotIn(key, row["env"])
+
+    def test_only_enabled_manual_console_needs_the_external_target_guard(self):
+        from runtime_root import host_database_binding, strategy_database_version
+
+        name = "host-setup"
+        managed = "FERTILE_HOST_SYNC_MANAGED"
+        binding = "FERTILE_HOST_SYNC_DB_VERSION"
+        runtime = self.root / "config/runtime.env"
+        runtime.write_text("FERTILE_ENABLE_STRATEGY_SYNC=0\nFERTILE_ENABLE_STRATEGY_PUBLISH=0\n")
+        endpoint = "DATABASE_URL=postgresql://app:synthetic@external.invalid/"
+        target = self.secret("web-database.env", endpoint + "web\n")
+
+        def console():
+            plan = ctl.build_plan(names={name})
+            self.assertNotIn("synthetic", json.dumps(plan))
+            row = plan["services"][name]
+            self.assertNotIn("DATABASE_URL", row["env"])
+            self.assertIsNone(row["env_file"])
+            return row
+
+        deny = AssertionError("unrelated or disabled service read database credentials")
+        with patch.object(ctl, "read_env", side_effect=deny):
+            self.assertEqual(console()["skip"], "disabled")
+            self.secret("host-setup.enabled", "enabled")
+            self.assertEqual(console()["skip"], "missing_configuration")
+            (self.release / "fertile/scripts/host_setup.py").touch()
+            self.secret("web.env", "WEB_ADMIN_TOKEN=fixture\n")
+            ctl.build_plan(names={"finance-api", "finance-strategy-sync"})
+            with patch.dict(os.environ, FERTILE_ENABLE_STRATEGY_SYNC="1"):
+                self.assertEqual(console()["env"][managed], "1")
+        normal = console()
+        self.assertFalse(normal["skip"])
+        self.assertEqual(normal["env"][managed], "0")
+        self.assertEqual(
+            normal["env"][binding], host_database_binding(strategy_database_version(self.root))
+        )
+        self.assertRegex(normal["env"][binding], r"^[a-f0-9]{64}$")
+        for other, row in self.plan().items():
+            if other != name:
+                self.assertNotIn(binding, row["env"])
+        database = "web_rollback_" + "a" * 40
+        for content in (
+            endpoint + database,
+            endpoint + database.replace("_", "%5F"),
+            endpoint + "web?%64bname=" + database,
+            endpoint + "web\nPGDATABASE=" + database,
+            "DATABASE_URL=",
+            "DATABASE_URL=invalid",
+            "DATABASE_URL=postgres://bad host/web",
+            endpoint + "web%ZZ",
+            endpoint + "web#fragment",
+            "DATABASE_URL=postgresql://host:bad/web",
+            "DATABASE_URL=postgresql://[",
+            "broken assignment",
+        ):
+            with self.subTest(content=content):
+                target.write_text(content + "\n")
+                row = console()
+                self.assertFalse(row["skip"])
+                self.assertEqual(row["env"][managed], "1")
+                self.assertNotIn(binding, row["env"])
+        target.write_text(endpoint + "web\n")
+        target.chmod(0o640)
+        self.assertEqual(console()["env"][managed], "1")
+
+    def test_systemd_exec_uses_calendar_only_from_the_web_runtime_selection(self):
+        import systemd_runtime as manager
+
+        settings = {
+            "WEB_OPENAI_CALENDAR_KEY_FILE": str(self.root / "secrets/calendar.key"),
+            "WEB_OPENAI_CALENDAR_MODEL": "offline-provider",
+            "WEB_OPENAI_CALENDAR_RESERVE_MICROUSD": "1",
+        }
+        self.secret("web-database.env", "WEB_OPENAI_CALENDAR_MODEL=injected\n")
+        self.secret("web-notifier.env", "WEB_SMTP_HOST=offline\nWEB_SMTP_FROM=a\nWEB_SMTP_TO=b\n")
+        (self.release / "bin").mkdir()
+        (self.release / "bin/web-notifier").touch()
+        runtime = self.root / "config/runtime.env"
+        with (
+            patch.object(ctl, "SCRIPTS", self.release / "fertile/scripts"),
+            patch.object(ctl, "daemon_pid", return_value=0),
+            patch.object(manager, "require_start"),
+            patch.object(manager.os, "chdir"),
+            patch.object(manager.os, "execvpe") as launch,
+        ):
+            for current in ({}, settings, {}):
+                runtime.write_text(
+                    "FERTILE_MARKET_SOURCE=replay\nFERTILE_ENABLE_WEB_NOTIFIER=1\n"
+                    + "".join(f"{key}={value}\n" for key, value in current.items())
+                )
+                for service in ("web", "web-notifier", "finance-api"):
+                    launch.reset_mock()
+                    with patch.dict(os.environ, WEB_OPENAI_CALENDAR_MODEL="shell-override"), \
+                         patch.object(sys, "argv", ["systemd_runtime.py", "run", service]):
+                        manager.main()
+                    launch.assert_called_once()
+                    env = launch.call_args.args[2]
+                    self.assertEqual({key: env[key] for key in settings if key in env},
+                                     current if service == "web" else {})
+        units_text = units.render(self.root, self.release.name, "fertile", "fertile", mounts=set())
+        self.assertNotIn("WEB_OPENAI_CALENDAR_", "".join(units_text.values()))
+
     def test_auto_pull_is_quiet_until_configured_and_never_grants_publication(self):
         name = "finance-strategy-sync"
         self.secret("backup-rclone.conf", "unrelated-backup")
@@ -379,6 +495,101 @@ class Services(unittest.TestCase):
             web = self.secret("web-database.env", private + "ordinary\n")
             web.chmod(0o640)
             self.assertEqual(self.plan()[name]["skip"], "invalid_database_configuration")
+
+    def test_all_strategy_modes_require_an_unambiguous_sqlx_target(self):
+        self.secret("paper-strategies.conf", "fixture")
+        reserved = "web_rollback_" + "d" * 40
+        endpoint = "postgresql://localhost/web"
+        valid = [
+            endpoint, endpoint + "?user=" + reserved,
+            f"postgresql://{reserved}@localhost/",
+            "postgresql:///web?host=%2Fopt%2Frun&port=5544",
+            "postgresql://%2Ftmp/web",
+            "postgres://%E4%B8%AD:%40%3F@localhost:5433/web?port=5434&sslmode=verify-full",
+            "postgresql://[::1]:5432/web?ssl-mode=Prefer",
+            "postgresql://user:%25%40@[fe80::1]:5432/web",
+            "postgresql://localhost/web?hostaddr=%3A%3A1",
+            "postgresql://localhost/?%64bname=%77eb",
+            endpoint + "?hostaddr=127.0.0.1&statement-cache-capacity=0",
+            endpoint + "?hostaddr=::1&port=5433&port=5432",
+        ]
+        invalid = [
+            f"postgresql://{reserved}@localhost/web?dbname=",
+            "postgresql://%FF@localhost/web",
+            "postgresql://user:%FF@localhost/web",
+            "postgresql://%2F%FF/web",
+            "postgresql://localhost:bad/web",
+            "postgresql://localhost:0/web",
+            "postgresql://localhost:70000/web",
+            "postgresql://?unrelated=value",
+            "postgresql://[v1.fake]/web",
+            "postgresql://[fe80::1%25eth0]/web",
+            "postgresql://[::1%25lo]/web",
+            "postgresql://[::1%25lo]:5432/web",
+            "postgresql://bad|host/web",
+            endpoint + "/%2e%2e",
+            endpoint + "%00",
+        ]
+        invalid.extend(endpoint + "?" + query for query in (
+            "user=" + reserved + "&dbname=", "user=" + reserved + "&dbname",
+            "user=a&user=" + reserved + "&%64bname=",
+            "dbname=web&dbname=", "dbname=web&dbname=web", "dbname=other",
+            "port=no", "port=0", "%70ort=70000", "port=x&port=5432", "hostaddr=not-an-ip",
+            "sslmode=broken", "ssl-mode=broken&sslmode=prefer", "statement-cache-capacity=-1",
+            "statement-cache-capacity=18446744073709551616", "statement-cache-capacity=x",
+        ))
+        for url in valid + invalid:
+            self.secret("web-database.env", "DATABASE_URL=" + url + "\n")
+            for mode in ("manual", "auto_pull", "pull", "publish"):
+                with self.subTest(url=url, mode=mode):
+                    guarded, skip, _ = ctl.strategy_selection(mode, self.data)
+                    if url in valid:
+                        self.assertEqual((guarded, skip), (mode, ""))
+                    else:
+                        self.assertEqual((guarded, skip), ("unconfirmed", "invalid_database_configuration"))
+
+    def test_invalid_sqlx_target_disables_only_strategy_operations_in_both_managers(self):
+        import systemd_runtime as manager
+
+        self.secret("host-setup.enabled", "enabled")
+        self.secret("web.env", "WEB_ADMIN_TOKEN=fixture\n")
+        self.secret("paper-strategies.conf", "fixture")
+        (self.release / "fertile/scripts/host_setup.py").touch()
+        (self.release / "finance/scripts/finance-strategies").touch()
+        runtime = self.root / "config/runtime.env"
+        with (
+            patch.object(ctl, "SCRIPTS", self.release / "fertile/scripts"),
+            patch.object(manager, "UNIT_DIR", self.root),
+        ):
+            for target in (
+                "localhost/web?user=web_rollback_" + "f" * 40 + "&dbname=",
+                "localhost/web?port=70000",
+                "[fe80::1%25eth0]/web",
+                "[::1%25lo]/web",
+                "[::1%25lo]:5432/web",
+            ):
+                uri = "postgresql://app:never-disclose@" + target
+                self.secret("web-database.env", "DATABASE_URL=" + uri + "\n")
+                for plan in (ctl.build_plan, manager.plan_for_release):
+                    for sync, publish in (("0", "0"), (None, "0"), ("1", "0"), ("1", "1")):
+                        runtime.write_text(
+                            (f"FERTILE_ENABLE_STRATEGY_SYNC={sync}\n" if sync else "")
+                            + f"FERTILE_ENABLE_STRATEGY_PUBLISH={publish}\n"
+                        )
+                        services = plan()["services"]
+                        self.assertNotIn("never-disclose", json.dumps(services))
+                        web = services["web"]
+                        self.assertFalse(web["skip"])
+                        self.assertEqual(ctl.local_environment(web)["DATABASE_URL"], uri)
+                        console = services["host-setup"]
+                        self.assertFalse(console["skip"])
+                        self.assertEqual(console["env"]["FERTILE_HOST_SYNC_MANAGED"], "1")
+                        self.assertNotIn("DATABASE_URL", ctl.local_environment(console))
+                        strategy = services["finance-strategy-sync"]
+                        expected = "disabled" if sync == "0" else "invalid_database_configuration"
+                        self.assertEqual(strategy["skip"], expected)
+                        self.assertIn("--pull-only", strategy["command"])
+                        self.assertNotIn("DATABASE_URL", strategy["env"])
 
     def test_rollback_root_and_persistent_record_isolate_an_implicit_reader(self):
         name = "finance-strategy-sync"

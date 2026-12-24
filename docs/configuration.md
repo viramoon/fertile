@@ -52,6 +52,8 @@
 - 私有缓存为 `$FERTILE_DATA_ROOT/private-strategies`（0700）。更换云盘目录时，先核对旧目录和所有未发布版本，再从空的独立缓存只读恢复。历史回执不能证明实时连通。未获回执的版本不能固定试跑，已固定的版本不依赖盘中网络同步。
 - 隔离恢复时两个开关都设为 0。控制器识别 `migration-rollback.sha`、保留的回退数据根和库名，包括外部 PostgreSQL 连接中的回退库。识别到隔离目标时自动拉取暂停，显式启用会被拒绝。回退到仅支持手动开启的版本时，若需继续只读同步，须先显式启用拉取。在回退到缺少同步服务的旧制品前，停止同步并用新版控制器将两个开关显式设为 0。只切换指针时也会校验已配置实例的目标制品。旧控制器可能拒绝新键，即使值为 0。为其使用移除这两个键的独立配置，保留原实例配置。详见[隔离回退与重启](../ops/ruler-runbook.md#从升级前快照回滚并切回新版)。
 
+外部数据库连接不明确时，手工改写策略库、手工拉取和后台同步均停用。排查 `invalid_database_configuration` 时，核对 Web 连接文件的所有者和 0600 权限，检查 PostgreSQL URI 的转义、端口（1–65535）、`hostaddr`、TLS 模式及语句缓存大小。每项类型化参数都要有效，即使后面有覆盖值。锁定的 SQLx 不接受带作用域标识的 IPv6 地址，例如 `[fe80::1%25eth0]`。改用可直接访问的普通 IPv6 地址、主机名或正确编码的 Unix 套接字。省略库名时服务默认使用 `PGDATABASE=web`。请勿填写空白、重复的 `dbname` 或 `user`，也不要让 URI 路径与查询库名冲突。空库名会让 PostgreSQL 按用户名选库。此检查只决定同步权限，不更改 Web 的启动配置。修正后重新生成计划并重启受影响的服务。
+
 查看 `scripts/fertile status --json` 中 `finance-strategy-sync` 的 `strategy_mode` 和 `state`。两个开关只能省略或填写 `0`、`1`。表中“省略”表示整行不写。
 
 | 同步开关 | 发布开关 | 模式与行为 |
@@ -59,7 +61,7 @@
 | 省略 | 省略或 0 | `auto_pull`。有专用配置就只读拉取。首次未配置且无本地绑定时，进程状态为 `disabled`，巡检跳过。已有绑定却丢失配置时报告 `needs_credentials`。 |
 | 1 | 省略或 0 | `pull`。只读拉取，即使首次启动也会报告缺少授权。 |
 | 1 | 1 | `publish`。只在唯一发布机启用。Web 和 CLI 都在这台机器登记新版本，后台同步后以云端回读为准。 |
-| 0 | 省略或 0 | `disabled`。明确停用，不检查策略授权或绑定。 |
+| 0 | 省略或 0 | `disabled`。安装器显式采用此项。后台停用，运行配置未变化的非隔离主机可在[主机页](../ops/host-setup.md)单独配置并只读拉取。 |
 
 仅设置发布开关为 1 会报错。省略同步开关时，已配置同步的隔离实例显示 `isolated`，仅支持手动启用的旧制品由新版控制器显示 `legacy`，两种情况均不自动启动。使用新版控制器接管旧制品时，先停止原同步进程，再执行 `scripts/fertile ensure`。supervisord 会在重建计划时更新启动检查，保留所选制品的同步程序和运行时。
 
@@ -102,9 +104,9 @@ v1 的固定文档与 v2 的角色模板都按同一套规范字节和摘要同�
 | F13 `finance-backtest-worker` | 原 launcher 读取所选发布的 `FINANCE_BUILD_ROOT`，与 API 使用同一 `FERTILE_DATA_ROOT` 的 SQLite 队列。`FINANCE_WORKER_LEASE_SECONDS` 默认 15 秒，`FINANCE_WORKER_CONCURRENCY` 默认 1，`FINANCE_JOB_TIMEOUT_SECONDS` 默认 600，`FINANCE_JOB_MEMORY_MB` 默认 8192。配置作业通过 `FINANCE_STRATEGY_BIN` 指向同一 finance 制品。替代 worker 模板默认关闭。 |
 | F13 `finance-decision` | 总仓模板默认关闭。独立 launcher 默认 `python3`，`FINANCE_PYTHON` 可指定构建的 Python 解释器。要求 `FERTILE_DATA_ROOT`、`--plan` 和 `--replay`，可用 `--follow` 跟随追加文件。配置策略使用同构建的 `FINANCE_STRATEGY_BIN` 或从 `PATH` 查找。结果写入实例的 `finance-state/decisions/decisions.sqlite3`。 |
 
-独立 `finance-api` 也读取 `FINANCE_BINANCE_CONFIG`，默认读取发布内 `config/binance/<profile>.yaml`。该读取仅报告配置状态。IBKR 期权和场所深度由获授权的 paper 只读行情所有者接入，沿用既有数据根和端口。[Binance 公共行情](https://github.com/viramoon/finance/blob/86dcc8604b6881d648418a25e6cd13c24d4a9b01/docs/integrations/binance.md) · [期权流](https://github.com/viramoon/finance/blob/86dcc8604b6881d648418a25e6cd13c24d4a9b01/docs/option-flow.md) · [回测作业](https://github.com/viramoon/finance/blob/86dcc8604b6881d648418a25e6cd13c24d4a9b01/docs/backtest-jobs.md#worker-运行与恢复) · [实时决策](https://github.com/viramoon/finance/blob/86dcc8604b6881d648418a25e6cd13c24d4a9b01/docs/decision-process.md)
+独立 `finance-api` 也读取 `FINANCE_BINANCE_CONFIG`，默认读取发布内 `config/binance/<profile>.yaml`。该读取仅报告配置状态。IBKR 期权和场所深度由获授权的 paper 只读行情所有者接入，沿用既有数据根和端口。[Binance 公共行情](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/integrations/binance.md) · [期权流](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/option-flow.md) · [回测作业](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/backtest-jobs.md#worker-运行与恢复) · [实时决策](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/decision-process.md)
 
-Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续为核心采集器选择 IB 或 replay。启用前按产品授权设置落盘、非展示计算和异地备份权限。示例配置只允许进程内展示。启用落盘后，使用发布内 `finance-market-wal` 的 `watermarks` 和 `quality` 检查 `hyperliquid/perp-public`。 [Hyperliquid 运行手册](https://github.com/viramoon/finance/blob/5deb630/RUNBOOK.md#hyperliquid-公共行情)
+Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续为核心采集器选择 IB 或 replay。启用前按产品授权设置落盘、非展示计算和异地备份权限。示例配置只允许进程内展示。启用落盘后，使用发布内 `finance-market-wal` 的 `watermarks` 和 `quality` 检查 `hyperliquid/perp-public`。 [Hyperliquid 运行手册](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/RUNBOOK.md#hyperliquid-公共行情)
 
 ## web 管理会话与集成凭据
 
@@ -117,16 +119,40 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 | `WEB_CREDENTIAL_DIR` | 与公钥路径成对设置。填写 web 运行账户所有的 0700 持久绝对目录，例如 `$FERTILE_ROOT/secrets/web-credentials`。目录须避开版本、静态资源及整栈备份采集路径。两项均省略时，集成凭据录入返回 503。 |
 | `WEB_CREDENTIAL_RECIPIENT_PUBLIC_KEY_FILE` | 与密文目录成对设置。填写 web 可读的 RSA 公钥 PEM 绝对路径。公钥由 web 运行账户或 root 所有，组和其他用户不可写。私钥由获授权的接收方保管。 |
 | `WEB_RESEARCH_LIBRARY_FILE` | 可选的研究资料库 JSON 绝对路径。仅传给 web，默认未配置。资料库与原始导出放在仓库、发布目录、静态目录和公开归档之外。详见[研究与战绩](#研究与战绩)。 |
+| `WEB_OPENAI_CALENDAR_KEY_FILE` | 外部日历专用密钥文件的绝对路径。使用运行账户可读的私有 0600 文件，密钥正文不可放入 `runtime.env`。 |
+| `WEB_OPENAI_CALENDAR_MODEL` | 经明确批准的模型名，非空且 UTF-8 编码不超过 100 字节。 |
+| `WEB_OPENAI_CALENDAR_RESERVE_MICROUSD` | 每次外部请求预留的微美元整数，范围 1 至 100000000。按批准的模型和请求上限保守估算。 |
 
-`runtime.env` 只放 origin、期限和路径等非机密值。启用凭据录入后，在 PostgreSQL 备份之外单独保管配套 JWE 密文和接收方私钥。权限、密钥轮换和备份说明见 [web 运行手册](https://github.com/viramoon/web/blob/fcfda737d5152518d1d77cd55a5287c7185f3fb7/RUNBOOK.md#集成配置及凭据)。
+`runtime.env` 只放 origin、期限和路径等非机密值。启用凭据录入后，在 PostgreSQL 备份之外单独保管配套 JWE 密文和接收方私钥。权限、密钥轮换和备份说明见 [web 运行手册](https://github.com/viramoon/web/blob/08c371c80fe62b7feacfbd463baa2e815d9eb181/RUNBOOK.md#集成配置及凭据)。
+
+### 外部日历
+
+计划[回退到 v1.0.0](../deploy/installation.md)时，先私下保存新版配置，停用日历和研究资料库，移除三个日历键和 `WEB_RESEARCH_LIBRARY_FILE`。旧版连空值也不能识别。通过目标版本的回退预检后再停服切换。
+
+默认省略以上三项。仅在已获付费授权后同时配置三项并重启 Web。两种守护均只传给 Web 服务。通知、数据库迁移和研究节点不接收这些设置。不要在共享数据库环境文件中设置。管理员通过 `GET /api/v1/market/calendar/external` 查看缓存状态。常规抓取相隔至少四小时，先在 PostgreSQL 的 `app.market_calendar_budget` 按 UTC 月预留，累计上限 100000000 微美元。失败仍占用预留额度。额度不足时暂停至下月，并在响应中标记 `budget_exhausted`。本机预留不代替供应商费用限制。
+
+停止抓取时从 `config/runtime.env` 移除三项，按本节步骤重新加载 Web。无缓存时显示 `disconnected`，启用但尚无结果时为 `empty`。已有结果在关闭、刷新失败、超额或距上次获取满 12 小时时显示 `stale`。保留原有预算和缓存记录，核对供应商授权后再决定是否恢复。`app.market_calendar_external` 是滚动候选缓存。研究使用前需另核实来源、许可和历史可见时间。CI 只使用替身和未启用状态。
 
 ## 研究与战绩
 
 研究管理员从「量化研究」打开 `/research-library`。Web 通过 `GET /api/v1/research/library` 读取本机快照，按资料截止日和生成时刻展示策略研究、预测核对与原始表格。文件与策略作业数据根互相独立。缺少文件只影响资料库读取。
 
-在私有目录准备经授权的单标签文档 JSON、工作表 CSV 和清单。按[配套 Web 的离线导入说明](https://github.com/viramoon/web/blob/9cde2131d61c1bbded64a75479cf59895984b922/RUNBOOK.md#私有研究资料库)检查目录及来源，在对应版本的 Web 源码检出中运行转换。将生成文件的实际绝对路径写入 `config/runtime.env` 的 `WEB_RESEARCH_LIBRARY_FILE`。输入与输出目录权限为 0700，快照为 0600。主机仅需提供 Web 可读的输出文件。
+**受管资料库 v2** 使用[Web 受控离线导入](https://github.com/viramoon/web/blob/main/docs/library.md)定义的 `library-sources.v2` 清单、结构化 Docs 与 Sheets 导出及独立 `library-access.v1` 许可。按资料身份核对父目录、文档标签或表格 gid、区域、表头、修订、摘要和截止时点。暂存、许可、发布、计算输入各用独立 0700 私有目录，文件 0600。按获准发行版的 Web 提交核对具体格式。下列命令以交付安装的专用运行用户执行，`SOURCE`、`POLICY`、`DEST` 分别为上述清单、许可、阅读快照的绝对路径。先确认输出目录已准备且为空。
 
-首次配置按上节刷新进程配置。后续可在原路径原子替换快照，在页面选择「重新读取」核对截止日、条目数和原件。浏览器不直接拉取或自动同步云端文件。原件另行授权。若要恢复上一批，用保留的上一批导出重新生成。撤下时移除该设置并刷新 Web 配置。
+~~~bash
+umask 077
+bundle=$(readlink -f "${FERTILE_ROOT:-/var/lib/fertile}/current")
+publisher=("$bundle/runtime/venv/bin/python" -I -B "$bundle/web/scripts/research_library.py")
+"${publisher[@]}" --dry-run "$SOURCE" "$DEST" --policy "$POLICY"
+"${publisher[@]}" --publish "$SOURCE" "$DEST" --policy "$POLICY"
+"${publisher[@]}" --verify "$DEST" --policy "$POLICY"
+~~~
+
+核对 `checked`、`published` 或 `unchanged`、`verified` 的计数。`--dry-run` 和 `--verify` 不更改许可状态。仅将 `DEST` 的绝对路径写入 `config/runtime.env` 的 `WEB_RESEARCH_LIBRARY_FILE`。Web 在共享锁内核对整个发布目录，包括 `DEST.readable`、`DEST.versions/index.json`、对应版本归档和状态标记。不得单独复制、替换、清理或恢复快照。原文查看与计算派生分别授权。`--typed` 只适用于已获派生许可的来源，结果另存至独立目录。
+
+首次配置按上节刷新进程配置。后续以同一工具发布并回读，再在页面核对截止日、条目、原件和卡片版本。更新失败时只有仍在许可内并经重新核验的旧版可读，检查 `stale_reason`。若出现 `published_pending_recovery`，先保留现场，使用同一授权输入重发。需要回退时在当前许可下执行 `"${publisher[@]}" --rollback "$VERSION" "$DEST" --policy "$POLICY"`，然后重新验证。撤权时立即停同步、关闭访问并执行 `"${publisher[@]}" --revoke "$DEST"`。收到 `stop_service_required` 时停止对外提供该实例，直至完成持久撤回并确认管理员不可读。原件、暂存、派生资料和备份各自按许可处理。禁止用历史许可恢复访问。
+
+旧版 v1 仍可在完全独立的目录按[单文件兼容步骤](https://github.com/viramoon/web/blob/main/RUNBOOK.md#v1-阅读包兼容入口)转换获准的单标签文档和 CSV。v1 与 v2 不得混用同一输出目录。浏览器不直接拉取或同步云端文件，原件另行授权。
 
 用合成样本验收时，确认未登录的 GET 与 HEAD 均被拒绝，已授权会话能分组阅读并查看未截断的字段，退出后私有内容消失。部署记录只保留验收结论。真实文件、私有地址及页面截图不得进入 Git、日志或 CI 制品。
 

@@ -1,10 +1,14 @@
 """Only the service UID may unpack, build, access service data or run application code."""
 
+from contextlib import ExitStack, closing, contextmanager, suppress
+import fcntl
+from itertools import zip_longest
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -15,7 +19,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from release_control import unpack
 from release_identity import COMMIT, digest, fingerprint, require
-from runtime_root import market_data, read_settings
+from runtime_root import check_release_settings, market_data, read_settings
 
 ROOT = Path(os.environ.get("FERTILE_ROOT", "/var/lib/fertile"))
 RELEASES = ROOT / "releases"
@@ -71,6 +75,12 @@ def init():
             and not path.stat().st_mode & 0o022,
             f"unsafe {path}",
         )
+    # Finance descends from an existing root. A shared read-only catalog can
+    # supply its own private inbox. Leave existing and external mounts alone.
+    research = ROOT / "data/research"
+    if not os.path.lexists(research) and "FERTILE_RESEARCH_ROOT" not in read_settings(CONFIG):
+        directory(research, 0o700)
+        directory(research / "research-v2", 0o700)
     launcher = ROOT / "tools/supervisor"
     if not os.path.lexists(launcher):
         launcher.symlink_to("../current/runtime/supervisor")
@@ -101,6 +111,11 @@ def selected(commit):
 def settings():
     config = read_settings(CONFIG)
     require(
+        config.get("FERTILE_ENABLE_STRATEGY_SYNC", "0") == "0"
+        and config.get("FERTILE_ENABLE_STRATEGY_PUBLISH", "0") == "0",
+        "disable strategy sync and publication before automatic maintenance",
+    )
+    require(
         not any(
             os.path.lexists(ROOT / "strategy-session" / marker)
             for marker in ("ib.enabled", "signals.enabled")
@@ -128,9 +143,7 @@ def settings():
                 "FERTILE_ENABLE_ACCOUNTS",
                 "FERTILE_ENABLE_FINANCE_HYPERLIQUID",
                 "FERTILE_ENABLE_FINANCE_PROJECTOR",
-                "FERTILE_ENABLE_STRATEGY_PUBLISH",
                 "FERTILE_ENABLE_OPTION_HISTORY",
-                "FERTILE_ENABLE_STRATEGY_SYNC",
                 "FERTILE_ENABLE_MARKET_RADAR",
             )
         ),
@@ -325,33 +338,250 @@ def raise_error(error):
     raise error
 
 
-def snapshot_index(base, names):
+def snapshot_file(source, target=None):
+    """Do not release another SQLite client's locks in the calling process."""
+    path = Path(source)
+    if path.name.endswith((".sqlite3", ".sqlite", "-shm", "-wal", "-journal")):
+        if path.is_relative_to(ROOT / "data") and path.relative_to(ROOT / "data") in SQL_FILES:
+            # Even closing a read-only fd for -shm can release SQLite's
+            # process-scoped locks and let the last peer unlink a live WAL.
+            program = """
+import hashlib, shutil, sys
+if len(sys.argv) == 3:
+    shutil.copy2(sys.argv[1], sys.argv[2])
+else:
+    with open(sys.argv[1], "rb") as f:
+        print(hashlib.file_digest(f, "sha256").hexdigest())
+"""
+            args = [path] if target is None else [path, target]
+            return subprocess.check_output(
+                [sys.executable, "-I", "-B", "-c", program, *args],
+                text=True,
+                env={"PATH": os.defpath, "LANG": "C.UTF-8"},
+            ).strip()
+    return digest(path) if target is None else shutil.copy2(path, target)
+
+
+def snapshot_index(base, names, *, checked_inbox=False):
     items = {}
+    queues = {base / "data" / p for p in QUEUES} if checked_inbox else set()
+    journals = {p.with_name(p.name + suffix) for p in queues for suffix in JOURNALS}
     for name in names:
         folder = base / name
         for path in tree(folder):
+            if checked_inbox and path.parent == base / "data" / INBOX:
+                # Only on re-entry after a completed swap. The live and archived
+                # databases have already been checked row for row under guard.
+                continue
+            if path in journals:
+                continue
             info = path.stat()
             items[str(path.relative_to(base))] = [
                 stat.S_IMODE(info.st_mode),
-                digest(path) if path.is_file() else "dir",
+                durable_jobs(path)
+                if path in queues
+                else snapshot_file(path)
+                if path.is_file()
+                else "dir",
             ]
     return fingerprint(items)
 
 
+def queue_locks(data, stopped):
+    """Find both names of an execution guard, even after the lease row is gone."""
+    # The whole data tree moves, including a previous non-replay queue.
+    return queue_members(data, stopped) | queue_members(data / "replay", stopped)
+
+
+def queue_members(data, stopped):
+    directory = data / "finance-state/backtests"
+    require(directory.resolve() == directory, "unsafe queue directory")
+    if os.path.lexists(data):
+        require(data.is_dir() and data.stat().st_uid == os.getuid(), "unsafe data directory")
+    locks = {}
+    if not os.path.lexists(directory):
+        return locks
+    require(
+        directory.is_dir() and directory.stat().st_uid == os.getuid(),
+        "unsafe queue directory",
+    )
+    jobs = set()
+    for path in sorted(directory.iterdir(), key=lambda item: item.name != "worker.lock"):
+        if path.name == "worker.lock":
+            if not stopped:
+                continue  # An idle worker normally holds its shared lifetime lock.
+        elif path.name.endswith(".lock"):
+            match = re.fullmatch(r"(?:lease|publishing)-([1-9][0-9]*)\.lock", path.name)
+            if not match or match[1] in jobs:
+                raise ValueError("unknown or conflicting backtest locks")
+            jobs.add(match[1])
+        else:
+            continue
+        info = path.lstat()
+        require(
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == os.getuid()
+            and info.st_nlink == 1
+            and info.st_dev == data.stat().st_dev,
+            "unsafe backtest lock",
+        )
+        locks[path] = (info.st_dev, info.st_ino)
+    return locks
+
+
+@contextmanager
+def guard_queue(data, *, stopped=True):
+    """Never create, delete or unlock another process's backtest guard."""
+    locks = queue_locks(data, stopped)
+
+    def verify(at=data):
+        expected = {at / path.relative_to(data): identity for path, identity in locks.items()}
+        if queue_locks(at, stopped) != expected:
+            if not stopped:
+                raise BlockingIOError
+            raise ValueError("backtest locks changed during maintenance")
+
+    with ExitStack() as guards:
+        for path, identity in locks.items():
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            guards.callback(os.close, fd)
+            info = os.fstat(fd)
+            require((info.st_dev, info.st_ino) == identity, "backtest lock replaced")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                if not stopped:
+                    raise
+                raise ValueError(
+                    "stop backtest workers and child processes before maintenance"
+                ) from error
+        verify()
+        yield verify
+
+
 def quiescent():
-    config = settings()
-    data = market_data(ROOT, config)[1]
-    path = data / "finance-state/backtests/jobs.sqlite3"
+    data = market_data(ROOT, settings())[1]
+    try:
+        with guard_queue(data.parent, stopped=False):
+            return queue_empty(data) and queue_empty(data.parent)
+    except (BlockingIOError, FileNotFoundError):
+        # A finishing worker may move or remove a guard. Retry during the drain.
+        return False
+
+
+JOBS = Path("finance-state/backtests/jobs.sqlite3")
+QUEUES = (JOBS, Path("replay") / JOBS)
+INBOX = Path("research/research-v2")
+REQUESTS = INBOX / "requests.sqlite"
+JOURNALS = ("-wal", "-shm", "-journal")
+SQL_FILES = {
+    main.with_name(main.name + suffix) for main in (*QUEUES, REQUESTS) for suffix in ("", *JOURNALS)
+}
+
+
+def queue_empty(data):
+    path = data / JOBS
     if not os.path.lexists(path):
         return True
     require(path.resolve() == path and path.is_file(), "unsafe queue path")
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10) as db:
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
         require(db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "damaged backtest queue")
         count = db.execute(
             "SELECT count(*) FROM jobs WHERE status IN ('queued','running')"
         ).fetchone()[0]
         leases = db.execute("SELECT count(*) FROM job_leases").fetchone()[0]
         return count == 0 and leases == 0
+
+
+def queue_identity(path):
+    database = None
+    for suffix in ("", *JOURNALS):
+        file = path.with_name(path.name + suffix)
+        if not os.path.lexists(file):
+            continue
+        info = file.lstat()
+        require(
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == os.getuid()
+            and info.st_nlink == 1
+            and info.st_dev == path.parent.stat().st_dev,
+            "unsafe backtest database or sidecar",
+        )
+        if not suffix:
+            database = (info.st_dev, info.st_ino)
+        require(database, "orphan backtest journal, reconcile manually")
+    return database
+
+
+def job_history(db):
+    if db is None:
+        return 0, ()
+    require(not db.execute("SELECT 1 FROM job_leases LIMIT 1").fetchone(), "active backtest lease")
+    watermark = 0
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'").fetchone():
+        rows = db.execute("SELECT seq FROM sqlite_sequence WHERE name='jobs' LIMIT 2").fetchall()
+        if rows:
+            watermark = rows[0][0]
+            require(
+                len(rows) == 1 and type(watermark) is int and watermark >= 0, "invalid job sequence"
+            )
+    # Stream in primary key order, without scanning the large review tables.
+    return watermark, db.execute("SELECT rowid,* FROM jobs ORDER BY rowid")
+
+
+@contextmanager
+def archived_jobs(path):
+    if not path.exists():
+        yield None
+        return
+    # A trusted snapshot must never acquire a journal or a shared-memory file.
+    # Only a nonempty durable journal requires a separate working copy.
+    journals = [path.with_name(path.name + suffix) for suffix in ("-wal", "-journal")]
+    with ExitStack() as stack:
+        mode = "ro&immutable=1"
+        if any(p.exists() and p.stat().st_size for p in journals):
+            temp = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=ROOT / "backups")))
+            for file in (path, *journals):
+                if file.exists():
+                    shutil.copy2(file, temp)
+            path = temp / path.name
+            mode = "rw"
+        with closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=0)) as db:
+            yield db
+
+
+def durable_jobs(path):
+    # On re-entry only: a successful read can checkpoint the restored WAL.
+    # Hash all pages, including the large review tables, after replaying any
+    # durable journal on a private copy. Never checkpoint the original.
+    with archived_jobs(path) as db:
+        if db is None:
+            raise ValueError("missing restored backtest database")
+        private = Path(db.execute("PRAGMA database_list").fetchone()[2])
+        if private != path:
+            require(
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0,
+                "cannot verify queue checkpoint",
+            )
+        return digest(private)
+
+
+def unchanged_jobs(data, archive):
+    """Read the locked files without opening live WAL state under either name."""
+    try:
+        for relative in QUEUES:
+            with (
+                archived_jobs(data / relative) as current,
+                archived_jobs(archive / relative) as original,
+            ):
+                previous, expected = job_history(original)
+                latest, actual = job_history(current)
+                require(
+                    latest == previous and all(a == b for a, b in zip_longest(expected, actual)),
+                    "backtest jobs changed, reconcile manually",
+                )
+    except sqlite3.Error as error:
+        raise ValueError("stop backtest writers and reconcile both queues") from error
 
 
 def ensure_clear(*, drained=False):
@@ -391,44 +621,352 @@ def snapshot(name):
     return ROOT / "backups" / ("upgrade-" + name)
 
 
+def inbox_identity(data):
+    directory = data / INBOX
+    require(directory.resolve() == directory, "unsafe research inbox")
+    if not os.path.lexists(directory):
+        return None
+    info = directory.lstat()
+    require(
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == os.getuid()
+        and not info.st_mode & 0o077
+        and info.st_dev == data.stat().st_dev,
+        "unsafe research inbox",
+    )
+    database = None
+    files = list(directory.iterdir())
+    for path in files:
+        item = path.lstat()
+        require(
+            re.fullmatch(r"requests\.sqlite(?:-wal|-shm|-journal)?", path.name)
+            and stat.S_ISREG(item.st_mode)
+            and item.st_uid == os.getuid()
+            and item.st_nlink == 1
+            and item.st_dev == info.st_dev
+            and not item.st_mode & 0o077,
+            "unexpected research inbox contents, reconcile manually",
+        )
+        if path.name == REQUESTS.name:
+            require(item.st_size > 0, "empty research database, reconcile manually")
+            database = item.st_ino
+    require(not files or database, "orphan research journal, reconcile manually")
+    return info.st_dev, info.st_ino, database
+
+
+def hold_databases(data, backup):
+    """Own all SQLite locks in a process which never hashes or copies these files."""
+    problem = "guard"
+    with ExitStack() as stack:
+        wal = []
+        try:
+            for relative in (*QUEUES, REQUESTS):
+                path = data / relative
+                if not os.path.lexists(path):
+                    continue
+                problem = "inbox" if relative == REQUESTS else "queue"
+                if backup:
+                    # Keep ordinary readers available during the stopped backup.
+                    db = stack.enter_context(
+                        closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0))
+                    )
+                    db.execute("PRAGMA trusted_schema=OFF")
+                    db.execute("BEGIN IMMEDIATE")
+                    continue
+                # A WAL reader can survive BEGIN EXCLUSIVE. Lock all SQLite
+                # byte ranges, including the shared read locks. Do not let a
+                # SQLite close clean up sidecars after a directory is renamed.
+                fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+                stack.callback(os.close, fd)
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if 2 in os.pread(fd, 2, 18) or path.with_name(path.name + "-wal").exists():
+                    wal.append((fd, problem))
+            if wal:
+                problem = "lease"
+                signal.signal(signal.SIGIO, signal.SIG_IGN)
+            for _ in sys.stdin:
+                for fd, kind in wal:
+                    # An idle, never-queried handle may hold no record lock
+                    # yet. Probe for any other open file description, even
+                    # after its old pathname has moved. A racing opener
+                    # requests a lease break and must also stop the swap.
+                    try:
+                        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                        if fcntl.fcntl(fd, fcntl.F_GETLEASE) != fcntl.F_WRLCK:
+                            raise BlockingIOError
+                        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+                    except BlockingIOError:
+                        problem = kind
+                        raise
+                print("held", flush=True)
+        except (AttributeError, OSError, sqlite3.Error):
+            print(problem, flush=True)
+
+
+@contextmanager
+def database_guard(data, backup):
+    # A close of ANY descriptor for the same inode in our process drops
+    # traditional POSIX record locks. Give the lock owner its own fd table.
+    program = """
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from install_runtime import hold_databases
+hold_databases(Path(sys.argv[2]), sys.argv[3] == "backup")
+"""
+    command = [
+        sys.executable,
+        "-I",
+        "-B",
+        "-c",
+        program,
+        str(Path(__file__).resolve().parent),
+        str(data),
+        "backup" if backup else "restore",
+    ]
+    lost = "database guard exited, keep services stopped and reconcile before restart"
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env={"PATH": os.defpath, "LANG": "C.UTF-8"},
+        stderr=subprocess.DEVNULL,
+    ) as holder:
+        send, receive = holder.stdin, holder.stdout
+        assert send is not None and receive is not None
+
+        def check():
+            try:
+                send.write("check\n")
+                send.flush()
+            except BrokenPipeError:
+                pass
+            state = receive.readline()
+            if state == "queue\n":
+                raise ValueError(
+                    "stop backtest writers and check for an active backtest lease or open database"
+                )
+            if state == "inbox\n":
+                raise ValueError("stop research writers and close open inbox connections")
+            if state == "lease\n":
+                raise ValueError("WAL recovery requires Linux file leases, keep services stopped")
+            require(state == "held\n" and holder.poll() is None, lost)
+
+        try:
+            yield check
+            check()
+        finally:
+            with suppress(BrokenPipeError):
+                send.close()
+        require(holder.wait() == 0, lost)
+
+
+@contextmanager
+def guard_data(data, *, backup=False):
+    with guard_queue(data) as verify_queue, ExitStack() as guards:
+        directory = data.stat() if data.exists() else None
+        databases = [queue_identity(data / path) for path in QUEUES]
+        identity = inbox_identity(data)
+        if identity:
+            fd = os.open(data / INBOX, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            guards.callback(os.close, fd)
+            info = os.fstat(fd)
+            require((info.st_dev, info.st_ino) == identity[:2], "research inbox replaced")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ValueError("stop research services before maintenance") from error
+
+        guard = None
+        if any(databases) or (identity and identity[2]):
+            guard = guards.enter_context(database_guard(data, backup))
+
+        def verify(at=data):
+            if guard:
+                guard()
+            verify_queue(at)
+            require(
+                os.path.samestat(at.stat(), directory) if directory else not os.path.lexists(at),
+                "data directory replaced during maintenance",
+            )
+            require(
+                [queue_identity(at / path) for path in QUEUES] == databases,
+                "backtest queue replaced, reconcile manually",
+            )
+            require(inbox_identity(at) == identity, "research inbox changed, reconcile manually")
+
+        verify()
+        yield verify
+
+
+@contextmanager
+def inbox_version(data):
+    """Exclude SQLite writers even when a publisher uses another coordination directory."""
+    path = data / REQUESTS
+    if not os.path.lexists(path):
+        yield None
+        return
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            require(
+                db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "damaged research inbox"
+            )
+            # Compare schema and actual rows. A checkpoint can change every
+            # physical file without changing any request, control or summary.
+            schema = db.execute(
+                "SELECT type,name,sql FROM sqlite_schema ORDER BY type,name"
+            ).fetchall()
+            tables = {}
+            for kind, name, sql in schema:
+                if kind == "table":
+                    require(
+                        re.fullmatch(r"[a-z][a-z0-9_]*", name) and sql.startswith("CREATE TABLE "),
+                        "unknown research schema, reconcile manually",
+                    )
+                    tables[name] = sorted(
+                        fingerprint(row) for row in db.execute(f'SELECT * FROM "{name}"')
+                    )
+            require(tables, "missing research tables, reconcile manually")
+            yield fingerprint([schema, tables])
+    except sqlite3.Error as error:
+        raise ValueError(
+            "stop research writers and reconcile the inbox before maintenance"
+        ) from error
+
+
+def archived_inbox(data):
+    # Even a read-only SQLite open may touch shared memory. Inspect a private
+    # copy of the database and durable journal, never the trusted snapshot.
+    if not (data / REQUESTS).exists():
+        return None
+    with tempfile.TemporaryDirectory(dir=ROOT / "backups") as temp:
+        private = Path(temp)
+        (private / INBOX).mkdir(parents=True, mode=0o700)
+        for path in (data / INBOX).iterdir():
+            if path.name != "requests.sqlite-shm":
+                snapshot_file(path, private / INBOX)
+        with inbox_version(private) as version:
+            return version
+
+
 def backup(name):
     ensure_clear(drained=True)
     require(not (ROOT / "data/postgres/postmaster.pid").exists(), "PostgreSQL is still active")
     require(not os.path.ismount(ROOT / "data"), "external mount requires manual recovery")
+    with guard_data(ROOT / "data", backup=True) as verify:
+        require(
+            queue_empty(ROOT / "data/replay") and queue_empty(ROOT / "data"),
+            "backtests still in flight",
+        )
+        checksum = copy_backup(name, verify, archived_inbox(ROOT / "data"))
+        verify()
+    print(checksum)
+
+
+def copy_backup(name, verify, inbox):
     data = ("data", "config", "secrets")
     before = snapshot_index(ROOT, data)
     path = snapshot(name)
     path.mkdir(mode=0o700)
     for item in data:
-        shutil.copytree(ROOT / item, path / item, symlinks=True)
+        shutil.copytree(ROOT / item, path / item, symlinks=True, copy_function=snapshot_file)
     require(snapshot_index(path, data) == before, "backup verification failed")
     checksum = snapshot_index(path, ("data",))
-    (path / "checksums.json").write_text(json.dumps({"backup": before, "data": checksum}))
+    verify()
+    require(
+        archived_inbox(ROOT / "data") == inbox == archived_inbox(path / "data"),
+        "research inbox changed, reconcile manually",
+    )
     # Commit the entire stopped snapshot to disk before any migration is attempted.
     os.sync()
-    print(checksum)
+    verify()
+    require(
+        snapshot_index(path, data) == before == snapshot_index(ROOT, data),
+        "backup changed during synchronization",
+    )
+    with (path / "checksums.json").open("x") as receipt:
+        json.dump({"backup": before, "data": checksum}, receipt)
+        receipt.flush()
+        os.fsync(receipt.fileno())
+    sync(path)
+    return checksum
 
 
 def restore(name, expected):
     """Only while stopped. Retain every byte of the failed cluster under a separate name."""
     path = snapshot(name)
-    require(snapshot_index(path, ("data",)) == expected, "backup changed, refusing rollback")
     kept = path / "failed-data"
     current = ROOT / "data"
     staging = path / "restore"
-    if not kept.exists():
-        require(not (current / "postgres/postmaster.pid").exists(), "PostgreSQL must be stopped")
-        shutil.copytree(path / "data", staging / "data", symlinks=True, dirs_exist_ok=True)
-        require(snapshot_index(staging, ("data",)) == expected, "restored data verification failed")
-        os.sync()
-        current.rename(kept)
-        sync(path)
-        sync(ROOT)
-    if not current.exists():
+    archive = path / "data"
+    with ExitStack() as guards:
+        # Re-enter after either rename with the same protections. A child can
+        # still refer to an inode under failed-data even when data is absent.
+        check_archive = guards.enter_context(guard_data(archive))
+        check_kept = guards.enter_context(guard_data(kept))
+        check_current = guards.enter_context(guard_data(current))
+        require(snapshot_index(path, ("data",)) == expected, "backup changed, refusing rollback")
+        inbox = archived_inbox(archive)
+
+        def verify_history(data):
+            require(not (data / "postgres/postmaster.pid").exists(), "PostgreSQL must be stopped")
+            unchanged_jobs(data, archive)
+            require(archived_inbox(data) == inbox, "research inbox changed, reconcile manually")
+
+        moved = kept.exists()
+        check_old = check_kept if moved else check_current
+        verify_history(kept if moved else current)
+        if moved and current.exists():
+            verify_history(current)
+            require(
+                snapshot_index(ROOT, ("data",), checked_inbox=True)
+                == snapshot_index(path, ("data",), checked_inbox=True),
+                "verify restored state before restart",
+            )
+            check_archive()
+            check_kept()
+            check_current()
+            return
+        if not moved and not os.path.lexists(staging):
+            # Do not overwrite a partially copied tree or the trusted snapshot
+            # on a retry. Only expose a complete, synced copy for the swap.
+            with tempfile.TemporaryDirectory(dir=path) as temp:
+                copied = Path(temp)
+                shutil.copytree(path / "data", copied / "data", symlinks=True)
+                require(snapshot_index(copied, ("data",)) == expected, "restore copy failed")
+                os.sync()
+                copied.rename(staging)
+                sync(path)
+        check_staged = guards.enter_context(guard_data(staging / "data"))
         require(snapshot_index(staging, ("data",)) == expected, "interrupted restore needs review")
+        verify_history(staging / "data")
+        check_archive()
+        check_kept()
+        check_current()
+        if not moved:
+            current.rename(kept)
+            # A handle opened just before rename may not yet have executed
+            # any SQL. Probe the moved inode again before exposing new files.
+            check_old(kept)
+            sync(path)
+            sync(ROOT)
+        check_old(kept)
+        check_staged()
+        require(not os.path.lexists(current), "data reappeared during restore")
         (staging / "data").rename(current)
+        check_staged(current)
+        check_old(kept)
+        sync(staging)
         sync(ROOT)
-    require(snapshot_index(ROOT, ("data",)) == expected, "verify restored state before restart")
+        require(snapshot_index(ROOT, ("data",)) == expected, "verify restored state before restart")
+        verify_history(current)
+        verify_history(kept)
+        check_archive()
+        check_old(kept)
+        check_staged(current)
 
 
 def switch(sha):
@@ -437,6 +975,7 @@ def switch(sha):
     with tempfile.TemporaryDirectory(dir=ROOT) as temp:
         link = Path(temp) / "current"
         link.symlink_to(Path("releases") / release.name)
+        check_release_settings(ROOT, sha)
         link.replace(ACTIVE)
     sync(ROOT)
 

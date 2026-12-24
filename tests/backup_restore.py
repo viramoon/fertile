@@ -861,6 +861,7 @@ class RestoreWriterGuards(unittest.TestCase):
         for name in (
             "finance-state/backtests/worker.lock",
             "finance-state/backtests/lease-1.lock",
+            "finance-state/backtests/publishing-1.lock",
             "finance-state/market-wal/demo/stock/writer.lock",
             "finance-state/market-projection/demo/stock/writer.lock",
             "finance-state/decisions/simulate.sqlite3",
@@ -881,6 +882,71 @@ class RestoreWriterGuards(unittest.TestCase):
                 self.assertEqual(self.box.fds, [])
                 self.assertFalse((self.box.run / "restore-journal.json").exists())
                 self.assertTrue(lock.is_file())
+
+    def test_failed_publish_with_an_inherited_guard_blocks_restore_until_child_exits(self):
+        state = self.box.data / "finance-state"
+        queue = state / "backtests"
+        queue.mkdir(parents=True)
+        (queue / "worker.lock").touch()
+        with closing(sqlite3.connect(queue / "jobs.sqlite3")) as db, db:
+            db.execute("CREATE TABLE jobs(status TEXT)")
+            db.execute("INSERT INTO jobs VALUES ('running')")
+        lease = queue / "lease-17.lock"
+        publishing = queue / "publishing-17.lock"
+        with lease.open("xb") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            # A failed COMMIT can leave only the child holding this renamed inode.
+            child = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.buffer.read()"],
+                pass_fds=(guard.fileno(),), stdin=subprocess.PIPE,
+            )
+        with child:
+            try:
+                lease.rename(publishing)
+                self.assertIsNone(child.poll())
+                with patch.object(backup, "backup") as capture:
+                    with self.assertRaisesRegex(ValueError, "stop .*before restore"):
+                        self.run_restore()
+                    capture.assert_not_called()
+                self.assertFalse((self.box.run / "restore-journal.json").exists())
+                self.assertEqual(self.box.fds, [])
+                for remote in (False, True):
+                    target = self.root / f"copy-{remote}"
+                    self.assertTrue(backup.copy_tree_payload(
+                        state, target, "finance-state", None, remote=remote))
+                    self.assertEqual([p.name for p in (target / "backtests").iterdir()],
+                                     ["jobs.sqlite3"])
+                    with closing(sqlite3.connect(target / "backtests/jobs.sqlite3")) as copy:
+                        self.assertEqual(copy.execute("SELECT * FROM jobs").fetchall(), [("running",)])
+            finally:
+                child.communicate(timeout=5)
+        self.assertEqual(child.returncode, 0)
+        with publishing.open("rb") as writer:
+            with backup.restore_locks(self.box):
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_lease_transition_during_snapshot_never_copies_transient_locks(self):
+        state = self.box.data / "finance-state"
+        queue = state / "backtests"
+        queue.mkdir(parents=True)
+        with closing(sqlite3.connect(queue / "jobs.sqlite3")) as db:
+            db.execute("CREATE TABLE jobs(status TEXT)")
+        lease = queue / "lease-4.lock"
+        publishing = queue / "publishing-4.lock"
+        for remote in (False, True):
+            with lease.open("xb") as guard:
+                fcntl.flock(guard, fcntl.LOCK_EX)
+                # Resume each snapshot after the listed guard has changed name or gone.
+                for before, after in ((lease, publishing), (publishing, None)):
+                    files = backup.payload_files(state, "finance-state", remote=remote)
+                    self.assertEqual(next(files), Path("backtests/jobs.sqlite3"))
+                    if after:
+                        before.rename(after)
+                    else:
+                        before.unlink()
+                    self.assertEqual(list(files), [])
 
     def test_historical_pacing_metadata_is_not_a_series(self):
         directory = self.box.data / "finance-state/historical"

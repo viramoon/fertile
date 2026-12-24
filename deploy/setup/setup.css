@@ -58,6 +58,7 @@ input:is([type=checkbox],[type=radio]){accent-color:var(--green);width:17px;heig
 .row>*,label,form,select,.pair>*{min-width:0}
 #planInfo{margin-top:20px;border-left:3px solid var(--green);padding-left:14px}
 #planInfo code{display:block;overflow-wrap:anywhere;font-size:13px}
+#syncMode,#message{overflow-wrap:anywhere}
 #planInfo p{margin:8px 0}
 #activeOrders{position:sticky;top:6px;z-index:2;display:flex;gap:10px;align-items:center;justify-content:space-between;color:#8f3026;background:#fff5f2;border:1px solid #e6b3ab;border-radius:12px;margin-top:12px;padding:12px 18px}
 #activeOrders strong{font-size:15px;color:inherit}

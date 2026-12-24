@@ -1,16 +1,20 @@
 """Exercise the role boundary with throwaway layout markers and no network."""
 
+from io import BytesIO
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import research  # noqa: E402
+import release_identity  # noqa: E402
 
 
 class Launcher(unittest.TestCase):
@@ -34,6 +38,11 @@ class Launcher(unittest.TestCase):
                 "HTTP_PROXY": "ignored",
                 "FINANCE_STRATEGY_BIN": "ignored",
                 "FERTILE_DATA_ROOT": "ignored",
+                "WEB_OPENAI_CALENDAR_KEY_FILE": "ignored",
+                "WEB_OPENAI_CALENDAR_MODEL": "ignored",
+                "WEB_OPENAI_CALENDAR_RESERVE_MICROUSD": "ignored",
+                "WEB_ADMIN_TOKEN": "ignored",
+                "WEB_RESEARCH_LIBRARY_FILE": "ignored",
                 "OTHER_CONFIG": "ignored",
             },
             clear=True,
@@ -47,6 +56,52 @@ class Launcher(unittest.TestCase):
         self.assertNotIn("ignored", env.values())
         self.assertNotIn(str(self.current), " ".join(argv))
         return argv, env
+
+    def test_deployment_inventory_covers_the_actual_worker_packages(self):
+        library = ROOT / "finance/python"
+        sys.path.insert(0, str(library))
+        self.addCleanup(sys.path.pop, 0)
+        from fertile_finance.runtime.research import package
+
+        sources = library / "fertile_finance"
+        self.assertEqual(
+            Path(package.__file__), sources / "runtime/research/package.py"
+        )
+        self.assertEqual(set(package.CATEGORIES), research.TEMPLATES)
+        required = {
+            package.DAILY_ENTRY,
+            package.EVENT_ENTRY,
+            package.SEARCH,
+            "runtime/research/package.py",
+            "runtime/research/exchange.py",
+            "runtime/research/node.py",
+        }
+        for template in (package.TEMPLATE, *sorted(research.TEMPLATES)):
+            daily = template == package.TEMPLATE
+            modules = package.WORKER_MODULES if daily else package.EVENT_MODULES
+            with (
+                self.subTest(template=template),
+                ZipFile(BytesIO(package.worker_package(template))) as archive,
+            ):
+                actual = {
+                    name.removeprefix("fertile_finance/")
+                    for name in archive.namelist()
+                    if name != "__main__.py" and not name.endswith("/__init__.py")
+                }
+                self.assertEqual(actual, set(modules))
+                if not daily:
+                    self.assertIn("domain/event_returns.py", actual)
+                for path in actual:
+                    self.assertEqual(
+                        archive.read("fertile_finance/" + path),
+                        (sources / path).read_bytes(),
+                    )
+                required.update(actual)
+        self.assertLessEqual(required, set(release_identity.RESEARCH_MODULES))
+        for name in required:
+            self.assertTrue((sources / name).is_file(), name)
+        for name in (package.SEARCH, package.DAILY_ENTRY, package.EVENT_ENTRY):
+            self.assertEqual(package.checked_source(name), (sources / name).read_bytes())
 
     def test_registry_is_local_and_explicit(self):
         for op in ("list", "preview", "register", "control"):
@@ -110,6 +165,65 @@ class Launcher(unittest.TestCase):
         self.assertEqual(
             env["FINANCE_STRATEGY_BIN"], str(self.release / "bin/finance-strategy")
         )
+
+    def test_restricted_examples_and_opt_in_local_evidence_commands(self):
+        for template in (
+            "prediction-audit-v1",
+            "drawdown-audit-v1",
+            "expiry-pricing-v1",
+            "intraday-direction-v1",
+            "event-surprise-v1",
+            "decision-window-v1",
+            "news-window-v1",
+        ):
+            argv, env = self.packaged("example", "--template", template)
+            self.assertEqual(argv[-3:], ["example", "--template", template])
+            self.assertNotIn(self.config, env)
+        sha = "b" * 64
+        for op, options in (
+            ("macro-input", {
+                "spec": "/spec", "tape": "/tape", "config": "/catalog",
+                "output": "/records", "checkpoint": sha, "tape-sha256": sha,
+            }),
+            ("review-input", {"spec": "/spec", "records": "/records", "input-sha256": sha}),
+            ("project", {
+                "spec": "/spec", "records": "/records", "approval": "/approval",
+                "source": "/dev-vault", "holdout-source": "/final-vault",
+            }),
+            ("factors", {"root": "/research"}),
+            ("factors", {"root": "/research", "head": sha}),
+            ("factors", {"root": "/research", "data-root": "/read", "approval": "/approved"}),
+        ):
+            args = [op, *(f"--{k}={v}" for k, v in options.items())]
+            with self.subTest(operation=op):
+                argv, env = self.packaged(*args)
+                self.assertEqual(argv[0], str(self.release / "runtime/venv/bin/python"))
+                self.assertIn(str(self.release / "finance/python"), argv)
+                self.assertEqual(argv[-len(args):], args)
+                self.assertNotIn(self.config, env)
+                self.assertNotIn("FINANCE_STRATEGY_BIN", env)
+                with self.assertRaises(ValueError):
+                    research.command(args)
+                for extra in ("--drive-config=/untrusted", "--fixture=/untrusted", args[1]):
+                    with self.assertRaises(ValueError):
+                        self.packaged(*args, extra)
+
+    def test_local_evidence_rejects_duplicate_or_ambiguous_access(self):
+        for args in (
+            ["example", "--template=arbitrary"],
+            ["example", "--template=event-surprise-v1", "--template=news-window-v1"],
+            ["example", "--templ=event-surprise-v1"],
+            ["project", "--spec=/partial"],
+            ["review-input", "--spec=/doc", "--records=/r", "--input-sha256=bad"],
+            ["factors", "--root=/db", "--head=untrusted"],
+            ["factors", "--root=/db", "--data-root=/read"],
+            ["factors", "--root=/db", "--approval=/approval"],
+            ["factors", "--root=/db", "--data-root=/read", "--approval=/a", "--head=" + "a" * 64],
+            ["factors", "--root=relative"],
+            ["factors", "--root=/catalog/../other"],
+        ):
+            with self.subTest(operation=args[0]), self.assertRaises(ValueError):
+                self.packaged(*args)
 
     def test_benchmark_uses_the_frozen_synthetic_budget_without_transport(self):
         for flags in ([], ["--details"]):
@@ -223,6 +337,8 @@ class Launcher(unittest.TestCase):
             ["worker", "--fixture", "stage", "--grant", "other"],
             ["worker", "--fix", "stage", "--proof", "other"],
             ["worker", "--fixture=stage", "--sour=other"],
+            ["worker", "--fixture=stage", "--source=/private"],
+            ["sync", "--fixture=stage", "--source=/private"],
             ["worker", "--fixture=stage", "--drive-config=other"],
             ["worker", "--root=state", "--root", "other"],
             ["worker", "--root", "--fixture", "stage"],
@@ -290,6 +406,46 @@ class Launcher(unittest.TestCase):
         self.assertEqual(out.returncode, 2)
         self.assertFalse(out.stdout)
         self.assertNotIn(b"untrusted-value", out.stderr)
+
+
+class BrowserDiagnostics(unittest.TestCase):
+    def test_only_fixed_stage_codes_survive_exit_timeout_and_missing_handshake(self):
+        with patch.object(sys, "path", [str(ROOT / "tests"), *sys.path]):
+            import research_acceptance as acceptance
+
+        private = b"untrusted payload and stack"
+        failed = subprocess.CompletedProcess(
+            [], 1, stdout=b"login\nprediction-row\n" + private, stderr=private
+        )
+        timeout = subprocess.TimeoutExpired(
+            ["node"], 150, output=b"history-filter\n" + private, stderr=private
+        )
+        missing = subprocess.CompletedProcess([], 0, stdout=private, stderr=private)
+        for outcome, native, stage in (
+            (failed, False, "prediction-row"),
+            (failed, True, "prediction-row"),
+            (timeout, True, "history-filter"),
+            (missing, True, "startup"),
+        ):
+            with (
+                self.subTest(native=native, stage=stage),
+                patch.object(acceptance.shutil, "which", return_value="browser"),
+                patch.object(subprocess, "run", side_effect=[outcome]) as launch,
+                self.assertRaises(acceptance.BrowserFailure) as error,
+            ):
+                acceptance.browser_step(
+                    ROOT,
+                    SimpleNamespace(origin="http://127.0.0.1:1"),
+                    "synthetic-token",
+                    change_permission=self.fail if native else None,
+                    card={"study_ready": True},
+                )
+            case = "native" if native else "projection"
+            self.assertEqual(
+                str(error.exception), f"isolated {case} browser registration failed at {stage}"
+            )
+            self.assertEqual(launch.call_args.kwargs["stderr"], subprocess.DEVNULL)
+            self.assertEqual(launch.call_args.kwargs["timeout"], 150)
 
 
 if __name__ == "__main__":

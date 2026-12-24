@@ -368,6 +368,10 @@ class Profile:
         return {k: str(v) if isinstance(v, Path) else v for k, v in asdict(self).items()}
 
     def locations(self, *, stops=False):
+        self.volumes(stops=stops)
+        self.account()
+
+    def volumes(self, *, stops=False):
         for path in (
             (self.home, self.root) if stops else (self.home, self.root, self.grants, self.source)
         ):
@@ -382,13 +386,10 @@ class Profile:
         if self.role != "observer" and not stops:
             private(self.policy)
         check(record(self.root / ".role-volume") == self.marker(), "volume_changed")
-        self.account()
 
-    def account(self, *, bind=False, runtime=False, strict=False, initial=False):
+    def account_identity(self, *, bind=False, runtime=False, strict=False):
         if self.role not in ("worker", "evaluator"):
             return
-        from research_account import validate
-
         marker = self.home / "account.json"
         bound = self.root / ".account"
         if not marker.exists() and not bind:
@@ -405,6 +406,16 @@ class Profile:
             check(previous and bound.exists(), "account_missing")
         if bound.exists():
             check(previous and record(bound) == identity, "account_changed")
+        return ledger, identity, previous
+
+    def account(self, *, bind=False, runtime=False, strict=False, initial=False):
+        evidence = self.account_identity(bind=bind, runtime=runtime, strict=strict)
+        if evidence is None:
+            return
+        from research_account import validate
+
+        marker, bound = self.home / "account.json", self.root / ".account"
+        ledger, identity, previous = evidence
         current = validate(
             ledger,
             previous,

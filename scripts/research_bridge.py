@@ -124,6 +124,90 @@ def probe(role, state, key, *, write):
     return {"status": "connected" if write else "readable"}
 
 
+def verified_replay(ex, manifest, grant, directive):
+    """A stopped study may re-attest a sealed local replay, never start one."""
+    check(
+        directive.state == "paused" or (directive.state == "active" and not directive.limit),
+        "stopped",
+    )
+    key = manifest.request.key
+    ledger = ex.state.root / "charges.sqlite"
+    try:
+        with audit_db(ledger) as db:
+            check_costs(db)
+            check(
+                db.execute(
+                    "SELECT 1 FROM checks WHERE request=? AND outcome='verified' "
+                    "AND elapsed_ms IS NOT NULL LIMIT 1",
+                    (key,),
+                ).fetchone(),
+                "stopped",
+            )
+            view = research("events").View.read(ex, manifest, int(time.time()))
+            check(view.directive == directive, "control_changed")
+            check(
+                view.status == "complete" and view.freeze and view.final_key and view.final,
+                "missing_final_receipt",
+            )
+            disclosure = research("disclosure").disclosure(ex, manifest, view.freeze, grant)
+            check(
+                db.execute(
+                    "SELECT cohort,partition,after,through FROM reveals WHERE key=?",
+                    (digest(encode(disclosure)),),
+                ).fetchone()
+                == tuple(disclosure[k] for k in ("cohort", "partition", "after", "through")),
+                "audit_conflict",
+            )
+            check(
+                any(
+                    accepted_here(db, key, attempt)
+                    for attempt in view.attempts.values()
+                    if attempt.state == "accepted"
+                    and attempt.last.job.phase == "holdout"
+                    and attempt.last.job.branch == view.freeze
+                    and attempt.last.result == view.final_key
+                ),
+                "audit_conflict",
+            )
+        identity = digest(encode([manifest.key, view.freeze, view.final_key]))
+        cached = ex.state.get(f"replayed-{identity}.json")
+        check(cached is not None, "stopped")
+        # Finance checks the engine, current grant, remote disclosure, receipts
+        # and report bytes. A stopped directive forbids its replay fallback.
+        report, verdict = research("reporting").verify_final(ex, view, grant, None, None)
+        check(cached == encode({"report": report}), "audit_conflict")
+        return report, verdict
+    except PermissionError:
+        raise Blocked("permission") from None
+    except (KeyError, ValueError, TypeError, OSError, sqlite3.Error) as error:
+        # A changed installation also stops cached verification. Match only
+        # the pinned runtime's exception type, never a string in the receipt.
+        if type(error) is getattr(research("package"), "EngineChanged", None):
+            raise Blocked("restart_required") from None
+        raise Blocked("audit_conflict") from None
+
+
+def accepted_here(db, key, attempt):
+    event = attempt.last
+    charge = db.execute(
+        "SELECT started,device,experiment,state,elapsed_ms,cached FROM charges "
+        "WHERE digest=? AND attempt=?",
+        (key, event.attempt),
+    ).fetchone()
+    sent = db.execute(
+        "SELECT payload,hash,sent,purpose FROM outbox WHERE digest=? AND name=?",
+        (key, f"v2-event-{key}-{event.key}.json"),
+    ).fetchone()
+    return charge == (
+        attempt.first.at,
+        event.device,
+        event.job.experiment,
+        "accepted",
+        event.elapsed_ms,
+        event.cached,
+    ) and sent == (encode(asdict(event)), event.key, 1, "holdout")
+
+
 def prepare_projection(role, ex, key):
     """Only published requests and their verified control prefix reach this private mirror."""
     check(role.replica and role.role == "evaluator" and not role.observe_only, "role_scope")
@@ -139,22 +223,25 @@ def prepare_projection(role, ex, key):
     registry = role.projection
     with ex.authorized(request, path, "research", "report", "holdout", "publish"):
         directive = ex.directive(request)
-        check(directive.state == "active" and directive.limit > 0, "stopped")
         body = encode(asdict(request)).decode()
-        args = [role.release / "bin/finance-api", "research", "register", registry]
-        entry = json.loads(
-            subprocess.check_output(
-                args,
-                input=encode({"content": body}),
-                env={"LANG": "C.UTF-8", "PATH": os.defpath},
-                stderr=subprocess.DEVNULL,
-                timeout=15,
+        proof = None
+        if directive.state != "active" or not directive.limit:
+            proof = verified_replay(ex, m, path, directive)
+        else:
+            args = [role.release / "bin/finance-api", "research", "register", registry]
+            entry = json.loads(
+                subprocess.check_output(
+                    args,
+                    input=encode({"content": body}),
+                    env={"LANG": "C.UTF-8", "PATH": os.defpath},
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                )
             )
-        )
-        check(
-            entry["plan"]["digest"] == key and entry["plan"]["canonical"] == body,
-            "registry_mismatch",
-        )
+            check(
+                entry["plan"]["digest"] == key and entry["plan"]["canonical"] == body,
+                "registry_mismatch",
+            )
         changes = [(c.revision, c.action, c.value, c.created) for c in directive.changes]
         # Re-issuing historical controls via the API would replace their timestamps.
         # Append only the verified missing suffix to this evaluator-owned projection.
@@ -167,11 +254,30 @@ def prepare_projection(role, ex, key):
             db,
         ):
             db.execute("BEGIN IMMEDIATE")
+            check(
+                db.execute("SELECT canonical FROM requests WHERE digest=?", (key,)).fetchone()
+                == (body,),
+                "registry_mismatch",
+            )
             prior = db.execute(
                 "SELECT revision,action,value,created FROM controls WHERE digest=? ORDER BY revision",
                 (key,),
             ).fetchall()
             check(prior == changes[: len(prior)], "projection_conflict")
+            if proof is not None:
+                row = db.execute(
+                    "SELECT revision,snapshot FROM summaries WHERE digest=?", (key,)
+                ).fetchone()
+                if row:
+                    summary = decode(row[1])
+                    check(
+                        summary["revision"] == row[0] <= len(prior)
+                        and (summary.get("report"), summary.get("verdict")) == proof
+                        and summary["status"] == "complete",
+                        "projection_conflict",
+                    )
+                check(role.approve(key, role.transport()) == (path, approval), "grant_binding")
+                check(ex.directive(request) == directive, "control_changed")
             db.executemany(
                 "INSERT INTO controls(digest,revision,action,value,created) VALUES(?,?,?,?,?)",
                 [(key, *row) for row in changes[len(prior) :]],
@@ -195,6 +301,7 @@ def audit_db(path):
 
 
 def check_costs(db):
+    check(research("ledger").reservation_usage(db, require_all=True) is not None, "audit_conflict")
     # Unfinished reservations can retain NULL costs. A credit, malformed
     # value or discarded reservation must never enlarge the remaining cap.
     for query in (
@@ -339,6 +446,7 @@ def reconcile(role, ex):
                                     event.at,
                                     event.device,
                                     event.job.experiment,
+                                    event.lease,
                                 )
                             if event.kind == "accepted":
                                 terminal = (chain, event)
@@ -353,9 +461,10 @@ def reconcile(role, ex):
                         if terminal:
                             acceptance(db, *terminal, sent, m, remote, through)
                     charges_by_attempt = {
-                        attempt: (started, device, experiment)
-                        for attempt, started, device, experiment in db.execute(
-                            "SELECT attempt,started,device,experiment FROM charges WHERE digest=?",
+                        attempt: (started, device, experiment, seconds)
+                        for attempt, started, device, experiment, seconds in db.execute(
+                            "SELECT c.attempt,c.started,c.device,c.experiment,r.seconds FROM charges c "
+                            "JOIN reservations r ON c.attempt=r.attempt WHERE c.digest=?",
                             (key,),
                         )
                     }

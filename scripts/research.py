@@ -8,7 +8,24 @@ from typing import NoReturn
 
 PLANS = frozenset({"preview", "register", "list", "control"})
 PEER = frozenset({"worker", "inspect", "measure", "qualify", "weekly", "example", "demo"})
-BRIDGE = frozenset({"sync"})
+TEMPLATES = frozenset(
+    {
+        "prediction-audit-v1",
+        "drawdown-audit-v1",
+        "expiry-pricing-v1",
+        "intraday-direction-v1",
+        "event-surprise-v1",
+        "decision-window-v1",
+        "news-window-v1",
+    }
+)
+LOCAL_EVIDENCE = {
+    "macro-input": {"spec", "tape", "config", "output", "tape-sha256", "checkpoint"},
+    "review-input": {"spec", "records", "input-sha256"},
+    "project": {"spec", "records", "approval", "source", "holdout-source"},
+    "factors": {"root", "head", "data-root", "approval"},
+}
+BRIDGE = frozenset({"sync", *LOCAL_EVIDENCE})
 TRANSFER_OPS = frozenset({"worker", "sync", "inspect"})
 DEVICE_ENV = ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "NVIDIA_VISIBLE_DEVICES")
 OFFLINE = {
@@ -21,8 +38,9 @@ TRANSPORT = {"root", "drive-config", "fixture", "grant"}
 WORK = {"source", "policy", "health"}
 WEEK = {"paper", "coverage", "start", "end", "cadence"}
 OPTIONS = {
+    **LOCAL_EVIDENCE,
     "demo": set(),
-    "example": {"expires-at"},
+    "example": {"expires-at", "template"},
     "measure": {"root", "signals", "policy"},
     "qualify": {"root"},
     "weekly": {"root"} | WEEK,
@@ -44,6 +62,7 @@ ENTRY = (
 )
 USAGE = """usage: python3 -I -B scripts/research.py [--release DIR] [--rclone FILE | --mirror DIR] OPERATION ...
 research runtime: example | demo | measure | qualify | worker | inspect | weekly
+approved local evidence: --release DIR macro-input | review-input | project | factors
 offline evidence: paper drill | coverage drill | coverage check
 approved replay: --release DIR --mirror DIR paper compare ...
 synthetic comparison: benchmark [--details]
@@ -75,6 +94,14 @@ def flags(operation: str, tail: list[str]) -> set[str]:
                 value = next(values, "")
             if not value or value.startswith("-"):
                 raise ValueError
+            if operation == "example" and key == "template" and value not in TEMPLATES:
+                raise ValueError
+            if operation in LOCAL_EVIDENCE:
+                if key in {"tape-sha256", "checkpoint", "input-sha256", "head"}:
+                    if not re.fullmatch(r"[0-9a-f]{64}", value):
+                        raise ValueError
+                elif not Path(value).is_absolute() or ".." in Path(value).parts:
+                    raise ValueError
             # argparse's default conversion diagnostics include the raw value.
             # Reject malformed scalar inputs before handing over to the CLI.
             if key == "phase":
@@ -179,6 +206,12 @@ def command(args: list[str]) -> tuple[list[str], dict[str, str]]:
             raise ValueError
         operation = args
         options = flags(op, tail)
+        if op in LOCAL_EVIDENCE and tail not in (["--help"], ["-h"]):
+            if op == "factors":
+                if options not in ({"root"}, {"root", "head"}, {"root", "data-root", "approval"}):
+                    raise ValueError
+            elif options != LOCAL_EVIDENCE[op]:
+                raise ValueError
         if op in {"worker", "qualify"} and "fixture" not in options:
             # Empty visibility masks must remain empty. Removing them can make
             # devices visible that were excluded by the local operator.

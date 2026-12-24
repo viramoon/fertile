@@ -99,10 +99,12 @@ def web_listening(log, port):
 
 
 @contextmanager
-def gateway(release, work, database, finance_origin, *, port=None):
+def gateway(release, work, database, finance_origin, *, port=None, library=None,
+            study_matrix=False):
     port = ephemeral_port() if port is None else port
     token = secrets.token_hex(32)
-    token_file = work / "web-token"
+    name = "web-study-matrix" if study_matrix else "web"
+    token_file = work / f"{name}-token"
     with os.fdopen(os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
         stream.write(f"WEB_ADMIN_TOKEN={token}\n")
     env = {
@@ -120,9 +122,26 @@ def gateway(release, work, database, finance_origin, *, port=None):
         "WEB_REQUIRE_FINANCE": "true",
         "WEB_STATIC_ROOT": str(release / "static"),
     }
+    if study_matrix:
+        # Match Web's study_evidence drill for the burst of negative cases.
+        # Every other instance uses the unmodified release and production limits.
+        require(library is not None, "the study matrix requires an isolated reading copy")
+        config = work / "web-config"
+        config.mkdir(mode=0o700)
+        source = release / "web/config"
+        (config / "base.yaml").write_bytes((source / "base.yaml").read_bytes())
+        (config / "stable.yaml").write_bytes(
+            (source / "stable.yaml").read_bytes()
+            + b"\nsecurity:\n  max_requests: 96\n  window_ms: 1000\n"
+        )
+        env["WEB_CONFIG_DIR"] = str(config)
     binary = release / "bin/web"
     subprocess.run([binary, "migrate"], cwd=work, env=env, check=True, timeout=30)
-    with child([binary, "serve"], work, env, "web", lambda log: web_listening(log, port)):
+    if library is not None:
+        require(library.resolve(strict=True) == library and library.is_relative_to(work),
+                "the synthetic reading copy must be local to this drill")
+        env["WEB_RESEARCH_LIBRARY_FILE"] = str(library)
+    with child([binary, "serve"], work, env, name, lambda log: web_listening(log, port)):
         http = HTTP(f"http://127.0.0.1:{port}", local=True)
         deadline = time.monotonic() + 15
         while True:

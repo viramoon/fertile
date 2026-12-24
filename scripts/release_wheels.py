@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release_identity import digest, require
+from release_identity import RESEARCH_WHEELS, digest, require
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -137,6 +137,7 @@ def gather(release, directory, cache, wheel_dir):
         "not the accepted native wheel",
     )
     runtime = installed(release / "runtime/venv")
+    require(RESEARCH_WHEELS <= runtime.keys(), "missing locked research runtime dependencies")
     require(runtime["nautilus-trader"] == proof["inputs"]["version"], "Nautilus version mismatch")
     rows = locked_rows(runtime)
     with ThreadPoolExecutor(max_workers=5) as pool:

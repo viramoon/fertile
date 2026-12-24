@@ -135,6 +135,7 @@ class Console:
             "mode": mode,
             "drive": self.drive.path.exists(),
             "library": (self.config.directory / "paper-strategies.conf").exists(),
+            "manualSync": self.strategy.manual_sync_allowed(),
             "source": self.strategy.source,
             "gateway": self.gateway.state(),
             "revision": self.config.revision(),
@@ -236,7 +237,7 @@ class Console:
                     check(folder_id(read(other)) != folder_id(raw), "drive_folder")
                 if action == "drive":
                     return {"snapshots": self.drive.listing(raw)}
-                check(self.strategy.settings.get("FERTILE_ENABLE_STRATEGY_SYNC") == "0", "sync")
+                check(self.strategy.manual_sync_allowed(), "sync_mode")
                 write(library, raw)
             elif action == "list":
                 fields(args)

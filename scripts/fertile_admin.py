@@ -24,13 +24,20 @@ from release_identity import COMMIT, digest, require
 ROOT_RECORD = host.STATE / "installation.json"
 VERSION = protocol.VERSION
 READ_ONLY = ("check-update", "version", "status", "logs", "doctor")
+INSTALL_PATHS = (
+    "默认安装需要正式签名包，历史标签 v1.0.0 不提供签名包。"
+    "隔离验收可在受信、已审核且已推送的总仓提交根目录运行 "
+    'sudo ./install.sh --from-source --commit "$(git rev-parse HEAD)"。'
+    "独立签名的离线候选须同时指定 --candidate-dir、--trust-key、--version 和 --commit。"
+    "详见 deploy/installation.md。"
+)
 
 
 def parser():
     cli = argparse.ArgumentParser(prog="fertile", description=__doc__)
     commands = cli.add_subparsers(dest="action", required=True)
     for name in ("install", "upgrade", "rollback"):
-        sub = commands.add_parser(name)
+        sub = commands.add_parser(name, epilog=INSTALL_PATHS if name == "install" else None)
         if name == "install":
             sub.add_argument("--root", type=Path, help="默认 /var/lib/fertile")
             sub.add_argument(
@@ -101,7 +108,7 @@ def check_remote(args, ref):
         return
     item = github("releases/tags/" + ref)
     if item is None or item["draft"] or item["prerelease"] or item["tag_name"] != ref:
-        raise ValueError("没有这个正式 GitHub Release")
+        raise ValueError("没有这个正式 GitHub Release。" + INSTALL_PATHS)
     names = {
         protocol.archive_name(ref),
         "SHA256SUMS",
@@ -116,7 +123,7 @@ def check_remote(args, ref):
         for row in item["assets"]
         if row["state"] == "uploaded" and 0 < row["size"] < protocol.MAX_BYTES
     }
-    require(names <= uploaded, "正式制品缺失或大小不合法")
+    require(names <= uploaded, "正式制品缺失或大小不合法。" + INSTALL_PATHS)
 
 
 def local_file(folder, name, path):
@@ -219,11 +226,9 @@ def identifier(args):
         require(not args.commit, "正式二进制按签名 tag 安装，候选请显式指定演练目录")
         if not args.version and (not args.dry_run or args.action == "upgrade"):
             args.version = latest()
-            require(
-                args.version, "尚无正式签名的 GitHub Release，请使用已审核的源码提交或候选演练流程"
-            )
-        require(args.version != "v1.0.0", "历史 v1.0.0 没有签名包，已有实例请使用迁移流程")
-    return args.commit or args.version or "最新已批准的 GitHub Release"
+            require(args.version, "尚无正式签名的 GitHub Release。" + INSTALL_PATHS)
+        require(args.version != "v1.0.0", "已有实例请使用迁移流程。" + INSTALL_PATHS)
+    return args.commit or args.version or "仅检查本机，未查询或验证线上制品"
 
 
 def report(sha):
@@ -373,6 +378,13 @@ def preflight(args, selected):
             "需要 GitHub HTTPS"
             + ("、Rust、PyPI、npm 与 PostgreSQL 下载源" if from_source else " 和 Sigstore")
         )
+        if not from_source:
+            if args.version:
+                # Fail before changing host packages. This check never
+                # substitutes for authenticating the transfer itself.
+                check_remote(args, selected)
+            else:
+                print(INSTALL_PATHS)
     if args.dry_run:
         if args.action in ("upgrade", "rollback"):
             active = trx.current()
@@ -391,7 +403,7 @@ def preflight(args, selected):
         if getattr(args, "candidate_dir", None):
             with tempfile.TemporaryDirectory() as tmp:
                 transfer(args, Path(tmp))
-        elif args.action != "rollback" and (args.commit or args.version):
+        elif from_source:
             check_remote(args, selected)
     if not args.dry_run:
         require(Path("/run/systemd/system").is_dir(), "需要以 systemd 启动的独立 Linux 主机")

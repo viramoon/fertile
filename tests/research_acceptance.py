@@ -1,43 +1,102 @@
 """Finite synthetic exercise of the packaged inbox, gateway and independent peers."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import subprocess
 import shutil
+import socket
 import sys
 import tempfile
 import time
 
-from e2e_smoke import require
+from e2e_smoke import SmokeError, require
 from published_queue_readback import ephemeral_port
+from research_evidence import exercise_library
 from t3b_integration import child, gateway, local_env, postgres, verify_release
 
 ROOT = Path(__file__).resolve().parents[1]
 PLANS = "/api/v1/research/plans"
+BROWSER_STAGES = frozenset(
+    b"""launch login article history-link history-filter history-row
+        prediction-link prediction-filter prediction-row open-study native-form
+        preview edit-after-preview revoke renew json-import register report
+        return-table return-article logout control""".split()
+)
+
+
+class BrowserFailure(SmokeError):
+    """A bounded diagnostic without a browser trace, session or request body."""
 
 
 def encode(value):
     return json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
 
 
-def browser_step(work, http, token, **payload):
+@contextmanager
+def permission_channel(change):
+    """One local test-only handshake. The browser gets no access to policy files."""
+    if change is None:
+        yield ()
+        return
+    control, worker = socket.socketpair()
+
+    def coordinate():
+        with control:
+            control.settimeout(140)
+            for message, allow in ((b"-", False), (b"+", True)):
+                require(control.recv(1) == message, "unexpected authorization step")
+                change(allow)
+                control.sendall(b"K")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(coordinate)
+        with worker:
+            yield (worker.fileno(),)
+        task.result()
+
+
+def browser_step(work, http, token, *, change_permission=None, **payload):
     browser = shutil.which("google-chrome") or shutil.which("chromium")
     require(browser is not None, "install the frontend test browser for --browser")
-    result = subprocess.run(
-        ["node", ROOT / "tests/research_browser.mjs"],
-        input=encode(
-            dict(origin=http.origin, synthetic=token, browser=browser, **payload)
-        ),
-        cwd=work,
-        env=local_env(work),
-        capture_output=True,
-        timeout=150,
-    )
     phase = "readback" if "report" in payload else "registration"
-    require(result.returncode == 0, f"isolated browser {phase} failed")
+    case = "daily"
+    if "card" in payload:
+        case = "projection" if payload["card"].get("study_ready") else "simulation"
+    if change_permission is not None:
+        case = "native"
+    output = b""
+    try:
+        with permission_channel(change_permission) as descriptors:
+            if descriptors:
+                payload["permissionFd"] = descriptors[0]
+            result = subprocess.run(
+                ["node", ROOT / "tests/research_browser.mjs"],
+                input=encode(
+                    dict(origin=http.origin, synthetic=token, browser=browser, **payload)
+                ),
+                cwd=work,
+                env=local_env(work),
+                pass_fds=descriptors,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=150,
+            )
+            output = result.stdout
+            # Diagnose a premature exit before the test-only channel sees EOF.
+            require(result.returncode == 0, "browser failed")
+    except (SmokeError, OSError, subprocess.SubprocessError) as error:
+        if isinstance(error, subprocess.TimeoutExpired):
+            output = error.stdout or b""
+        stage = next(
+            (s.decode("ascii") for s in reversed(output.splitlines()) if s in BROWSER_STAGES),
+            "startup",
+        )
+        raise BrowserFailure(f"isolated {case} browser {phase} failed at {stage}") from None
 
 
 def verify_search(study):
@@ -445,14 +504,79 @@ def main():
     args = parser.parse_args()
     release = args.release.resolve(strict=True)
     verify_release(release)
-    with tempfile.TemporaryDirectory(prefix="research-check.", dir="/tmp") as directory:
+    subprocess.run(
+        [
+            release / "runtime/venv/bin/python",
+            "-I",
+            "-B",
+            "-S",
+            ROOT / "tests/research_calendar.py",
+        ],
+        env={"LANG": "C.UTF-8", "PATH": os.defpath},
+        timeout=120,
+        check=True,
+    )
+    # Keep all study data outside source checkouts, including builds rooted in /tmp.
+    with tempfile.TemporaryDirectory(
+        prefix="research-check.", dir="/var/tmp"
+    ) as directory:
         exercise(release, Path(directory))
     if args.browser:
         with tempfile.TemporaryDirectory(
-            prefix="research-ui.", dir="/tmp"
+            prefix="research-ui.", dir="/var/tmp"
         ) as directory:
             exercise(release, Path(directory), browser=True)
+    with tempfile.TemporaryDirectory(
+        prefix="research-card.", dir="/var/tmp"
+    ) as directory:
+        work = Path(directory).resolve()
+        subprocess.run(
+            [
+                release / "runtime/venv/bin/python",
+                "-I",
+                "-B",
+                ROOT / "tests/research_components.py",
+                release,
+            ],
+            cwd=work,
+            env={**local_env(work), "TMPDIR": str(work)},
+            timeout=360,
+            check=True,
+        )
+        exercise_library(
+            release,
+            work,
+            read_only_catalog,
+            browser_step=browser_step if args.browser else None,
+        )
+    with tempfile.TemporaryDirectory(
+        prefix="research-projection.", dir="/var/tmp"
+    ) as directory:
+        exercise_library(
+            release,
+            Path(directory).resolve(),
+            read_only_catalog,
+            projected=True,
+            browser_step=browser_step if args.browser else None,
+        )
+    if args.browser:
+        # Keep the exact JSON import and exercise the native card editor against
+        # an independent empty registry. No duplicate registration can mask a bug.
+        with tempfile.TemporaryDirectory(
+            prefix="research-form.", dir="/var/tmp"
+        ) as directory:
+            exercise_library(
+                release,
+                Path(directory).resolve(),
+                read_only_catalog,
+                projected=True,
+                native=True,
+                browser_step=browser_step,
+            )
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BrowserFailure as error:
+        raise SystemExit(str(error)) from None

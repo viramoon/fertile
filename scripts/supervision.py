@@ -7,6 +7,7 @@ import ctypes
 import fcntl
 import hashlib
 from http.client import HTTPException
+from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
@@ -62,12 +63,18 @@ BINDIR = Path(os.environ.get("FERTILE_SUPERVISOR_BIN", ROOT / "tools/supervisor/
 NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]*\Z")
 SETTING = re.compile(r"[A-Z_][A-Z_0-9]*\Z")
 EXTERNAL_PROGRAMS = {"cloudflared", "tunnel", "viramoon-site", "watchdog", "viramoon-watchdog"}
+CALENDAR_SETTINGS = {
+    "WEB_OPENAI_CALENDAR_KEY_FILE",
+    "WEB_OPENAI_CALENDAR_MODEL",
+    "WEB_OPENAI_CALENDAR_RESERVE_MICROUSD",
+}
+WEB_ONLY_SETTINGS = {"WEB_RESEARCH_LIBRARY_FILE", *CALENDAR_SETTINGS}
 WEB_RUNTIME_SETTINGS = {
     "WEB_PUBLIC_ORIGIN",
     "WEB_ADMIN_SESSION_TTL_SECONDS",
     "WEB_CREDENTIAL_DIR",
     "WEB_CREDENTIAL_RECIPIENT_PUBLIC_KEY_FILE",
-    "WEB_RESEARCH_LIBRARY_FILE",
+    *WEB_ONLY_SETTINGS,
 }
 NOTIFIER_SETTINGS = {
     "WEB_SMTP_HOST",
@@ -259,6 +266,8 @@ def isolated_strategy_mode(mode):
 
 def strategy_mode(settings):
     """Default to a consumer. Never infer a publication grant from a file."""
+    from runtime_root import restored_strategy_data
+
     sync = settings.get("FERTILE_ENABLE_STRATEGY_SYNC")
     publish = settings.get("FERTILE_ENABLE_STRATEGY_PUBLISH", "0")
     if sync not in (None, "0", "1") or publish not in ("0", "1"):
@@ -268,24 +277,88 @@ def strategy_mode(settings):
     if sync == "0":
         return "disabled"
     mode = "auto_pull" if sync is None else "publish" if publish == "1" else "pull"
-    if (
-        re.fullmatch(r"web_rollback_[0-9a-f]{40}", settings.get("FERTILE_WEB_DATABASE", "web"))
-        or any(
-            re.fullmatch(r"data-paper-rollback-[0-9a-f]{40}", part)
-            for part in Path(settings.get("FERTILE_DATA_ROOT", "")).parts
-        )
-        or os.path.lexists(ROOT / "migration-rollback.sha")
-    ):
+    if restored_strategy_data(ROOT, settings):
         return isolated_strategy_mode(mode)
     return mode
 
 
 def strategy_database_version():
     """Launchers may stat the web configuration, but must never receive its values."""
-    try:
-        return radar_version(ROOT / "secrets/web-database.env")
-    except FileNotFoundError:
-        return None
+    from runtime_root import strategy_database_version as version
+
+    return version(ROOT)
+
+
+def strategy_database_isolated(web):
+    """Recognize the Web SQLx 0.8.6 PostgreSQL target without connecting or logging it."""
+    target = web.get("DATABASE_URL", "")
+    if not re.match(r"^postgres(?:ql)?://", target, re.IGNORECASE) or re.search(
+        r"[\s#\\\x00-\x1f\x7f]|%(?![0-9a-fA-F]{2})", target
+    ):
+        raise ValueError
+    url = urlsplit(target)
+    authority = url.netloc.rsplit("@", 1)[-1]
+    if (
+        url.netloc.count("@") > 1
+        or (url.netloc and not url.hostname)
+        or re.search(r"[<>^|]", authority)
+        or (authority.startswith("[") and not re.fullmatch(r"\[[^\]]+\](?::[0-9]+)?", authority))
+        or url.port == 0
+    ):
+        raise ValueError
+    # Python accepts IPv6 zone identifiers. SQLx rejects them in a bracketed
+    # authority. Leave percent-encoded credentials and Unix sockets alone.
+    if authority.startswith("[") and (
+        "%" in authority or ip_address(url.hostname or "").version != 6
+    ):
+        raise ValueError
+    # The SQLx parser decodes credentials and Unix sockets as UTF-8. A URL
+    # parser can normalize dot segments before selecting the database.
+    if "\0" in unquote(url.netloc, errors="strict"):
+        raise ValueError
+    path = unquote(url.path.lstrip("/"), errors="strict")
+    if path in {".", ".."} or "/" in path or "\0" in path:
+        raise ValueError
+    # The service supplies PGDATABASE=web by default. An explicit empty
+    # dbname overrides it and PostgreSQL then falls back to the user name.
+    default = web.get("PGDATABASE", "web")
+    options = {}
+    for key, value in parse_qsl(url.query, keep_blank_values=True, errors="strict"):
+        if (
+            "\0" in key
+            or "\0" in value
+            or (key in {"dbname", "user"} and (not value.strip() or key in options))
+        ):
+            raise ValueError
+        # Parse every occurrence, including options overridden later in the URI.
+        if key in {"port", "statement-cache-capacity"}:
+            if not re.fullmatch(r"\+?[0-9]+", value):
+                raise ValueError
+            number = int(value)
+            if not (1 <= number <= 65535 if key == "port" else number < 2**64):
+                raise ValueError
+        elif key == "hostaddr":
+            if "%" in value:
+                raise ValueError
+            ip_address(value)
+        elif key in {"sslmode", "ssl-mode"} and value.lower() not in {
+            "disable",
+            "allow",
+            "prefer",
+            "require",
+            "verify-ca",
+            "verify-full",
+        }:
+            raise ValueError
+        options[key] = value
+    database = options.get("dbname", "")
+    if not (authority or path or database or options.get("host") or options.get("hostaddr")):
+        raise ValueError
+    if any(re.fullmatch(r"web_rollback_[0-9a-f]{40}", name) for name in (default, path, database)):
+        return True
+    if not (database or path or default) or (database and path and database != path):
+        raise ValueError
+    return False
 
 
 def external_strategy_guard(mode):
@@ -300,15 +373,10 @@ def external_strategy_guard(mode):
         web = read_env(ROOT / "secrets/web-database.env", secret=True)
         if version != strategy_database_version():
             return "unconfirmed", None
-        url = urlsplit(web.get("DATABASE_URL", ""))
-        names = [
-            web.get("PGDATABASE", ""),
-            *unquote(url.path, errors="strict").split("/"),
-            *(v for k, v in parse_qsl(url.query, errors="strict") if k == "dbname"),
-        ]
+        isolated = strategy_database_isolated(web)
     except (OSError, ValueError):
         return "unconfirmed", None
-    if any(re.fullmatch(r"web_rollback_[0-9a-f]{40}", name) for name in names):
+    if isolated:
         return isolated_strategy_mode(mode), version
     return mode, version
 
@@ -455,7 +523,12 @@ def local_environment(service):
                 raise ValueError(
                     "external rollback DATABASE_URL must explicitly select the restored database"
                 )
-        env.update(settings)
+        # The shared database file must not grant an optional Web capability
+        # or forward its paths to the notifier.
+        env.update({key: value for key, value in settings.items() if key not in WEB_ONLY_SETTINGS})
+    if service.get("handoff_name") == "web":
+        for key in CALENDAR_SETTINGS:
+            env.pop(key, None)
     if local_file := service.get("local_env_file"):
         local = read_env(ROOT / "secrets" / local_file, secret=True)
         if local.keys() - NOTIFIER_SETTINGS or not all(
@@ -885,9 +958,13 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                 ),
             )
         if name in {"web", "web-notifier"}:
-            env.update(web_settings)
-            if name == "web-notifier":
-                env.pop("WEB_RESEARCH_LIBRARY_FILE", None)
+            env.update(
+                {
+                    k: v
+                    for k, v in web_settings.items()
+                    if name == "web" or k not in WEB_ONLY_SETTINGS
+                }
+            )
             # The controlling CLI can be newer than the selected release. Earlier
             # managed-role bundles shipped the SQL before declaring the capability.
             sql_available = (release / "fertile/scripts/prepare-web-db.sql").is_file()
@@ -913,6 +990,8 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             )
             if pin:
                 env["WEB_AUTO_MIGRATE"] = "false"
+        if WEB_ONLY_SETTINGS.intersection(row.get("environment", {})):
+            raise ValueError("web-only settings must come from runtime configuration")
         env.update({k: expand(v) for k, v in row.get("environment", {}).items()})
         skip = "" if row.get("enabled", True) else "disabled"
         if name == "host-setup":
@@ -1051,6 +1130,18 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             if name != "web-notifier" or local_file != "web-notifier.env":
                 raise ValueError("invalid local_env_file")
             skip = check_secret(ROOT / "secrets" / local_file)
+        if name == "host-setup":
+            # Only an enabled console in manual mode needs the external guard.
+            # It rechecks runtime.env and the approved file identity before use.
+            from runtime_root import host_database_binding, restored_strategy_data
+
+            manual = strategy == "disabled" and not restored_strategy_data(ROOT, settings)
+            if manual and not skip:
+                guarded, version = external_strategy_guard("manual")
+                manual = guarded == "manual"
+                if manual and version is not None:
+                    env["FERTILE_HOST_SYNC_DB_VERSION"] = host_database_binding(version)
+            env["FERTILE_HOST_SYNC_MANAGED"] = "0" if manual else "1"
         metadata = {**contract, **row}
         limits = metadata.get("limits", {})
         nofile = limits.get("nofile", 1024)
@@ -1715,7 +1806,10 @@ def prepare_web(plan):
                 check=True,
             )
         subprocess.run(
-            [release / "bin/web", "migrate"], cwd=web["directory"], env=web["env"], check=True
+            [release / "bin/web", "migrate"],
+            cwd=web["directory"],
+            env={k: v for k, v in web["env"].items() if k not in WEB_ONLY_SETTINGS},
+            check=True,
         )
     finally:
         if initial:

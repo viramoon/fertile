@@ -52,7 +52,10 @@ def accounting(*, begin=False, key="", deadline=None):
             research_account.begin(role, key, deadline=deadline)
         elif pending.exists():
             intent = research_account.interrupted(role)
-            research_account.commit(role, intent, role.account(runtime=True))
+            current = role.account(runtime=True)
+            with research_account.readonly(role.root / "charges.sqlite") as db:
+                research_account.check_reservations(db)
+            research_account.commit(role, intent, current)
 
 
 # No Finance code can run until the outer subreaper has a durable-in-pipe

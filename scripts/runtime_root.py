@@ -6,6 +6,24 @@ import re
 import stat
 from pathlib import Path
 
+# Frozen from v1.0.0 scripts/supervision.py:SUPPORTED. The installer must
+# not import a service release into its privileged control process.
+LEGACY = "953f5032a37ac2c108bd0d21737a8b66312855e4"
+LEGACY_RUNTIME_KEYS = frozenset(
+    """
+    FERTILE_RUN_MODE FERTILE_LOG_REMOTE FERTILE_LOG_RETENTION_DAYS FERTILE_LOG_AGE
+    FERTILE_LOG_RCLONE FINANCE_ACCOUNTS_PYTHON WEB_PUBLIC_ORIGIN WEB_ADMIN_SESSION_TTL_SECONDS
+    WEB_CREDENTIAL_DIR WEB_CREDENTIAL_RECIPIENT_PUBLIC_KEY_FILE FERTILE_ENABLE_ACCOUNTS
+    FERTILE_ENABLE_FINANCE_HYPERLIQUID FERTILE_ENABLE_FINANCE_PROJECTOR FERTILE_ENABLE_MARKET_RADAR
+    FERTILE_ENABLE_OPTION_HISTORY FERTILE_ENABLE_WEB_NOTIFIER FERTILE_ENABLE_STRATEGY_SYNC
+    FERTILE_ENABLE_STRATEGY_PUBLISH IB_GATEWAY_ADDRESS IB_GATEWAY_AUTO_RESTART_TIME
+    FERTILE_PROFILE FERTILE_MARKET_SOURCE FERTILE_DATA_ROOT FERTILE_POSTGRES_PORT
+    FERTILE_RESEARCH_ROOT FERTILE_WEB_DATABASE FINANCE_API_PORT FINANCE_COLLECTOR_PORT WEB_PORT
+    FINANCE_COLLECTOR_CONFIG WEB_REQUIRE_FINANCE FERTILE_HEALTH_CONFIG FERTILE_PUBLIC_ORIGIN
+    FERTILE_BACKUP_DAYS FERTILE_BACKUP_WEEKS FERTILE_BACKUP_REMOTE
+    """.split()
+)
+
 
 def resolve_root():
     # Keep the lookup order in sync with runtime-root.sh.
@@ -68,6 +86,17 @@ def read_settings(path, *, private=False):
         return parse_settings(stream)
 
 
+def check_release_settings(root, commit):
+    if commit != LEGACY:
+        return
+    path = root / "config/runtime.env"
+    if path.parent.resolve() != path.parent:
+        raise ValueError("unsafe runtime configuration directory")
+    unknown = read_settings(path).keys() - LEGACY_RUNTIME_KEYS
+    if unknown:
+        raise ValueError("v1.0.0 unknown keys in config/runtime.env: " + ", ".join(sorted(unknown)))
+
+
 def market_data(root, settings):
     source = settings.get("FERTILE_MARKET_SOURCE", "ib")
     if source not in {"ib", "replay"}:
@@ -77,6 +106,33 @@ def market_data(root, settings):
     if not data.is_absolute():
         raise ValueError("FERTILE_DATA_ROOT must be absolute")
     return source, data
+
+
+def restored_strategy_data(root, settings):
+    return bool(
+        re.fullmatch(r"web_rollback_[0-9a-f]{40}", settings.get("FERTILE_WEB_DATABASE", "web"))
+        or any(
+            re.fullmatch(r"data-paper-rollback-[0-9a-f]{40}", part)
+            for part in Path(settings.get("FERTILE_DATA_ROOT", "")).parts
+        )
+        or os.path.lexists(root / "migration-rollback.sha")
+    )
+
+
+def strategy_database_version(root):
+    """Only the controller reads the Web credentials. Consumers may check file identity."""
+    try:
+        info = (root / "secrets/web-database.env").lstat()
+    except FileNotFoundError:
+        return None
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def host_database_binding(version):
+    """Bind a manual grant to the controller's metadata snapshot, including absence."""
+    if version is None:
+        return ""
+    return hashlib.sha256(":".join(map(str, version)).encode("ascii")).hexdigest()
 
 
 def account_generation(root, source):

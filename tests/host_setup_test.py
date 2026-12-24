@@ -119,6 +119,42 @@ class Setup(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             Console(self.root, self.release)
 
+    def test_install_setup_prepares_only_an_explicit_gateway_without_login(self):
+        cli = fertile_admin
+        for gateway in (False, True):
+            args = cli.parser().parse_args(
+                ["install", "--setup"] + (["--with-gateway"] if gateway else [])
+            )
+            with (
+                self.subTest(gateway=gateway),
+                patch.object(cli.host, "ROOT", self.root),
+                patch.object(cli.trx, "current", return_value=self.release.name),
+                patch.object(cli.trx, "owned"), patch.object(cli.trx, "verify"),
+                patch.object(cli.trx, "systemctl") as systemctl,
+                patch.object(cli.host, "free_ports") as ports,
+                patch.object(cli.host, "setup_packages", return_value=["synthetic"]) as packages,
+                patch.object(cli.host, "install_dependencies") as install,
+                patch.object(cli.host, "user", return_value="123") as user,
+                patch.object(cli, "setup_pid", side_effect=["0", "123"]),
+                patch.object(sys, "stdout", Terminal()),
+            ):
+                cli.setup_console(args)
+                packages.assert_called_once_with(gateway)
+                install.assert_called_once_with(["synthetic"])
+                ports.assert_called_once_with([8091])
+                helper = self.release / "fertile/scripts/host_setup.py"
+                expected = [
+                    (*cli.host.SYSTEM_PYTHON, helper, "initialize"),
+                    (*cli.host.SYSTEM_PYTHON, helper, "ready"),
+                ]
+                if gateway:
+                    expected.insert(0, ("/bin/bash", helper.with_name("install-ibgateway.sh")))
+                self.assertEqual([row.args for row in user.call_args_list], expected)
+                self.assertEqual([row.args for row in systemctl.call_args_list], [
+                    ("restart", "fertile-web.service"), ("start", "fertile-host-setup.service"),
+                ])
+            self.assertFalse((self.root / "strategy-session/signals.enabled").exists())
+
     def test_auth_ttl_and_throttling(self):
         self.console()
         with (
@@ -629,6 +665,158 @@ time.sleep(120)
         self.invoke("library", profile=DRIVE)
         with self.assertRaisesRegex(Refused, "drive_folder"):
             self.invoke("drive", profile=DRIVE)
+
+    def test_manual_strategy_profile_and_pull_require_exclusive_read_only_mode(self):
+        path = self.private / "paper-strategies.conf"
+        for sync in (None, "0", "1", ""):
+            for publish in (None, "0", "1", ""):
+                with self.subTest(sync=sync, publish=publish), patch("host_strategy.command") as call:
+                    self.runtime.write_text(
+                        "FERTILE_MARKET_SOURCE=ib\n"
+                        + ("" if sync is None else f"FERTILE_ENABLE_STRATEGY_SYNC={sync}\n")
+                        + ("" if publish is None else f"FERTILE_ENABLE_STRATEGY_PUBLISH={publish}\n")
+                    )
+                    self.console()
+                    self.invoke("ibkr", value=PAPER)
+                    write(path, profile(DRIVE, "strategies"))
+                    other = DRIVE.replace("test-folder-only", "replacement-folder")
+                    allowed = sync == "0" and publish in (None, "0")
+                    self.assertEqual(self.app.status()["manualSync"], allowed)
+                    if allowed:
+                        self.invoke("library", profile=other)
+                        self.assertEqual(read(path), profile(other, "strategies"))
+                        self.invoke("pull")
+                        call.assert_called_once()
+                        self.assertEqual(call.call_args.args[0][1:], ["sync", "--config", path, "--pull-only"])
+                        self.assertNotIn("FERTILE_ENABLE_STRATEGY_PUBLISH", call.call_args.args[1])
+                    else:
+                        with self.assertRaisesRegex(Refused, "sync_mode"):
+                            self.invoke("library", profile=other)
+                        with self.assertRaisesRegex(Refused, "sync_mode"):
+                            self.invoke("pull")
+                        self.assertEqual(read(path), profile(DRIVE, "strategies"))
+                        call.assert_not_called()
+                    self.assertFalse(self.app.strategy.children)
+
+    def test_running_console_cannot_change_a_new_publisher_or_a_restored_instance(self):
+        self.console()
+        old = self.runtime.read_text()
+        path = self.private / "paper-strategies.conf"
+        with patch("host_strategy.command") as call:
+            for change in ("manager", "file", "database", "data", "rollback"):
+                self.runtime.write_text(old)
+                if change in ("database", "data"):
+                    key = (
+                        "FERTILE_WEB_DATABASE=web_rollback_"
+                        if change == "database"
+                        else f"FERTILE_DATA_ROOT={self.root}/data-paper-rollback-"
+                    )
+                    self.runtime.write_text(old + key + "a" * 40 + "\n")
+                self.console()
+                if change == "file":
+                    self.runtime.write_text(
+                        old + "FERTILE_ENABLE_STRATEGY_SYNC=1\nFERTILE_ENABLE_STRATEGY_PUBLISH=1\n"
+                    )
+                if change == "rollback":
+                    (self.root / "migration-rollback.sha").touch()
+                with self.subTest(change=change), patch.dict(
+                    os.environ, FERTILE_HOST_SYNC_MANAGED="1" if change == "manager" else "0"
+                ):
+                    self.assertFalse(self.app.status()["manualSync"])
+                    with self.assertRaisesRegex(Refused, "sync_mode"):
+                        self.invoke("library", profile=DRIVE)
+                    with self.assertRaisesRegex(Refused, "sync_mode"):
+                        self.invoke("pull")
+                    self.assertFalse(path.exists())
+                    self.assertFalse(self.app.strategy.children)
+            call.assert_not_called()
+
+    def test_controller_denies_scoped_ipv6_before_manual_write_or_pull(self):
+        import supervision as ctl
+
+        self.runtime.write_text("FERTILE_MARKET_SOURCE=ib\nFERTILE_ENABLE_STRATEGY_SYNC=0\n")
+        self.console()
+        self.invoke("ibkr", value=PAPER)
+        library = self.private / "paper-strategies.conf"
+        original = profile(DRIVE, "strategies")
+        write(library, original)
+        for host in ("[fe80::1%25eth0]", "[::1%25lo]", "[::1%25lo]:5432"):
+            with self.subTest(host=host), patch.object(ctl, "ROOT", self.root), patch.object(
+                ctl, "RUN", self.root / "run"
+            ):
+                uri = "postgresql://synthetic:never-disclose@" + host + "/web"
+                write(self.private / "web-database.env", f"DATABASE_URL={uri}\n".encode())
+                row = ctl.build_plan(release=self.release, names={"host-setup"})["services"]["host-setup"]
+                self.assertFalse(row["skip"])
+                self.assertFalse(row["env_file"])
+                self.assertNotIn("DATABASE_URL", row["env"])
+                with patch.dict(os.environ, row["env"], clear=True), patch("host_strategy.command") as call:
+                    status = self.app.status()
+                    self.assertFalse(status["manualSync"])
+                    self.assertNotIn("never-disclose", json.dumps(status))
+                    with self.assertRaisesRegex(Refused, "sync_mode"):
+                        self.invoke("library", profile=DRIVE.replace("test-folder-only", "other-folder"))
+                    with self.assertRaisesRegex(Refused, "sync_mode"):
+                        self.invoke("pull")
+                    self.assertEqual(read(library), original)
+                    call.assert_not_called()
+
+    def test_manual_sync_requires_the_same_external_target_checked_by_the_controller(self):
+        from runtime_root import host_database_binding, strategy_database_version
+
+        self.runtime.write_text("FERTILE_MARKET_SOURCE=ib\nFERTILE_ENABLE_STRATEGY_SYNC=0\n")
+        self.console()
+        self.invoke("ibkr", value=PAPER)
+        library = self.private / "paper-strategies.conf"
+        original = profile(DRIVE, "strategies")
+        replacement = DRIVE.replace("test-folder-only", "replacement-folder")
+        web = self.private / "web-database.env"
+        normal = b"DATABASE_URL=postgresql://synthetic.invalid/web\n"
+        recovered = normal.rstrip() + b"_rollback_" + b"a" * 40 + b"\n"
+        for change in ("create", "replace", "rewrite", "in-place", "remove", "during-check"):
+            with self.subTest(change=change), patch("host_strategy.command") as call:
+                write(library, original)
+                web.unlink(missing_ok=True)
+                env = {"FERTILE_HOST_SYNC_MANAGED": "0"}
+                if change != "create":
+                    write(web, normal)
+                    env["FERTILE_HOST_SYNC_DB_VERSION"] = host_database_binding(
+                        strategy_database_version(self.root)
+                    )
+                with patch.dict(os.environ, env, clear=True):
+                    self.assertTrue(self.app.status()["manualSync"])
+                    self.invoke("pull")
+                    call.assert_called_once()
+                    self.assertNotIn("FERTILE_HOST_SYNC_DB_VERSION", call.call_args.args[1])
+                    call.reset_mock()
+                    if change == "remove":
+                        web.unlink()
+                    elif change == "rewrite":
+                        write(web, normal)
+                    elif change == "in-place":
+                        web.write_bytes(recovered)
+                    elif change == "during-check":
+                        ready = self.app.strategy.ready
+
+                        def replace_during_check():
+                            result = ready()
+                            write(web, recovered)
+                            return result
+
+                        with patch.object(self.app.strategy, "ready", replace_during_check):
+                            with self.assertRaisesRegex(Refused, "sync_mode"):
+                                self.invoke("pull")
+                    else:
+                        write(web, recovered)
+                    status = self.app.status()
+                    self.assertFalse(status["manualSync"])
+                    self.assertNotIn("synthetic.invalid", json.dumps(status))
+                    with self.assertRaisesRegex(Refused, "sync_mode"):
+                        self.invoke("library", profile=replacement)
+                    with self.assertRaisesRegex(Refused, "sync_mode"):
+                        self.invoke("pull")
+                    self.assertEqual(read(library), original)
+                    call.assert_not_called()
 
     def test_readonly_gateway_requires_explicit_login_and_blocks_account_change(self):
         self.console()

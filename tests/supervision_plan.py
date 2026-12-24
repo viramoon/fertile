@@ -758,6 +758,40 @@ class RuntimePlan(unittest.TestCase):
                     self.assertNotIn(key, services[name]["env"])
             self.assertFalse(path.exists())
 
+    def test_calendar_is_forwarded_only_to_the_rendered_web_process(self):
+        # The child is a local substitute. No API key or provider is involved.
+        probe = ("import json,os; print(json.dumps({k:v for k,v in os.environ.items() "
+                 "if k.startswith('WEB_OPENAI_CALENDAR_')}))")
+        rows = [
+            {"name": name, "directory": str(self.root), "command": [sys.executable, "-I", "-B", "-c", probe]}
+            for name in ("web", "web-notifier", "finance-api", "finance-backtest-worker", "healthwatch")
+        ]
+        self.manifest.write_text(json.dumps({"services": rows}))
+        settings = {
+            "WEB_OPENAI_CALENDAR_MODEL": "offline-provider",
+            "WEB_OPENAI_CALENDAR_KEY_FILE": str(self.root / "private/calendar.key"),
+            "WEB_OPENAI_CALENDAR_RESERVE_MICROUSD": "100000000",
+        }
+        path = self.root / "config/runtime.env"
+        for current in ({}, settings, {}):
+            path.write_text("".join(f"{k}={v}\n" for k, v in current.items()))
+            plan = ctl.build_plan()
+            programs = self.rendered_programs(plan)
+            for name in plan["services"]:
+                command = shlex.split(programs[f"program:{name}"]["command"])
+                process = subprocess.run(
+                    command, env={"FERTILE_ROOT": str(self.root), "PATH": os.defpath},
+                    capture_output=True, text=True, timeout=5, check=True,
+                )
+                self.assertEqual(json.loads(process.stdout), current if name == "web" else {})
+            handoff = dict(plan["services"]["web"], handoff_name="web")
+            self.assertTrue(settings.keys().isdisjoint(ctl.local_environment(handoff)))
+        with patch.dict(os.environ, settings):
+            self.assertTrue(settings.keys().isdisjoint(ctl.daemon_environment()))
+        path.write_text("WEB_OPENAI_CALENDAR_KEY=forbidden\n")
+        with self.assertRaisesRegex(ValueError, "unknown key"):
+            ctl.build_plan()
+
     def test_rendered_launcher_runs_without_version_in_runtime_directory(self):
         self.write(command=["/bin/echo", "launcher reached fixture"])
         ctl.render(ctl.build_plan())

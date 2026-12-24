@@ -1,5 +1,7 @@
 # 文档与知识放置规则
 
+接手任务从[四仓模块地图](agent-map.md)开始。研究流程、合成验收与具体命令见[从资料到报告](research-workflow.md)，权限、数据字典、异常和交接清单见[研究运行与排错](research-operations.md)。公式、单位、预热和反例由 [Finance 数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md)维护。
+
 | 载体 | 保存什么 | 更新方式 |
 | --- | --- | --- |
 | issue | 需求原话、实现方案和验收标准，作为历史记录 | 方案改版不覆盖原文，以评论追加版本、变化和理由，例如 v2 |
@@ -23,7 +25,7 @@
 
 fertile 以 git submodule 引入 finance、web、frontend；agent 是独立仓库，不是 submodule。常驻进程包括 finance-api、collector、回测 worker 和 web；frontend 构建产物由 web 托管，不单独起服务。
 
-- **发布**由 fertile 统一管理。子仓先通过 PR 合入主线，总仓锁定完整提交、核对契约和集成结果，在发布 PR 内更新 `VERSION` 和脚本生成的 `RELEASES.md`。CI 通过并合入后，只给总仓打 `v1.0.0` 标签。部署和回滚按总仓标签还原各组件。详见 [fertile 发版规则](release.md)。
+- **发布**由 fertile 统一管理。子仓先通过 PR 合入主线，总仓锁定完整提交、核对契约、双模式 Wheel 和集成结果，在获准的版本 PR 内更新 `VERSION` 和脚本生成的 `RELEASES.md`。标签与正式发布须另外批准，仅总仓打标签。部署和回滚按总仓标签还原各组件。详见 [fertile 发版规则](release.md)。
 - **部署**：服务部署以 [fertile deploy/](https://github.com/viramoon/fertile/tree/main/deploy) 为唯一准绳。agent 的 deploy-map.yaml 只管 skill / prompt / 工作流分发，涉及服务只引用 fertile。
 - **契约**：finance、web 的 OpenAPI 从代码导出（Rust 侧用 utoipa），快照存放于 [fertile contracts/](https://github.com/viramoon/fertile/tree/main/contracts)，CI 比对差异；不手写契约，不手改生成客户端。web ↔ finance 走 HTTP，frontend 只调用 web。实际导出和再生检查使用 scripts/contract-diff.sh。
 - **配置**：部署环境使用 `config/base.yaml` + `config/cloudbox.yaml` 或 `config/stable.yaml`，profile 与运行模式是两个独立维度。finance 的运行模式为 Backtest / Sandbox / Live。IBKR 只读账户模式默认 paper，live 需要显式配置专用用户名和账户白名单。[账户配置](configuration.md#ibkr-账户模式)

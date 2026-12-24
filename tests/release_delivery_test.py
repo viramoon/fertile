@@ -1,6 +1,7 @@
 """Isolated negative and recovery cases complement the real systemd installations."""
 
-from contextlib import ExitStack, nullcontext, redirect_stdout
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stdout
+import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO, StringIO
 import hashlib
@@ -255,6 +256,38 @@ class Provenance(Workspace):
             cli.check_remote(args, REV)
             api.assert_called_with("contents/scripts/release_identity.py?ref=" + REV)
 
+    def test_missing_signature_or_release_never_switches_install_source(self):
+        with patch.object(cli, "github", return_value=None) as request:
+            for options in ([], ["--version", VERSION]):
+                args = cli.parser().parse_args(["install", *options])
+                with self.assertRaisesRegex(ValueError, "--from-source --commit") as problem:
+                    cli.identifier(args)
+                self.assertIn("--trust-key", str(problem.exception))
+                self.assertFalse(args.from_source)
+            request.assert_called_once_with("releases/latest")
+            request.reset_mock()
+            local = cli.parser().parse_args(["install", "--dry-run"])
+            self.assertIn("仅检查本机", cli.identifier(local))
+            request.assert_not_called()
+            request.return_value = dict(
+                tag_name="v2.0.0", draft=False, prerelease=False,
+                assets=[dict(name="SHA256SUMS", state="uploaded", size=12)],
+            )
+            args = cli.parser().parse_args(["install"])
+            selected = cli.identifier(args)
+            self.assertEqual(selected, "v2.0.0")
+            with (
+                patch.object(host, "check_os", return_value=("ubuntu", "24.04")),
+                patch.object(host, "resources"), patch.object(host, "free_ports"),
+                patch.object(host, "packages", return_value=[]),
+                patch.object(host, "public_config", return_value={}),
+                patch.object(trx, "current", return_value=None),
+                self.assertRaisesRegex(ValueError, "正式制品缺失.*--from-source --commit"),
+            ):
+                cli.preflight(args, selected)
+            request.assert_called_with("releases/tags/v2.0.0")
+            self.assertFalse(args.from_source)
+
     def test_verified_bundle_binds_candidate_and_profile(self):
         archive = protocol.archive_name(VERSION)
         for filename in (archive, "install.sh"):
@@ -471,6 +504,73 @@ class PlatformAndState(Workspace):
             with self.assertRaisesRegex(ValueError, "磁盘不足"):
                 host.resources(self.path, False)
 
+    def test_setup_packages_and_only_explicit_read_only_gateway(self):
+        for distro, version, suffix in (("ubuntu", "24.04", "t64"), ("debian", "12", "")):
+            with (
+                self.subTest(distro=distro),
+                patch.object(host, "check_os", return_value=(distro, version)),
+                patch.object(host, "missing_packages", side_effect=list),
+            ):
+                base = host.packages(False)
+                build = host.packages(True)
+                self.assertNotIn("git", base)
+                self.assertNotIn("rclone", base)
+                self.assertIn("libssl3" + suffix, base)
+                self.assertIn("git", build)
+                self.assertEqual(host.setup_packages(), ["rclone", "python3-cryptography"])
+                gateway = host.setup_packages(True)
+                for name in ("libgtk-3-0" + suffix, "libasound2" + suffix, "xvfb", "xauth"):
+                    self.assertIn(name, build)
+                    self.assertIn(name, gateway)
+        with (
+            patch.object(sys, "argv", ["fertile", "install", "--with-gateway"]),
+            patch.object(cli.os, "umask"),
+            patch.object(cli, "operation") as operation,
+            self.assertRaisesRegex(ValueError, "仅与 --setup"),
+        ):
+            cli.main()
+        operation.assert_not_called()
+
+    def test_clean_inbox_and_existing_or_custom_catalog(self):
+        research = self.path / "data/research"
+        inbox = research / "research-v2"
+        for path in (research, inbox):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+        (inbox / "retained").write_text("pending")
+        research.chmod(0o500)
+        runtime.init()
+        self.assertEqual((inbox / "retained").read_text(), "pending")
+        self.assertEqual(research.stat().st_mode & 0o777, 0o500)
+        research.chmod(0o700)
+        research.rename(self.path / "saved")
+        runtime.CONFIG.write_text(runtime.ENV + f"FERTILE_RESEARCH_ROOT={self.path}/saved\n")
+        runtime.init()
+        self.assertFalse(research.exists())
+
+    def test_unset_strategy_sync_needs_an_unbound_offline_host_for_maintenance(self):
+        base = "FERTILE_PROFILE=stable\nFERTILE_MARKET_SOURCE=replay\n"
+        runtime.CONFIG.write_text(base)
+        runtime.init()
+        self.assertNotIn("FERTILE_ENABLE_STRATEGY_SYNC", runtime.settings())
+        for name in ("secrets/paper-strategies.conf", "data/replay/private-strategies/.destination"):
+            target = self.path / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.touch(mode=0o600)
+            with self.assertRaisesRegex(ValueError, "disable optional strategy sync"):
+                runtime.settings()
+            target.unlink()
+        for sync in ("", "0", "1"):
+            for publish in ("", "0", "1"):
+                expected = base + f"FERTILE_ENABLE_STRATEGY_SYNC={sync}\nFERTILE_ENABLE_STRATEGY_PUBLISH={publish}\n"
+                runtime.CONFIG.write_text(expected)
+                runtime.init()
+                self.assertEqual(runtime.CONFIG.read_text(), expected)
+                if sync == publish == "0":
+                    self.assertEqual(runtime.settings()["FERTILE_ENABLE_STRATEGY_SYNC"], "0")
+                else:
+                    with self.assertRaisesRegex(ValueError, "strategy sync and publication"):
+                        runtime.settings()
+
     def test_local_ports_and_symlinks(self):
         self.assertEqual(host.ports({}), [8090, 8081, 8082])
         for port in (0, 1, 8080, 8081, 8082, 99999):
@@ -517,7 +617,7 @@ class PlatformAndState(Workspace):
     def test_real_sqlite_drain_and_checked_restore(self):
         base = self.path / "data/replay/finance-state/backtests"
         base.mkdir(parents=True)
-        with sqlite3.connect(base / "jobs.sqlite3") as db:
+        with closing(sqlite3.connect(base / "jobs.sqlite3")) as db, db:
             db.executescript(
                 "CREATE TABLE jobs(status TEXT); CREATE TABLE job_leases(id INT);"
                 "INSERT INTO jobs VALUES ('running');"
@@ -546,6 +646,781 @@ class PlatformAndState(Workspace):
         (runtime.snapshot(tx) / "data/business").write_bytes(b"corrupt")
         with self.assertRaisesRegex(ValueError, "backup changed"):
             runtime.restore(tx, expected)
+
+    def test_v1_rollback_checks_key_names_before_stopping_and_replacing_current(self):
+        legacy = trx.LEGACY
+        for sha in (REV, legacy):
+            sql = trx.release(sha) / "finance/sql/backtest-queue.sql"
+            sql.parent.mkdir(parents=True)
+            sql.write_text("identical")
+        runtime.switch(REV)
+        args = cli.parser().parse_args(["rollback", "--commit", legacy, "--dry-run"])
+        self.replace(
+            host,
+            check_os=lambda *_: ("debian", "12"),
+            resources=lambda *args, **kwargs: None,
+            packages=lambda *_: [],
+            helper=lambda *args, **kwargs: "0",
+        )
+        self.replace(
+            trx,
+            verify=lambda *_: None,
+            adopt=lambda *_: None,
+            owned=lambda *_: None,
+            check_running=lambda *_: None,
+            read=lambda *_: {"manifest": {"toolchain": {"postgres": "17.12"}}},
+            ledger=lambda: [],
+            validate_schema=lambda *args, **kwargs: False,
+        )
+        cases = [
+            "WEB_RESEARCH_LIBRARY_FILE=never-print",
+            "WEB_OPENAI_CALENDAR_MODEL=never-print",
+            "WEB_OPENAI_CALENDAR_KEY_FILE=never-print",
+            "WEB_OPENAI_CALENDAR_RESERVE_MICROUSD=",
+            "FUTURE_KEY=never-print",
+        ]
+        with patch.object(trx, "systemctl") as ctl, patch.object(trx, "record") as record:
+            for value in [*cases, "\n".join(cases[1:4])]:
+                config = runtime.ENV + value + "\n"
+                runtime.CONFIG.write_text(config)
+                for check in (
+                    lambda: cli.preflight(args, legacy),
+                    lambda: trx.apply(legacy, rollback=True),
+                    lambda: trx.activate({"target": legacy}),
+                    lambda: runtime.switch(legacy),
+                ):
+                    with self.subTest(value=value), redirect_stdout(StringIO()) as out:
+                        with self.assertRaisesRegex(ValueError, "v1.0.0 unknown keys") as error:
+                            check()
+                        for key in value.splitlines():
+                            self.assertIn(key.split("=")[0], str(error.exception))
+                        self.assertNotIn("never-print", str(error.exception) + out.getvalue())
+                        self.assertEqual(trx.current(), REV)
+                        self.assertEqual(runtime.CONFIG.read_text(), config)
+            record.assert_not_called()
+            ctl.assert_not_called()
+        runtime.CONFIG.write_text(runtime.ENV + "WEB_PUBLIC_ORIGIN=https://synthetic.invalid\n")
+        with redirect_stdout(StringIO()):
+            cli.preflight(args, legacy)
+        runtime.switch(legacy)
+        self.assertEqual(trx.current(), legacy)
+
+    @contextmanager
+    def surviving_child(self, path):
+        with path.open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            child = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.read()"],
+                stdin=subprocess.PIPE,
+                pass_fds=(lock.fileno(),),
+            )
+        try:
+            self.assertIsNone(child.poll())
+            yield
+        finally:
+            child.communicate(timeout=10)
+            self.assertEqual(child.returncode, 0)
+
+    def test_inherited_execution_lock_fences_drain_backup_and_recovery_after_terminal_jobs(self):
+        queue = self.path / "data/replay/finance-state/backtests"
+        queue.mkdir(parents=True)
+        with closing(sqlite3.connect(queue / "jobs.sqlite3")) as db, db:
+            db.executescript(
+                "CREATE TABLE jobs(status TEXT); CREATE TABLE job_leases(id INT);"
+                "INSERT INTO jobs VALUES ('succeeded'),('failed');"
+            )
+        tx = "a" * 32
+        with patch.object(runtime.os, "sync"), redirect_stdout(StringIO()) as out:
+            runtime.backup(tx)
+            expected = out.getvalue().strip()
+            for filename in ("publishing-1.lock", "publishing-2.lock", "lease-3.lock"):
+                path = queue / filename
+                path.touch()
+                with self.subTest(filename=filename), self.surviving_child(path):
+                    self.assertFalse(runtime.quiescent())
+                    with self.assertRaisesRegex(ValueError, "child processes"):
+                        runtime.backup("b" * 32)
+                    self.assertFalse(runtime.snapshot("b" * 32).exists())
+                    with self.assertRaisesRegex(ValueError, "child processes"):
+                        runtime.restore(tx, expected)
+                    self.assertFalse((runtime.snapshot(tx) / "failed-data").exists())
+                    self.assertTrue(path.exists())
+                self.assertTrue(runtime.quiescent())
+            runtime.backup("b" * 32)
+            runtime.restore(tx, expected)
+            self.assertFalse(path.exists())
+            self.assertEqual(runtime.snapshot_index(runtime.snapshot(tx), ("data",)), expected)
+
+    def test_lifetime_and_execution_locks_held_during_copy_and_exchange(self):
+        queue = self.path / "data/replay/finance-state/backtests"
+        queue.mkdir(parents=True)
+        worker = queue / "worker.lock"
+        job = queue / "publishing-1.lock"
+        worker.touch()
+        job.touch()
+        tx = "e" * 32
+        with worker.open("rb") as idle:
+            fcntl.flock(idle, fcntl.LOCK_SH)
+            self.assertTrue(runtime.quiescent())
+            with self.assertRaisesRegex(ValueError, "stop backtest workers"):
+                runtime.backup(tx)
+
+        def excluded(path):
+            with path.open("rb") as lock, self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        copytree = shutil.copytree
+        rename = Path.rename
+        events = []
+
+        def copying(source, target, *args, **kwargs):
+            if source == self.path / "data":
+                excluded(worker)
+                excluded(job)
+                events.append("copy")
+            return copytree(source, target, *args, **kwargs)
+
+        def exchanging(source, target):
+            if source == self.path / "data" or target == self.path / "data":
+                for guard in (worker, job):
+                    excluded(source / guard.relative_to(self.path / "data"))
+                events.append("rename")
+            return rename(source, target)
+
+        with (
+            patch.object(runtime.os, "sync"),
+            patch.object(shutil, "copytree", copying),
+            patch.object(Path, "rename", exchanging),
+            redirect_stdout(StringIO()) as out,
+        ):
+            runtime.backup(tx)
+            runtime.restore(tx, out.getvalue().strip())
+        self.assertEqual(events, ["copy", "rename", "rename"])
+
+    def test_interrupted_swap_rechecks_failed_staging_and_installed_trees(self):
+        relative = Path("replay/finance-state/backtests/lease-1.lock")
+        current = self.path / "data"
+        (current / relative).parent.mkdir(parents=True)
+        (current / relative).touch()
+        tx = "c" * 32
+        backup = runtime.snapshot(tx)
+        kept = backup / "failed-data"
+        staging = backup / "restore/data"
+        rename = Path.rename
+
+        def interrupt(source, target):
+            if source == staging:
+                raise InterruptedError
+            return rename(source, target)
+
+        with patch.object(runtime.os, "sync"), redirect_stdout(StringIO()) as out:
+            runtime.backup(tx)
+            expected = out.getvalue().strip()
+            (current / "changed").touch()
+            with patch.object(Path, "rename", interrupt), self.assertRaises(InterruptedError):
+                runtime.restore(tx, expected)
+            for tree in (kept, staging, backup / "data"):
+                with self.surviving_child(tree / relative):
+                    with self.assertRaisesRegex(ValueError, "child processes"):
+                        runtime.restore(tx, expected)
+                    self.assertFalse(current.exists())
+            runtime.restore(tx, expected)
+            with self.surviving_child(current / relative):
+                with self.assertRaisesRegex(ValueError, "child processes"):
+                    runtime.restore(tx, expected)
+            runtime.restore(tx, expected)
+            self.assertTrue((kept / "changed").exists())
+            self.assertEqual(runtime.snapshot_index(backup, ("data",)), expected)
+
+    def test_ambiguous_or_unsafe_queue_guards_refuse_maintenance(self):
+        queue = self.path / "data/replay/finance-state/backtests"
+        queue.mkdir(parents=True)
+        guard = queue / "lease-1.lock"
+        for create in (
+            lambda: guard.symlink_to(runtime.CONFIG),
+            lambda: guard.hardlink_to(runtime.CONFIG),
+            lambda: os.mkfifo(guard),
+        ):
+            create()
+            with self.assertRaisesRegex(ValueError, "unsafe backtest lock"):
+                runtime.quiescent()
+            guard.unlink()
+        guard.touch()
+        (queue / "publishing-1.lock").touch()
+        with self.assertRaisesRegex(ValueError, "conflicting backtest locks"):
+            runtime.backup("c" * 32)
+
+    def test_entire_data_tree_requires_both_queues_and_exclusive_inbox(self):
+        from research_service_config import locked
+
+        data = self.path / "data"
+        tx = "a" * 32
+        with patch.object(runtime.os, "sync"), redirect_stdout(StringIO()) as out:
+            runtime.backup(tx)
+            expected = out.getvalue().strip()
+            for root in (data, data / "replay"):
+                queue = root / "finance-state/backtests"
+                queue.mkdir(parents=True)
+                for name in ("worker.lock", "lease-1.lock", "publishing-2.lock"):
+                    guard = queue / name
+                    guard.touch()
+                    with self.surviving_child(guard):
+                        self.assertEqual(runtime.quiescent(), name == "worker.lock")
+                        with self.assertRaisesRegex(ValueError, "stop backtest workers"):
+                            runtime.backup("b" * 32)
+                        with self.assertRaisesRegex(ValueError, "stop backtest workers"):
+                            runtime.restore(tx, expected)
+            with locked(data / runtime.INBOX):
+                with self.assertRaisesRegex(ValueError, "stop research services"):
+                    runtime.backup("b" * 32)
+                with self.assertRaisesRegex(ValueError, "stop research services"):
+                    runtime.restore(tx, expected)
+            self.assertFalse((runtime.snapshot(tx) / "failed-data").exists())
+            self.assertFalse(runtime.snapshot("b" * 32).exists())
+
+    def backtest_database(self, relative):
+        path = self.path / "data" / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        schema = REPO / "finance/sql/backtest-queue.sql"
+        # The source-only host checks have no submodules.
+        sql = (
+            schema.read_text()
+            if schema.is_file()
+            else """
+            CREATE TABLE jobs(id INTEGER PRIMARY KEY AUTOINCREMENT,idem TEXT UNIQUE,
+                request TEXT,status TEXT DEFAULT 'queued',attempt INTEGER DEFAULT 0,
+                summary TEXT,error TEXT,created_at TEXT);
+            CREATE TABLE job_leases(job_id INTEGER PRIMARY KEY,expires_at_ms INTEGER);
+        """
+        )
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript(sql)
+        return path
+
+    def test_rollback_refuses_new_jobs_cancellations_and_reused_numbers_on_either_root(self):
+        data = self.path / "data"
+        inode = data.stat().st_ino
+        changes = (
+            "UPDATE jobs SET idem='other'",
+            "UPDATE jobs SET request='changed'",
+            "UPDATE jobs SET status='succeeded',summary='{}'",
+            "UPDATE jobs SET attempt=2",
+            "UPDATE jobs SET status='failed',error='job_cancelled',summary=NULL",
+            "INSERT INTO jobs(idem,request,status,error) VALUES('second','{}','failed','job_cancelled')",
+            "DELETE FROM jobs WHERE id=2",
+            "INSERT INTO jobs(idem,request) VALUES('removed','{}'); DELETE FROM jobs WHERE id=3",
+            "INSERT INTO jobs(idem,request) VALUES('pending','{}')",
+        )
+        for root, relative in enumerate(runtime.QUEUES):
+            path = self.backtest_database(relative)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("INSERT INTO jobs(idem,request,status) VALUES('initial','{}','failed')")
+            for case, sql in enumerate(changes):
+                tx = f"{root * 100 + case:032x}"
+                with (
+                    self.subTest(path=relative, change=case),
+                    patch.object(runtime.os, "sync"),
+                    redirect_stdout(StringIO()) as out,
+                ):
+                    runtime.backup(tx)
+                    expected = out.getvalue().strip()
+                    with closing(sqlite3.connect(path)) as db:
+                        db.executescript(sql)
+                        rows = db.execute("SELECT * FROM jobs ORDER BY id").fetchall()
+                    with self.assertRaisesRegex(ValueError, "backtest jobs changed"):
+                        runtime.restore(tx, expected)
+                    self.assertEqual(data.stat().st_ino, inode)
+                    with closing(sqlite3.connect(path)) as db:
+                        self.assertEqual(
+                            db.execute("SELECT * FROM jobs ORDER BY id").fetchall(), rows
+                        )
+                    self.assertFalse((runtime.snapshot(tx) / "failed-data").exists())
+                    self.assertEqual(
+                        runtime.snapshot_index(runtime.snapshot(tx), ("data",)), expected
+                    )
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute(
+                    "UPDATE jobs SET status='failed',error='job_cancelled' WHERE status='queued'"
+                )
+
+    def test_empty_queue_initialization_and_wal_checkpoint_allow_an_unchanged_restore(self):
+        tx = "a" * 32
+        path = self.backtest_database(runtime.JOBS)
+        with patch.object(runtime.os, "sync"), redirect_stdout(StringIO()) as out:
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+                with db:
+                    db.execute("INSERT INTO jobs(idem,request,status) VALUES('same','{}','failed')")
+                self.assertGreater(Path(str(path) + "-wal").stat().st_size, 0)
+                runtime.backup(tx)
+                expected = out.getvalue().strip()
+                empty = self.backtest_database(Path("replay") / runtime.JOBS)
+                db.execute("BEGIN IMMEDIATE")
+                with self.assertRaisesRegex(ValueError, "stop backtest writers"):
+                    runtime.restore(tx, expected)
+                db.rollback()
+                with db:
+                    db.execute("INSERT INTO job_leases VALUES(1,1)")
+                with self.assertRaisesRegex(ValueError, "active backtest lease"):
+                    runtime.restore(tx, expected)
+                with db:
+                    db.execute("DELETE FROM job_leases")
+                self.assertEqual(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0)
+            rename = Path.rename
+
+            def swap(source, target):
+                if source == self.path / "data":
+                    for file in (path, empty):
+                        with closing(sqlite3.connect(file, timeout=0)) as writer:
+                            with self.assertRaises(sqlite3.OperationalError):
+                                writer.execute("BEGIN IMMEDIATE")
+                return rename(source, target)
+
+            with patch.object(Path, "rename", swap):
+                runtime.restore(tx, expected)
+            runtime.restore(tx, expected)
+        self.assertFalse(empty.exists())
+        self.assertEqual(runtime.snapshot_index(runtime.snapshot(tx), ("data",)), expected)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(
+                db.execute("SELECT idem,status FROM jobs").fetchall(), [("same", "failed")]
+            )
+
+    def test_recovery_halts_before_switch_even_after_first_rename(self):
+        tx = "b" * 32
+        data = self.path / "data"
+        path = self.backtest_database(runtime.JOBS)
+        archive = runtime.snapshot(tx)
+        rename = Path.rename
+
+        def interrupt(source, target):
+            if target == data:
+                raise InterruptedError
+            return rename(source, target)
+
+        with patch.object(runtime.os, "sync"), redirect_stdout(StringIO()) as out:
+            runtime.backup(tx)
+            expected = out.getvalue().strip()
+            with patch.object(Path, "rename", interrupt), self.assertRaises(InterruptedError):
+                runtime.restore(tx, expected)
+        self.assertFalse(data.exists())
+        prior = archive / "failed-data" / path.relative_to(data)
+        with closing(sqlite3.connect(prior)) as db, db:
+            db.execute(
+                "INSERT INTO jobs(idem,request,status,error) VALUES('new','{}','failed','job_cancelled')"
+            )
+        change = dict(
+            id=tx, phase="restoring", previous=OLD, target=REV, new_schema=True, backup=expected
+        )
+        events = []
+        self.replace(
+            trx,
+            PENDING=self.path / "pending.json",
+            verify=lambda *_: None,
+            systemctl=lambda action, *_: events.append(action),
+            barrier=lambda *_: None,
+        )
+
+        def helper(action, *args):
+            events.append(action)
+            self.assertEqual(action, "restore")
+            runtime.restore(*args)
+
+        # Simulate only the privileged journal sink on the unprivileged test host.
+        self.replace(
+            host,
+            helper=helper,
+            save=lambda path, body, mode: path.write_text(json.dumps(body)),
+        )
+        with (
+            redirect_stdout(StringIO()),
+            self.assertRaisesRegex(ValueError, "backtest jobs changed"),
+        ):
+            trx.recover(change)
+        self.assertEqual(events, ["stop", "restore"])
+        self.assertEqual(json.loads(trx.PENDING.read_bytes())["phase"], "restoring")
+        self.assertFalse(data.exists())
+        self.assertTrue(prior.exists())
+        self.assertEqual(runtime.snapshot_index(archive, ("data",)), expected)
+
+    def research_inbox(self):
+        path = self.path / "data" / runtime.REQUESTS
+        path.touch(mode=0o600)
+        schema = REPO / "finance/sql/research-requests.sql"
+        # The offline Python job checks out the parent only.
+        sql = schema.read_text() if schema.is_file() else """
+            CREATE TABLE requests(digest TEXT PRIMARY KEY,research_id TEXT,version INTEGER,
+                canonical TEXT,created INTEGER,UNIQUE(research_id,version)) STRICT;
+            CREATE TABLE controls(digest TEXT,revision INTEGER,action TEXT,value INTEGER,
+                created INTEGER,PRIMARY KEY(digest,revision)) STRICT;
+            CREATE TABLE summaries(digest TEXT PRIMARY KEY,revision INTEGER,snapshot TEXT) STRICT;
+        """
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript(sql)
+            db.execute("INSERT INTO requests VALUES('fixture','synthetic',1,'{}',1)")
+        return path
+
+    @contextmanager
+    def sqlite_maintenance(self, journal):
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as controls:
+            root = Path(temp)
+            controls.enter_context(patch.object(self, "path", root))
+            controls.enter_context(
+                patch.multiple(
+                    runtime,
+                    ROOT=root,
+                    CONFIG=root / "config/runtime.env",
+                    ACTIVE=root / "current",
+                    RELEASES=root / "releases",
+                )
+            )
+            controls.enter_context(patch.object(runtime.os, "sync"))
+            runtime.init()
+            for relative in (*runtime.QUEUES, runtime.REQUESTS):
+                path = (
+                    self.research_inbox()
+                    if relative == runtime.REQUESTS
+                    else self.backtest_database(relative)
+                )
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(db.execute("PRAGMA journal_mode=" + journal).fetchone(), (journal,))
+            yield root / "data"
+
+    @contextmanager
+    def sqlite_peer(self, tree, relative):
+        # Opening a connection without executing SQL is not equivalent to a
+        # queried idle connection in WAL mode. Advance only at explicit barriers.
+        sql = (
+            "INSERT INTO controls VALUES('fixture',1,'cancel',0,2)"
+            if relative == runtime.REQUESTS
+            else "INSERT INTO jobs(idem,request,status) VALUES('late','{}','failed')"
+        )
+        client = """
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=0)
+print("opened", flush=True)
+for line in sys.stdin:
+    cmd = line.strip()
+    try:
+        if cmd in ("read", "reader"):
+            if cmd == "reader":
+                db.execute("BEGIN")
+            db.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+        elif cmd in ("begin", "write"):
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(sys.argv[2])
+            if cmd == "write":
+                db.commit()
+        elif cmd == "commit":
+            db.commit()
+        elif cmd == "rollback":
+            db.rollback()
+        else:
+            raise AssertionError
+        print(cmd, flush=True)
+    except sqlite3.Error as error:
+        db.rollback()
+        print(error.sqlite_errorname, flush=True)
+db.close()
+"""
+        with subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", client, tree / relative, sql],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as child:
+            self.assertEqual(child.stdout.readline().strip(), "opened")
+
+            def run(command):
+                child.stdin.write(command + "\n")
+                child.stdin.flush()
+                result = child.stdout.readline().strip()
+                self.assertTrue(result)
+                return result
+
+            try:
+                yield run
+            finally:
+                child.communicate(timeout=10)
+                self.assertEqual(child.returncode, 0)
+
+    def stopped_backup(self, tx):
+        with redirect_stdout(StringIO()) as out:
+            runtime.backup(tx)
+        expected = out.getvalue().strip()
+        self.assertEqual(runtime.snapshot_index(runtime.snapshot(tx), ("data",)), expected)
+        return expected
+
+    def test_sqlite_writers_excluded_across_backup_index_copy_and_sync(self):
+        tx = "d" * 32
+        for journal in ("delete", "wal"):
+            with self.subTest(journal=journal), self.sqlite_maintenance(journal) as data:
+                with ExitStack() as stack:
+                    peers = [
+                        stack.enter_context(self.sqlite_peer(data, relative))
+                        for relative in (*runtime.QUEUES, runtime.REQUESTS)
+                    ]
+                    events = []
+                    index, copytree = runtime.snapshot_index, shutil.copytree
+
+                    def blocked(phase):
+                        events.append(phase)
+                        for peer in peers:
+                            self.assertEqual(peer("read"), "read")
+                            self.assertEqual(peer("write"), "SQLITE_BUSY")
+
+                    def indexing(base, *args, **kwargs):
+                        first = base == runtime.ROOT and not events
+                        if first:
+                            blocked("before")
+                        result = index(base, *args, **kwargs)
+                        if first:
+                            blocked("after")
+                        return result
+
+                    def copying(source, *args, **kwargs):
+                        result = copytree(source, *args, **kwargs)
+                        if source == data:
+                            blocked("copy")
+                        return result
+
+                    with (
+                        patch.object(runtime, "snapshot_index", indexing),
+                        patch.object(shutil, "copytree", copying),
+                        patch.object(runtime.os, "sync", lambda: blocked("sync")),
+                    ):
+                        expected = self.stopped_backup(tx)
+                    self.assertEqual(events, ["before", "after", "copy", "sync"])
+                    for peer in peers:
+                        self.assertEqual(peer("begin"), "begin")
+                        self.assertEqual(peer("rollback"), "rollback")
+                runtime.restore(tx, expected)
+
+    def test_old_handles_before_and_through_rename_cannot_silently_commit(self):
+        tx = "f" * 32
+        for journal in ("delete", "wal"):
+            with self.subTest(journal=journal), self.sqlite_maintenance(journal) as data:
+                expected = self.stopped_backup(tx)
+                kept = runtime.snapshot(tx) / "failed-data"
+                for relative in (*runtime.QUEUES, runtime.REQUESTS):
+                    with self.subTest(relative=relative), self.sqlite_peer(data, relative) as peer:
+                        if journal == "wal":
+                            for queried in (False, True):
+                                if queried:
+                                    self.assertEqual(peer("read"), "read")
+                                with self.assertRaisesRegex(ValueError, "stop .* writers"):
+                                    runtime.restore(tx, expected)
+                                self.assertFalse(kept.exists())
+                        for cmd in ("reader", "begin"):
+                            self.assertEqual(peer(cmd), cmd)
+                            with self.assertRaisesRegex(ValueError, "stop .* writers"):
+                                runtime.restore(tx, expected)
+                            self.assertFalse(kept.exists())
+                            self.assertEqual(peer("rollback"), "rollback")
+
+                rename = Path.rename
+                with ExitStack() as stack:
+                    events, peers = [], []
+
+                    def exchange(source, target):
+                        if source == data:
+                            for relative in (*runtime.QUEUES, runtime.REQUESTS):
+                                peer = stack.enter_context(self.sqlite_peer(data, relative))
+                                peers.append(peer)
+                                self.assertEqual(peer("write"), "SQLITE_BUSY")
+                                # Also retain a connection which has never issued a query.
+                                peers.append(stack.enter_context(self.sqlite_peer(data, relative)))
+                        if source == data or target == data:
+                            events.append("old" if source == data else "new")
+                            for peer in peers[::2]:
+                                self.assertEqual(peer("write"), "SQLITE_BUSY")
+                        result = rename(source, target)
+                        for peer in peers[::2]:
+                            self.assertEqual(peer("write"), "SQLITE_BUSY")
+                        return result
+
+                    with patch.object(Path, "rename", exchange):
+                        if journal == "wal":
+                            with self.assertRaisesRegex(ValueError, "stop .* writers"):
+                                runtime.restore(tx, expected)
+                            self.assertEqual(events, ["old"])
+                            self.assertFalse(data.exists())
+                            with self.assertRaisesRegex(ValueError, "stop .* writers"):
+                                runtime.restore(tx, expected)
+                        else:
+                            runtime.restore(tx, expected)
+                            self.assertEqual(events, ["old", "new"])
+                            for peer in peers:
+                                self.assertRegex(peer("write"), "^SQLITE_READONLY")
+                self.assertTrue(kept.is_dir())
+                runtime.restore(tx, expected)
+                runtime.restore(tx, expected)
+
+    def test_retry_guards_every_retained_db_before_and_after_second_rename(self):
+        tx = "f" * 32
+        for journal in ("delete", "wal"):
+            for after in (False, True):
+                with (
+                    self.subTest(journal=journal, installed=after),
+                    self.sqlite_maintenance(journal) as data,
+                ):
+                    expected = self.stopped_backup(tx)
+                    archive = runtime.snapshot(tx)
+                    kept = archive / "failed-data"
+                    rename = Path.rename
+
+                    def interrupt(source, target):
+                        if target == data:
+                            if after:
+                                rename(source, target)
+                            raise InterruptedError
+                        return rename(source, target)
+
+                    with patch.object(Path, "rename", interrupt), self.assertRaises(InterruptedError):
+                        runtime.restore(tx, expected)
+                    for relative in (*runtime.QUEUES, runtime.REQUESTS):
+                        with self.sqlite_peer(kept, relative) as peer:
+                            self.assertEqual(peer("begin"), "begin")
+                            with self.assertRaisesRegex(ValueError, "stop .* writers"):
+                                runtime.restore(tx, expected)
+                            self.assertEqual(data.exists(), after)
+                            self.assertEqual(peer("rollback"), "rollback")
+                    runtime.restore(tx, expected)
+                    runtime.restore(tx, expected)
+                    with self.sqlite_peer(kept, runtime.REQUESTS) as peer:
+                        self.assertEqual(peer("begin"), "begin")
+                        with self.assertRaisesRegex(ValueError, "stop research writers"):
+                            runtime.restore(tx, expected)
+                        self.assertEqual(peer("commit"), "commit")
+                    with self.assertRaisesRegex(ValueError, "research inbox changed"):
+                        runtime.restore(tx, expected)
+                    self.assertEqual(runtime.snapshot_index(archive, ("data",)), expected)
+
+    def test_database_guard_loss_never_publishes_a_backup_or_completes_a_swap(self):
+        tx = "a" * 32
+        with self.sqlite_maintenance("wal") as data:
+            expected = self.stopped_backup(tx)
+            archive = runtime.snapshot(tx)
+            popen, rename = subprocess.Popen, Path.rename
+            workers = {}
+
+            def launch(command, **kwargs):
+                child = popen(command, **kwargs)
+                if command[-1] in ("backup", "restore"):
+                    workers[Path(command[-2])] = child
+                return child
+
+            def stop_guard():
+                guard = workers[data]
+                guard.kill()
+                self.assertNotEqual(guard.wait(timeout=10), 0)
+
+            def crash(source, target):
+                result = rename(source, target)
+                if source == data:
+                    stop_guard()
+                return result
+
+            with patch.object(subprocess, "Popen", launch):
+                with patch.object(runtime.os, "sync", stop_guard), redirect_stdout(StringIO()) as out:
+                    with self.assertRaisesRegex(ValueError, "database guard exited"):
+                        runtime.backup("b" * 32)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertFalse((runtime.snapshot("b" * 32) / "checksums.json").exists())
+                with patch.object(Path, "rename", crash), self.assertRaisesRegex(
+                    ValueError, "database guard exited"
+                ):
+                    runtime.restore(tx, expected)
+            self.assertFalse(data.exists())
+            self.assertTrue((archive / "failed-data").exists())
+            self.assertEqual(runtime.snapshot_index(archive, ("data",)), expected)
+            runtime.restore(tx, expected)
+            runtime.restore(tx, expected)
+
+    def test_missing_file_leases_only_block_wal_physical_restore(self):
+        with (
+            patch.object(runtime.signal, "signal") as install_handler,
+            patch.object(runtime.fcntl, "fcntl", side_effect=OSError) as unsupported,
+        ):
+            for journal, backup, expected in (
+                ("delete", False, "held"),
+                ("wal", True, "held"),
+                ("wal", False, "lease"),
+            ):
+                with self.sqlite_maintenance(journal) as data, redirect_stdout(StringIO()) as out:
+                    with patch.object(sys, "stdin", StringIO("check\n")):
+                        runtime.hold_databases(data, backup)
+                    self.assertEqual(out.getvalue().strip(), expected)
+            install_handler.assert_called_once_with(runtime.signal.SIGIO, runtime.signal.SIG_IGN)
+            unsupported.assert_called_once()
+
+    def test_reentered_queue_ignores_only_checkpoint_layout(self):
+        with self.sqlite_maintenance("wal") as data:
+            path = data / runtime.JOBS
+            tx = "a" * 32
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE review_log (n INTEGER)")
+                with db:
+                    db.execute("INSERT INTO review_log VALUES (1)")
+                self.assertGreater(Path(str(path) + "-wal").stat().st_size, 0)
+                expected = self.stopped_backup(tx)
+            runtime.restore(tx, expected)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT * FROM review_log").fetchall(), [(1,)])
+                self.assertEqual(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0)
+            runtime.restore(tx, expected)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE review_log SET n=2")
+            with self.assertRaisesRegex(ValueError, "verify restored state before restart"):
+                runtime.restore(tx, expected)
+
+    def test_restore_preserves_newer_inbox_including_cancel_pause_and_zero_budget(self):
+        path = self.research_inbox()
+        before = path.parent.stat().st_ino
+        for revision, action in enumerate(("pause", "resume", "lower_budget", "cancel"), 1):
+            tx = str(revision) * 32
+            with patch.object(runtime.os, "sync"), redirect_stdout(StringIO()) as out:
+                runtime.backup(tx)
+                expected = out.getvalue().strip()
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("INSERT INTO controls VALUES('fixture',?,?,0,?)",
+                               (revision, action, revision))
+                with self.assertRaisesRegex(ValueError, "research inbox changed"):
+                    runtime.restore(tx, expected)
+                self.assertEqual(path.parent.stat().st_ino, before)
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(
+                        db.execute("SELECT revision,action,value FROM controls ORDER BY revision DESC LIMIT 1").fetchone(),
+                        (revision, action, 0),
+                    )
+                self.assertFalse((runtime.snapshot(tx) / "failed-data").exists())
+                self.assertEqual(runtime.snapshot_index(runtime.snapshot(tx), ("data",)), expected)
+
+    def test_inbox_writer_excluded_and_wal_checkpoint_preserves_compatible_restore(self):
+        path = self.research_inbox()
+        tx = "a" * 32
+        with patch.object(runtime.os, "sync"), redirect_stdout(StringIO()) as out:
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+                with db:
+                    db.execute("INSERT INTO summaries VALUES('fixture',0,'{}')")
+                self.assertGreater(Path(str(path) + "-wal").stat().st_size, 0)
+                runtime.backup(tx)
+                expected = out.getvalue().strip()
+                db.execute("BEGIN IMMEDIATE")
+                with self.assertRaisesRegex(ValueError, "stop research writers"):
+                    runtime.backup("b" * 32)
+                with self.assertRaisesRegex(ValueError, "stop research writers"):
+                    runtime.restore(tx, expected)
+                db.rollback()
+                self.assertEqual(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0)
+            runtime.restore(tx, expected)
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("SELECT snapshot FROM summaries").fetchone(), ("{}",))
+            runtime.restore(tx, expected)
+            self.assertEqual(runtime.snapshot_index(runtime.snapshot(tx), ("data",)), expected)
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE summaries SET snapshot='changed'")
+            with self.assertRaisesRegex(ValueError, "research inbox changed"):
+                runtime.restore(tx, expected)
 
     def test_incomplete_migration_and_runtime_mutation(self):
         folder = runtime.RELEASES / REV

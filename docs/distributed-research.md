@@ -29,7 +29,7 @@ python3 -I -B scripts/research.py coverage drill
 python3 -B tests/research_launcher_test.py
 ```
 
-同预算对照使用网格、随机、Sobol 和贝叶斯搜索。先比较候选评价次数，再分别看验证差距、换状态后的差距、无结果比例、边界命中和并列情况。穷举参照和迁移评价另计。平坦面上的并列、状态变化后的排名逆转都能推翻仅凭最佳值作出的选择。运行 `benchmark --details` 可回查每次候选和观测。验收重新计算明细摘要，再单独运行简版复核。相同评价次数不代表实际耗时相同。额外的滚动验证与统计诊断按 [Finance 研究说明](https://github.com/viramoon/finance/blob/13c4db26649dc39d7c502e87c38b1e764e6716a5/docs/research-search.md#时点成本与多重比较)分开计量。
+同预算对照使用网格、随机、Sobol 和贝叶斯搜索。先比较候选评价次数，再分别看验证差距、换状态后的差距、无结果比例、边界命中和并列情况。穷举参照和迁移评价另计。平坦面上的并列、状态变化后的排名逆转都能推翻仅凭最佳值作出的选择。运行 `benchmark --details` 可回查每次候选和观测。验收重新计算明细摘要，再单独运行简版复核。相同评价次数不代表实际耗时相同。额外的滚动验证与统计诊断按 [Finance 研究说明](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/research-search.md#时点成本与多重比较)分开计量。
 
 要保留每一步的证据，选用一个同版候选构建和本地临时目录。下例里的变量代表测试环境中的目录。演练不要与已有研究或服务同根。生成一次示例并复用原文，重新生成会改变到期时间。
 
@@ -63,20 +63,24 @@ bash scripts/contract-diff.sh --check
 python3 -B tests/research_acceptance.py --release "$CANDIDATE" --browser
 ```
 
-[接口演练](../tests/research_acceptance.py)核对匿名拒绝、原文预览、重复键、同版异文、回执丢失、预算收紧、过期修订、暂停、续跑及终态取消。读回的报告摘要须与私有原件相符。取消不能擦掉历史证据。没有资源样本时周报保持未知。额外的[浏览器演练](../tests/research_browser.mjs)从本地工具导入同一文档，核对页面摘要、登记和控制流水。随后更换会话，从窄屏页面核对实际计算的合成报告并取消。各演练使用独立的临时状态，沿用正常的写入限流和同源校验。
+[接口演练](../tests/research_acceptance.py)核对匿名拒绝、原文预览、重复键、同版异文、回执丢失、预算收紧、过期修订、暂停、续跑及终态取消。读回的报告摘要须与私有原件相符。取消不能擦掉历史证据。没有资源样本时周报保持未知。[浏览器演练](../tests/research_browser.mjs)从本地工具导入同一文档，核对页面摘要、登记和控制流水。随后更换会话，从窄屏页面核对日线合成报告并取消计划。事件研究另验[原表核查、报告回链和退出](research-workflow.md#阅读预览和确认)。
+
+每个演练使用独立临时状态，保持同源校验。Web 的 `stable` 配置默认允许管理员每分钟共用 10 次写入。用未改配置的独立实例连续预览未授权的卡片，前 10 次应为 403，第 11 次为 429，收件箱仍为空。只有[原表投影演练](../tests/research_projection.py)在临时配置副本中使用每秒 96 次的测试限额，以逐项核对卡片、时点、成本和授权的拒绝原因。该设置不写入制品或生产配置。
+
+[缺日历演练](../tests/research_calendar.py)使用空虚拟环境，按共用和专用主机两种方式初始化研究计算。缺少 `exchange_calendars` 时，`doctor` 必须在调用传输工具前返回 `calendar_unavailable`，服务保持禁用且不计费。恢复时按[最小安装](research-workflow.md#先选主机)重新核对锁定环境和 XNYS 日历，不要关闭市场时段保护。
 
 [默认传输验收](../tests/research_drive.py)在同版运行环境中接入 Finance 的内存文件服务替身。每个角色使用临时独立配置，禁止访问真实远端。检查输入先于清单、文件 ID 回读、清单提交后丢失回执、恢复不重复发布、受保护节点停接单、空缓存接续和只读端核对报告。计算和复核走实际 CPU 路径，文件服务、资源观测和研究输入均为合成。该验收不证明真实 OAuth 权限、服务可用性或传输性能。
 
-并发领取、租约过期、传输失败、同一实验分歧、异步轮次分叉、加速回退和异常退出由 [Finance 协议验收](https://github.com/viramoon/finance/blob/13c4db26649dc39d7c502e87c38b1e764e6716a5/docs/distributed-research.md#agent-交接与验收)覆盖。验收时区分传输替身、模拟资源观测、CPU 实测和真实设备实测。合成历史只用于核对逻辑。
+并发领取、租约过期、传输失败、同一实验分歧、异步轮次分叉、加速回退和异常退出由 [Finance 协议验收](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/distributed-research.md#agent-交接与验收)覆盖。验收时区分传输替身、模拟资源观测、CPU 实测和真实设备实测。合成历史只用于核对逻辑。
 
 ## 只在批准环境启用实际输入
 
 - 默认传输为独立配置的 Drive。未配置就停止。使用本地 `--drive-config` 或角色环境中的 `FINANCE_RESEARCH_DRIVE_CONFIG`。无传输许可时只运行演练。显式 `--fixture` 仅用于本地合成交换，不能同时带入真实传输、授权、数据源、加速证明或私有摘要。
 - Web 通过 Finance API 登记。命令行登记和同步使用与 API 相同的受保护研究根。按[部署目录说明](../deploy/README.md#核心服务的目录与启动边界)核对绝对路径、挂载和属主。研究根只读时须提前提供仅属主可写的 `research-v2` 本地子目录。收件箱参数指向父目录，不能再追加子目录名。先在只读模式比对计划摘要及修订，防止把另一个空收件箱当作停机。该根与节点的私有 `--root` 作用不同。不要向计算端授权收件箱。
 - 传输工具默认在系统标准目录中查找。使用独立安装时，在 `--release`（如有）之后、`worker`、`sync` 或 `inspect` 之前指定 `--rclone "$REVIEWED_RCLONE"`，值为本地核验过的 rclone 可执行文件的绝对路径。使用项目 [Colab 安装](dev-environment.md) 时先运行 `doctor colab`，激活对应环境后核对 `command -v rclone` 指向受信版本。启动器不会继承当前 shell 的完整搜索路径。显式指定后只搜索该工具目录，不能与合成交换选项混用。
-- 发布者核对请求、版本和输入许可，先写依赖再写不可变清单。计算端读取输入并写入结果区。独立留出由批准的唯一持久揭示账本和单独评价权限保护。按 [Finance 分权规定](https://github.com/viramoon/finance/blob/13c4db26649dc39d7c502e87c38b1e764e6716a5/docs/distributed-research.md#drive-交换授权与恢复)核对用途。审批、凭据、锁和待传原件都留在本地。单独批准归档不能推导出跨设备权利。
+- 发布者核对请求、版本和输入许可，先写依赖再写不可变清单。计算端读取输入并写入结果区。独立留出由批准的唯一持久揭示账本和单独评价权限保护。按 [Finance 分权规定](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/distributed-research.md#drive-交换授权与恢复)核对用途。审批、凭据、锁和待传原件都留在本地。单独批准归档不能推导出跨设备权利。
 - 每个角色使用独立账户权限和目录，研究进程不得挂载交易控制、原始交易库、密钥、备份或服务写目录。启动工具仅转交专用配置和必要的环境变量。它无法代替文件系统和账户隔离。仓库、真实资产和暂存区保持分离。
-- 先用 `measure` 根据获准业务信号和资源策略采集本机观测，再启动有限次 `worker`。实际任务需要私有的 `--root`、`--policy`、`--health`，并按授权提供 `--grant`。依赖缺失、交易保护、用户恢复工作、业务积压、样本过旧或盘不可用时遵循[资源规则](https://github.com/viramoon/finance/blob/13c4db26649dc39d7c502e87c38b1e764e6716a5/docs/distributed-research.md#本地资源与周报)，不新建替代盘。遇到尖峰先停接单，持续压力在安全点让出。计算中断后读取检查点并复核授权、租约及预算。
+- 先用 `measure` 根据获准业务信号和资源策略采集本机观测，再启动有限次 `worker`。实际任务需要私有的 `--root`、`--policy`、`--health`，并按授权提供 `--grant`。依赖缺失、交易保护、用户恢复工作、业务积压、样本过旧或盘不可用时遵循[资源规则](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/distributed-research.md#本地资源与周报)，不新建替代盘。遇到尖峰先停接单，持续压力在安全点让出。计算中断后读取检查点并复核授权、租约及预算。
 - `qualify` 和非演练 `worker` 保留宿主授予的设备可见范围，包括空掩码。授权与隔离仍由运行环境实施。`qualify` 只对本地可用的加速实现进行合成一致性核对。资格证明在本机保管，通过 `--proof` 使用。不能用匿名能力标签代替资格。无法满足仅 GPU 的请求时让其他兼容任务继续。
 - `inspect --brief` 先读摘要修订和最后成功时间，缺失或过旧时通过 `inspect` 重建。收件箱需要本地刷新可用 `sync --observe-only`，该操作不发布远端变更。按计划摘要过滤时使用 `--request`。只有获准的发布者才执行写入同步。
 
@@ -89,7 +93,7 @@ python3 -I -B scripts/research.py --release "$CANDIDATE" --mirror "$RESEARCH_MIR
   --plan "$PINNED" --feed "$PREFIX" --triage "$TRIAGE" --grant "$REPLAY_GRANT"
 ```
 
-如授权中列有补充执行证据或事后修订，还要传入对应的 `--details` 或 `--revisions`。按[归档格式](https://github.com/viramoon/finance/blob/13c4db26649dc39d7c502e87c38b1e764e6716a5/docs/paper-replay.md#核对已批准的本地副本)检查。先看结构化状态，再查看首次分歧与缺测字段。命令正常结束也可能只有不足以判断的证据。受阻、分歧和缺少可信授权应分别处理。[两版归档验收](../tests/research_archive.py)使用同一编译器和合成输入，拒绝包含账本的根与授权后改动的证据，重新核准后定位最早的因子分歧。
+如授权中列有补充执行证据或事后修订，还要传入对应的 `--details` 或 `--revisions`。按[归档格式](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/paper-replay.md#核对已批准的本地副本)检查。先看结构化状态，再查看首次分歧与缺测字段。命令正常结束也可能只有不足以判断的证据。受阻、分歧和缺少可信授权应分别处理。[两版归档验收](../tests/research_archive.py)使用同一编译器和合成输入，拒绝包含账本的根与授权后改动的证据，重新核准后定位最早的因子分歧。
 
 ## 接续、诊断和回退
 
@@ -104,7 +108,7 @@ python3 -I -B scripts/research.py --release "$CANDIDATE" --mirror "$RESEARCH_MIR
 | 输入权限或覆盖不足 | 按数据版本、分区、实际可见时间与用途核查 | 记录缺口。代理合约不能替代直接证据，重连不能证明补齐 |
 | 需要回退 | 先暂停并确认传播，核对活跃租约、揭示账本、待传队列和报告原件 | 卷布局变化须经整栈维护。收件箱不进[通用备份](../ops/backup.md#数据与位置)，使用独立目标恢复。保留原件、旧审批和历史 |
 
-[Paper 诊断](https://github.com/viramoon/finance/blob/13c4db26649dc39d7c502e87c38b1e764e6716a5/docs/paper-replay.md)只比对已批准副本。[覆盖与绑定核验](https://github.com/viramoon/finance/blob/13c4db26649dc39d7c502e87c38b1e764e6716a5/docs/research-coverage.md)分开处理历史分区、席位和执行证据。研究计划和回放结果都不会生成交易授权。实际运维变更另行批准。
+[Paper 诊断](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/paper-replay.md)只比对已批准副本。[覆盖与绑定核验](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/research-coverage.md)分开处理历史分区、席位和执行证据。研究计划和回放结果都不会生成交易授权。实际运维变更另行批准。
 
 ## Agent 交接与周报
 
@@ -114,7 +118,7 @@ python3 -I -B scripts/research.py --release "$CANDIDATE" --mirror "$RESEARCH_MIR
 
 ## 开发清单与实测边界
 
-当前分布式模板采用闭合日线、固定角色和有限候选。排队等待、已完成合成对照、基于真实资料的验证和批准使用是四种独立状态。下表列出尚未接入本模板或仍缺外部证据的工作。现有旧版研究工具仍按各自文档使用。
+原有日线模板采用闭合日线和有限候选，受限事件模板见[研究流程](research-workflow.md)。每个研究目录独立配置权限，机器无需永久指定角色。只运行计算时见[最小研究路径](research-operations.md#只运行研究计算)。排队等待、已完成合成对照、基于真实资料的验证和批准使用是四种独立状态。下表列出尚未接入的工作或仍缺的外部证据。现有旧版研究工具仍按各自文档使用。
 
 | 方向 | 下一项验证 | 需要保留的反例或限制 |
 | --- | --- | --- |

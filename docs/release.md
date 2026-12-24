@@ -1,12 +1,12 @@
 # fertile 发版与集成规则
 
-系统版本由总仓标签确定。v1.0.0 唯一的版本标签位于 fertile，三个子仓由 gitlink 锁定。部署与回滚使用同一总仓提交构建的服务、前端和运行环境。
+系统版本由总仓标签确定。现有历史标签 v1.0.0 位于 fertile，三个子仓由 gitlink 锁定。部署与回滚使用同一总仓提交构建的服务、前端和运行环境。
 
 ## 候选、整机观察与授权
 
-**当前没有新版本授权。** v1.0.0 保留历史标签，不能走新工作流补发。维护 PR 可改代码、受审查的 Wheel pin 和三个 gitlink，不改版本号、历史记录或发布标签。候选由总仓完整提交、工作流运行与尝试编号、release_id 和清单 SHA256 共同识别。[ADR-005](adr/ADR-005-verified-production-artifacts.md) 记录取舍。
+**当前只做代码集成与验收。** 保持 `VERSION` 和 `RELEASES.md` 与主线一致。后续获准准备版本时再核对三仓来源、双模式 Wheel 和总仓集成结果，按下文脚本生成发布记录。本次未获准打标签、发布 GitHub Release、提升候选或部署生产。v1.0.0 保留历史标签，不能走新工作流补发。候选由总仓完整提交、工作流运行与尝试编号、release_id 和清单 SHA256 共同识别。[ADR-005](adr/ADR-005-verified-production-artifacts.md) 记录取舍。
 
-维护候选用 `scripts/check-submodules.sh` 和 `scripts/contract-diff.sh --check-pins` 核对已提交的指针，用 `scripts/contract-diff.sh --check` 重新导出契约。`scripts/release.sh --dry-run` 只预览自上一标签以来的变更。`scripts/release.sh --check` 针对未来的发版记录，若当前版本号已属于另一个提交，应拒绝通过。不得为了通过这项检查改写历史发布记录或移动旧标签。
+维护候选依次用 `scripts/check-submodules.sh`、`scripts/contract-diff.sh --check-pins`、`scripts/contract-diff.sh --check-integration-pins` 核对已提交的指针，再用 `scripts/contract-diff.sh --check` 重新导出契约。`scripts/release.sh --dry-run` 只预览自上一标签以来的变更。`scripts/release.sh --check` 检查待提交的发版记录，若当前版本号已属于另一个提交，应拒绝通过。不得为了通过这项检查改写历史发布记录或移动旧标签。
 
 1. Finance 只读检查上游。版本、工具或补丁变化都需独立审查。Finance 通过全部 PR 检查并合入后，Web 和前端依次从已合入的上游提交重新生成契约，逐仓等待最新提交全部 CI 通过再合入。三个子仓都合入，且 Finance 对应的 main 提交通过双模式 Wheel 验收后，才在总仓 PR 更新 gitlink 和[制品 pin](../deploy/build.md#独立-wheel-的验收与复用)。任何源码变更均须重新核对生成链。
 2. 普通集成仍用 `ci-pr`。触及版本、依赖、脚本、部署、工作流、客户端或 gitlink 的 PR 以及相应 main 推送自动触发[生产验收](../.github/workflows/release-validation.yml)。它要求匿名可取的完整递归源码和来源核验，下载 Finance 已通过独立预期的两份 Wheel。Debian 12 构建机以隔离实例执行双模式、契约与客户端、T3、完整 T7、F 系列、合成 Paper、PostgreSQL 迁移、进程/数据库恢复和真实浏览器。金融字段逐项精确对比，黄金结果见 Finance 的构建文档。此路径不依赖手动启用 T7。
@@ -52,6 +52,8 @@ python3 -I -B scripts/release_approval.py "$CANDIDATE" --draft "$SUMMARY"
 
 ## 还原发布版本
 
+以下用历史标签 v1.0.0 演示源码还原。该标签没有签名安装资产。验收主线变更时请使用[同提交候选](../deploy/installation.md#隔离候选)，不要将历史标签作为当前安装目标。
+
 在已有检出中先保存总仓及所有子模块的本地修改，确认工作树干净，再执行以下命令。新检出可直接使用 [README 的递归克隆命令](../README.md#部署与启动)。
 
 ~~~sh
@@ -78,6 +80,8 @@ scripts/release.sh --dry-run
 ~~~
 
 `scripts/check-submodules.sh` 核实各 gitlink 位于对应远端 main 的历史中，并检查嵌套 Nautilus 及各工作树。公开仓库可直接用 HTTPS 取回。正式发布时，Web 的 Finance 来源和前端的 Web 来源都必须与总仓指针精确匹配。通过各消费仓的生成脚本更新来源，见[契约检查](../contracts/README.md)。
+
+研究工具的静态清单见 [release_identity.py](../scripts/release_identity.py) 的 `RESEARCH_MODULES`。核对整包身份后，逐项比对同一检出的源码，包括日线和事件计算包、隔离入口、搜索代码及事件净收益模块 `domain/event_returns.py`。检查器不执行候选中的 Python。在干净递归检出中运行 `python3 -I -B tests/research_launcher_test.py`，按 Finance 实际生成的日线及七个事件模板工作包复核清单和源码。另运行 `python3 -I -B tests/release_gate_test.py` 逐项验证缺失和异版均会阻断。若有不符，停用相关角色，按锁定来源重建同版整包，保留[历史、控制与账本](../deploy/research-service.md#专用冷备恢复和回退)，禁止从其他版本单独补文件。
 
 ## 告警与回测组件升级
 
@@ -108,7 +112,7 @@ scripts/release.sh --dry-run
 
 每批查询最多 40 个提交或 PR，按 GitHub 返回的独立游标逐页读取，每页最多 100 条。按 PR 编号排序，同一个 issue 在一个 PR 下只显示一次，保留 GitHub 的返回顺序。单次 GitHub 请求超过 45 秒、返回部分错误、对象缺失或游标循环时，命令以非零状态退出。所有仓库查询完成后才写入标准输出。重定向到新文件时先检查退出状态，确认成功再替换已有预览。离线回归可运行 `python3 -B tests/release_preview_test.py`。
 
-授权发布后，在同一分支先提交合入主线的子仓指针并验证集成，再提交根目录的 `VERSION`。版本文件只含一行数字版本，例如 `1.0.0`。使用锁定的 Python 和已登录的 gh 运行以下命令。
+获准准备版本记录后，在同一分支先提交合入主线的子仓指针、锁定双模式 Wheel 并验证集成，再提交根目录的 `VERSION`。版本文件只含一行数字版本，例如 `1.0.1`。使用锁定的 Python 和已登录的 gh 运行以下命令。
 
 ~~~sh
 scripts/release.sh --write
@@ -118,6 +122,6 @@ git add RELEASES.md
 git commit -m "生成本版组件与关联变更记录"
 ~~~
 
-生成器汇总已合入各子仓 main 的 PR 和 GitHub 记录的关闭 issue，保留上一版标签中的历史。所有查询成功后才替换文件。脚本不会创建标签或上传制品。发布 PR 的 CI 会离线核对版本、三个 gitlink 与精确契约来源。合入后，先复核合入提交的树和集成结果，再仅对总仓的合入提交创建不可移动的附注标签。检出该标签时仍可用 `scripts/release.sh --check` 复核本版记录。
+生成器汇总已合入各子仓 main 的 PR 和 GitHub 记录的关闭 issue，保留上一版标签中的历史。所有查询成功后才替换文件。脚本不会创建标签或上传制品。发布 PR 的 CI 会离线核对版本、三个 gitlink 与精确契约来源。合入后，先复核合入提交的树和集成结果。只有另外获得标签授权并通过相应门禁后，才能对总仓的合入提交创建不可移动的附注标签。检出该标签时仍可用 `scripts/release.sh --check` 复核本版记录。
 
 回退时切回上一版总仓标签及对应的整套制品。含新增迁移的发布，先将迁移前备份恢复到 `data-paper-rollback-<sha>` 和 `web_rollback_<sha>`，在这对目标上运行旧发布。见 [Ruler 回退步骤](../ops/ruler-runbook.md#从升级前快照回滚并切回新版)。

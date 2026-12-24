@@ -1,13 +1,16 @@
 """Local research service boundaries. All examples use isolated synthetic state."""
 
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
+import errno
+import hashlib
 import json
 import multiprocessing
 import os
 import signal
 from pathlib import Path
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -76,6 +79,146 @@ class Boundary(unittest.TestCase):
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    def test_service_acceptance_keeps_only_bounded_exit_codes(self):
+        checks = runpy.run_path(str(ROOT / "tests/research_service_acceptance.py"))
+        receipt = b'{"reason": "drive_probe", "status": "blocked"}\n'
+        self.assertEqual(
+            checks["exit_summary"](2, receipt, b""),
+            "rc=2 stdout_bytes=47 stderr_bytes=0 status=blocked reason=drive_probe",
+        )
+        self.assertEqual(
+            checks["checked_reply"]("worker", "start", 2, receipt, b"", 2),
+            {"status": "blocked", "reason": "drive_probe"},
+        )
+        for data, marker in (
+            (b"", "response=empty"),
+            (b"synthetic-private", "response=invalid"),
+            (b"synthetic-private" * 5000, "response=oversized"),
+            (
+                b'{"reason":["synthetic-private"],"status":"private"}',
+                "status=unknown reason=unknown",
+            ),
+            (
+                b'{"status":"blocked","reason":"drive_probe","extra":"private"}',
+                "reason=drive_probe",
+            ),
+        ):
+            with self.subTest(marker=marker):
+                with self.assertRaises(AssertionError) as failure:
+                    checks["checked_reply"]("worker", "start", 2, data, b"synthetic-private")
+                message = str(failure.exception)
+                self.assertIn("worker start rc=2", message)
+                self.assertIn(marker, message)
+                self.assertNotIn("private", message)
+                self.assertLess(len(message), 160)
+
+    def test_synthetic_copy_is_invisible_until_complete_and_never_replaces_a_winner(self):
+        root = self.mkdir("synthetic")
+        (root / "synthetic-only").touch()
+        folder = self.mkdir("synthetic/exampleOutput")
+        binary = root / "rclone"
+        shutil.copyfile(ROOT / "tests/research_test_remote.py", binary)
+        binary.chmod(0o700)
+        config = self.mkdir("worker-one") / "rclone.conf"
+        config.touch()
+        flags = [
+            "--config",
+            config,
+            "--drive-root-folder-id",
+            folder.name,
+            "--drive-skip-shortcuts",
+        ]
+        remote = "research-out:"
+        target = folder / ("research-access-" + "4" * 32 + ".json")
+        dest = self.base / "download"
+
+        def copy(source):
+            return [
+                binary,
+                "copyto",
+                source,
+                remote + target.name,
+                "--immutable",
+                "--ignore-existing",
+                *flags,
+            ]
+
+        def listing():
+            return json.loads(
+                subprocess.check_output(
+                    [binary, "lsjson", remote, "--include", "/*", *flags], timeout=10
+                )
+            )
+
+        def download(identity):
+            return subprocess.run(
+                [binary, "backend", "copyid", remote, identity, dest, *flags],
+                capture_output=True,
+                timeout=10,
+            ).returncode
+
+        @contextmanager
+        def held(label):
+            fifo = self.base / label
+            os.mkfifo(fifo, 0o600)
+            with subprocess.Popen(copy(fifo)) as child:
+                try:
+                    # Wait for the reader's actual open, then keep it short of EOF.
+                    until = time.monotonic() + 10
+                    while True:
+                        try:
+                            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                            break
+                        except OSError as exc:
+                            if exc.errno != errno.ENXIO or time.monotonic() >= until:
+                                raise
+                            self.assertIsNone(child.poll())
+                            time.sleep(0.01)
+                    with os.fdopen(fd, "wb", buffering=0) as pipe:
+                        pipe.write(b"partial")
+                        yield child, pipe
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
+        absent = self.base / "absent"
+        failed = subprocess.run(copy(absent), timeout=10, capture_output=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertFalse(target.exists())
+        self.assertFalse(list(root.glob(".upload-*")))
+        with held("interrupted") as (child, _):
+            (stage,) = root.glob(".upload-*")
+            self.assertEqual(stage.stat().st_mode & 0o777, 0o600)
+            identity = hashlib.sha256(str(stage.stat().st_ino).encode()).hexdigest()
+            self.assertFalse(target.exists())
+            self.assertEqual(listing(), [])
+            self.assertNotEqual(download(identity), 0)
+            self.assertFalse(dest.exists())
+            child.kill()
+            self.assertEqual(child.wait(timeout=10), -signal.SIGKILL)
+        self.assertEqual(listing(), [])
+        self.assertNotEqual(download(identity), 0)
+        self.assertFalse(dest.exists())
+
+        # The first retry and a competing transfer both reach the read before
+        # either sees a destination. The later link must preserve bytes and ID.
+        with held("first") as (first, one), held("second") as (second, two):
+            self.assertEqual(listing(), [])
+            one.write(b"-complete")
+            one.close()
+            self.assertEqual(first.wait(timeout=10), 0)
+            (winner,) = listing()
+            self.assertEqual(winner["Path"], target.name)
+            self.assertEqual(target.read_bytes(), b"partial-complete")
+            two.write(b"-different")
+            two.close()
+            self.assertEqual(second.wait(timeout=10), 0)
+        subprocess.run(copy(absent), timeout=10, check=True)
+        self.assertEqual(listing(), [winner])
+        self.assertEqual(download(winner["ID"]), 0)
+        self.assertEqual(dest.read_bytes(), b"partial-complete")
+        self.assertEqual(target.read_bytes(), dest.read_bytes())
+
     def config(self, role):
         lines = []
         for name, folder in zip(("research-in", "research-out"), self.ids):
@@ -132,7 +275,7 @@ class Boundary(unittest.TestCase):
             ]
         )
 
-    def make(self, role="worker", label="node"):
+    def make(self, role="worker", label="node", *, ready=True):
         extra = [] if role == "observer" else ["--signals", str(self.base / label / "signals.json")]
         if role in ("publisher", "evaluator"):
             inbox = self.mkdir(label + "-inbox/research-v2")
@@ -145,7 +288,17 @@ class Boundary(unittest.TestCase):
         node = load(args.home)
         self.config(node)
         self.grant(node)
+        if node.signals and ready:
+            self.allow(node)
         return node
+
+    def local_exchange(self, node):
+        sys.path.insert(0, str(ROOT / "finance/python"))
+        self.addCleanup(sys.path.pop, 0)
+        from fertile_finance.runtime.research.exchange import Exchange
+        from fertile_finance.runtime.research.storage import Local
+
+        return Exchange.connect(Local(node.root), None, self.base / "isolated-exchange")
 
     def test_scoped_cli_requires_an_explicit_phase_and_verify_is_not_a_stop(self):
         args = ["--release", str(self.release)]
@@ -436,6 +589,153 @@ class Boundary(unittest.TestCase):
         self.assertEqual(state["status"], "blocked")
         self.assertIn("last_controls", state)
 
+    def test_only_global_stop_scan_accepts_a_typed_partial_receipt_with_exit_one(self):
+        node = self.make("publisher")
+        scan = ("--registry", node.registry, "--stops-only")
+        complete = '{"stops":"synchronized"}'
+        partial = '{"stops":"requires_publication","pending":2}'
+
+        def invoke(output, status, args=scan, role=node):
+            command = [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                f"import sys; sys.stdout.write({output!r}); raise SystemExit({status})",
+            ]
+            with patch.object(research, "command", return_value=(command, {})):
+                return cycle.finance(role, "sync", *args, stop=lambda: False)
+
+        self.assertEqual(invoke(complete, 0), json.loads(complete))
+        self.assertEqual(invoke(partial + "\n", 1), json.loads(partial))
+        for output, status in (
+            (partial, 0),
+            (partial, 2),
+            (complete, 1),
+            (complete, 2),
+            ('{"stops":"synchronized","pending":1}', 0),
+            ('{"stops":"requires_publication"}', 1),
+            ('{"stops":"requires_publication","pending":1,"pending":1}', 1),
+            ('{"stops":"requires_publication","pending":1,"other":"private"}', 1),
+            ('{"stops":"untrusted-text","pending":1}', 1),
+            ("", 1),
+            ("", 2),
+            (partial + "\n" + complete, 1),
+            *(
+                (partial.replace("2", bad), 1)
+                for bad in ("0", "-1", "true", "1.0", '"1"', "[]", "null")
+            ),
+        ):
+            with (
+                self.subTest(output=output, status=status),
+                self.assertRaises((Blocked, ValueError)),
+            ):
+                invoke(output, status)
+        with self.assertRaisesRegex(Blocked, "^stop_unconfirmed$"):
+            invoke(partial, 1, scan[:-1])
+        with self.assertRaisesRegex(Blocked, "^stop_unconfirmed$"):
+            invoke(partial, 1, role=replace(node, role="observer"))
+        with (
+            patch.object(cycle, "authorization", return_value=int(time.time()) + 60),
+            self.assertRaisesRegex(Blocked, "^stop_unconfirmed$"),
+        ):
+            invoke(partial, 1, (*scan, "--request", self.key))
+
+    def test_mixed_controls_keep_approvals_monitor_retry_and_last_full_confirmation(self):
+        node = self.make("publisher")
+        other = "b" * 64
+        (node.registry / "research-v2/requests.sqlite").touch()
+        now = int(time.time())
+        confirmed = now - 60
+        save(node.home / "status.json", {"last_controls": confirmed})
+        save(
+            node.home / "enabled.json",
+            {"enabled": True, "exchange": cycle.connection(node, self.ids)},
+        )
+        save(node.root / "sample.json", {})
+        spec = json.dumps({"snapshot": "c" * 64, "expires_at": now + 600})
+        plans = [{"plan": {"digest": key, "canonical": spec}} for key in (self.key, other)]
+        path = node.grants / (self.key + ".json")
+        path.unlink()
+        self.grant(node, other)
+        publications = []
+        scans = []
+
+        def command(_, op, *args, **kwargs):
+            if op == "list":
+                return {"items": plans}
+            if op == "measure":
+                return {}
+            self.assertEqual(op, "sync")
+            if "--stops-only" in args:
+                self.assertEqual(args, ("--registry", node.registry, "--stops-only"))
+                scans.append(now)
+                if self.key in publications:
+                    return {"stops": "synchronized"}
+                return {"stops": "requires_publication", "pending": 1}
+            key = args[args.index("--request") + 1]
+            self.assertEqual(args[args.index("--grant") + 1], node.grants / (key + ".json"))
+            self.assertEqual(args[args.index("--health") + 1], node.root / "sample.json")
+            self.assertEqual(args[args.index("--policy") + 1], node.policy)
+            self.assertTrue(callable(kwargs["heartbeat"]))
+            publications.append(key)
+            return {"studies": {key: "paused" if key == other else "queued"}}
+
+        with (
+            patch.object(cycle, "finance", side_effect=command),
+            patch.object(cycle, "observe", return_value=node.signals),
+            patch.object(cycle, "admission", return_value=None) as admit,
+            patch.object(cycle, "bridge", return_value={"action": "accept"}),
+            patch.object(time, "time", side_effect=lambda: now),
+        ):
+            state = cycle.cycle(node)
+            self.assertEqual(state["status"], "paused")
+            self.assertEqual(state["denied"], {"missing_grant": 1})
+            self.assertEqual(state["last_controls"], confirmed)
+            self.assertEqual(service.report(node)["pending_controls"], 1)
+            self.assertEqual(publications, [other])
+            self.grant(node)
+            now += 15
+            admit.return_value = "permission"
+            state = cycle.cycle(node)
+            self.assertEqual((state["status"], state["reason"]), ("blocked", "permission"))
+            self.assertEqual((state["pending_controls"], state["last_controls"]), (1, confirmed))
+            self.assertEqual(state["retry_after"], now + 15)
+            admit.return_value = None
+            now += 14
+            self.assertEqual(cycle.cycle(node)["status"], "blocked")
+            self.assertEqual(len(scans), 2)
+            self.assertEqual(publications, [other])
+            now += 1
+            state = cycle.cycle(node)
+            self.assertEqual(publications, [other, self.key])
+            self.assertEqual(state["status"], "queued")
+            self.assertEqual((state["pending_controls"], state["last_controls"]), (1, confirmed))
+            now += 15
+            state = cycle.cycle(node)
+            self.assertEqual((state["pending_controls"], state["last_controls"]), (0, now))
+            self.assertEqual(len(scans), 4)
+
+    def test_pending_count_cannot_exceed_registered_plans(self):
+        node = self.make("publisher")
+        (node.registry / "research-v2/requests.sqlite").touch()
+        state = {}
+        with (
+            patch.object(
+                cycle,
+                "finance",
+                side_effect=[
+                    {"stops": "requires_publication", "pending": 2},
+                    {"items": [{"plan": {"digest": self.key}}]},
+                ],
+            ),
+            patch.object(cycle, "turn") as dispatch,
+            self.assertRaisesRegex(Blocked, "^stop_unconfirmed$"),
+        ):
+            cycle.select(node, self.ids, state, lambda: False)
+        self.assertNotIn("last_controls", state)
+        dispatch.assert_not_called()
+
     def test_missing_final_receipt_cannot_be_verified(self):
         role = self.make("evaluator")
         (role.root / "sample.json").write_text(
@@ -460,6 +760,161 @@ class Boundary(unittest.TestCase):
             self.assertIn("holdout", cmd.call_args.args)
             self.assertIn(role.source, cmd.call_args.args)
             verify.assert_not_called()
+
+    def test_enabled_evaluator_yields_on_one_busy_turn_then_retries_publication(self):
+        node = replace(self.make("evaluator"), coordination=self.mkdir("common"))
+        enabled = {"enabled": True, "exchange": cycle.connection(node, self.ids)}
+        save(node.home / "enabled.json", enabled)
+        save(node.root / "sample.json", {})
+        now = int(time.time())
+        commands = []
+
+        def command(_, op, *args, **kwargs):
+            commands.append(op)
+            if op == "worker":
+                return {"outcomes": {"idle": 1}, "waiting": {"complete": 1}}
+            if op == "sync":
+                self.assertIn("--verify-existing", args)
+                return {"studies": {self.key: "complete"}}
+            self.assertEqual(op, "measure")
+            return {}
+
+        with (
+            patch.object(cycle, "finance", side_effect=command),
+            patch.object(cycle, "observe", return_value=node.signals),
+            patch.object(cycle, "admission", return_value=None),
+            patch.object(cycle, "bridge", return_value={"action": "accept"}),
+            patch.object(time, "time", side_effect=lambda: now),
+        ):
+            with locked(node.coordination):
+                denied = cycle.cycle(node)
+            self.assertEqual(
+                (denied["status"], denied["reason"], denied["retry_after"]),
+                ("blocked", "busy", now + 15),
+            )
+            self.assertEqual(cycle.connected(node), enabled)
+            self.assertNotIn("sync", commands)
+            before = commands.copy()
+            now += 14
+            self.assertEqual(cycle.cycle(node), denied)
+            self.assertEqual(commands, before)
+            now += 1
+            result = cycle.cycle(node)
+            self.assertEqual((result["status"], result["failures"]), ("complete", 0))
+            self.assertIsNone(result["reason"])
+            self.assertEqual(commands.count("sync"), 1)
+            self.assertEqual(cycle.connected(node), enabled)
+
+    def test_worker_reasons_preserve_retry_and_never_publish_failed_work(self):
+        node = self.make("evaluator")
+        save(
+            node.home / "enabled.json",
+            {"enabled": True, "exchange": cycle.connection(node, self.ids)},
+        )
+        now = int(time.time())
+        response = {}
+
+        def command(_, op, *args, **kwargs):
+            self.assertIn(op, {"worker", "measure"})
+            return response if op == "worker" else {}
+
+        with (
+            patch.object(cycle, "finance", side_effect=command),
+            patch.object(cycle, "observe", return_value=node.signals),
+            patch.object(cycle, "admission", return_value=None),
+            patch.object(cycle, "bridge", return_value={"action": "accept"}),
+            patch.object(cycle, "publication") as verify,
+            patch.object(time, "time", side_effect=lambda: now),
+        ):
+            save(node.root / "sample.json", {})
+            for attempt, (outcome, waiting) in enumerate(
+                (
+                    ("idle", "restart_required"),
+                    ("failed", "restart_required"),
+                    ("pending", "restart_required"),
+                    ("failed", "unresolved_mean"),
+                    ("pending", "unresolved_mean"),
+                    ("idle", "permission"),
+                    ("failed", "untrusted-text"),
+                    ("idle", "untrusted-text"),
+                )
+            ):
+                response = {"outcomes": {outcome: 1}, "waiting": {waiting: 1}}
+                state = cycle.cycle(node)
+                reason = (
+                    "worker_interrupted" if waiting == "untrusted-text" else waiting
+                )
+                self.assertEqual(
+                    (state["status"], state["reason"]), ("blocked", reason)
+                )
+                self.assertNotIn("last_success", state)
+                self.assertNotIn(
+                    "untrusted-text", (node.home / "status.json").read_text()
+                )
+                self.assertEqual(state["retry_after"], now + min(900, 15 * 2**attempt))
+                now = state["retry_after"]
+            verify.assert_not_called()
+            response = {"outcomes": {"idle": 1}, "waiting": {"cancelled": 1}}
+            recovered = cycle.cycle(node)
+            self.assertEqual((recovered["status"], recovered["failures"]), ("idle", 0))
+            self.assertIsNone(recovered["reason"])
+            verify.assert_not_called()
+
+    def test_bounded_worker_and_sync_diagnostics(self):
+        for reply in (
+            {"outcomes": {"failed": 1}, "waiting": {"unresolved_mean": 0}},
+            {"outcomes": {"idle": True}, "waiting": {"restart_required": 1}},
+            {
+                "outcomes": {"idle": 1},
+                "waiting": {"restart_required": 1, "complete": 1},
+            },
+            {"outcomes": {"accepted": 1}, "waiting": {"restart_required": 1}},
+            {"outcomes": {"pending": 1}},
+        ):
+            with self.assertRaisesRegex(Blocked, "^worker_interrupted$"):
+                cycle.worker_outcome(reply)
+        self.assertEqual(
+            cycle.worker_outcome({"outcomes": {"accepted": 1}}), "accepted"
+        )
+        for role in ("publisher", "evaluator"):
+            node = self.make(role, label=role)
+            with patch.object(cycle, "finance") as command:
+
+                def publish(result):
+                    command.return_value = {"studies": {self.key: result}}
+                    return cycle.publication(node, self.key, (), lambda: False, None)
+
+                for code in (
+                    "restart_required",
+                    "permission",
+                    "conflict",
+                    "verification_deferred",
+                ):
+                    with self.assertRaisesRegex(Blocked, f"^{code}$"):
+                        publish(code)
+                with self.assertRaisesRegex(Blocked, "^runtime_contract$"):
+                    publish("untrusted-text")
+                self.assertEqual(publish("complete"), "complete")
+                if role == "publisher":
+                    self.assertEqual(publish("cancelled"), "cancelled")
+
+    def test_projection_bridge_forwards_only_bounded_reason_codes(self):
+        node = self.make()
+        for reason, expected in (
+            ("restart_required", "restart_required"),
+            ("audit_conflict", "audit_conflict"),
+            ("untrusted-text", "transport_or_inputs"),
+        ):
+            reply = json.dumps({"blocked": reason})
+            command = [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                f"print({reply!r}); raise SystemExit(2)",
+            ]
+            with self.assertRaisesRegex(Blocked, f"^{expected}$"):
+                cycle.invoke(node, (command, {}), timeout=5, stop=lambda: False)
 
     def test_duplicate_cycle_user_units_and_uninstall_preserve_state(self):
         role = self.make()
@@ -646,8 +1101,1115 @@ class Boundary(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "release_identity"):
             initialize(self.args("worker", "another", ["--offline-host"]))
 
+    def test_losing_both_exchange_markers_cannot_displace_a_trusted_checkpoint(self):
+        node = self.bound_worker("original")
+        original = self.backups / "trusted"
+        damaged = self.backups / "damaged"
+        recovery.archive(node, "backup", original, self.anchor)
+        binding = node.home / "checkpoint.json"
+        seal = self.anchor.read_bytes(), binding.read_bytes()
+        for name in ("exchange.id", "witness"):
+            (node.root / name).rename(self.base / name)
+        with self.assertRaisesRegex(Blocked, "witness_incomplete"):
+            recovery.archive(node, "backup", damaged, self.anchor)
+        self.assertEqual((self.anchor.read_bytes(), binding.read_bytes()), seal)
+        self.assertFalse(damaged.exists() or (node.home / "backup.json").exists())
+        self.assertFalse((node.root / "exchange.id").exists() or (node.root / "witness").exists())
+        target = self.make(label="spare")
+        result = recovery.archive(target, "restore", original, self.anchor)
+        self.assertEqual(result["status"], "reconciliation_required")
+        self.assertEqual(
+            (target.root / "exchange.id").read_bytes(), (self.base / "exchange.id").read_bytes()
+        )
+        with closing(sqlite3.connect(target.root / "charges.sqlite")) as db:
+            self.assertEqual(db.execute("SELECT transferred FROM inputs").fetchall(), [(5,)])
+        self.assertFalse(cycle.connected(target))
+
+    def test_sealed_originals_must_survive_restart_or_replacement_backup(self):
+        node = self.bound_worker("sealed")
+        snapshot, next_copy = self.backups / "trusted", self.backups / "next"
+        cache = node.root / "witness"
+        control = cache / f"v2-control-{self.key}-{'b' * 64}.json"
+        stamp = control.with_name(control.name + ".seen")
+        intent = cache / f"v2-intent-{self.key}-1.json"
+        report = node.root / f"report-{self.key}.json"
+        exchange = node.root / "exchange.id"
+        files = {
+            control: b'{"action":"pause"}',
+            stamp: b"original-id",
+            intent: b"approved",
+            report: b"sealed-report",
+            exchange: exchange.read_bytes(),
+        }
+        for path, raw in files.items():
+            path.write_bytes(raw)
+        recovery.archive(node, "backup", snapshot, self.anchor)
+        binding = node.home / "checkpoint.json"
+        manifest = node.home / accounting.CHECKPOINT_HISTORY
+        files[manifest] = (snapshot / "history.json").read_bytes()
+        self.assertEqual(manifest.read_bytes(), files[manifest])
+        self.assertEqual(manifest.stat().st_mode & 0o777, 0o600)
+        original = self.anchor.read_bytes(), binding.read_bytes()
+
+        def protected(reason="sealed_history_changed"):
+            with patch.object(service, "qualify") as qualify:
+                with self.assertRaisesRegex(Blocked, reason):
+                    service.enable(node, True)
+                qualify.assert_not_called()
+            with self.assertRaisesRegex(Blocked, reason):
+                recovery.resume(node, commit=True)
+            with self.assertRaisesRegex(Blocked, reason):
+                recovery.archive(node, "backup", next_copy, self.anchor)
+            self.assertEqual((self.anchor.read_bytes(), binding.read_bytes()), original)
+            self.assertFalse(cycle.connected(node))
+            self.assertFalse(next_copy.exists() or (node.home / "backup.json").exists())
+
+        for path in files:
+            with self.subTest(original=path.name):
+                path.write_bytes(b"!" * len(files[path]))
+                protected("checkpoint_mismatch" if path == manifest else "sealed_history_changed")
+                path.write_bytes(files[path])
+        manifest.unlink()
+        protected("checkpoint_mismatch")
+        manifest.write_bytes(files[manifest])
+        control.write_bytes(files[control][:-1])
+        protected()
+        control.unlink()
+        stamp.unlink()
+        protected()
+        other = cache / "v2-control-another.json"
+        other.write_bytes(files[control])
+        other_stamp = other.with_name(other.name + ".seen")
+        other_stamp.write_bytes(files[stamp])
+        protected()  # Same count and content, different names.
+        other.unlink()
+        other_stamp.unlink()
+        intent.unlink()
+        protected()  # A readable, empty directory cannot replace a sealed set.
+        target = self.make(label="replacement")
+        recovery.archive(target, "restore", snapshot, self.anchor)
+        for path in (control, stamp, intent):
+            self.assertEqual((target.root / "witness" / path.name).read_bytes(), files[path])
+        self.assertFalse(cycle.connected(target))
+
+    def test_known_witnesses_survive_reconciliation_activation_and_new_seals(self):
+        node = self.bound_worker("source")
+        other = self.make(label="recovered")
+        first, second, third = (self.backups / name for name in ("first", "second", "third"))
+        name = f"v2-intent-{self.key}-1.json"
+        cache = node.root / "witness"
+        (cache / name).write_bytes(b"original")
+        (node.root / "observations").write_text("first")
+        recovery.archive(node, "backup", first, self.anchor)
+        first.rename(self.backups / "offline")
+        (cache / "v2-control-direct.json").write_bytes(b"verified without a stamp")
+        (node.root / "observations").write_text("more")
+        recovery.archive(node, "backup", second, self.anchor)
+        recovery.archive(other, "restore", second, self.anchor)
+        with patch.object(recovery, "bridge", return_value={"status": "reconciled"}):
+            recovery.reconcile(other)
+        evidence = other.root / "witness" / name
+        sealed = self.anchor.read_bytes()
+        with patch.object(service, "qualify", side_effect=lambda *a, **kw: evidence.unlink()):
+            with self.assertRaisesRegex(Blocked, "restored_history_changed"):
+                service.enable(other, True)
+        self.assertEqual(self.anchor.read_bytes(), sealed)
+        evidence.write_bytes(b"original")
+        with patch.object(service, "qualify"):
+            service.enable(other, True)
+        service.stop(other)
+        active = self.anchor.read_bytes()
+        self.assertNotEqual(active, sealed)
+        second.rename(self.backups / "also-offline")
+        evidence.unlink()
+        with self.assertRaisesRegex(Blocked, "sealed_history_changed"):
+            recovery.resume(other, commit=True)
+        with self.assertRaisesRegex(Blocked, "sealed_history_changed"):
+            recovery.archive(other, "backup", third, self.anchor)
+        self.assertEqual(self.anchor.read_bytes(), active)
+        with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+            recovery.resume(node, commit=True)
+        evidence.write_bytes(b"original")
+        fresh = other.root / "witness/v2-control-new.json"
+        fresh.write_bytes(b"next revision")
+        (other.root / "observations").write_text("later")
+        recovery.resume(other)
+        recovery.archive(other, "backup", third, self.anchor)
+        fresh.unlink()
+        with self.assertRaisesRegex(Blocked, "sealed_history_changed"):
+            recovery.resume(other)
+
+    def test_checkpoint_inventory_install_can_resume_only_under_the_original_intent(self):
+        node, other = self.make(), self.make(label="restored")
+        (node.root / "observations").write_text("original")
+        snapshot = self.backups / "verified"
+        transfer = recovery.transfer
+
+        def interrupt(src, dest):
+            transfer(src, dest)
+            if src.name == "history.json":
+                raise OSError("interrupted")
+
+        for role, command, pending in (
+            (node, "backup", "backup.json"),
+            (other, "restore", "recovery.json"),
+        ):
+            with patch.object(recovery, "transfer", side_effect=interrupt):
+                with self.assertRaises(OSError):
+                    recovery.archive(role, command, snapshot, self.anchor)
+            self.assertTrue((role.home / pending).exists())
+            self.assertFalse((role.home / accounting.CHECKPOINT_HISTORY).exists())
+            with self.assertRaises(Blocked):
+                service.enable(role, True)
+            recovery.archive(role, command, snapshot, self.anchor)
+            self.assertEqual(
+                (role.home / accounting.CHECKPOINT_HISTORY).read_bytes(),
+                (snapshot / "history.json").read_bytes(),
+            )
+        self.assertFalse(cycle.connected(other))
+
+    def test_unbound_ledger_sidecars_and_review_history_block_backup_and_old_manifests(self):
+        node, target = self.make(), self.make(label="other")
+        snapshot = self.backups / "new"
+        (node.root / "observations").write_bytes(b"preflight")
+        prior = self.backups / "prior"
+        recovery.archive(node, "backup", prior, self.anchor)
+        history = record(prior / "history.json")
+        trusted = self.anchor.read_bytes()
+        for name in (
+            "charges.sqlite",
+            "charges.sqlite-wal",
+            "charges.sqlite-shm",
+            "charges.sqlite-journal",
+            f"verified-{self.key}.json",
+            f"replayed-{self.key}.json",
+            f"report-{self.key}.json",
+        ):
+            with self.subTest(name=name):
+                artifact = node.root / name
+                artifact.write_bytes(b"synthetic")
+                with self.assertRaisesRegex(Blocked, "witness_incomplete"):
+                    recovery.archive(node, "backup", snapshot, self.anchor)
+                self.assertFalse(snapshot.exists() or (node.home / "backup.json").exists())
+                self.assertEqual(self.anchor.read_bytes(), trusted)
+                # Construct a separately sealed legacy fixture. A valid digest
+                # does not turn an unbound ledger into a pristine root.
+                legacy = self.mkdir(f"old/{name}/snapshot")
+                shutil.copytree(prior / "state", legacy / "state")
+                member = legacy / "state" / name
+                artifact.rename(member)
+                data = {
+                    **history,
+                    "files": {**history["files"], f"state/{name}": recovery.fingerprint(member)},
+                }
+                manifest = legacy / "history.json"
+                anchor = self.anchor.with_name(f"old-{name}")
+                for with_count in (True, False):
+                    if not with_count:
+                        del data["witness_files"]
+                    save(manifest, data)
+                    save(anchor, {"latest": recovery.fingerprint(manifest)[1]})
+                    with self.assertRaisesRegex(Blocked, "witness_incomplete"):
+                        recovery.archive(target, "restore", legacy, anchor)
+                    self.assertFalse((target.home / "recovery.json").exists())
+                    self.assertFalse((target.root / "observations").exists())
+
+    def test_unbound_initial_measurement_week_input_and_inbox_need_no_exchange(self):
+        for role in ("worker", "publisher"):
+            node = self.make(role, f"original-{role}")
+            target = self.make(role, f"other-{role}")
+            snapshot = self.backups / role
+            anchor = self.anchor.with_name(role)
+            if role == "worker":
+                (node.root / "witness").mkdir()
+                (node.root / f"part-{self.key}.bin").write_bytes(b"synthetic input")
+                with self.assertRaisesRegex(Blocked, "no_history"):
+                    recovery.archive(node, "backup", snapshot, anchor)
+                (node.root / "observations").write_bytes(b"measurement")
+                (node.root / f"week-{self.key}.json").write_bytes(b"{}")
+                expected = {"state/observations", f"state/week-{self.key}.json"}
+            else:
+                inbox = node.registry / "research-v2/requests.sqlite"
+                with closing(sqlite3.connect(inbox)) as db, db:
+                    db.execute("CREATE TABLE requests(digest TEXT)")
+                expected = {"inbox/requests.sqlite"}
+            recovery.archive(node, "backup", snapshot, anchor)
+            history = record(snapshot / "history.json")
+            self.assertEqual(set(history["files"]), expected)
+            self.assertIsNone(history["witness_files"])
+            recovery.archive(target, "restore", snapshot, anchor)
+            self.assertFalse((target.root / "witness").exists())
+            self.assertFalse((target.root / "exchange.id").exists())
+            self.local_exchange(node)
+            self.assertTrue((node.root / "exchange.id").is_file())
+
+    def test_cold_backup_never_seals_a_missing_or_incomplete_witness_set(self):
+        node = self.make()
+        snapshot = self.backups / "history"
+        cache = node.root / "witness"
+        (node.root / "exchange.id").write_bytes(b"e" * 64)
+
+        def refused(reason):
+            with self.assertRaisesRegex(Blocked, reason):
+                recovery.archive(node, "backup", snapshot, self.anchor)
+            self.assertFalse(snapshot.exists())
+            self.assertFalse(self.anchor.exists())
+            self.assertFalse((node.home / "backup.json").exists())
+
+        refused("witness_unavailable")
+        self.assertFalse(cache.exists())
+        cache.symlink_to(node.root / "missing")
+        refused("external_real_path_required")
+        cache.unlink()
+        cache.mkdir()
+        cache.chmod(0o300)
+        try:
+            refused("witness_unavailable")
+        finally:
+            cache.chmod(0o700)
+        original = os.listdir
+
+        def fail_listing(path):
+            if path == cache:
+                raise OSError("synthetic enumeration failure")
+            return original(path)
+
+        with patch.object(os, "listdir", side_effect=fail_listing):
+            refused("witness_unavailable")
+        for name in ("unknown", "v2-control-absent.json.seen"):
+            (cache / name).write_bytes(b"no original")
+            refused("witness_incomplete")
+            (cache / name).unlink()
+        with patch.object(recovery, "commit_backup", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                recovery.archive(node, "backup", snapshot, self.anchor)
+        cache.rmdir()
+        with self.assertRaisesRegex(Blocked, "witness_unavailable"):
+            recovery.archive(node, "backup", snapshot, self.anchor)
+        self.assertTrue(service.report(node)["backup_in_progress"])
+        self.assertFalse(self.anchor.exists())
+        self.assertFalse(snapshot.exists())
+        cache.mkdir()
+        recovery.archive(node, "backup", snapshot, self.anchor)
+
+    def test_only_a_sealed_empty_witness_set_can_restore_an_empty_directory(self):
+        node, other = self.make(), self.make(label="other")
+        snapshot = self.backups / "history"
+        (node.root / "exchange.id").write_bytes(b"e" * 64)
+        (node.root / "witness").mkdir()
+        recovery.archive(node, "backup", snapshot, self.anchor)
+        manifest = snapshot / "history.json"
+        history = record(manifest)
+        self.assertEqual(history["witness_files"], 0)
+        restored = other.root / "witness"
+        pending = other.home / "recovery.json"
+
+        def restore():
+            return recovery.archive(other, "restore", snapshot, self.anchor)
+
+        # An old manifest cannot prove an empty directory. Even a trusted
+        # digest must not authenticate a malformed count or missing evidence.
+        old = dict(history)
+        del old["witness_files"]
+        for data in (old, *({**old, "witness_files": n} for n in (True, False, 1, -1, "0", None))):
+            save(manifest, data)
+            save(self.anchor, {"latest": recovery.fingerprint(manifest)[1]})
+            with self.assertRaisesRegex(Blocked, "witness_incomplete"):
+                restore()
+            self.assertFalse(restored.exists() or pending.exists())
+        save(manifest, history)
+        with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+            restore()
+        self.assertFalse(restored.exists() or pending.exists())
+        save(self.anchor, {"latest": recovery.fingerprint(manifest)[1]})
+        existing = other.root / "observations"
+        existing.write_text("already used")
+        with self.assertRaisesRegex(Blocked, "restore_requires_fresh_role"):
+            restore()
+        self.assertFalse(restored.exists() or pending.exists())
+        existing.unlink()
+        with patch.object(recovery, "linked", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                restore()
+        self.assertIs(record(pending)["ready"], False)
+        with self.assertRaisesRegex(Blocked, "recovery_incomplete"):
+            recovery.reconcile(other)
+        restored.rmdir()
+        self.assertEqual(restore()["status"], "reconciliation_required")
+        self.assertEqual(restored.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(list(restored.iterdir()), [])
+        self.assertFalse(cycle.connected(other))
+        restored.rmdir()
+        with patch.object(recovery, "bridge", return_value={"status": "reconciled"}) as bridge:
+            with self.assertRaisesRegex(Blocked, "witness_unavailable"):
+                recovery.reconcile(other)
+            bridge.assert_not_called()
+            self.assertFalse(restored.exists())
+            binding = other.home / "checkpoint.json"
+            previous = record(binding)
+            save(binding, {**previous, "latest": "d" * 64})
+            with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+                restore()
+            self.assertFalse(restored.exists())
+            save(binding, previous)
+            restore()
+            recovery.reconcile(other)
+            self.assertFalse(cycle.connected(other))
+            restored.rmdir()
+            with self.assertRaisesRegex(Blocked, "witness_unavailable"):
+                service.enable(other, True)
+            self.assertFalse(restored.exists() or cycle.connected(other))
+
+    def test_control_intent_raw_original_and_listing_stamp_survive_interrupted_restore(self):
+        change = {
+            "digest": self.key,
+            "revision": 1,
+            "action": "pause",
+            "created": 1,
+            "value": 0,
+            "observed": [],
+        }
+        raw = config.encode(change)
+        sha = config.digest(raw)
+        control = f"v2-control-{self.key}-{sha}.json"
+        stamp = control + ".seen"
+        intent = f"v2-intent-{self.key}-1.json"
+        items = {
+            intent: config.encode({"exchange": "e" * 64, "record": change, "sha256": sha}),
+            control: raw,
+            stamp: b"b" * 64,
+        }
+        for i, selected in enumerate(
+            ((intent,), (control,), (intent, control), (intent, control, stamp))
+        ):
+            node, other = self.make(label=f"source-{i}"), self.make(label=f"copy-{i}")
+            snapshot = self.backups / f"history-{i}"
+            anchor = self.anchor.with_name(f"point-{i}")
+            (node.root / "exchange.id").write_bytes(b"e" * 64)
+            cache = node.root / "witness"
+            cache.mkdir()
+            for name in selected:
+                (cache / name).write_bytes(items[name])
+            cache.chmod(0o500)
+            try:
+                recovery.archive(node, "backup", snapshot, anchor)
+            finally:
+                cache.chmod(0o700)
+            manifest = snapshot / "history.json"
+            data = record(manifest)
+            self.assertEqual(data["witness_files"], len(selected))
+            if selected == (control,):
+                # An older checkpoint still authenticates its named originals.
+                del data["witness_files"]
+                save(manifest, data)
+                save(anchor, {"latest": recovery.fingerprint(manifest)[1]})
+            member = snapshot / "state/witness" / selected[-1]
+            member.write_bytes(b"changed")
+            with self.assertRaisesRegex(Blocked, "archive_integrity"):
+                recovery.archive(other, "restore", snapshot, anchor)
+            self.assertFalse((other.root / "exchange.id").exists())
+            self.assertFalse((other.home / "recovery.json").exists())
+            member.write_bytes(items[member.name])
+            original = recovery.transfer
+
+            def interrupt(src, dest):
+                if src == member:
+                    raise OSError("interrupted")
+                original(src, dest)
+
+            with patch.object(recovery, "transfer", side_effect=interrupt):
+                with self.assertRaises(OSError):
+                    recovery.archive(other, "restore", snapshot, anchor)
+            self.assertIs(record(other.home / "recovery.json")["ready"], False)
+            with self.assertRaisesRegex(Blocked, "reconciliation_required"):
+                service.enable(other, True)
+            recovery.archive(other, "restore", snapshot, anchor)
+            restored = other.root / "witness"
+            self.assertEqual(
+                {p.name: p.read_bytes() for p in restored.iterdir()},
+                {name: items[name] for name in selected},
+            )
+            (restored / member.name).unlink()
+            with patch.object(recovery, "bridge") as bridge:
+                with self.assertRaisesRegex(Blocked, "restored_history_changed"):
+                    recovery.reconcile(other)
+                bridge.assert_not_called()
+            self.assertTrue((other.home / "recovery.json").exists())
+
+    def primary_history(self, node, journal="delete"):
+        path = node.projection / "research-v2/requests.sqlite"
+        with closing(sqlite3.connect(path)) as db, db:
+            self.assertEqual(
+                db.execute("PRAGMA journal_mode=" + journal).fetchone(), (journal,)
+            )
+            db.executescript((ROOT / "finance/sql/research-requests.sql").read_text())
+            db.execute(
+                "INSERT INTO requests VALUES(?, 'study', 1, 'synthetic-plan', 10)",
+                (self.key,),
+            )
+            db.execute("INSERT INTO controls VALUES(?, 1, 'pause', 0, 11)", (self.key,))
+            db.execute("INSERT INTO summaries VALUES(?, 1, 'progress')", (self.key,))
+        return path
+
+    def sealed_rejects(self, node, anchor, *, reason="sealed_history_changed"):
+        frozen = (
+            anchor,
+            node.home / "checkpoint.json",
+            node.home / accounting.CHECKPOINT_HISTORY,
+        )
+        before = [p.read_bytes() for p in frozen]
+        next_target = self.backups / "never"
+        with patch.object(service, "qualify") as qualify:
+            with self.assertRaisesRegex(Blocked, reason):
+                service.enable(node, True)
+            qualify.assert_not_called()
+        with self.assertRaisesRegex(Blocked, reason):
+            recovery.resume(node, commit=True)
+        with self.assertRaisesRegex(Blocked, reason):
+            recovery.archive(node, "backup", next_target, anchor)
+        self.assertFalse(next_target.exists())
+        self.assertFalse((node.home / "backup.json").exists())
+        self.assertFalse(cycle.connected(node))
+        self.assertEqual([p.read_bytes() for p in frozen], before)
+
+    def test_sealed_registry_rejects_rollback_and_accepts_appends_and_summary_refresh(
+        self,
+    ):
+        for journal in ("delete", "wal"):
+            node = self.make("publisher", journal)
+            path = self.primary_history(node, journal)
+            anchor = self.anchor.with_name(journal)
+            cold = self.backups / journal
+            recovery.archive(node, "backup", cold, anchor)
+            self.assertNotIn(b"synthetic-plan", (cold / "history.json").read_bytes())
+            with (
+                closing(sqlite3.connect(path)) as db,
+                closing(sqlite3.connect(":memory:")) as saved,
+            ):
+                db.backup(saved)
+                for mutation in (
+                    "DELETE FROM controls",
+                    "UPDATE controls SET action='cancel'",
+                    "UPDATE controls SET created=12",
+                    "UPDATE requests SET canonical='changed-plan'",
+                    "UPDATE requests SET research_id='other'",
+                    "DELETE FROM controls; DELETE FROM summaries; DELETE FROM requests",
+                    "INSERT INTO controls SELECT digest,3,'cancel',0,12 FROM requests",
+                    "INSERT INTO controls SELECT digest,3,'cancel',0,13 FROM requests; "
+                    "INSERT INTO controls SELECT digest,2,'resume',0,12 FROM requests",
+                    "INSERT INTO controls SELECT digest,2,'resume',0,10 FROM requests",
+                    "INSERT INTO controls SELECT digest,2,'cancel',0,12 FROM requests; "
+                    "INSERT INTO controls SELECT digest,3,'resume',0,13 FROM requests",
+                    "INSERT INTO controls VALUES('unknown',1,'cancel',0,12)",
+                ):
+                    with self.subTest(journal=journal, mutation=mutation), db:
+                        db.executescript(mutation)
+                        self.sealed_rejects(node, anchor)
+                    saved.backup(db)
+                with db:
+                    db.execute("UPDATE summaries SET snapshot='refreshed'")
+                recovery.archive(
+                    node, "backup", self.backups / (journal + "-refreshed"), anchor
+                )
+                with db:
+                    db.execute(
+                        "INSERT INTO controls VALUES(?, 2, 'resume', 0, 12)",
+                        (self.key,),
+                    )
+                    db.execute(
+                        "INSERT INTO requests VALUES(?, 'study', 2, 'new', 13)",
+                        ("b" * 64,),
+                    )
+                    db.execute("UPDATE summaries SET revision=2,snapshot='updated'")
+                if journal == "wal":
+                    self.assertEqual(
+                        db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0
+                    )
+                recovery.archive(
+                    node, "backup", self.backups / (journal + "-new"), anchor
+                )
+                saved.backup(db)
+                self.sealed_rejects(node, anchor)
+
+    def test_active_or_coordinated_role_rechecks_history_before_checkpoint_claim(self):
+        node = replace(self.make("publisher"), coordination=self.mkdir("sync"))
+        path = self.primary_history(node)
+        cold = self.backups / "bound"
+        recovery.archive(node, "backup", cold, self.anchor)
+        sealed = record(self.anchor)
+        with locked(node.coordination):
+            with self.assertRaisesRegex(Blocked, "busy"):
+                recovery.resume(node, commit=True)
+            with self.assertRaisesRegex(Blocked, "busy"):
+                recovery.archive(node, "backup", self.backups / "busy", self.anchor)
+        with closing(sqlite3.connect(path)) as peer:
+            peer.execute("BEGIN IMMEDIATE")
+            with self.assertRaisesRegex(Blocked, "history_unavailable"):
+                recovery.resume(node, commit=True)
+            peer.rollback()
+
+            def changed(*args, **kwargs):
+                with peer:
+                    peer.execute("DELETE FROM controls")
+
+            with patch.object(service, "qualify", side_effect=changed):
+                with self.assertRaisesRegex(Blocked, "sealed_history_changed"):
+                    service.enable(node, True)
+            self.assertFalse(cycle.connected(node))
+            self.assertEqual(record(self.anchor), sealed)
+            with peer:
+                peer.execute(
+                    "INSERT INTO controls VALUES(?,1,'pause',0,11)", (self.key,)
+                )
+            recovery.resume(node, commit=True)
+            self.assertIn("active", record(self.anchor))
+            changed()
+            self.sealed_rejects(node, self.anchor)
+
+    def test_sealed_account_and_ledger_cannot_revert_together(self):
+        for role in ("worker", "evaluator"):
+            node = self.make(role, role)
+            ex = self.local_exchange(node)
+            from fertile_finance.runtime.research.ledger import Ledger
+
+            with closing(Ledger(ex, None)):
+                pass
+            if role == "evaluator":
+                inbox = self.primary_history(node)
+            anchor = self.anchor.with_name(role)
+            marker = node.home / "account.json"
+            path = node.root / "charges.sqlite"
+            with (
+                closing(sqlite3.connect(path)) as db,
+                closing(sqlite3.connect(":memory:")) as old,
+                closing(sqlite3.connect(":memory:")) as new,
+            ):
+                node.account(bind=True, runtime=True)
+                empty = record(marker)
+                db.backup(old)
+                with db:
+                    db.execute("INSERT INTO inputs VALUES(1, 20, 1, 19)")
+                    db.execute("INSERT INTO seen VALUES('key',1)")
+                    db.execute("INSERT INTO checks VALUES(1,'key',1,2,'ok')")
+                    for attempt, check_id in ((None, 1), ("id", None)):
+                        proof = accounting.digest(accounting.encode([attempt, check_id, "key", 1, "cpu", 30]))
+                        db.execute("INSERT INTO reservations VALUES(?,?,30,?)", (attempt, check_id, proof))
+                    db.execute(
+                        "INSERT INTO charges VALUES('id','key',1,'cpu',10,'pending_acceptance',0,'e',10,0)"
+                    )
+                    db.execute(
+                        "INSERT INTO outbox VALUES(1,'key','pending',x'1234','hash',0,0,0,'research')"
+                    )
+                    if role == "evaluator":
+                        db.execute("INSERT INTO reveals VALUES('r','c','test','1','2')")
+                node.account(bind=True, runtime=True)
+                latest = record(marker)
+                db.backup(new)
+                recovery.archive(node, "backup", self.backups / role, anchor)
+                old.backup(db)
+                self.sealed_rejects(node, anchor, reason="account_changed")
+                save(marker, empty)
+                node.account(runtime=True, strict=True)
+                self.sealed_rejects(node, anchor)
+                new.backup(db)
+                save(marker, latest)
+                # A matching local marker still cannot replace any immutable record.
+                for table in accounting.HISTORY:
+                    if table == "reveals" and role != "evaluator":
+                        continue
+                    with self.subTest(role=role, table=table):
+                        with db:
+                            db.execute(f"DELETE FROM {table}")
+                        save(marker, empty)
+                        node.account(bind=True, runtime=True)
+                        self.sealed_rejects(node, anchor)
+                        new.backup(db)
+                        save(marker, latest)
+                if role == "evaluator":
+                    with closing(sqlite3.connect(inbox)) as registry, registry:
+                        registry.execute("DELETE FROM controls")
+                    self.sealed_rejects(node, anchor)
+                    with closing(sqlite3.connect(inbox)) as registry, registry:
+                        registry.execute(
+                            "INSERT INTO controls VALUES(?,1,'pause',0,11)", (self.key,)
+                        )
+                # Legitimate retry and settlement need no additional cost or reveal.
+                for step, update in (
+                    ("retry", "UPDATE outbox SET failures=1,after=14"),
+                    (
+                        "settled",
+                        "UPDATE outbox SET sent=1; UPDATE charges SET state='accepted'",
+                    ),
+                ):
+                    with db:
+                        db.executescript(update)
+                    progress = accounting.validate(
+                        path, record(marker), runtime=True, writing=True
+                    )
+                    save(marker, {**record(marker), **progress})
+                    recovery.archive(
+                        node, "backup", self.backups / (role + step), anchor
+                    )
+                    self.assertEqual(
+                        db.execute("SELECT count(*) FROM charges").fetchone(), (1,)
+                    )
+                new.backup(db)
+                save(marker, latest)
+                self.sealed_rejects(node, anchor)
+
+    def test_checkpoint_lock_survives_seal_and_legacy_history_does_not_self_upgrade(
+        self,
+    ):
+        node = self.make("publisher")
+        path = self.primary_history(node, "wal")
+        cold = self.backups / "first"
+        target = self.make("publisher", "other")
+        attempts = []
+
+        def check_locked(name, value):
+            if name == self.anchor:
+                with closing(sqlite3.connect(path, timeout=0)) as writer:
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                        writer.execute("BEGIN IMMEDIATE")
+                attempts.append("seal")
+                if len(attempts) == 1:
+                    raise InterruptedError
+            save(name, value)
+
+        with patch.object(recovery, "save", side_effect=check_locked):
+            with self.assertRaises(InterruptedError):
+                recovery.archive(node, "backup", cold, self.anchor)
+            self.assertTrue((node.home / "backup.json").exists())
+            self.assertFalse(self.anchor.exists())
+            with self.assertRaisesRegex(Blocked, "backup_in_progress"):
+                recovery.resume(node, commit=True)
+            recovery.archive(node, "backup", cold, self.anchor)
+            recovery.resume(node, commit=True)
+        self.assertEqual(len(attempts), 3)
+        newest = self.backups / "new"
+        recovery.archive(node, "backup", newest, self.anchor)
+        manifest = newest / "history.json"
+        history = record(manifest)
+        del history["database_history"]
+        save(manifest, history)
+        legacy = {"latest": recovery.fingerprint(manifest)[1]}
+        save(self.anchor, legacy)
+        save(node.home / accounting.CHECKPOINT_HISTORY, history)
+        save(
+            node.home / "checkpoint.json",
+            {**record(node.home / "checkpoint.json"), **legacy},
+        )
+        self.sealed_rejects(node, self.anchor, reason="checkpoint_history_required")
+        with self.assertRaisesRegex(Blocked, "checkpoint_history_required"):
+            recovery.archive(target, "restore", newest, self.anchor)
+        self.assertFalse((target.home / "recovery.json").exists())
+        self.assertFalse((target.projection / "research-v2/requests.sqlite").exists())
+
+    def test_sealed_history_survives_an_unclean_exit_with_committed_wal(self):
+        node = self.make("publisher")
+        path = self.primary_history(node, "wal")
+        old = self.backups / "first"
+        recovery.archive(node, "backup", old, self.anchor)
+        saved = record(self.anchor)
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                "import os, sqlite3, sys\n"
+                "with sqlite3.connect(sys.argv[1]) as db:\n"
+                "    db.execute(\"INSERT INTO controls SELECT digest,2,'cancel',0,12 FROM requests\")\n"
+                "os._exit(0)",
+                path,
+            ],
+            check=True,
+        )
+        wal = path.with_name(path.name + "-wal")
+        self.assertGreater(wal.stat().st_size, 0)
+        raw = (path.read_bytes(), wal.read_bytes())
+        latest = self.backups / "latest"
+
+        def interrupted(name, value):
+            if name == self.anchor:
+                raise InterruptedError
+            save(name, value)
+
+        with (
+            patch.object(recovery, "save", side_effect=interrupted),
+            self.assertRaises(InterruptedError),
+        ):
+            recovery.archive(node, "backup", latest, self.anchor)
+        self.assertEqual(record(self.anchor), saved)
+        self.assertEqual((path.read_bytes(), wal.read_bytes()), raw)
+        recovery.archive(node, "backup", latest, self.anchor)
+        self.assertNotEqual(record(self.anchor), saved)
+        target = self.make("publisher", "recovered")
+        recovery.archive(target, "restore", latest, self.anchor)
+        with closing(
+            sqlite3.connect(target.projection / "research-v2/requests.sqlite")
+        ) as restored:
+            self.assertEqual(
+                restored.execute(
+                    "SELECT revision,action FROM controls ORDER BY revision"
+                ).fetchall(),
+                [(1, "pause"), (2, "cancel")],
+            )
+
+    def test_coordinated_roles_can_stop_but_not_claim_or_restore_during_seal(self):
+        ctx = multiprocessing.get_context("fork")
+        common = self.mkdir("common-seal")
+        owner = replace(self.make("publisher", "owner"), coordination=common)
+        evaluator = replace(self.replica("original"), coordination=common)
+        replacement = replace(self.replica("replacement"), coordination=common)
+        self.primary_history(owner)
+        self.primary_history(evaluator)
+        anchor = self.mkdir("independent-seal") / "latest"
+        cold = self.backups / "evaluator"
+        recovery.archive(evaluator, "backup", cold, anchor)
+        sealed = anchor.read_bytes()
+        blocked, release = ctx.Event(), ctx.Event()
+
+        def publishing():
+            def pause(path, value):
+                if path == self.anchor:
+                    blocked.set()
+                    if not release.wait(timeout=12):
+                        os._exit(81)
+                save(path, value)
+
+            with patch.object(recovery, "save", side_effect=pause):
+                recovery.archive(owner, "backup", self.backups / "owner", self.anchor)
+
+        child = ctx.Process(target=publishing)
+        child.start()
+        try:
+            self.assertTrue(blocked.wait(timeout=6))
+            self.assertEqual(service.stop(evaluator)["status"], "stopped")
+            with self.assertRaisesRegex(Blocked, "busy"):
+                recovery.resume(evaluator, commit=True)
+            with self.assertRaisesRegex(Blocked, "busy"):
+                recovery.archive(replacement, "restore", cold, anchor)
+            self.assertFalse((replacement.home / "recovery.json").exists())
+            self.assertFalse(
+                (replacement.projection / "research-v2/requests.sqlite").exists()
+            )
+            self.assertEqual(anchor.read_bytes(), sealed)
+        finally:
+            release.set()
+            child.join(timeout=12)
+        self.assertEqual(child.exitcode, 0)
+        recovery.archive(replacement, "restore", cold, anchor)
+        self.assertTrue((replacement.home / "recovery.json").exists())
+        self.assertFalse(cycle.connected(replacement))
+
+    def test_unbound_observer_check_never_creates_accounts_or_permissions(self):
+        node = self.make("observer")
+        (node.root / "observations").write_bytes(b"observation")
+        for grant in node.grants.iterdir():
+            grant.unlink()
+        recovery.archive(node, "backup", self.backups / "observations", self.anchor)
+        original = self.anchor.read_bytes()
+        recovery.resume(node)
+        self.assertEqual(self.anchor.read_bytes(), original)
+        self.assertEqual(list(node.grants.iterdir()), [])
+        self.assertFalse(cycle.connected(node))
+        for path in (
+            node.home / "account.json",
+            node.root / ".account",
+            node.root / "exchange.id",
+            node.root / "charges.sqlite",
+        ):
+            self.assertFalse(path.exists())
+
+    def crash_database(self, path, statement, *, commit=False):
+        # Spill dirty pages in DELETE mode, or leave committed WAL frames.
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                "import os,sqlite3,sys\n"
+                "db=sqlite3.connect(sys.argv[1])\n"
+                "db.execute('PRAGMA cache_size=2')\n"
+                "db.execute('BEGIN IMMEDIATE')\n"
+                "db.execute(sys.argv[2])\n"
+                "if sys.argv[3]=='commit': db.commit()\n"
+                "os._exit(0)",
+                path,
+                statement,
+                "commit" if commit else "abandon",
+            ],
+            check=True,
+        )
+
+    def test_hot_delete_journal_is_recovered_before_first_inbox_or_account_seal(self):
+        for worker in (False, True):
+            with self.subTest(worker=worker):
+                if worker:
+                    role = self.bound_worker("bound")
+                    path = role.root / "charges.sqlite"
+                    statement = "INSERT INTO development_cache VALUES(printf('%.*c',180000,'x'),3,4)"
+                    query = "SELECT count(*) FROM development_cache"
+                else:
+                    role = self.make("publisher")
+                    path = self.primary_history(role)
+                    statement = (
+                        "UPDATE summaries SET snapshot=printf('%.*c',180000,'x')"
+                    )
+                    query = "SELECT snapshot FROM summaries"
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(
+                        db.execute("PRAGMA journal_mode=DELETE").fetchone(), ("delete",)
+                    )
+                    expected = db.execute(query).fetchall()
+                self.crash_database(path, statement)
+                journal = path.with_name(path.name + "-journal")
+                self.assertGreater(journal.stat().st_size, 512)
+                self.assertNotEqual(journal.read_bytes()[:8], bytes(8))
+                destination = self.backups / role.role
+                result = recovery.archive(
+                    role, "backup", destination, self.anchor.with_name(role.role)
+                )
+                self.assertEqual(result["status"], "backed_up")
+                self.assertFalse((role.home / "backup.json").exists())
+                self.assertFalse(journal.exists())
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(db.execute(query).fetchall(), expected)
+                if worker:
+                    role.account(runtime=True, strict=True)
+
+    def interrupted_seal(self, node, latest, anchor):
+        def crash(name, value):
+            if name == anchor:
+                raise InterruptedError
+            save(name, value)
+
+        saved = anchor.read_bytes()
+        with (
+            patch.object(recovery, "save", side_effect=crash),
+            self.assertRaises(InterruptedError),
+        ):
+            recovery.archive(node, "backup", latest, anchor)
+        self.assertEqual(anchor.read_bytes(), saved)
+        self.assertTrue((node.home / "backup.json").exists())
+
+    def test_retry_compares_rows_after_query_checkpoint_or_mode_change(self):
+        for operation in ("select", "truncate", "delete"):
+            with self.subTest(operation=operation):
+                node = self.make("publisher", operation)
+                path = self.primary_history(node, "wal")
+                anchor = self.anchor.with_name(operation)
+                current = self.backups / operation
+                recovery.archive(
+                    node, "backup", self.backups / (operation + "-old"), anchor
+                )
+                self.crash_database(
+                    path,
+                    "INSERT INTO controls SELECT digest,2,'cancel',0,12 FROM requests",
+                    commit=True,
+                )
+                self.assertGreater(path.with_name(path.name + "-wal").stat().st_size, 0)
+                self.interrupted_seal(node, current, anchor)
+                saved = anchor.read_bytes()
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(
+                        db.execute("SELECT count(*) FROM controls").fetchone(), (2,)
+                    )
+                    if operation == "truncate":
+                        self.assertEqual(
+                            db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0],
+                            0,
+                        )
+                    if operation == "delete":
+                        self.assertEqual(
+                            db.execute("PRAGMA journal_mode=DELETE").fetchone(),
+                            ("delete",),
+                        )
+                result = recovery.archive(node, "backup", current, anchor)
+                self.assertEqual(result["status"], "backed_up")
+                self.assertNotEqual(anchor.read_bytes(), saved)
+                self.assertFalse((node.home / "backup.json").exists())
+
+    def test_retry_needs_the_original_files_and_all_committed_state(self):
+        node = self.make("publisher")
+        path = self.primary_history(node)
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("""
+                CREATE TABLE tracking(id INTEGER PRIMARY KEY AUTOINCREMENT, value);
+                CREATE TABLE extra(k TEXT PRIMARY KEY, tag BLOB) WITHOUT ROWID;
+            """)
+            with db:
+                db.execute("INSERT INTO tracking(value) VALUES(?)", (1,))
+                db.execute(
+                    "INSERT INTO extra VALUES(?,?)", ("synthetic", bytes((0, 18)))
+                )
+                db.execute("ANALYZE")
+        recovery.archive(node, "backup", self.backups / "first", self.anchor)
+        saved = self.anchor.read_bytes()
+        latest = self.backups / "latest"
+        self.interrupted_seal(node, latest, self.anchor)
+        pending = node.home / "backup.json"
+        original = record(pending)
+
+        def refused(reason="backup_source_changed"):
+            intent = pending.read_bytes()
+            with self.assertRaisesRegex(Blocked, reason):
+                recovery.archive(node, "backup", latest, self.anchor)
+            self.assertEqual(self.anchor.read_bytes(), saved)
+            self.assertEqual(pending.read_bytes(), intent)
+            self.assertFalse(cycle.connected(node))
+
+        with (
+            closing(sqlite3.connect(path)) as db,
+            closing(sqlite3.connect(":memory:")) as baseline,
+        ):
+            db.backup(baseline)
+            for mutation in (
+                "INSERT INTO controls SELECT digest,2,'cancel',0,12 FROM requests",
+                "UPDATE summaries SET snapshot='progress2'",
+                "DELETE FROM summaries",
+                "INSERT INTO tracking(value) VALUES(1); DELETE FROM tracking WHERE id=2",
+                "UPDATE tracking SET value=1.0",
+                "UPDATE sqlite_stat1 SET stat=stat || ' unordered'",
+                "UPDATE extra SET tag=x'0013'",
+                "ALTER TABLE extra ADD COLUMN another TEXT",
+                "PRAGMA user_version=42",
+            ):
+                with self.subTest(mutation=mutation):
+                    db.executescript(mutation)
+                    refused()
+                    baseline.backup(db)
+        kept = path.with_name("kept.sqlite")
+        path.rename(kept)
+        refused()
+        shutil.copy2(kept, path)
+        self.assertNotEqual(path.stat().st_ino, kept.stat().st_ino)
+        self.assertEqual(path.read_bytes(), kept.read_bytes())
+        refused()
+        kept.replace(path)
+        save(pending, {**original, "source": "f" * 64})
+        refused("backup_history_required")
+        save(pending, original)
+        copy = latest / "inbox/requests.sqlite"
+        exact = copy.read_bytes()
+        copy.write_bytes(exact + bytes(1))
+        refused("archive_integrity")
+        copy.write_bytes(exact)
+        self.assertEqual(
+            recovery.archive(node, "backup", latest, self.anchor)["status"], "backed_up"
+        )
+
+    def test_same_bytes_at_a_new_inode_cannot_enter_the_backup_intent(self):
+        node = self.make("publisher")
+        path = self.primary_history(node)
+        original = path.with_name("original")
+        recovery.archive(node, "backup", self.backups / "prior", self.anchor)
+        saved = self.anchor.read_bytes()
+        latest = self.backups / "latest"
+        copy = recovery.database
+
+        def swap(*args):
+            result = copy(*args)
+            path.rename(original)
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    "import shutil,sys;shutil.copy2(sys.argv[1],sys.argv[2])",
+                    original,
+                    path,
+                ],
+                check=True,
+            )
+            return result
+
+        with patch.object(recovery, "database", side_effect=swap):
+            with self.assertRaisesRegex(Blocked, "backup_source_changed"):
+                recovery.archive(node, "backup", latest, self.anchor)
+        self.assertEqual(path.read_bytes(), original.read_bytes())
+        self.assertNotEqual(path.stat().st_ino, original.stat().st_ino)
+        self.assertEqual(saved, self.anchor.read_bytes())
+        self.assertFalse((node.home / "backup.json").exists())
+        self.assertFalse(latest.exists())
+        original.replace(path)
+        recovery.archive(node, "backup", latest, self.anchor)
+
+    def test_retry_reserves_both_databases_and_checks_cache_and_account_changes(self):
+        node = self.make("evaluator")
+        inbox = self.primary_history(node)
+        exchange = self.local_exchange(node)
+        from fertile_finance.runtime.research.ledger import Ledger
+
+        ledger = node.root / "charges.sqlite"
+        with closing(Ledger(exchange, None)) as instance, instance.db:
+            instance.db.execute("INSERT INTO inputs VALUES(1,20,1,19)")
+        node.account(bind=True, runtime=True)
+        first, latest = self.backups / "old", self.backups / "next"
+        recovery.archive(node, "backup", first, self.anchor)
+        prior = self.anchor.read_bytes()
+        events = []
+
+        def write(name, value):
+            if name in {node.home / "backup.json", self.anchor}:
+                # A different process avoids SQLite's in-process mutexes.
+                for path in (inbox, ledger):
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            "-c",
+                            "import sqlite3,sys\n"
+                            "db=sqlite3.connect(sys.argv[1],timeout=0)\n"
+                            "try: db.execute('BEGIN IMMEDIATE')\n"
+                            "except sqlite3.OperationalError as e:\n"
+                            "    assert e.sqlite_errorcode==sqlite3.SQLITE_BUSY\n"
+                            "else: raise AssertionError\n"
+                            "finally: db.close()",
+                            path,
+                        ],
+                        check=True,
+                    )
+                events.append(name)
+                if name == self.anchor and len(events) == 2:
+                    raise InterruptedError
+            save(name, value)
+
+        with patch.object(recovery, "save", side_effect=write):
+            with self.assertRaises(InterruptedError):
+                recovery.archive(node, "backup", latest, self.anchor)
+            with closing(sqlite3.connect(ledger)) as db:
+                for addition, undo in (
+                    (
+                        "INSERT INTO development_cache VALUES('temporary',5,2)",
+                        "DELETE FROM development_cache",
+                    ),
+                    (
+                        "INSERT INTO inputs VALUES(2,10,3,4)",
+                        "DELETE FROM inputs WHERE id=2",
+                    ),
+                ):
+                    with db:
+                        db.execute(addition)
+                    with self.assertRaisesRegex(Blocked, "backup_source_changed"):
+                        recovery.archive(node, "backup", latest, self.anchor)
+                    self.assertTrue((node.home / "backup.json").exists())
+                    self.assertEqual(prior, self.anchor.read_bytes())
+                    with db:
+                        db.execute(undo)
+            self.assertEqual(
+                recovery.archive(node, "backup", latest, self.anchor)["status"],
+                "backed_up",
+            )
+        self.assertEqual(events, [node.home / "backup.json", self.anchor, self.anchor])
+
     def test_checkpointed_history_backup_restores_only_to_an_empty_role(self):
         role = self.make("evaluator")
+        self.local_exchange(role)
         for path, table in (
             (role.root / "charges.sqlite", "reveals"),
             (role.registry / "research-v2/requests.sqlite", "controls"),
@@ -663,7 +2225,13 @@ class Boundary(unittest.TestCase):
         recovery.archive(role, "backup", second, self.anchor)
         copied = set(record(second / "history.json")["files"])
         self.assertEqual(
-            copied, {"state/charges.sqlite", "state/observations", "inbox/requests.sqlite"}
+            copied,
+            {
+                "state/charges.sqlite",
+                "state/exchange.id",
+                "state/observations",
+                "inbox/requests.sqlite",
+            },
         )
         target = self.make("evaluator", "replacement")
         with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
@@ -671,6 +2239,8 @@ class Boundary(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "fresh_role"):
             recovery.archive(role, "restore", second, self.anchor)
         recovery.archive(target, "restore", second, self.anchor)
+        self.assertTrue((target.root / "witness").is_dir())
+        self.assertEqual(list((target.root / "witness").iterdir()), [])
         for path, table in (
             (target.root / "charges.sqlite", "reveals"),
             (target.registry / "research-v2/requests.sqlite", "controls"),
@@ -708,6 +2278,128 @@ class Boundary(unittest.TestCase):
             },
         )
 
+    def test_timer_revocation_disarms_without_claiming_checkpoint(self):
+        node = self.bound_worker("armed")
+        recovery.archive(node, "backup", self.backups / "timer", self.anchor)
+        before = self.anchor.read_bytes()
+        calls = []
+
+        def manager(action, *args):
+            calls.append(action)
+            if action == "enable":
+                self.allow(node, authorized=False)
+
+        with (
+            patch.object(Path, "home", return_value=self.mkdir("timer-user")),
+            patch.object(service, "systemctl", side_effect=manager),
+            patch.object(cycle, "bridge"),
+            self.assertRaisesRegex(Blocked, "permission"),
+        ):
+            service.enable(node, False)
+        self.assertEqual(calls, ["daemon-reload", "enable", "disable", "stop"])
+        self.assertFalse(cycle.connected(node))
+        self.assertEqual(self.anchor.read_bytes(), before)
+
+    def test_revocation_during_activation_preserves_cold_point(self):
+        for stage in ("connect", "history", "grant"):
+            with self.subTest(stage=stage):
+                node = self.bound_worker(stage)
+                anchor = self.anchor.with_name(stage)
+                recovery.archive(node, "backup", self.backups / stage, anchor)
+                cold = anchor.read_bytes()
+                verify = recovery.verify_history
+                connected = False
+
+                def probe(role, operation, *args, **kwargs):
+                    nonlocal connected
+                    if operation == "connect":
+                        connected = True
+                        if stage == "connect":
+                            self.allow(role, authorized=False)
+                        if stage == "grant":
+                            (role.grants / (self.key + ".json")).unlink()
+
+                def scan(*args, **kwargs):
+                    result = verify(*args, **kwargs)
+                    if connected and stage == "history":
+                        self.allow(node, authorized=False)
+                    return result
+
+                with (
+                    patch.object(cycle, "bridge", side_effect=probe),
+                    patch.object(recovery, "verify_history", side_effect=scan),
+                    self.assertRaisesRegex(Blocked, "missing_grant|permission"),
+                ):
+                    service.enable(node, True)
+                self.assertTrue(connected)
+                self.assertFalse(cycle.connected(node))
+                self.assertEqual(anchor.read_bytes(), cold)
+
+    def test_cold_wal_receipt_uses_rollback_mode_before_spending(self):
+        self.check_delivery_retry("wal")
+
+    def test_no_reconciliation_from_checkpoint_time_alone(self):
+        node = self.bound_worker("legacy")
+        accounting.begin(node, self.key)
+        path = node.root / "charges.sqlite"
+        pending = node.home / "accounting.json"
+        intent = accounting.interrupted(node)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            with db:
+                db.execute("INSERT INTO inputs(reserved,started) VALUES(1,1)")
+        with self.assertRaisesRegex(Blocked, "account_changed"):
+            accounting.audit(node, intent)
+        save(pending, {**intent, "schema": "research-accounting.v2"})
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=DELETE").fetchone(), ("delete",))
+        with self.assertRaisesRegex(Blocked, "account_unsealed"):
+            accounting.audit(node, accounting.interrupted(node))
+        self.assertTrue(pending.exists())
+
+    def test_unmetered_check_retains_first_limit_across_backup(self):
+        node = self.bound_worker("budget")
+        from fertile_finance.runtime.research.ledger import Ledger, reservation_usage
+
+        from fertile_finance.runtime.research.exchange import Exchange
+        from fertile_finance.runtime.research.storage import Local
+
+        ex = Exchange.connect(Local(node.root), node.drive, None)
+        with closing(Ledger(ex, None)) as ledger, ledger.db:
+            ledger.start_check(self.key, 31)
+        node.account(bind=True, runtime=True)
+        destination = self.backups / "verified"
+        recovery.archive(node, "backup", destination, self.anchor)
+        with accounting.readonly(destination / "state/charges.sqlite") as db:
+            self.assertEqual(reservation_usage(db, require_all=True), (31000, 0))
+        recovery.resume(node, commit=True)
+        accounting.begin(node, self.key)
+        with closing(sqlite3.connect(node.root / "charges.sqlite")) as db, db:
+            db.execute("UPDATE reservations SET seconds=5")
+        with self.assertRaisesRegex(Blocked, "account_changed"):
+            accounting.audit(node, accounting.interrupted(node))
+        self.assertTrue((node.home / "accounting.json").exists())
+
+    def test_flush_deadline_follows_real_first_failure_and_clock_changes(self):
+        node, ex, manifest, job = self.queued_exchange("cross-second")
+        from fertile_finance.runtime.research.events import Event
+        from fertile_finance.runtime.research.ledger import Ledger
+
+        now = int(time.time())
+        with closing(Ledger(ex, None)) as ledger:
+            ledger.event(self.key, Event.claim(job, "b" * 32, 0, now, 30, "cpu"))
+            while int(time.time()) == now:
+                time.sleep(0.01)
+            with patch.object(ex.outputs, "put", side_effect=OSError("offline")):
+                self.assertFalse(ledger.flush(manifest, now))
+            due = ledger.db.execute("SELECT after FROM outbox").fetchone()[0]
+            self.assertGreaterEqual(due, now + 3)
+            for clock in (now - 1, due - 1):
+                with patch.object(time, "time", return_value=clock):
+                    self.assertFalse(ledger.flush(manifest, now))
+            with patch.object(time, "time", return_value=due):
+                self.assertTrue(ledger.flush(manifest, now))
+
     def test_startup_interruption_does_not_commit_activation(self):
         node = self.make()
         with patch.object(service, "qualify"):
@@ -744,7 +2436,7 @@ class Boundary(unittest.TestCase):
         )
         from fertile_finance.runtime.research.storage import Local
 
-        node = self.make()
+        node = self.make(ready=False)
         now = int(time.time())
         self.grant(node, expires_at=now + 86400)
         save(node.policy, asdict(replace(fixture_policy(), healthy_samples=2, max_sample_age=60)))
@@ -838,7 +2530,8 @@ class Boundary(unittest.TestCase):
 import os, signal, time
 from pathlib import Path
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
-Path('started').write_text(str(os.getpid()))
+Path('starting').write_text(str(os.getpid()))
+Path('starting').rename('started')
 for _ in range(500):
     if Path('resume').exists():
         Path('uploaded').touch()
@@ -897,6 +2590,7 @@ invoke(SimpleNamespace(home=Path.cwd()),([sys.executable, '-I', '-B', '-c', *sys
 
     def test_spent_checkpoint_cannot_refund_local_charges_or_fork(self):
         original, restored = self.make(), self.make(label="restored")
+        self.local_exchange(original)
         db = original.root / "charges.sqlite"
         with closing(sqlite3.connect(db)) as handle, handle:
             handle.execute("CREATE TABLE charges(id INTEGER)")
@@ -933,6 +2627,7 @@ invoke(SimpleNamespace(home=Path.cwd()),([sys.executable, '-I', '-B', '-c', *sys
 
     def test_lost_or_altered_recovered_ledger_stays_blocked(self):
         original, restored = self.make(), self.make(label="replacement")
+        self.local_exchange(original)
         db = original.root / "charges.sqlite"
         with closing(sqlite3.connect(db)) as handle, handle:
             handle.execute("CREATE TABLE charges(id INTEGER)")
@@ -1132,7 +2827,8 @@ from research_cycle import invoke, subprocess
 start = subprocess.Popen
 def capture(*args, **kwargs):
     child = start(*args, **kwargs)
-    Path("outer").write_text(str(child.pid))
+    Path("starting").write_text(str(child.pid))
+    Path("starting").rename("outer")
     return child
 subprocess.Popen = capture
 invoke(SimpleNamespace(home=Path.cwd()), ([sys.executable, "-I", "-B", "-c", *sys.argv[2:]], {"PATH":os.defpath}), timeout=20, stop=lambda: False)
@@ -1155,7 +2851,9 @@ invoke(SimpleNamespace(home=Path.cwd()), ([sys.executable, "-I", "-B", "-c", *sy
             ready = node.home / "transfer"
             try:
                 limit = time.monotonic() + 7
-                while (not ready.exists() or not ready.read_text()) and time.monotonic() < limit:
+                while (
+                    not ready.exists() or not ready.read_text() or not (node.home / target).exists()
+                ) and time.monotonic() < limit:
                     time.sleep(0.02)
                 self.assertTrue(ready.exists())
                 pid = int(ready.read_text())
@@ -1292,6 +2990,7 @@ print("{}")
 
     def test_closed_wal_database_can_be_backed_up_and_restored(self):
         node, other = self.make(), self.make(label="other")
+        self.local_exchange(node)
         with closing(sqlite3.connect(node.root / "charges.sqlite")) as db, db:
             self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
             db.execute("CREATE TABLE charges(id INTEGER)")
@@ -1458,6 +3157,283 @@ print("{}")
         self.assertFalse((spent.root / ".account").exists())
         self.assertEqual(record(spent.home / "account.json"), original)
 
+    def interrupted_ledger(self, label, *, sealed=False, commit=False):
+        node = self.bound_worker(label)
+        if sealed:
+            anchor = self.anchor.with_name(label)
+            recovery.archive(node, "backup", self.backups / label, anchor)
+            recovery.resume(node, commit=True)
+        with locked(node.root):
+            accounting.begin(node, self.key)
+        path = node.root / "charges.sqlite"
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("delete",))
+            if commit:
+                with db:
+                    db.execute("INSERT INTO inputs(reserved,started) VALUES(8,2)")
+        self.crash_database(
+            path,
+            "INSERT INTO development_cache VALUES(printf('%.*c',180000,'x'),3,4)",
+        )
+        journal = node.root / "charges.sqlite-journal"
+        self.assertGreater(journal.stat().st_size, 512)
+        self.assertNotEqual(journal.read_bytes()[:8], bytes(8))
+        return node
+
+    def test_pending_hot_ledger_recovers_on_service_and_stopped_paths(self):
+        for sealed in (False, True):
+            for operation in ("backup", "doctor", "start", "tick", "reconcile"):
+                with self.subTest(sealed=sealed, operation=operation):
+                    label = f"{operation}-{int(sealed)}"
+                    node = self.interrupted_ledger(label, sealed=sealed)
+                    original = record(node.home / "account.json")
+                    with (
+                        patch.object(cycle, "bridge"),
+                        patch.object(cycle, "select", return_value="idle"),
+                        patch.object(
+                            recovery, "bridge", return_value={"status": "reconciled"}
+                        ),
+                    ):
+                        if operation == "backup":
+                            result = recovery.archive(
+                                node,
+                                operation,
+                                self.backups / (label + "-new"),
+                                self.anchor.with_name(label),
+                            )
+                            self.assertEqual(result["status"], "backed_up")
+                        elif operation == "doctor":
+                            self.assertEqual(cycle.qualify(node)["status"], "ready")
+                        elif operation == "start":
+                            service.enable(node, True)
+                            self.assertTrue(cycle.connected(node))
+                            service.stop(node)
+                        elif operation == "tick":
+                            save(
+                                node.home / "enabled.json",
+                                {
+                                    "enabled": True,
+                                    "mode": "foreground",
+                                    "exchange": cycle.connection(node, self.ids),
+                                },
+                            )
+                            self.assertEqual(cycle.cycle(node)["status"], "idle")
+                            service.stop(node)
+                        else:
+                            self.assertEqual(
+                                recovery.reconcile(node)["status"], "reconciled"
+                            )
+                    self.assertFalse(cycle.connected(node))
+                    self.assertFalse((node.root / "charges.sqlite-journal").exists())
+                    self.assertFalse((node.home / "accounting.json").exists())
+                    self.assertEqual(node.account(runtime=True, strict=True), original)
+                    self.assertEqual(record(node.home / "account.json"), original)
+
+    def test_journal_recovery_requires_intent_identity_locks_and_authority(self):
+        node = self.interrupted_ledger("held", sealed=True)
+        pending = node.home / "accounting.json"
+        account = node.home / "account.json"
+        anchor = self.anchor.with_name("held")
+        ledger = node.root / "charges.sqlite"
+        journal = node.root / "charges.sqlite-journal"
+        original = record(pending)
+        files = [pending, account, anchor, ledger, journal]
+        prior = [p.read_bytes() for p in files]
+
+        def unchanged():
+            self.assertEqual([p.read_bytes() for p in files], prior)
+            self.assertFalse(cycle.connected(node))
+
+        self.assertTrue(service.report(node)["accounting_pending"])
+        with self.assertRaisesRegex(Blocked, "account_changed"):
+            node.account(runtime=True)
+        unchanged()
+        for held in (node.home, node.home / "active", node.root, anchor.parent):
+            with locked(held), self.assertRaisesRegex(Blocked, "busy"):
+                accounting.recover_confirmed(node)
+            unchanged()
+        for cutoff in (False, True, 0, -1, "1", 3.5, original["deadline"] + 1):
+            save(pending, {**original, "rollback_through": cutoff})
+            reason = (
+                "unsupported_number" if type(cutoff) is float else "account_unsealed"
+            )
+            with self.assertRaisesRegex(Blocked, reason):
+                accounting.recover_confirmed(node)
+            save(pending, original)
+            unchanged()
+        active = record(anchor)
+        save(anchor, {"latest": active["latest"]})
+        with self.assertRaisesRegex(Blocked, "checkpoint_mismatch"):
+            accounting.recover_confirmed(node)
+        save(anchor, active)
+        unchanged()
+        other = ledger.with_name("copy.sqlite")
+        ledger.rename(other)
+        shutil.copy2(other, ledger)
+        with self.assertRaisesRegex(Blocked, "account_changed"):
+            accounting.recover_confirmed(node)
+        other.replace(ledger)
+        unchanged()
+        self.allow(node, authorized=False)
+        with self.assertRaisesRegex(Blocked, "permission"):
+            recovery.reconcile(node)
+        unchanged()
+        self.allow(node)
+        with patch.object(accounting, "save", return_value=None):
+            with self.assertRaisesRegex(Blocked, "account_unsealed"):
+                accounting.recover_confirmed(node)
+        unchanged()
+        accounting.recover_confirmed(node)
+        self.assertFalse(pending.exists())
+
+    def test_hot_ledger_crashes_keep_the_original_time_limit_across_recovery(self):
+        node = self.interrupted_ledger("cutoff", sealed=True)
+        pending, ledger = node.home / "accounting.json", node.root / "charges.sqlite"
+        journal = node.root / "charges.sqlite-journal"
+        original = record(pending)
+        prior = record(node.home / "account.json")
+        limit = original["started"]
+        os.utime(ledger, (limit, limit))
+        ctx = multiprocessing.get_context("fork")
+
+        def interrupt(point):
+            def save_then_exit(path, value):
+                save(path, value)
+                if path == pending and (point == "before" or "after" in value):
+                    os._exit(77)
+
+            def recover():
+                if point == "recovered":
+                    with patch.object(
+                        accounting, "commit", side_effect=lambda *_: os._exit(77)
+                    ):
+                        accounting.recover_confirmed(node)
+                with patch.object(accounting, "save", side_effect=save_then_exit):
+                    accounting.recover_confirmed(node)
+
+            proc = ctx.Process(target=recover)
+            proc.start()
+            proc.join(timeout=10)
+            self.assertEqual(proc.exitcode, 77)
+
+        interrupt("before")
+        self.assertEqual(record(pending), {**original, "rollback_through": limit})
+        self.assertTrue(journal.exists())
+        # A crash after sealing the limit must never give a delayed replay
+        # more evidence, even when the source mtime also advanced.
+        later = original["deadline"] + 100
+        os.utime(ledger, (later, later))
+        with patch.object(time, "time", return_value=later):
+            interrupt("recovered")
+            self.assertFalse(journal.exists())
+            self.assertEqual(record(pending), {**original, "rollback_through": limit})
+            self.assertEqual(record(node.home / "account.json"), prior)
+            interrupt("after")
+            self.assertFalse(journal.exists())
+            sealed = accounting.interrupted(node)
+            self.assertEqual(sealed["rollback_through"], limit)
+            self.assertEqual(sealed["after"], original["before"])
+            os.utime(ledger, (later, later))
+            self.assertEqual(accounting.written_by(ledger, sealed), limit)
+            accounting.recover_confirmed(node)
+        self.assertFalse(pending.exists())
+        self.assertEqual(node.account(runtime=True, strict=True), prior)
+
+    def test_live_ledger_writer_keeps_its_intent_and_rollback_journal(self):
+        node = self.bound_worker("live")
+        with locked(node.root):
+            accounting.begin(node, self.key)
+        ledger = node.root / "charges.sqlite"
+        pending = node.home / "accounting.json"
+        original = pending.read_bytes()
+        with closing(sqlite3.connect(ledger)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE inputs SET transferred=4")
+            journal = node.root / "charges.sqlite-journal"
+            before = journal.read_bytes()
+            with self.assertRaisesRegex(Blocked, "history_unavailable"):
+                accounting.recover_confirmed(node)
+            self.assertEqual(journal.read_bytes(), before)
+            self.assertEqual(pending.read_bytes(), original)
+            self.assertFalse(cycle.connected(node))
+            writer.rollback()
+        accounting.recover_confirmed(node)
+        self.assertFalse(pending.exists())
+
+    def test_rollback_cannot_make_an_early_delivery_retry_valid(self):
+        node, ex, manifest, job = self.queued_exchange("early-hot")
+        from fertile_finance.runtime.research.events import Event
+        from fertile_finance.runtime.research.ledger import Ledger
+
+        now = int(time.time())
+        with (
+            patch.object(time, "time", return_value=now),
+            closing(Ledger(ex, None)) as ledger,
+            patch.object(ex.outputs, "put", side_effect=OSError("offline")),
+        ):
+            ledger.event(self.key, Event.claim(job, "b" * 32, 0, now, 30, "cpu"))
+            self.assertFalse(ledger.flush(manifest, now))
+        node.account(bind=True, runtime=True)
+        prior = record(node.home / "account.json")
+        with locked(node.root), patch.object(time, "time", return_value=now):
+            accounting.begin(node, self.key)
+        path = node.root / "charges.sqlite"
+        with closing(sqlite3.connect(path)) as writer, writer:
+            writer.execute(
+                "UPDATE outbox SET failures=2,after=? WHERE id=1", (now + 6,)
+            )
+        self.crash_database(
+            path,
+            "INSERT INTO development_cache VALUES(printf('%.*c',180000,'x'),3,4)",
+        )
+        os.utime(path, (now, now))
+        later = now + 10
+        with patch.object(time, "time", return_value=later):
+            with self.assertRaisesRegex(Blocked, "account_unsealed"):
+                accounting.recover_confirmed(node)
+            intent = accounting.interrupted(node)
+            self.assertEqual(intent["rollback_through"], now)
+            # A later file timestamp alone would accept the alleged retry.
+            os.utime(path, (later, later))
+            with accounting.readonly(path) as db:
+                self.assertEqual(
+                    accounting.deliveries(db, prior["history"], intent, later), {}
+                )
+            with patch.object(recovery, "bridge") as bridge:
+                with self.assertRaisesRegex(Blocked, "account_changed"):
+                    recovery.reconcile(node)
+                bridge.assert_not_called()
+        self.assertEqual(accounting.interrupted(node), intent)
+        self.assertEqual(record(node.home / "account.json"), prior)
+        self.assertFalse(cycle.connected(node))
+
+    def test_hot_ledger_committed_cost_still_requires_independent_reconciliation(self):
+        node = self.interrupted_ledger("changed", sealed=True, commit=True)
+        pending, account = node.home / "accounting.json", node.home / "account.json"
+        anchor = self.anchor.with_name("changed")
+        known = account.read_bytes(), anchor.read_bytes()
+        prior = record(pending)
+        for _ in range(2):
+            with self.assertRaisesRegex(Blocked, "account_unsealed"):
+                recovery.archive(node, "backup", self.backups / "next", anchor)
+            self.assertTrue(pending.exists())
+            self.assertFalse((self.backups / "next").exists())
+            self.assertEqual((account.read_bytes(), anchor.read_bytes()), known)
+        self.assertFalse((node.root / "charges.sqlite-journal").exists())
+        intent = record(pending)
+        self.assertGreater(intent.pop("rollback_through"), 0)
+        self.assertEqual(intent, prior)
+        with patch.object(recovery, "bridge", side_effect=Blocked("audit_conflict")):
+            with self.assertRaisesRegex(Blocked, "audit_conflict"):
+                recovery.reconcile(node)
+        self.assertTrue(pending.exists())
+        self.assertEqual((account.read_bytes(), anchor.read_bytes()), known)
+        with patch.object(recovery, "bridge", return_value={"status": "reconciled"}):
+            self.assertEqual(recovery.reconcile(node)["status"], "reconciled")
+        self.assertFalse(pending.exists())
+        self.assertEqual(record(account)["history"]["inputs"][0], 2)
+        self.assertFalse(cycle.connected(node))
+
     def test_exact_accounting_crash_replays_under_all_custody_locks(self):
         ctx = multiprocessing.get_context("fork")
         for phase in ("before_launch", "after_outcome", "after_summary", "before_unlink"):
@@ -1541,6 +3517,8 @@ print("{}")
 
     def test_unconfirmed_costs_require_stopped_reconciliation_and_previous_history(self):
         node = self.bound_worker("worker")
+        witness = node.root / "witness/v2-control-pause.json"
+        witness.write_bytes(b"confirmed")
         snapshot = self.backups / "snapshot"
         recovery.archive(node, "backup", snapshot, self.anchor)
         recovery.resume(node, commit=True)
@@ -1561,6 +3539,13 @@ print("{}")
                 recovery.reconcile(node)
             bridge.assert_not_called()
         self.allow(node)
+        witness.unlink()
+        with patch.object(recovery, "bridge") as bridge:
+            with self.assertRaisesRegex(Blocked, "sealed_history_changed"):
+                recovery.reconcile(node)
+            bridge.assert_not_called()
+        self.assertTrue(pending.exists())
+        witness.write_bytes(b"confirmed")
         with patch.object(recovery, "bridge", side_effect=Blocked("audit_conflict")):
             with self.assertRaisesRegex(Blocked, "audit_conflict"):
                 recovery.reconcile(node)
@@ -1651,6 +3636,116 @@ print("{}")
             with self.subTest(point=point):
                 self.check_delivery_retry(point)
 
+    def test_old_receipt_cannot_settle_before_the_persisted_retry_time(self):
+        for hot in (False, True):
+            for count in (1, 2):
+                for offset in (-2, -1, 0, 1):
+                    with self.subTest(hot=hot, count=count, offset=offset):
+                        self.check_old_receipt_time(hot, count, offset)
+            with self.subTest(hot=hot, missing=True):
+                self.check_old_receipt_time(hot, 1, 0, missing=True)
+
+    def check_old_receipt_time(self, hot, count, offset, *, missing=False):
+        node, ex, manifest, job = self.queued_exchange(
+            f"sent-{int(hot)}-{count}-{offset}-{int(missing)}"
+        )
+        from fertile_finance.runtime.research.events import Event, View
+        from fertile_finance.runtime.research.ledger import Ledger
+
+        stamp = int(time.time()) - 10
+        claim = Event.claim(job, "b" * 32, 0, stamp, 30, "cpu")
+        path = node.root / "charges.sqlite"
+        account = node.home / "account.json"
+        pending = node.home / "accounting.json"
+        remote = ex.outputs
+        put = remote.put
+
+        def lost(name, payload):
+            put(name, payload)
+            raise OSError("reply lost")
+
+        with locked(node.root), patch.object(time, "time", return_value=stamp):
+            accounting.begin(node, self.key)
+            with closing(Ledger(ex, None)) as ledger:
+                ledger.event(self.key, claim)
+                with patch.object(remote, "put", side_effect=lost):
+                    self.assertFalse(ledger.flush(manifest, stamp))
+                if count == 2:
+                    ledger.event(self.key, claim.step("yielded", stamp))
+            accounting.commit(
+                node, accounting.interrupted(node), node.account(runtime=True)
+            )
+        before = account.read_bytes()
+        due = stamp + 2
+        through = due + offset
+        early = through < due
+        start = min(through, due - 1)
+        with locked(node.root), patch.object(time, "time", return_value=start):
+            accounting.begin(node, self.key)
+            self.assertEqual(accounting.interrupted(node)["pending"], [1, 1, due])
+            with closing(Ledger(ex, None)) as ledger:
+                self.assertFalse(ledger.flush(manifest, start))
+                self.assertEqual(ledger.pending(self.key), count)
+        if early:
+            # Simulate an unsupported local success while the real original
+            # is already visible. No envelope, retry count or deadline changes.
+            with closing(sqlite3.connect(path)) as db, db:
+                self.assertEqual(
+                    db.execute("UPDATE outbox SET sent=1 WHERE id=1").rowcount, 1
+                )
+        else:
+            with (
+                patch.object(time, "time", return_value=through),
+                closing(Ledger(ex, None)) as ledger,
+            ):
+                self.assertTrue(ledger.flush(manifest, through))
+                self.assertEqual(ledger.pending(self.key), 0)
+        if missing:
+            (remote.root / f"v2-event-{self.key}-{claim.key}.json").unlink()
+        if hot:
+            self.crash_database(
+                path,
+                "INSERT INTO development_cache VALUES(printf('%.*c',180000,'x'),3,4)",
+            )
+        os.utime(path, (through, through))
+        with self.assertRaisesRegex(Blocked, "account_unsealed"):
+            accounting.recover_confirmed(node)
+        intent = accounting.interrupted(node)
+        self.assertEqual(accounting.written_by(path, intent), through)
+        if hot:
+            self.assertEqual(intent["rollback_through"], through)
+        originals = {p.name: p.read_bytes() for p in remote.root.iterdir()}
+
+        def operation(role, name):
+            return research_bridge.reconcile(role, ex) if name == "reconcile" else {}
+
+        with (
+            patch.object(View, "read", return_value=SimpleNamespace(status="queued")),
+            patch.object(recovery, "bridge", side_effect=operation) as bridge,
+            patch.object(
+                remote, "put", side_effect=AssertionError("unexpected upload")
+            ),
+        ):
+            if early or missing:
+                with self.assertRaisesRegex(
+                    Blocked, "account_changed" if early else "audit_conflict"
+                ):
+                    recovery.reconcile(node)
+                if early:
+                    bridge.assert_not_called()
+                self.assertEqual(account.read_bytes(), before)
+                self.assertEqual(record(pending), intent)
+            else:
+                self.assertEqual(recovery.reconcile(node)["status"], "reconciled")
+                self.assertEqual(
+                    record(account), node.account(runtime=True, strict=True)
+                )
+                self.assertFalse(pending.exists())
+        self.assertEqual(
+            {p.name: p.read_bytes() for p in remote.root.iterdir()}, originals
+        )
+        self.assertFalse(cycle.connected(node))
+
     def test_pending_delivery_cannot_skip_a_record_or_change_another_request(self):
         node = self.bound_worker("queued")
         from fertile_finance.runtime.research.events import Event, Job
@@ -1679,26 +3774,38 @@ print("{}")
             bridge.assert_not_called()
 
     def queued_exchange(self, label):
-        node = self.bound_worker(label)
-        from fertile_finance.core.study_request import Directive
+        sys.path.insert(0, str(ROOT / "finance/python"))
+        self.addCleanup(sys.path.pop, 0)
+        from fertile_finance.core.study_request import Directive, example
         from fertile_finance.runtime.research.events import Job
+        from fertile_finance.runtime.research.exchange import Release
+        from fertile_finance.runtime.research.publish import prepare
         from fertile_finance.runtime.research.storage import Local
 
-        self.grant(node, snapshot="synthetic")
-        request = SimpleNamespace(
-            key=self.key, snapshot="synthetic", expires_at=int(time.time()) + 600
+        # A pending acceptance must pass the same worker check as a new
+        # delivery. Preserve this fixture's two attempts and 30-second lease.
+        request = replace(
+            example(int(time.time()) + 600), lookbacks=(2,), trials=1, batch_size=1, retries=0
         )
-        job = Job("e" * 64, 1, "d" * 64, 2, "candidate", "f" * 64)
-        manifest = SimpleNamespace(
-            key=job.release, request=request, plan=SimpleNamespace(attempt_seconds=30)
-        )
+        plan = prepare(
+            lookbacks=request.lookbacks,
+            retries=request.retries,
+            attempt_seconds=30,
+            expires_at=request.expires_at,
+        ).plan
+        request.bind(plan)
+        manifest = Release.local(request, plan)
+        self.key = request.key
+        node = self.bound_worker(label)
+        self.grant(node, snapshot=request.snapshot)
+        job = Job(manifest.key, 1, "d" * 64, 2, "candidate", "f" * 64)
         ex = SimpleNamespace(
             state=Local(node.root),
             inputs=SimpleNamespace(),
             outputs=Local(self.base / (label + "-remote")),
             authorized=Mock(return_value=nullcontext()),
             manifests=Mock(return_value={self.key: manifest}),
-            directive=Mock(return_value=Directive(0, "active", 1, 2, ())),
+            directive=Mock(return_value=Directive.replay(request, [])),
         )
         return node, ex, manifest, job
 
@@ -2008,6 +4115,7 @@ print("{}")
         node, ex, manifest, job = self.queued_exchange(case)
         from fertile_finance.core.study_request import Control, Directive
         from fertile_finance.runtime.research.events import Event, View
+        from fertile_finance.runtime.research.exchange import Conflict
         from fertile_finance.runtime.research.ledger import Ledger
 
         now = int(time.time())
@@ -2027,13 +4135,28 @@ print("{}")
         node.account(bind=True, runtime=True)
         active = ex.directive.return_value
         change = Control(1, "pause", 0, now)
-        paused = Directive(1, "paused", 1, 2, (change,))
+        paused = Directive.replay(manifest.request, [change])
         if case == "pause":
             ex.directive.return_value = paused
 
         def retry():
             with closing(Ledger(ex, None)) as ledger:
+                db = node.root / "charges.sqlite"
+                before = db.read_bytes()
+                with self.assertRaises(Conflict):
+                    ledger.flush(replace(manifest, engine="0" * 64), int(time.time()))
+                ex.directive.assert_not_called()
+                with patch.object(
+                    ex, "directive", side_effect=Conflict("unconfirmed")
+                ) as unsettled:
+                    with self.assertRaises(Conflict):
+                        ledger.flush(manifest, int(time.time()))
+                    unsettled.assert_called_once_with(manifest.request, require_settled=True)
+                self.assertEqual(db.read_bytes(), before)
+                self.assertEqual(ledger.pending(self.key), 1)
+                self.assertIsNone(ex.outputs.get(f"v2-event-{self.key}-{event.key}.json"))
                 self.assertTrue(ledger.flush(manifest, int(time.time())))
+                ex.directive.assert_called_once_with(manifest.request, require_settled=True)
 
         original = self.check_interrupted_delivery(
             node,
@@ -2088,27 +4211,12 @@ print("{}")
         self.assertFalse(service.report(node)["accounting_pending"])
 
     def check_delivery_retry(self, point):
-        node = self.bound_worker(point)
-        from fertile_finance.runtime.research.events import Event, Job, View
+        node, ex, manifest, job = self.queued_exchange(point)
+        from fertile_finance.runtime.research.events import Event, View
         from fertile_finance.runtime.research.ledger import Ledger
-        from fertile_finance.runtime.research.storage import Local
 
         now = int(time.time())
-        self.grant(node, snapshot="synthetic")
-        request = SimpleNamespace(key=self.key, snapshot="synthetic", expires_at=now + 600)
-        job = Job("e" * 64, 1, "d" * 64, 2, "candidate", "f" * 64)
-        manifest = SimpleNamespace(
-            key=job.release, request=request, plan=SimpleNamespace(attempt_seconds=30)
-        )
-        remote = Local(self.base / (point + "-remote"))
-        ex = SimpleNamespace(
-            state=Local(node.root),
-            inputs=SimpleNamespace(),
-            outputs=remote,
-            authorized=Mock(return_value=nullcontext()),
-            manifests=Mock(return_value={self.key: manifest}),
-            directive=Mock(return_value=SimpleNamespace(revision=0)),
-        )
+        remote = ex.outputs
         event = Event.claim(job, "b" * 32, 0, now, 30, "cpu")
         accounting.begin(node, self.key)
         with closing(Ledger(ex, None)) as ledger:
@@ -2139,11 +4247,28 @@ print("{}")
         snapshot = {p.name: p.read_bytes() for p in remote.root.iterdir()}
         self.assertEqual(len(snapshot), 4 if point == "acceptance" else 1)
 
+        if point == "wal":
+            with closing(sqlite3.connect(node.root / "charges.sqlite")) as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            recovery.archive(node, "backup", self.backups / point, self.anchor)
+            recovery.resume(node, commit=True)
+
+        # Wait for the actual retry instant. Supplying a future clock only
+        # to Finance cannot move the SQLite commit timestamp into the future.
+        remaining = retry - time.time()
+        if remaining > 0:
+            time.sleep(remaining)
+        self.assertGreaterEqual(int(time.time()), retry)
+
         def replay():
             os.chdir(node.home)
             process.accounting(begin=True, key=self.key)
             with closing(Ledger(ex, None)) as ledger:
+                assert ledger.db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
                 assert ledger.flush(manifest, max(now, retry))
+                if point == "acceptance":
+                    # An existing matching receipt needs no new dispatch.
+                    ex.directive.assert_not_called()
             if point == "after_summary":
 
                 def saving(path, value):
@@ -2197,8 +4322,12 @@ print("{}")
                 for sql in mutations:
                     with closing(sqlite3.connect(db)) as handle, handle:
                         handle.execute(sql)
-                    with self.assertRaisesRegex(Blocked, "account_changed"):
-                        recovery.reconcile(node)
+                    if point == "wal" and ("failures=" in sql or "after=" in sql or "state=" in sql):
+                        with self.assertRaisesRegex(Blocked, "sealed_history_changed"):
+                            recovery.reconcile(node)
+                    else:
+                        with self.assertRaisesRegex(Blocked, "account_changed"):
+                            recovery.reconcile(node)
                     self.assertTrue(service.report(node)["accounting_pending"])
                     self.assertEqual(record(node.home / "account.json"), confirmed)
                     db.write_bytes(original)
