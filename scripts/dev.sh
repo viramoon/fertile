@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Justfile 与未安装 just 的新机器共用此入口。安装不切换发布，也不启动服务。
+# 开发机安装、构建与检查。安装不切换发布，也不启动服务。
 set -Eeuo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$repo"
@@ -8,7 +8,7 @@ source scripts/runtime-root.sh
 
 usage() {
   cat <<'HELP'
-用法：bash scripts/dev.sh <命令>
+用法：./scripts/dev.sh <命令>
   doctor [all|finance|frontend|colab|research-node]  只读检查所选环境
   setup                           安装全栈开发依赖
   setup-finance                   安装回测和研究依赖
@@ -16,6 +16,9 @@ usage() {
   setup-colab                     只安装 Colab 研究控制端，不登录 Google
   setup-frontend                  安装前端依赖
   build [--ref SHA] [--stage-only] 按总仓提交构建，默认切换 current
+  test | check-all                依次运行以下五组检查，汇总失败状态
+  check-frontend | check-web | check-finance
+  check-scripts | check-contracts
 HELP
 }
 fail() { printf 'dev: %s\n' "$*" >&2; exit 1; }
@@ -28,8 +31,69 @@ outside_checkout() {
     fail "$2 必须指向源码工作树之外的独立目录"
 }
 
-case "${1:-}" in
-  -h|--help) usage; exit 0 ;;
+# 只检查当前工作树，保留开发分支和未提交的文件。
+check_checkout() {
+  local module=$1 prefix commit
+  prefix=$(git -C "$module" rev-parse --show-prefix) && [[ -z $prefix ]] ||
+    fail "请先初始化 $module 子模块"
+  commit=$(git -C "$module" rev-parse --verify HEAD)
+  printf '%s HEAD %s\n' "$module" "$commit"
+  cd "$module"
+}
+
+case ${1:-} in
+  ""|-h|--help) usage; exit 0 ;;
+  test|check-all|check-frontend|check-web|check-finance|check-scripts|check-contracts)
+    [[ $# == 1 ]] || { usage >&2; exit 2; }
+    status=0
+    case $1 in
+      test|check-all)
+        for check in check-frontend check-web check-finance check-scripts check-contracts; do
+          bash scripts/dev.sh "$check" || status=1
+        done ;;
+      check-frontend)
+        check_checkout frontend
+        pnpm typecheck
+        pnpm lint
+        pnpm test
+        pnpm build ;;
+      check-web)
+        check_checkout web
+        cargo fmt --all -- --check
+        export SQLX_OFFLINE=true
+        cargo clippy --workspace --locked --all-targets -- -D warnings
+        cargo test --workspace --locked --test finance_client_wire --test quality_publish
+        cargo test --workspace --locked --doc ;;
+      check-finance)
+        check_checkout finance
+        test_root=$(mktemp -d)
+        trap 'rm -rf -- "$test_root"' EXIT
+        mkdir "$test_root/data" "$test_root/research"
+        export FERTILE_DATA_ROOT="$test_root/data" FERTILE_RESEARCH_ROOT="$test_root/research"
+        FINANCE_STRATEGY_BIN=${FINANCE_STRATEGY_BIN:-$(realpath -m "${CARGO_TARGET_DIR:-target}/debug/finance-strategy")}
+        export FINANCE_STRATEGY_BIN
+        python_executable=${FERTILE_FINANCE_CHECK_PYTHON:-python}
+        cargo build --workspace --locked || status=1
+        cargo test --workspace --locked || status=1
+        cargo clippy --workspace --locked --all-targets -- -D warnings || status=1
+        PYTHONPATH=python "$python_executable" -B -m unittest discover -s tests -v || status=1
+        if [[ -f scripts/check_python_static.py ]]; then
+          ruff check --no-cache || status=1
+          "$python_executable" -B scripts/check_python_static.py format || status=1
+          "$python_executable" -B scripts/check_python_static.py types --pythonpath "$(command -v "$python_executable")" || status=1
+        else
+          echo 'Finance 检出尚无独立静态检查基线，直接检查全部文件。'
+          ruff check --no-cache --config ../scripts/ruff.toml python tests scripts || status=1
+          ruff format --no-cache --config ../scripts/ruff.toml --check python tests scripts || status=1
+          PYTHONPATH=python pyright --pythonpath "$(command -v "$python_executable")" --pythonversion 3.12 python tests scripts || status=1
+        fi ;;
+      check-scripts)
+        python -B scripts/check_python_static.py ;;
+      check-contracts)
+        bash scripts/contract-diff.sh || status=1
+        bash tests/contract-drift.sh || status=1 ;;
+    esac
+    exit "$status" ;;
   doctor)
     scope=${2-all}
     [[ $# -le 2 && $scope =~ ^(all|finance|frontend|colab|research-node)$ ]] || { usage >&2; exit 2; } ;;

@@ -4,15 +4,15 @@
 
 ## 安装开发依赖
 
-在总仓根目录运行。本节的安装、诊断和构建命令都支持 `bash scripts/dev.sh <命令>` 和 `just <命令>` 两种写法。新机器可先用 Bash，已有 just 时直接运行 `just` 查看命令列表。以只做前端开发为例，按以下步骤安装并检查。
+在总仓根目录运行 `./scripts/dev.sh` 查看命令列表。以只做前端开发为例，按以下步骤安装并检查。
 
 ```bash
 git clone https://github.com/viramoon/fertile.git
 cd fertile
 export FERTILE_ROOT="$HOME/fertile-dev"
-bash scripts/dev.sh setup-frontend
+./scripts/dev.sh setup-frontend
 source "$FERTILE_ROOT/frontend-env.sh"
-bash scripts/dev.sh doctor frontend
+./scripts/dev.sh doctor frontend
 (cd frontend && pnpm dev)
 ```
 
@@ -34,7 +34,7 @@ bash scripts/dev.sh doctor frontend
 
 首次编译 Nautilus 建议预留至少 40 GiB 可用磁盘与 8 GiB 内存，完整构建还需要 Web 和前端的产物空间。`setup-finance` 在同一根已有 `env.sh` 时复用完整工具链。独立研究工具默认位于 `$FERTILE_ROOT/tools/research`，构建与 wheel 缓存默认位于 `$FERTILE_ROOT/cache/finance`，分别支持 `FINANCE_RESEARCH_TOOLCHAIN_ROOT` 和 `FINANCE_BUILD_ROOT` 覆盖。研究依赖通过 `uv sync --locked --only-group research --inexact` 同步，保留从源码安装的 Nautilus。
 
-`just doctor` 检查全栈开发环境。`just doctor frontend` 和 `just doctor finance` 只检查对应范围。诊断可在安装前和安装后运行，无需提前加载环境文件。它读取选定目录下的工具版本、子模块、目录权限、系统包和资源信息，不拉取代码、不执行安装、不读取实例密钥。新机器缺少依赖时退出码为 1，按提示准备后重跑。仅有提醒时退出码为 0，例如可用空间低于首次编译建议或尚未准备契约检查工具。Bash 入口的参数错误返回 2。
+`./scripts/dev.sh doctor` 检查全栈开发环境。`./scripts/dev.sh doctor frontend` 和 `./scripts/dev.sh doctor finance` 只检查对应范围。诊断可在安装前和安装后运行，无需提前加载环境文件。它读取选定目录下的工具版本、子模块、目录权限、系统包和资源信息，不拉取代码、不执行安装、不读取实例密钥。新机器缺少依赖时退出码为 1，按提示准备后重跑。仅有提醒时退出码为 0，例如可用空间低于首次编译建议或尚未准备契约检查工具。Bash 入口的参数错误返回 2。
 
 ### Colab 研究控制端
 
@@ -42,12 +42,12 @@ bash scripts/dev.sh doctor frontend
 
 ```bash
 export FERTILE_ROOT="$HOME/fertile-colab"
-just setup-colab
-just doctor colab
+./scripts/dev.sh setup-colab
+./scripts/dev.sh doctor colab
 source "$FERTILE_ROOT/colab-env.sh"
 ```
 
-没有 just 时，改用 `bash scripts/dev.sh setup-colab` 和 `bash scripts/dev.sh doctor colab`。安装只初始化缺失的 finance。若本地已有旧版、缺少 `research_runner.py`，先检查 `git -C finance status`，保存本地工作，确认可以切换检出后用 `git submodule update --init --checkout -- finance` 对齐总仓。无需递归拉取 Nautilus。
+安装只初始化缺失的 finance。若本地已有旧版、缺少 `research_runner.py`，先检查 `git -C finance status`，保存本地工作，确认可以切换检出后用 `git submodule update --init --checkout -- finance` 对齐总仓。无需递归拉取 Nautilus。
 
 默认的 `setup`、`setup-finance` 和 `doctor` 不包含 Colab。控制端使用独立的 `tools/colab` 和 `cache/colab`，沿用总仓 Python 和 uv 版本。即使已加载全栈环境，也会在控制端自身的目录查找受管解释器。安装校验 uv 和 rclone 的发布包摘要，按[独立锁文件](../scripts/requirements-colab.txt)校验并同步官方 CLI 的虚拟环境。重复运行可修复缺失的入口或依赖。加载环境文件只设置当前 Shell 的安装根和工具路径。切换回全栈开发时可在新终端加载原开发环境。
 
@@ -73,13 +73,13 @@ source "$FERTILE_ROOT/colab-env.sh"
 
 ### 构建与启动
 
-全栈开发机完成 `just setup` 后，按提示加载 `dev-env.sh`。`just build` 调用 `scripts/fertile build`，按总仓提交固定的子模块版本构建，默认切换该实例的 `current`。它不会把各工作树的未提交修改打入发布包。只验证构建、保留原有 `current` 时用 `just build --stage-only`，可同时传 `--ref <提交>`。部署与启动见[普通服务器部署](../deploy/linux-server.md)和[构建流程](../deploy/build.md)。
+全栈开发机完成 `./scripts/dev.sh setup` 后，按提示加载 `dev-env.sh`。`./scripts/dev.sh build` 调用 `scripts/fertile build`，按总仓提交固定的子模块版本构建，默认切换该实例的 `current`。它不会把各工作树的未提交修改打入发布包。只验证构建、保留原有 `current` 时用 `./scripts/dev.sh build --stage-only`，可同时传 `--ref <提交>`。部署与启动见[普通服务器部署](../deploy/linux-server.md)和[构建流程](../deploy/build.md)。
 
 ## 在开发机运行分仓检查
 
-在独立开发检出中准备锁定工具链、子模块和各仓依赖。可从 just 的官方发布页下载适合本机的二进制，按同版本 `SHA256SUMS` 校验后解压到开发目录，并把该目录加入 `PATH`。目前用 just 1.54.0 验证。各入口由 [Justfile](../Justfile) 编排。[just 官方发布](https://github.com/casey/just/releases)
+在独立开发检出中准备锁定工具链、子模块和各仓依赖。开发检查由 [dev.sh](../scripts/dev.sh) 调用各仓原生命令。
 
-运行 `just setup` 并加载 `dev-env.sh` 后，开发检查工具与 Finance 测试解释器已配置，可直接运行相应的 `just check-…` 命令。完整契约检查另需 JDK 17 或更高版本、unzip、patch 和 flock，见[契约验证](../contracts/README.md#验证)。仅使用基础 bootstrap 时，也可手工准备静态检查虚拟环境。`FERTILE_FINANCE_CHECK_PYTHON` 指定已按锁文件和 Nautilus 源码准备好的 Finance 解释器，未设置时使用 `PATH` 中的 `python`。
+运行 `./scripts/dev.sh setup` 并加载 `dev-env.sh` 后，开发检查工具与 Finance 测试解释器已配置，可直接运行相应的 `./scripts/dev.sh check-…` 命令。完整契约检查另需 JDK 17 或更高版本、unzip、patch 和 flock，见[契约验证](../contracts/README.md#验证)。仅使用基础 bootstrap 时，也可手工准备静态检查虚拟环境。`FERTILE_FINANCE_CHECK_PYTHON` 指定已按锁文件和 Nautilus 源码准备好的 Finance 解释器，未设置时使用 `PATH` 中的 `python`。
 
 ```sh
 check_tools=$(mktemp -d)
@@ -87,17 +87,17 @@ python -m venv "$check_tools"
 "$check_tools/bin/python" -m pip install -r scripts/requirements-python-static.txt
 export PATH="$check_tools/bin:$PATH"
 export FERTILE_FINANCE_CHECK_PYTHON=/path/to/finance/venv/bin/python
-just check-all
+./scripts/dev.sh check-all
 ```
 
 | 入口 | 检查内容 |
 | --- | --- |
-| `just check-frontend` | `pnpm typecheck`、`pnpm lint`、`pnpm test`、`pnpm build`。格式、生成客户端、浏览器及数据守卫继续由前端 CI 执行。 |
-| `just check-web` | Rust 格式、SQLx 离线模式下的全目标 Clippy、现有 `finance_client_wire` 和 `quality_publish` 测试及文档测试。Web CI 另外运行需要临时 PostgreSQL 和进程的完整测试。 |
-| `just check-finance` | `cargo test --workspace --locked`、`PYTHONPATH=python python -m unittest discover -s tests -v`、Ruff lint、Ruff format 检查、Pyright。测试的数据根为执行期间的临时目录。`FINANCE_STRATEGY_BIN` 默认指向当前 Cargo target 的 debug 二进制。 |
-| `just check-scripts` | 总仓 `scripts/` 的 Ruff 与 Pyright 检查。 |
-| `just check-contracts` | 分别运行 `bash scripts/contract-diff.sh` 和 `bash tests/contract-drift.sh`。需要仓库契约检查使用的生成器依赖。 |
-| `just check-all` | 依次运行以上检查，保留各步骤的输出，任一失败即返回非零。 |
+| `./scripts/dev.sh check-frontend` | `pnpm typecheck`、`pnpm lint`、`pnpm test`、`pnpm build`。格式、生成客户端、浏览器及数据守卫继续由前端 CI 执行。 |
+| `./scripts/dev.sh check-web` | Rust 格式、SQLx 离线模式下的全目标 Clippy、现有 `finance_client_wire` 和 `quality_publish` 测试及文档测试。Web CI 另外运行需要临时 PostgreSQL 和进程的完整测试。 |
+| `./scripts/dev.sh check-finance` | Cargo 编译与 Clippy、`cargo test --workspace --locked`、`PYTHONPATH=python python -m unittest discover -s tests -v`、Ruff lint、Ruff format 检查、Pyright。测试的数据根为执行期间的临时目录。`FINANCE_STRATEGY_BIN` 默认指向当前 Cargo target 的 debug 二进制。 |
+| `./scripts/dev.sh check-scripts` | 总仓 `scripts/` 的 Ruff 与 Pyright 检查。 |
+| `./scripts/dev.sh check-contracts` | 分别运行 `bash scripts/contract-diff.sh` 和 `bash tests/contract-drift.sh`。需要仓库契约检查使用的生成器依赖。 |
+| `./scripts/dev.sh test` 或 `./scripts/dev.sh check-all` | 依次运行以上检查，保留各步骤的输出，任一失败即返回非零。 |
 
 各子模块入口打印实际检出的完整提交。总仓 gitlink 可能落后于子仓 main。对于尚无独立静态配置的 Finance 检出，入口直接检查其 `python/`、`tests/`、`scripts/` 并保留存量诊断的非零退出。若契约检出与 gitlink 或消费方标记的版本不同，请保留原检查的输出供定位。[契约快照说明](../contracts/README.md)
 

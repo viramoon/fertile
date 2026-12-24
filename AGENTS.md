@@ -27,6 +27,10 @@ issue #1 只写中文文档和仓库组织结构，允许最小文档检查 CI�
 
 提交前检查必需文件、非空内容、相对链接、YAML 格式、文档一致性和 `git diff --check`；PR 上的文档检查必须通过。详细知识放置规则见 [docs/README.md](docs/README.md)。
 
+## 开发与部署
+
+开发工作站使用 `./scripts/dev.sh setup`、`./scripts/dev.sh doctor`、`./scripts/dev.sh build` 和 `./scripts/dev.sh test`。也可单独执行 `check-frontend`、`check-web`、`check-finance`、`check-scripts`、`check-contracts`。验证当前工作树，不自动切换子模块。部署与开发环境分开，安装和迁移遵循[安装说明](deploy/installation.md)。
+
 ## 总仓库专属规则
 
 - 更新 submodule 指针只能通过 PR；目标 commit 必须已推送且位于子模块 main 的历史中。先推子模块，再推总仓库。
