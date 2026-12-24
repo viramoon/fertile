@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Invoked only in a disposable systemd guest with the network disabled.
 set -Eeuo pipefail
+trap 'echo "role smoke failed at line $LINENO" >&2' ERR
 [[ $EUID == 0 && $(cat /proc/1/comm) == systemd && -f /run/fertile-disposable-drill ]]
 cd /opt/drill
 role=$1

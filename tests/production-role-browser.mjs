@@ -25,6 +25,7 @@ try {
     return route.continue();
   });
   await page.goto(origin);
+  assert.match(await page.locator('#login .eyebrow').textContent(),/\bproduction\b/);
   const submit=async (selector,action)=>{
     const [r]=await Promise.all([
       page.waitForResponse(r=>r.url()===origin+'/api' && r.request().postDataJSON().action===action),
@@ -37,6 +38,8 @@ try {
   };
   await page.fill('#auth input',key);
   const state=await submit('#auth button','login');
+  await page.locator('#console').waitFor({ state: 'visible' });
+  assert.match(await page.locator('#console .heading .eyebrow').textContent(),/\bproduction\b/);
   assert.equal(state.production.theta,'off');
   assert.ok(!state.orders && !state.signals && !state.theta);
   await page.click('#collectionTab');
