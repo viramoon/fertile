@@ -114,6 +114,41 @@ def check(host, trx, sha):
     assert not trx.PENDING.exists()
 
 
+def reconcile_replay(host, trx, target):
+    """Prove that the old binary cannot be switched onto the migrated DB."""
+    upgrade = json.loads(trx.HISTORY.read_bytes())[-1]
+    assert upgrade["previous"] == OLD and upgrade["target"] == target
+    assert upgrade["new_schema"] and upgrade["result"] == "accepted"
+    assert trx.ledger()[-1] == trx.AUDIT_MIGRATION
+    assert sql(host, "SELECT count(*) FROM app.subaccount_execution_audit") == "0"
+    denied = expect_failure(CLI, "rollback", "--dry-run", "--commit", OLD)
+    assert "incompatible migration head" in denied.stderr
+    denied = expect_failure(CLI, "rollback", "--commit", OLD)
+    assert "incompatible migration head" in denied.stderr
+    check(host, trx, target)
+    assert host.helper("web-data", "audit", capture=True) == upgrade["web_data"]
+    host.helper("verify-archive", upgrade["id"], upgrade["backup"])
+    # Only this disposable, offline fixture has no external writers or orders.
+    approval = {k: upgrade[k] for k in ("id", "previous", "target", "backup", "web_data")}
+    host.save(trx.STATE / f"reconciled-{upgrade['id']}.json", approval, 0o600)
+    sql(host, "INSERT INTO public.fertile_drill VALUES (8, 'pending')")
+    denied = expect_failure(CLI, "rollback", "--dry-run", "--commit", OLD)
+    assert "incompatible migration head" in denied.stderr
+    assert trx.current() == target and not trx.PENDING.exists()
+    sql(host, "DELETE FROM public.fertile_drill WHERE id = 8")
+
+
+def check_restored_cluster(host, trx):
+    rollback = json.loads(trx.HISTORY.read_bytes())[-1]
+    assert rollback["rollback"] and rollback["result"] == "accepted"
+    assert rollback["isolated_restore"]["previous"] == OLD
+    kept = host.ROOT / "backups" / ("upgrade-" + rollback["id"]) / "migrated-postgres"
+    assert (kept / "PG_VERSION").is_file() and not (kept / "postmaster.pid").exists()
+    assert sql(host, "SELECT to_regclass('app.subaccount_execution_audit') IS NULL") == "t"
+    assert trx.ledger()[-1][0] == "20261213000000"
+    print("PASS isolated pre-migration cluster and retained migrated data", flush=True)
+
+
 def failed_migration(host, trx, target):
     # No production DDL is changed. Rehearse the same stopped backup and
     # recovery path using an actual failing multi-step migration on the guest.
@@ -235,10 +270,12 @@ def main():
         root / "current/runtime/venv/bin/python", "-I", "-B",
         DRILL / "production_research.py", root, target, "seed",
     )
+    reconcile_replay(host, trx, target)
     run(CLI, "rollback", "--dry-run", "--commit", OLD)
     assert trx.current() == target
     run(CLI, "rollback", "--commit", OLD)
     check(host, trx, OLD)
+    check_restored_cluster(host, trx)
     # Force the new target alone to fail at start. Automatic recovery must
     # restore the old unit set without resetting or discarding user data.
     folder = Path("/run/systemd/system/fertile.target.d")
@@ -273,8 +310,10 @@ def main():
     check(host, trx, OLD)
     run(CLI, "upgrade", *args)
     check(host, trx, target)
+    reconcile_replay(host, trx, target)
     run(CLI, "rollback", "--version", "v1.0.0")
     check(host, trx, OLD)
+    check_restored_cluster(host, trx)
     run(CLI, "upgrade", *args)
     check(host, trx, target)
     print(

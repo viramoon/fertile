@@ -138,6 +138,18 @@ def main():
                 raise ValueError(f"missing host console executable: {name}")
         if not (root / "finance/python/fertile_finance/runtime/live_execution.py").is_file():
             raise ValueError("missing dedicated execution module")
+    if b"finance-research-dispatcher" in declared:
+        for name in (
+            "fertile/scripts/production_research_dispatcher.py",
+            "fertile/scripts/host_subaccounts.py",
+            "finance/python/fertile_finance/runtime/subaccount_coordinator.py",
+            "finance/python/fertile_finance/runtime/subaccount_risk.py",
+            "finance/python/fertile_finance/runtime/research/colab_dispatcher.py",
+            "finance/python/fertile_finance/runtime/research/colab_reaper.py",
+            "finance/python/fertile_finance/runtime/research/policy_grant.py",
+        ):
+            if not (root / name).is_file():
+                raise ValueError(f"missing research dispatcher deployment file: {name}")
     if b"finance-options" in declared:
         worker = root / "finance/scripts/finance-options"
         if not worker.is_file() or not os.access(worker, os.X_OK):

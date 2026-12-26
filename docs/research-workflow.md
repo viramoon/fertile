@@ -245,3 +245,24 @@ sequenceDiagram
 ~~~
 
 合成使用 `python3 -I -B scripts/research.py paper drill` 和 `python3 -I -B scripts/research.py coverage drill`。获批的离线比较须使用[独立镜像](distributed-research.md#在隔离副本核对-paper)。首次成交边界、执行额度、网关授权和账本均不能由研究结果放宽。
+
+## 增量研究快照、统一 Agent CLI 与并行算力闭环
+
+1. 生产机按[独立许可](configuration.md#研究快照和生产机调度器)从本机账本向分开的 Drive 根发布研究快照。以 `first_available_ts_ns` 划分开发和留出数据。未改变的输入不生成新版本，修订生成新清单并保留旧引用。分别核对采集、远端归档、快照水位。关闭账户不影响这些作业。
+2. 本地研究工作区用 `python3 -I -B scripts/research.py --workspace "$WORKSPACE" --role read_only catalog --category bars` 探查，接着用 `coverage`、`resolve`、`sample`、`factors`、`lineage`、`capacity` 查询。通过 `template`、`estimate` 和 `validate` 复核输入、预算和计划到期时间。控制器用 `submit`、`track`、`pause`、`resume`、`cancel`、`execute` 和 `results` 操作本地队列。用 `reuse --upstream` 指定已核验的请求 ID、研究 ID 或摘要，核对生成计划的固定版本引用。本地提交不会自动上传 Drive。
+3. [隔离调度器](configuration.md#研究快照和生产机调度器)轮询 `research-in/plans/<摘要>.json`，核对托管许可、预算、健康状态和 `research-out` 短租约。已被认领的分片只在租约过期后接管。验收使用本地目录、预置的 24h 节点租约和 Colab 替身；并发分配、失败清理与孤儿回收均在离线环境检查。锁定的 Finance 默认分片核验使用主机计算，真实远端 GPU 算子、跨机竞争、配额和计费回收须分别复验。禁止托管的计划不得派到 Colab。常驻节点自动发现范围见[研究服务](../deploy/research-service.md)。
+4. **合成全链路闭环验收**：在离线无账户环境运行 `python3 -B tests/e2e_closed_loop_acceptance.py`，以可控替身一次性验证阶段 B（快照隔离、篡改拒止、水位回执与旧库迁移回滚）、阶段 C（Agent CLI 检索抽样、24h 节点自检与策略授权撤销、Colab 并行分片、短租约仲裁与孤儿回收）、阶段 D（矩阵因子挖掘、神经网络前向反传、IC 相关性与组合复用）及阶段 E（双通道 Paper/Live 独立配置、多虚拟子账户同向合并与反向延迟、无跟踪号隔离、安全换策略及重启零自动委托）。
+
+### 隔离副本迁移与回退
+
+`LEGACY` 指向只读副本，`STAGED` 指向另一个隔离目录。先核对重复、冲突、数量、引用映射及摘要。任一步报错即停，示例仅切换隔离目录指针。回退为独立操作，保留原件和演练报告。
+
+~~~bash
+set -eu
+migrate() { python3 -I -B scripts/research.py rehearse-migration "$@"; }
+migrate --source-root "$LEGACY" --dry-run
+migrate --source-root "$LEGACY" --stage-isolated "$STAGED" --release-id rel-001
+migrate --source-root "$LEGACY" --staged-root "$STAGED" --release-id rel-001 --verify
+migrate --source-root "$LEGACY" --staged-root "$STAGED" --release-id rel-001 --switch-pointer
+migrate --staged-root "$STAGED" --rollback
+~~~

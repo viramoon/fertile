@@ -11,7 +11,7 @@ import secrets
 import stat
 import tempfile
 
-from ibkr_config import load_ibkr
+from ibkr_config import CHANNEL_SECRETS, load_ibkr
 
 
 class Refused(ValueError):
@@ -257,6 +257,7 @@ class Config:
         versions = []
         for path in [
             *self.paths.values(),
+            *(self.directory / name for name in CHANNEL_SECRETS.values()),
             self.directory / "setup-rclone.conf",
             self.directory / "paper-strategies.conf",
             self.root / "config/runtime.env",

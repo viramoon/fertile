@@ -70,12 +70,15 @@ def parser():
     setup = commands.add_parser("setup", help="生产机初始化本机 Web，研究机导入 Drive 配置")
     setup.add_argument("--drive-config", type=Path, help="研究机授权的 rclone 配置文件")
     setup.add_argument("--grants", type=Path, help="研究机已批准的任务授权目录")
+    setup.add_argument("--grant-policy", type=Path, help="研究机一次性策略授权 JSON 文件")
+    setup.add_argument("--revoke-policy", help="研究机撤销指定 policy_id 的策略授权")
     choice = setup.add_mutually_exclusive_group()
     choice.add_argument("--disable", action="store_true", help="停止管理页及其子进程，保留凭据")
     choice.add_argument("--rotate", action="store_true", help="轮换管理员令牌并重启 Web")
     choice.add_argument("--with-gateway", action="store_true", help="安装只读 IB Gateway，暂不登录")
     commands.add_parser("logs").add_argument(
-        "service", choices=(*trx.CORE, "host-setup", "research")
+        "service",
+        choices=(*trx.CORE, "host-setup", "finance-research-dispatcher", "research"),
     )
     commands.add_parser("status").add_argument("--json", action="store_true")
     return cli
@@ -505,7 +508,15 @@ def main():
         return admin_research.manage(args, sys.modules[__name__])
     require(role == "production", "未知安装角色")
     if args.action == "setup":
-        require(not args.drive_config and not args.grants, "仅研究机导入任务授权")
+        require(
+            not (
+                args.drive_config
+                or args.grants
+                or getattr(args, "grant_policy", None)
+                or getattr(args, "revoke_policy", None)
+            ),
+            "仅研究机导入任务授权",
+        )
     if args.action in READ_ONLY:
         diagnostics(args)
         return

@@ -155,6 +155,17 @@ sudo fertile doctor
 
 回到 v1.0.0 前，先受保护地保存新版配置并停用资料阅读和外部日历。将 `WEB_RESEARCH_LIBRARY_FILE`、`WEB_OPENAI_CALENDAR_KEY_FILE`、`WEB_OPENAI_CALENDAR_MODEL`、`WEB_OPENAI_CALENDAR_RESERVE_MICROUSD` 从 `config/runtime.env` 整行移除，留空也不兼容。重新执行 `sudo fertile rollback --commit "$OLD_SHA" --dry-run`。预检、停服前和切换指针前均核对旧版允许的键名，拒绝时不会打印值或自动改写配置。先消除所有未知键并通过预检，再按同一目标回退。切回新版后重新核对授权和额度，再恢复相应配置。
 
+### 本地回放的隔离数据库回退
+
+v1.0.0 的迁移终点为 `20261213000000`。当前候选增加 `20261226000000` 子账户审计表，普通的 `rollback` 和 `rollback --dry-run` 都会拒绝直接降级。线上、外部库、共享集群或有业务写入的实例仍须走 [Ruler 隔离恢复](../ops/ruler-runbook.md#从升级前快照回滚并切回新版)。不清理审计记录，不修改 SQLx 台账，不用旧服务访问迁移后的库。
+
+受管的 stable replay 可在**人工完成对账、确认没有外部写入者且获准恢复后**，使用下列仅适用于这一次追加迁移的路径。
+
+1. 停用外部入口与可选写入进程。核对最后一次成功升级从 v1.0.0 直达当前提交，未发生其他事务。比对两份业务数据、角色、权限、队列及研究请求。不得把数据摘要当成完整的业务对账。
+2. 由主机管理员在 `/usr/local/lib/fertile/state/` 以 root 独占的 0600 普通文件记录对账结果。文件名为 `reconciled-<升级事务 id>.json`，仅包含 `history.json` 最后一项中经人工核对的 `id`、`previous`、`target`、`backup` 和 `web_data` 五个字段的原值。只对该次升级有效，30 分钟后过期。安装器不会自动生成确认文件。
+3. 先执行 `sudo fertile rollback --dry-run --commit "$OLD_SHA"`。只有预检通过且仍在维护窗口内，才按相同 SHA 执行已授权回退。服务在两把操作锁内重查迁移和业务摘要，保留本次停写备份，并在私有 Unix 套接字上分别启动新旧备份的临时只读副本核对数据。若发现额外数据库、审计使用、业务行或序列不符、备份损坏，停止切换，转人工对账。
+4. 校验成功后仅将升级前 PostgreSQL 备份的一份新副本切换到受管目录。原新版集群保留在 `backups/upgrade-<回退事务 id>/migrated-postgres`。研究收件箱和队列保留在原处。用 `sudo fertile doctor`、`sudo fertile status --json` 核对运行版本、迁移历史、研究请求和配置。中断时按上节恢复原事务，保留两个时点的备份。
+
 ## 现有 v1.0.0 接管
 
 1. 保留旧标签 `953f5032a37ac2c108bd0d21737a8b66312855e4` 与旧 release、工具、环境文件及完整停写备份。旧版清单不证明 Wheel 优化级别，只作为已核对的回退目标。

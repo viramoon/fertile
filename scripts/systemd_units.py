@@ -230,6 +230,39 @@ def validate_configured_roots(plan, name):
             raise RuntimeError(f"required systemd mount is unavailable: {min(missing)}")
 
 
+def dispatcher_sandbox(root, release):
+    """Hide the installation behind a private, read-only mount with explicit exceptions."""
+    readonly = [
+        release,
+        root / "tools/production" / release.name,
+        root / "tools/colab",
+        root / "config/runtime.env",
+        root / "secrets/research-dispatcher.json",
+        root / "secrets/research-dispatcher-rclone.conf",
+        root / "secrets/research-dispatcher-policy.json",
+        root / "secrets/research-dispatcher-grants",
+        root / "run/production",
+        root / "state/hot-upgrade",
+    ]
+    writable = [root / "data/research-dispatcher", root / "run/research-dispatcher"]
+    # Optional mounts keep the disabled role inert on unconfigured hosts.
+    # An enabled instance checks the files and modes again during preflight.
+    return [
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateDevices=yes",
+        "PrivateTmp=yes",
+        "RestrictNamespaces=yes",
+        "RestrictAddressFamilies=AF_INET AF_INET6",
+        "IPAddressDeny=localhost link-local",
+        "IPAddressAllow=127.0.0.53/32 127.0.0.54/32",
+        "TemporaryFileSystem=" + quote(f"{root}:ro"),
+        "BindReadOnlyPaths=" + " ".join(quote(f"-{path}") for path in readonly),
+        "BindPaths=" + " ".join(quote(f"-{path}") for path in writable),
+        "ReadWritePaths=" + " ".join(quote(f"-{path}") for path in writable),
+    ]
+
+
 def render(root, commit, user, group, *, include_optional=False, settings=None, mounts=None):
     from runtime_root import (
         account_generation,
@@ -312,6 +345,29 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
         ready = f"ExecStartPost={command} ready {name}" if row.get("startup") == "postgres" else ""
         condition = f"ExecCondition={command} condition {name}"
         limits = row.get("limits", {})
+        sched_lines = []
+        if name == "finance-research-dispatcher":
+            escaped_root = str(root).replace("%", "%%")
+            dependencies.append(
+                f"ConditionPathExists={escaped_root}/secrets/research-dispatcher.json"
+            )
+            for guard in ("restore-journal.json", "supervisor.sock", "supervisord.pid"):
+                dependencies.append(f"ConditionPathExists=!{escaped_root}/run/{guard}")
+            sched_lines.extend(dispatcher_sandbox(root, release))
+        if "nice" in row:
+            nice_val = row["nice"]
+            if type(nice_val) is not int or not -20 <= nice_val <= 19:
+                raise ValueError(f"{name}: invalid nice priority")
+            sched_lines.append(f"Nice={nice_val}")
+        if io_cls := row.get("io_scheduling_class"):
+            if io_cls not in ("idle", "best-effort", "realtime"):
+                raise ValueError(f"{name}: invalid io_scheduling_class")
+            sched_lines.append(f"IOSchedulingClass={io_cls}")
+        if "io_scheduling_priority" in row:
+            io_prio = row["io_scheduling_priority"]
+            if type(io_prio) is not int or not 0 <= io_prio <= 7:
+                raise ValueError(f"{name}: invalid io_scheduling_priority")
+            sched_lines.append(f"IOSchedulingPriority={io_prio}")
         units[service_unit(name)] = service.substitute(
             owner=marker,
             name=name,
@@ -328,6 +384,7 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
             nofile=limits.get("nofile", 1024),
             kill_mode="mixed" if name == "postgres" else "control-group",
             kill_signal="SIGINT" if name == "postgres" else "SIGTERM",
+            scheduling="\n".join(sched_lines),
         )
     units[TARGET] = target.substitute(owner=marker, units=" ".join(units))
     return units
@@ -715,6 +772,7 @@ def service_command(root, action, name):
             "finance-api",
             "finance-accounts",
             "finance-options",
+            "finance-research-dispatcher",
             "finance-strategy-sync",
             "web",
             "diagnostics",
@@ -722,7 +780,13 @@ def service_command(root, action, name):
             guards = installed_observation(root, unit, name)
             if (
                 radar
-                or name in {"finance-accounts", "finance-options", "diagnostics"}
+                or name
+                in {
+                    "finance-accounts",
+                    "finance-options",
+                    "finance-research-dispatcher",
+                    "diagnostics",
+                }
                 or guards.get("FERTILE_SYSTEMD_ACCOUNTS") == "1"
             ):
                 # Avoid invoking Web's database preparation on the incumbent.

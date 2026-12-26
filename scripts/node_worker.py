@@ -88,12 +88,27 @@ def write_private(target, payload):
 
 
 def configure(role, data):
-    """Accept exported credentials and local per-request grants, never a remote grant."""
-    check(isinstance(data, dict) and data.keys() == {"drive", "grants"}, "setup_input")
+    """Accept exported credentials, local per-request grants, or one-time policy grants."""
+    check(
+        isinstance(data, dict)
+        and {"drive", "grants"}
+        <= data.keys()
+        <= {"drive", "grants", "policy_grant", "revoke_policy"},
+        "setup_input",
+    )
     with locked(role.home), tempfile.TemporaryDirectory(dir=role.home) as tmp:
         wait_idle(role)
         stage = Path(tmp)
         incoming = data["drive"]
+        revoke_id = data.get("revoke_policy")
+        if revoke_id is not None:
+            # Revocation must work even when the Drive credential is unavailable.
+            check(
+                incoming is None and not data["grants"] and data.get("policy_grant") is None,
+                "setup_input",
+            )
+            role.revoke_policy_grant(revoke_id)
+            return
         drive = role.drive
         if incoming is not None:
             check(isinstance(incoming, str) and len(incoming) <= 65536, "drive_config")
@@ -120,23 +135,89 @@ def configure(role, data):
             check(role.transport() == ids, "drive_changed")
         supplied = data["grants"]
         check(isinstance(supplied, dict) and len(supplied) <= 64, "grant_inventory")
-        check(len(set(role.approvals()) | set(supplied)) <= 64, "grant_inventory")
+        check(len(set(role.manual_approvals()) | set(supplied)) <= 64, "grant_inventory")
         for key, text in supplied.items():
             check(KEY.fullmatch(key) and isinstance(text, str), "grant_digest")
             save(grants / (key + ".json"), decode(text))
             candidate.approve(key, ids)
+        policy_raw = data.get("policy_grant")
+        if policy_raw is not None:
+            check(isinstance(policy_raw, str) and len(policy_raw) <= 65536, "grant_binding")
+            parsed_policy = decode(policy_raw)
+            check(isinstance(parsed_policy, dict), "grant_binding")
+            role.install_policy_grant(parsed_policy, ids)
         if drive != role.drive:
             write_private(role.drive, read(drive))
         for key in supplied:
             save(role.grants / (key + ".json"), record(grants / (key + ".json")))
 
 
-def state(role):
-    result = report(role)
+def _capabilities_available(role) -> bool:
+    return (role.library / "fertile_finance/runtime/research/gpu_capabilities.py").is_file()
+
+
+def probe_capabilities(role, *, run_selfcheck: bool = False) -> dict | None:
+    if not _capabilities_available(role):
+        return None
+    from importlib import import_module
+
+    lib_str = str(role.library)
+    if lib_str not in sys.path:
+        sys.path.insert(0, lib_str)
+    ledger_db = role.policy_ledger_db if role.policy_ledger_db.is_file() else None
+    with tempfile.TemporaryDirectory(prefix="node-cap-", dir=role.home) as scratch:
+        scratch_dir = Path(scratch).resolve()
+        grant_path = None
+        if role.drive.exists():
+            ids = role.transport()
+            policies = role.active_policy_grants(ids)
+            if policies:
+                # The probe accepts a private JSON file, not just a ledger handle.
+                grant_path = scratch_dir / "policy-grant.json"
+                save(grant_path, policies[0].to_dict())
+            else:
+                for key in role.manual_approvals():
+                    try:
+                        grant_path, _ = role.approve(key, ids)
+                    except (Blocked, ValueError, TypeError, OSError):
+                        continue
+                    break
+        if (
+            run_selfcheck
+            and (role.library / "fertile_finance/runtime/research/node_selfcheck.py").is_file()
+        ):
+            sc_mod = import_module("fertile_finance.runtime.research.node_selfcheck")
+            suite = sc_mod.run_node_selfcheck(
+                scratch_dir,
+                node_id="research-node-24h",
+                grant_path=grant_path,
+                ledger_db_path=ledger_db,
+                publish_manifest_to_output=False,
+            )
+            check(suite.all_passed, "selfcheck_failed")
+            cap_dict = suite.capability_manifest.to_dict()
+        else:
+            gc_mod = import_module("fertile_finance.runtime.research.gpu_capabilities")
+            manifest = gc_mod.probe_gpu_capabilities(
+                scratch_dir,
+                node_id="research-node-24h",
+                grant_path=grant_path,
+                ledger_db_path=ledger_db,
+            )
+            cap_dict = manifest.to_dict()
+    return cap_dict
+
+
+def state(role, *, run_selfcheck=False, probe=True):
+    result: dict[str, object] = report(role)
     if not role.drive.exists():
-        return {"role": "worker", "status": "waiting_drive"}
-    if not role.approvals():
-        return {"role": "worker", "status": "waiting_grant"}
+        result = {"role": "worker", "status": "waiting_drive"}
+    elif not role.access_keys(role.transport()):
+        result = {"role": "worker", "status": "waiting_grant"}
+    if probe:
+        caps = probe_capabilities(role, run_selfcheck=run_selfcheck)
+        if caps is not None:
+            result["capabilities"] = caps
     return result
 
 
@@ -146,7 +227,7 @@ def run(role):
         signal.signal(sig, lambda *_: interrupted.set())
     previous = None
     while not interrupted.is_set():
-        phase = state(role)["status"]
+        phase = state(role, probe=False)["status"]
         if phase != previous:
             print(json.dumps({"status": phase}), flush=True)
             previous = phase
@@ -188,10 +269,10 @@ def main(action, *args):
 
         check_runtime(role)
         if action == "doctor" and role.drive.exists():
-            role.transport()
-            if role.approvals():
-                valid_grants(role, role.transport())
-        print(json.dumps(state(role), sort_keys=True))
+            ids = role.transport()
+            if role.access_keys(ids):
+                valid_grants(role, ids)
+        print(json.dumps(state(role, run_selfcheck=action == "doctor"), sort_keys=True))
     else:
         raise Blocked("unsupported_action")
 

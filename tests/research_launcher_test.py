@@ -407,6 +407,61 @@ class Launcher(unittest.TestCase):
         self.assertFalse(out.stdout)
         self.assertNotIn(b"untrusted-value", out.stderr)
 
+    def test_unified_agent_sdk_and_migration_rehearsal_cli_boundaries(self):
+        runtime = self.release / "finance/python/fertile_finance/runtime/research"
+        (runtime / "agent_sdk.py").touch()
+        data_layer = self.release / "finance/python/fertile_finance/data_layer"
+        data_layer.mkdir(parents=True, exist_ok=True)
+        (data_layer / "drive_library_migration.py").touch()
+
+        ws = str(self.release.parent / "agent-ws")
+        plan_file = str(self.release.parent / "plan.json")
+        for sub, extra in (
+            ("catalog", ["--category", "market_data", "--limit", "10"]),
+            ("coverage", ["--category", "market_data"]),
+            ("resolve", ["--kind", "dataset_bars", "--id", "eq", "--version", "1"]),
+            ("sample", ["--kind", "dataset_bars", "--id", "eq", "--as-of-ns", "1700000000000000000"]),
+            ("factors", ["--review-state", "candidate"]),
+            ("lineage", ["--ref", "fertile://dataset_bars/eq@1#sha256:" + "a" * 64]),
+            ("capacity", []),
+            ("template", ["--task-type", "factor_mining"]),
+            ("estimate", ["--plan-file", plan_file]),
+            ("validate", ["--plan-file", plan_file]),
+            ("submit", ["--plan-file", plan_file, "--mode", "publish"]),
+            ("track", ["--limit", "5"]),
+            ("pause", ["--plan", "a" * 64]),
+            ("cancel", ["--plan", "a" * 64]),
+            ("results", ["--plan", "a" * 64]),
+            ("reuse", ["--upstream", "ref1", "--next-task", "factor_combination_search"]),
+        ):
+            with self.subTest(agent_subcommand=sub):
+                argv, env = self.packaged("--workspace", ws, sub, *extra)
+                self.assertNotIn(self.config, env)
+                self.assertIn("fertile_finance.runtime.research.agent_sdk", argv)
+                self.assertEqual(argv[7:10], ["--workspace", ws, sub])
+                # Also accept `--workspace` placed after the subcommand name!
+                argv_after, _ = self.packaged(sub, "--workspace", ws, *extra)
+                self.assertEqual(argv_after, argv)
+
+        mig_argv, mig_env = self.packaged(
+            "rehearse-migration",
+            "--source-root",
+            ws,
+            "--dry-run",
+        )
+        self.assertNotIn(self.config, mig_env)
+        self.assertIn("fertile_finance.data_layer.drive_library_migration", mig_argv)
+
+        for bad in (
+            ["--workspace", "relative", "catalog"],
+            ["--workspace", "/tmp/../escape", "catalog"],
+            ["--workspace", ws, "--role", "superuser", "catalog"],
+            ["--workspace", ws, "template", "--task-type", "arbitrary"],
+            ["rehearse-migration", "--source-root", "relative", "--dry-run"],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.packaged(*bad)
+
 
 class BrowserDiagnostics(unittest.TestCase):
     def test_only_fixed_stage_codes_survive_exit_timeout_and_missing_handshake(self):

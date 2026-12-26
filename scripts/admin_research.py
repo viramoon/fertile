@@ -146,16 +146,23 @@ def install_source(args, account):
     return register(identity, host.CONTROL_ROOT)
 
 
-def status(sha, *, as_json=False):
-    result = json.loads(node(sha, "status", capture=True))
+def status(sha, *, as_json=False, doctor=False):
+    result = json.loads(node(sha, "doctor" if doctor else "status", capture=True))
     result.update(role="research", version=trx.read(sha)["version"], commit=sha, active=active())
     if as_json:
         print(json.dumps(result, sort_keys=True))
         return
     print(f"Fertile research {result['version']} {sha}")
     print(f"systemd {UNIT} {'active' if result['active'] else 'inactive'}   {result['status']}")
+    caps = result.get("capabilities")
+    if isinstance(caps, dict):
+        print(
+            f"capabilities tier={caps.get('gpu_tier', 'NONE')} "
+            f"mode={caps.get('verification_mode', 'simulated_verification')} "
+            f"grant={caps.get('grant_status', 'missing')}"
+        )
     if result["status"] in ("waiting_drive", "waiting_grant"):
-        print("使用 sudo fertile setup 导入 Google Drive 和本机已批准的研究任务。无需券商账户。")
+        print("使用 sudo fertile setup 导入 Google Drive 和策略/任务授权。无需券商账户。")
     print("sudo fertile status --json   sudo fertile logs research")
 
 
@@ -226,28 +233,49 @@ def secret(path):
 
 def setup(args, sha):
     require(not (args.with_gateway or args.rotate or args.disable), "研究机只导入 Drive 和任务许可")
-    drive, grants = args.drive_config, args.grants
-    if not drive and not grants:
-        require(sys.stdin.isatty(), "请用 --drive-config 文件 和/或 --grants 目录")
+    drive = args.drive_config
+    grants = args.grants
+    policy_file = getattr(args, "grant_policy", None)
+    revoke_id = getattr(args, "revoke_policy", None)
+    if not (drive or grants or policy_file or revoke_id):
+        require(
+            sys.stdin.isatty(),
+            "请用 --drive-config、--grant-policy、--revoke-policy 和/或 --grants",
+        )
         drive = input("已授权的 research-in / research-out 配置绝对路径（回车保留） ").strip()
+        policy_in = input("一次性策略授权 study-policy-grant.v1 文件绝对路径（回车跳过） ").strip()
+        policy_file = Path(policy_in) if policy_in else None
         grants = input("本机已批准的任务授权目录绝对路径（回车保留） ").strip()
-    require(drive or grants, "未选择导入文件")
-    payload = {"drive": secret(Path(drive)) if drive else None, "grants": {}}
+    require(drive or grants or policy_file or revoke_id, "未选择导入文件或撤销策略")
+    if revoke_id is not None:
+        require(not (drive or grants or policy_file), "撤销策略须单独操作")
+        require(
+            isinstance(revoke_id, str) and re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,63}", revoke_id),
+            "无效的 policy_id",
+        )
+    payload: dict[str, object] = {
+        "drive": secret(Path(drive)) if drive else None,
+        "grants": {},
+        "policy_grant": secret(Path(policy_file)) if policy_file else None,
+        "revoke_policy": revoke_id,
+    }
     if grants:
         folder = Path(grants)
         require(
             folder.is_absolute() and folder.resolve() == folder and folder.is_dir(),
             "任务授权须为绝对目录",
         )
+        grant_map: dict[str, str] = {}
         for item in folder.iterdir():
             if item.name.startswith("."):
                 continue
             require(
-                re.fullmatch(r"[a-f0-9]{64}\.json", item.name) and len(payload["grants"]) < 64,
+                re.fullmatch(r"[a-f0-9]{64}\.json", item.name) and len(grant_map) < 64,
                 "仅允许按请求摘要命名的任务授权文件",
             )
-            payload["grants"][item.stem] = secret(item)
-        require(payload["grants"], "授权目录为空")
+            grant_map[item.stem] = secret(item)
+        require(grant_map, "授权目录为空")
+        payload["grants"] = grant_map
     resume = active()
     if resume:
         trx.systemctl("stop", UNIT)
@@ -317,8 +345,7 @@ def manage(args, cli):
             require(not trx.PENDING.exists(), "上次切换尚未完成")
             verify(sha)
             require(managed() and active(), "研究服务未启动")
-            node(sha, "doctor", capture=True)
-        return status(sha, as_json=getattr(args, "json", False))
+        return status(sha, as_json=getattr(args, "json", False), doctor=action == "doctor")
     host.check_os(platform.freedesktop_os_release(), platform.machine())
     if getattr(args, "dry_run", False):
         require(not trx.PENDING.exists(), "先恢复未完成事务")

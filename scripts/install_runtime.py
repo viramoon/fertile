@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, closing, contextmanager, suppress
 import fcntl
+import hashlib
 from itertools import zip_longest
 import json
 import os
@@ -895,6 +896,134 @@ def copy_backup(name, verify, inbox):
     return checksum
 
 
+def web_data(mode, socket=None):
+    """Compare replay business rows, large objects and sequence state, never export a dump."""
+    require(mode in ("legacy", "audit"), "unknown Web data layout")
+    port = str(int(settings().get("FERTILE_POSTGRES_PORT", 5432)))
+    env_path = ACTIVE / "runtime/env.sh"
+    env_path = env_path if env_path.exists() else ROOT / "env.sh"
+    connection = ["-h", socket or ROOT / "run/postgres", "-p", port, "-d", "web"]
+    prefix = ["/bin/bash", "-ec", 'source "$1"; shift; exec "$@"', "fertile", env_path]
+    query = (
+        "SELECT NOT EXISTS (SELECT FROM pg_database WHERE datname NOT IN "
+        "('web','postgres','template0','template1'))"
+    )
+    if mode == "audit":
+        query += (
+            " AND NOT EXISTS (SELECT FROM app.subaccount_execution_audit)"
+            " AND NOT (SELECT is_called FROM app.subaccount_execution_audit_audit_id_seq)"
+        )
+    require(
+        subprocess.check_output(
+            [*prefix, "psql", *connection, "-XAt", "-v", "ON_ERROR_STOP=1", "-c", query]
+        ).strip()
+        == b"t",
+        "additional database or audit activity, reconcile manually",
+    )
+    # Both toolchains use PostgreSQL 17.12. Pin only the random psql wrapper
+    # for repeatable comparison. The stream is hashed, never saved or executed.
+    command = [
+        *prefix,
+        "pg_dump",
+        *connection,
+        "--data-only",
+        "--restrict-key=FertileDataComparison",
+        "--exclude-table=fertile_web._sqlx_migrations",
+        "--exclude-table=app.subaccount_execution_audit",
+        "--exclude-table=app.subaccount_execution_audit_audit_id_seq",
+    ]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as dump:
+        assert dump.stdout is not None
+        result = hashlib.sha256()
+        while chunk := dump.stdout.read(1024 * 1024):
+            result.update(chunk)
+        require(dump.wait() == 0, "Web data comparison failed")
+    return result.hexdigest()
+
+
+def cold_web_data(source, mode):
+    """Recheck a stopped backup in isolation, including writes racing the drain."""
+    with tempfile.TemporaryDirectory(dir=ROOT / "backups") as temp:
+        sandbox = Path(temp)
+        database = sandbox / "postgres"
+        shutil.copytree(source, database, symlinks=True)
+        require(tool_files(database) == tool_files(source), "PostgreSQL staging copy changed")
+        # A private, short socket path also works for long installation roots.
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="fer-pg-") as socket:
+            port = int(settings().get("FERTILE_POSTGRES_PORT", 5432))
+            env_path = ACTIVE / "runtime/env.sh"
+            ctl = [
+                "/bin/bash",
+                "-ec",
+                'source "$1"; shift; exec pg_ctl "$@"',
+                "fertile",
+                env_path if env_path.exists() else ROOT / "env.sh",
+                "-D",
+                database,
+                "-s",
+                "-w",
+            ]
+            # The installation root is validated by admin_host.safe_root.
+            options = (
+                f"-h '' -k {socket} -p {port} -c data_directory={database} "
+                "-c default_transaction_read_only=on -c autovacuum=off"
+            )
+            subprocess.run(
+                [*ctl, "-o", options, "-l", sandbox / "postgres.log", "start"], check=True
+            )
+            try:
+                return web_data(mode, socket)
+            finally:
+                subprocess.run([*ctl, "-m", "fast", "stop"], check=True)
+
+
+def verify_archive(name, expected):
+    path = snapshot(name)
+    require(path.resolve() == path, "unsafe archive")
+    require(snapshot_index(path, ("data",)) == expected, "backup changed, refusing rollback")
+    pg = path / "data/postgres"
+    require(
+        (pg / "PG_VERSION").read_text().strip() == "17" and not (pg / "postmaster.pid").exists(),
+        "expected a stopped PostgreSQL 17 archive",
+    )
+    return pg
+
+
+def restore_postgres(old, old_digest, transition, current_digest, approved_data):
+    """Promote a checked copy. No old process opens the migrated PostgreSQL files."""
+    ensure_clear(drained=True)
+    require(old != transition, "refusing to overwrite the migration snapshot")
+    source = verify_archive(old, old_digest)
+    saved = verify_archive(transition, current_digest)
+    data = ROOT / "data"
+    current = data / "postgres"
+    folder = snapshot(transition)
+    staged = folder / "restored-postgres"
+    kept = folder / "migrated-postgres"
+    require(not os.path.lexists(kept) and not os.path.lexists(staged), "restore already staged")
+    require(
+        cold_web_data(source, "legacy") == approved_data == cold_web_data(saved, "audit"),
+        "stopped PostgreSQL snapshots differ, reconcile manually",
+    )
+    with guard_data(data) as verify:
+        require(not (current / "postmaster.pid").exists(), "PostgreSQL must be stopped")
+        # Keep the new research inbox and queues in place. Restoring the
+        # entire pre-upgrade data tree would lose newly registered requests.
+        shutil.copytree(source, staged, symlinks=True)
+        require(tool_files(staged) == tool_files(source), "isolated PostgreSQL copy changed")
+        verify_archive(old, old_digest)
+        require(tool_files(current) == tool_files(saved), "PostgreSQL changed after backup")
+        verify()
+        os.sync()
+        current.rename(kept)
+        sync(folder)
+        sync(data)
+        staged.rename(current)
+        sync(folder)
+        sync(data)
+        verify()
+
+
 def restore(name, expected):
     """Only while stopped. Retain every byte of the failed cluster under a separate name."""
     path = snapshot(name)
@@ -1038,6 +1167,12 @@ def main():
             time.sleep(1)
     elif action == "backup":
         backup(*args)
+    elif action == "web-data":
+        print(web_data(*args))
+    elif action == "verify-archive":
+        verify_archive(*args)
+    elif action == "restore-postgres":
+        restore_postgres(*args)
     elif action == "snapshot-size":
         print(sum(p.stat().st_size for d in ("data", "config", "secrets") for p in tree(ROOT / d)))
     elif action == "restore":

@@ -1,47 +1,47 @@
 {
   "artifacts": {
     "evidence-ci-pr": {
-      "digest": "sha256:df30a4c2d097532e1972e090109578549f85c522d46c8bc1754b1c49e365996b",
-      "id": 17744046639,
-      "size_in_bytes": 11448
+      "digest": "sha256:df28b6b170e13a639a2b8baed3f7ba87cf6986ad99a1922d2b80d280744c8ff9",
+      "id": 17924350301,
+      "size_in_bytes": 11423
     },
     "evidence-release": {
-      "digest": "sha256:9fde4e43d5b3f1da008c16c6a53bb42dc732fd63f5bdd3f9993a56252e3f2551",
-      "id": 17743857605,
-      "size_in_bytes": 11384
+      "digest": "sha256:869ca88eff8f2b00a0913be10d583357b06fe6b0c259faf7f8e379fc20600264",
+      "id": 17924104825,
+      "size_in_bytes": 11387
     },
     "nautilus-ci-pr": {
-      "digest": "sha256:cf18bcb86b0593e67300a4fd8cc44c584f7dc19ae5d456190a783bc3b61960c6",
-      "id": 17744132888,
-      "size_in_bytes": 689685874
+      "digest": "sha256:35e70bef62dadc31eaf201c33bcc1fee3135874683025900b988adafea13c70e",
+      "id": 17923469441,
+      "size_in_bytes": 689685987
     },
     "nautilus-comparison": {
-      "digest": "sha256:a8e0c559f6b28161e62658bab2e58eb1c03372dc1d90eaf924c78ce72a23846f",
-      "id": 17743388781,
-      "size_in_bytes": 1427
+      "digest": "sha256:c59c6100402a85ab967b9bf1166e81b4a91d88ed0d1c5a0bc2a7f61e52887798",
+      "id": 17923884173,
+      "size_in_bytes": 1411
     },
     "nautilus-release": {
-      "digest": "sha256:45ae4bda96093c9b6b9c4408bb1564e2d0ccf15245b4590d221205f6b62347c8",
-      "id": 17744735973,
-      "size_in_bytes": 188990711
+      "digest": "sha256:42950cf347896c82517cdb88aaed8cb6fb1bf45459d0b03d350b81a86a206ce1",
+      "id": 17923943763,
+      "size_in_bytes": 188990701
     }
   },
   "attempt": 1,
-  "comparison_sha256": "c570eca9f838d8d2d5220b76b024968e36f6026369fc9d7a34ad0ec5b136a17d",
-  "finance": "8e3bc9dd99f81706b64f39ab13091e43631a450c",
+  "comparison_sha256": "6ec8f3fba28a3e642eb392a73f0cf90aab07c8ddedc31db44274f0160cb58107",
+  "finance": "342dc90e41993fe07b8af9cc29332bbc4710b989",
   "repository": "viramoon/finance",
   "result_sha256": "3f6cb3dbfb7c92e89cb99157e9f973cfbe4555265107115d3aa8bbeb0bdd93bd",
-  "run": 51522768483,
+  "run": 51975565124,
   "wheels": {
     "ci-pr": {
       "build_id": "2bab70ce5c52ad57c3bb83e7da6fa8038b7ddc7e3f480f1dec5e6e5a8249e8b6",
-      "manifest_sha256": "d75f4afa3159aeead3c6802df2897f490ab5c9ba583e1f1b6a5b21f7e205fe30",
-      "sha256": "5582fc7e536afa482f75cf2ad73d3cd4ae722571c58bbd392973d3278daac6f3"
+      "manifest_sha256": "188cff47789102b031da9f98b5c71b0ff8a63a495db9cdb888b311a142b1b195",
+      "sha256": "dc16505157b4533af6dd68d3da07192251a3ae7f452f95185e8a4b1064c22589"
     },
     "release": {
       "build_id": "ed008b3db882342c40bb50ab951ac9424e015ec96ae33aa93d79588125d556ba",
-      "manifest_sha256": "c740848949a32ea95b0fa8e1092fd775e073d4a6eafab06342219ff75e8eb6e3",
-      "sha256": "b2fdd614b3ccd3b49ee9bd1903812a4de396fcc62de7eecfd52d8f94db3485fb"
+      "manifest_sha256": "f3becddc440ec4900e763f8f9103cd01d8b4a5b707f679c2bc486fb5e2a75125",
+      "sha256": "030a3e96d49b60b28e58d08373b9e6bac5310a235bb0d33f54a65d581ed94fcc"
     }
   }
 }

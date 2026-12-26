@@ -1,5 +1,6 @@
 """Run private policy and exchange checks under the pinned Finance interpreter."""
 
+from collections import Counter
 from contextlib import closing, contextmanager
 from dataclasses import asdict
 from importlib import import_module
@@ -17,6 +18,7 @@ from research_account import interrupted, written_by
 from research_service_config import (
     Blocked,
     DRIVES,
+    KEY,
     check,
     decode,
     digest,
@@ -24,6 +26,7 @@ from research_service_config import (
     load,
     private,
     record,
+    save,
 )
 from research_signals import admission, authorization, sample
 
@@ -505,6 +508,61 @@ def reconcile(role, ex):
     return {"status": "reconciled"}
 
 
+def derive_grants(role, ex, key):
+    """Derive request-bound grants for the dedicated publisher's v2/v3 inbox only."""
+    ids = role.transport()
+    policies = role.active_policy_grants(ids)
+    check(any(p.key == key for p in policies), "missing_grant")
+
+    def authorized():
+        return authorization(role, [key], ids)
+
+    exchange = research("exchange")
+    with exchange.access(ex.inputs, authorized, authorized()):
+        manifests = ex.manifests(isolate=True)
+
+    private(role.derived_grants_dir, directory=True)
+    known = set(role.approvals())
+    limits = record(role.policy)
+    denied = Counter()
+    with role.policy_ledger() as ledger:
+        now = int(time.time())
+        # Release expired sessions without erasing any reserved cost from the rolling day.
+        with ledger.db:
+            ledger.db.execute(
+                "UPDATE usage_charges SET state='released', settled_at=? "
+                "WHERE state='active' AND derivation_id IN "
+                "(SELECT derivation_id FROM derived_grants WHERE expires_at<=?)",
+                (now, now),
+            )
+        for req_key, manifest in sorted(manifests.items()):
+            request = manifest.request
+            check(KEY.fullmatch(req_key) and req_key == request.key, "grant_binding")
+            if req_key in known or request.expires_at <= now:
+                continue
+            reasons = set()
+            for policy in policies:
+                # The dedicated exchange's writer is the trusted orchestrator.
+                # A remote request cannot supply the submitter or select a grant.
+                res = ledger.evaluate_and_derive(
+                    policy,
+                    request,
+                    purpose="research",
+                    submitter="research_orchestrator",
+                    input_destination=ids[0],
+                    output_destination=ids[1],
+                    legacy_wall_seconds=limits["attempt_seconds"],
+                    now_ts=now,
+                )
+                if res.approved and res.derived_grant_v2 is not None:
+                    save(role.derived_grants_dir / f"{req_key}.json", res.derived_grant_v2)
+                    break
+                reasons.update(item.split(":", 1)[0] for item in res.missing_items)
+            else:
+                denied.update(reasons)
+    return dict(denied)
+
+
 def launch(home, operation, key):
     role = load(home, verify=False)
     role.locations()
@@ -540,6 +598,8 @@ def launch(home, operation, key):
         if operation in {"read", "connect"}:
             return probe(role, state, key, write=operation == "connect")
         ex = research("exchange").Exchange.connect(state, role.drive, None)
+        if operation == "derive":
+            return {"denied": derive_grants(role, ex, key)}
         if operation == "projection":
             ids = role.transport()
 

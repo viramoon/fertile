@@ -106,6 +106,7 @@ ENABLE_SETTINGS = {
     "FERTILE_ENABLE_FINANCE_PROJECTOR",
     "FERTILE_ENABLE_MARKET_RADAR",
     "FERTILE_ENABLE_OPTION_HISTORY",
+    "FERTILE_ENABLE_RESEARCH_DISPATCHER",
     "FERTILE_ENABLE_WEB_NOTIFIER",
     "FERTILE_ENABLE_STRATEGY_SYNC",
     "FERTILE_ENABLE_STRATEGY_PUBLISH",
@@ -708,7 +709,8 @@ def preflight_market_radar(service):
 def preflight_observer(name, service):
     """Use the selected release's offline validator before replacing a worker."""
     if (
-        name not in ("finance-accounts", "finance-options", "diagnostics")
+        name
+        not in ("finance-accounts", "finance-options", "diagnostics", "finance-research-dispatcher")
         or not service
         or service.get("skip") == "disabled"
     ):
@@ -720,10 +722,14 @@ def preflight_observer(name, service):
             raise ValueError("option history writer is missing configuration guards")
         local_environment(service)
         return
-    option = "--check" if name == "finance-accounts" else "check"
+    if name == "finance-research-dispatcher":
+        argv = [*service["command"][:4], "preflight", *service["command"][5:]]
+    else:
+        option = "--check" if name == "finance-accounts" else "check"
+        argv = [service["command"][0], option]
     try:
         result = subprocess.run(
-            [service["command"][0], option],
+            argv,
             cwd=service["directory"],
             env=local_environment(service),
             stdin=subprocess.DEVNULL,
@@ -941,7 +947,21 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         directory = expand(row.get("directory", str(service_release)))
         env = {**base, **common}
         rollback_web_process = external_rollback and name in {"web", "web-notifier"}
-        if name.startswith("finance-") or name == "healthwatch":
+        if name == "finance-research-dispatcher":
+            # Never inherit PG*, local API addresses, the service user's HOME,
+            # backup settings, or collector paths from the common service plan.
+            if row.get("ib") or any(
+                row.get(key) for key in ("env_file", "local_env_file", "environment")
+            ):
+                raise ValueError("invalid research dispatcher environment")
+            env = {
+                "FERTILE_ROOT": str(ROOT),
+                "FERTILE_RESEARCH_ROOT": str(research),
+                "HOME": str(ROOT / "data/research-dispatcher"),
+                "PATH": os.defpath,
+                "LANG": "C.UTF-8",
+            }
+        elif name.startswith("finance-") or name == "healthwatch":
             env.update(
                 FINANCE_CONFIG_DIR=str(service_release / "finance/config"),
                 FINANCE_API_PORT=fields["finance_port"],
@@ -1167,6 +1187,13 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             for path, mode in volumes.items()
         ):
             raise ValueError(f"{name}: invalid service volumes")
+        if name == "finance-research-dispatcher" and volumes != {
+            str(research): "ro",
+            str(ROOT / "tools/colab"): "ro",
+            str(ROOT / "data/research-dispatcher"): "rw",
+            str(ROOT / "run/research-dispatcher"): "rw",
+        }:
+            raise ValueError("invalid research dispatcher volumes")
         env.pop("FINANCE_MARKET_RADAR_FILE", None)
         if name == "finance-api" and radar == "1":
             if not row.get("market_radar_volume"):
@@ -1353,6 +1380,8 @@ def render(plan, *, reuse=False):
     for idx, (name, svc) in enumerate(plan["services"].items(), 1):
         if svc["skip"]:
             continue
+        if name == "finance-research-dispatcher":
+            raise ValueError("research dispatcher requires the isolated production systemd unit")
         # Use the controller's isolation checks even when restarting an older bundle.
         # The actual worker and its dependencies still come from the release.
         validate = svc.get("rollback_external_database") or name == "finance-strategy-sync"

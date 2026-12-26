@@ -9,7 +9,7 @@ const errors = {
   changed: "本机配置、快照或策略已变化，请刷新后重新核对。",
   gateway: "请先停止原网关，核对端口、账户采集和未结订单。",
   drive_config: "需专用 Drive 配置，含 root_folder_id、token 和刷新令牌。",
-  drive_folder: "配置盘、历史主目录、副本和策略库须分别使用不同的专用 Drive 文件夹。",
+  drive_folder: "配置盘、历史主目录、副本、策略库、研究 dev/holdout 及研究交换目录须分别使用不同的专用 Drive 文件夹。",
   production: "请检查生产机组件及采集设置。",
   archive_exists: "历史目录已有内容。请恢复原加密快照或导入旧版历史配置，勿为已有数据创建新密钥。",
   storage: "请核对缓存预算及挂载点。挂载点须位于 /mnt、/media 或 /srv，且服务用户可写。",
@@ -20,6 +20,8 @@ const errors = {
   snapshot: "恢复口令不匹配、快照损坏或缺少可备份的配置。",
   unsafe: "私有文件权限或路径不安全，请核对所有者和权限。",
   account: "请核对唯一账号和账户类型。Paper 使用 DU 加数字，Live 使用 U 加数字。",
+  duplicate_channel_login: "Paper 与 Live 必须使用不同的 IBKR 用户名。",
+  stop_new_orders: "全局停单中。请先核查待处理委托、持仓及停单记录。",
   theta: "请核对 ThetaData API Key 格式。",
   busy: "有其他操作进行中，或策略尚未停止。请先检查当前状态。",
   plan: "无法核验计划，请先同步策略并检查 v2 绑定及历史回测记录。",
@@ -69,6 +71,8 @@ function lock() {
   for(const id of ["target","planDigest","risk"]) text(id,"");
   $("login").hidden=false;
   $("logout").hidden=$("console").hidden=true;
+  updateFenceFields();
+  text("fenceReport","");
   panel("connections");
   $("auth").elements.namedItem("key").focus();
 }
@@ -107,18 +111,22 @@ function renderCollection(s) {
   location.onchange();
   $("historyFolders").hidden=cfg.remote;
   $("historySaved").hidden=!cfg.remote;
+  $("researchFolders").hidden=!!cfg.research_folders;
+  $("researchSaved").hidden=!cfg.research_folders;
 }
 $("collectForm").onsubmit=event=>{
   event.preventDefault();
   run(async()=>{
     const data=new FormData($("collectForm"));
     const value=Object.fromEntries(data);
-    for(const key of ["ib","vx","archive_ib","archive_theta","news_text"]) value[key]=data.has(key);
+    for(const key of ["ib","vx","archive_ib","archive_theta","news_text","research_snapshot",
+      "ib_cross_device","ib_hosted_colab","theta_cross_device","theta_hosted_colab",
+      "macro_cross_device","macro_hosted_colab"]) value[key]=data.has(key);
     value.budget_gib=Number(value.budget_gib);
     value.indexes=data.getAll("indexes");
     value.cache=value.location==="mount"?value.cache.trim():value.location;
     delete value.location;
-    if((value.archive_ib||value.archive_theta||value.macro_source)&&!state.drive) throw new Error("drive_config");
+    if((value.archive_ib||value.archive_theta||value.macro_source||value.research_snapshot)&&!state.drive) throw new Error("drive_config");
     const history=$("legacyHistory").files[0], remotes=$("legacyRemotes").files[0];
     if(history||remotes) {
       if(!history||!remotes||history.size+remotes.size>60000) throw new Error("snapshot");
@@ -132,6 +140,7 @@ $("collectForm").onsubmit=event=>{
 function render(s) {
   renderCollection(s);
   state=s;
+  renderChannels(s);
   const live = s.mode==="live", running=s.signals || s.orders;
   $("login").hidden=true;
   $("console").hidden=$("logout").hidden=false;
@@ -140,9 +149,12 @@ function render(s) {
   text("mode",({paper:"Paper · 模拟",live:"Live · 实盘",invalid:"需检查"})[s.mode] || "未配置");
   text("signals",s.signals?(s.following?"决策心跳正常":"等待决策心跳"):"已停止");
   text("orders",s.orders?(live?"Live · 已启动":"Paper · 已启动"):"已关闭");
-  $("activeOrders").hidden=!s.orders;
-  text("orderAlert",live?"Live 真实委托已启动 · 授权剩余"+(s.liveMinutes>0?"约 "+s.liveMinutes+" 分钟":"不足 1 分钟"):
+  const active=Object.entries(s.channels).filter(([,c])=>c.armed)
+    .map(([name,c])=>name.toUpperCase()+(c.simulated?" 回放演练":" 本机已许可"));
+  if(s.orders) active.unshift(live?"Live 真实委托已启动 · 授权剩余"+(s.liveMinutes>0?"约 "+s.liveMinutes+" 分钟":"不足 1 分钟"):
     "Paper 模拟委托已启动");
+  $("activeOrders").hidden=!active.length;
+  text("orderAlert",active.join(" · "));
   for(const id of ["ibkr","theta","drive","selected"]) {
     text(id,s[id]?"已保存":"未配置");
     $(id).classList.toggle("ok",s[id]);
@@ -177,7 +189,7 @@ function render(s) {
   if (running || s.auto) $("auto").checked=s.auto;
   $("start").disabled=running || !s.selected || !ib || (managed && s.gateway!=="ready");
   $("stop").disabled=!running && !s.auto;
-  $("stopOrders").disabled=!s.orders;
+  $("stopOrders").disabled=!active.length;
   $("sdk").disabled=s.sdk || running;
   text("sdk",s.sdk?"执行 SDK 已安装":"安装锁定版执行 SDK");
   $("reconcile").disabled=!ib || !s.sdk || !limits || s.orders;
@@ -346,3 +358,82 @@ submit("orderForm",async data=>{
   return "已启动执行进程，请独立核对账本和券商回报";
 });
 setInterval(()=>{if(document.visibilityState==="visible") refresh(true);},6000);
+
+function renderChannels(s) {
+  const selected=$("channel").value;
+  const cfg=s.channels[selected], gateway=s.channelGateways[selected];
+  const states={external:"未托管",stopped:"已停止",ready:"已就绪",startup:"登录中",
+    waiting_for_2fa:"等待手机验证",needs_attention:"需检查",backoff:"等待重试"};
+  for(const name of ["paper","live"]) {
+    const c=s.channels[name], minutes=c.liveGrantMinutes;
+    const grant=c.armed?"本机已许可"+(minutes===null?"":" · 余 "+minutes+" 分钟"):"未许可";
+    text(name+"Channel",name.toUpperCase()+" · "+(c.configured?"已配置":"未配置")+" · "+grant+
+      "。只读 "+c.marketReadOnlyPort+" "+states[s.channelGateways[name]]+"，委托 "+c.executionPort+
+      "。子账户 "+c.subAccountCount+"，生效停单 "+c.activeFences+"，隔离标的 "+c.quarantinedSymbols+"。");
+  }
+  text("channelNotice",cfg.simulated?"回放环境仅演练本机许可与停单，不连接券商，不授权真实交易。":
+    "请先停止单账户网关。双通道使用独立只读行情连接，委托网关须单独配置。");
+  text("channelTitle",selected.toUpperCase()+" · "+(cfg.simulated?"回放演练":"本机许可"));
+  const stopped=["external","stopped"].includes(gateway);
+  const retry=["needs_attention","waiting_for_2fa"].includes(gateway);
+  text("channelLogin",retry?"确认后重试":"登录只读网关");
+  $("channelSave").disabled=!stopped || cfg.armed;
+  $("channelLogin").disabled=cfg.simulated || !cfg.configured || !(gateway==="stopped" || retry);
+  $("channelLogout").disabled=stopped;
+  $("channelProbe").disabled=!cfg.configured || cfg.armed || (!cfg.simulated && gateway!=="ready");
+  $("channelArm").disabled=!cfg.probed || cfg.armed;
+}
+$("channel").onchange=()=>{
+  $("channelProfile").reset();
+  $("channelGrant").reset();
+  renderChannels(state);
+};
+submit("channelProfile",async data=>{
+  const channel=$("channel").value;
+  await request("ibkr-channel",{channel,value:{...Object.fromEntries(data),mode:channel}});
+  return channel.toUpperCase()+" 通道已保存，委托保持关闭";
+});
+click("channelLogin",async()=>{
+  const channel=$("channel").value;
+  const retry=["needs_attention","waiting_for_2fa"].includes(state.channelGateways[channel]);
+  if(!confirm("确认使用 "+channel.toUpperCase()+" 账户登录只读行情网关？")) return;
+  await request("login-channel-gateway",{channel,retry});
+  return "已请求登录，请核对手机验证";
+});
+click("channelLogout",async()=>{
+  await request("stop-channel-gateway",{channel:$("channel").value});
+  return "所选网关已停止，已撤销本机许可";
+});
+click("channelProbe",async()=>{
+  const channel=$("channel").value;
+  await request("probe-channel",{channel});
+  return state.channels[channel].simulated?"已核对演练配置，未连接券商":"只读检查已通过";
+});
+submit("channelGrant",async data=>{
+  const channel=$("channel").value;
+  if(channel==="live" && !state.channels[channel].simulated && !confirm("确认授予 Live 一小时本机许可？")) return;
+  await request("arm-channel-orders",{channel,...Object.fromEntries(data)});
+  return "已记录本机许可，不会自动开启账户执行";
+});
+click("channelStop",async()=>{
+  await request("stop-channel-orders",{channel:$("channel").value});
+  return "已停用所选通道委托，请核对在途订单和持仓";
+});
+function updateFenceFields() {
+  const scope=$("scope").value;
+  for(const [id,hidden] of [["entityTarget",scope==="global"],["subTarget",scope!=="sub_account"]]) {
+    $(id).hidden=hidden;
+    $(id).querySelector("input").disabled=hidden;
+  }
+}
+$("scope").onchange=updateFenceFields;
+$("stopFence").onsubmit=e=>{
+  e.preventDefault();
+  run(async()=>{
+    text("fenceReport","");
+    const args=Object.fromEntries(new FormData($("stopFence")));
+    const {fence}=await request("stop-new-orders",args);
+    text("fenceReport","本次停单范围内，未结委托 "+fence.openOrders+" 笔，剩余持仓 "+fence.openPositions+" 项。");
+    return "停单已生效。请核对未结委托和持仓";
+  });
+};

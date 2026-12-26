@@ -20,7 +20,7 @@ REMOTE = dict(
     record_local=True, derive_non_display=True, backup_personal_drive=True, archive_remote=True
 )
 GIB = 1024**3
-DEFAULT = dict(
+LEGACY_DEFAULT = dict(
     ib=False,
     ib_license="private-underlying",
     indexes=[],
@@ -38,6 +38,18 @@ DEFAULT = dict(
     macro_until="",
     news_text=False,
 )
+RESEARCH_SNAPSHOT_DEFAULTS = dict(
+    research_snapshot=False,
+    research_dev="",
+    research_holdout="",
+    ib_cross_device=False,
+    ib_hosted_colab=False,
+    theta_cross_device=False,
+    theta_hosted_colab=False,
+    macro_cross_device=False,
+    macro_hosted_colab=False,
+)
+DEFAULT = dict(LEGACY_DEFAULT, **RESEARCH_SNAPSHOT_DEFAULTS)
 CHANNELS = {
     "ib": {"ib-bars": "bars.1m", "ib-index": "ingest.rows"},
     "theta": {
@@ -63,6 +75,22 @@ def remote_enabled(cfg):
     return bool(cfg["archive_ib"] or cfg["archive_theta"] or cfg["macro_source"])
 
 
+def research_snapshot_enabled(cfg):
+    return bool(cfg.get("research_snapshot"))
+
+
+def _with_optional_defaults(values, *, allow_internal) -> dict:
+    check(type(values) is dict)
+    merged = dict(RESEARCH_SNAPSHOT_DEFAULTS, **values)
+    expected = set(DEFAULT)
+    if allow_internal:
+        expected |= {"key", "password"}
+        if "legacy" in values:
+            expected.add("legacy")
+    fields(merged, *expected)
+    return merged
+
+
 def folder(value):
     # Accept a Drive folder's 'copy link' output without fetching that URL.
     match = re.fullmatch(
@@ -83,13 +111,56 @@ def check_folders(cfg):
     )
 
 
-def validate(cfg):
+def check_research_folders(cfg):
+    check(
+        FOLDER.fullmatch(cfg["research_dev"])
+        and FOLDER.fullmatch(cfg["research_holdout"])
+        and cfg["research_dev"] != cfg["research_holdout"]
+        and cfg["research_dev"] not in (cfg["primary"], cfg["backup"])
+        and cfg["research_holdout"] not in (cfg["primary"], cfg["backup"]),
+        "drive_folder",
+    )
+
+
+def _rclone_section_folders(raw: bytes) -> dict[str, bytes]:
+    found: dict[str, bytes] = {}
+    section = ""
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(b"[") and stripped.endswith(b"]"):
+            section = stripped[1:-1].decode("ascii", errors="ignore").strip()
+        elif stripped.startswith(b"root_folder_id"):
+            _, sep, val = stripped.partition(b"=")
+            if sep and val.strip():
+                found[section] = b"root_folder_id = " + val.strip()
+    return found
+
+
+def _other_configured_folders(config, *, skip_research_dev_consumer: bool = False) -> set[bytes]:
+    used: set[bytes] = set()
+    for name in (
+        "paper-strategies.conf",
+        "research-dispatcher-rclone.conf",
+        "research-exchange.conf",
+    ):
+        candidate = config.directory / name
+        if candidate.exists():
+            for sec, target in _rclone_section_folders(read(candidate)).items():
+                if (
+                    skip_research_dev_consumer
+                    and name == "research-dispatcher-rclone.conf"
+                    and sec == "research-dev"
+                ):
+                    continue
+                used.add(target)
+    return used
+
+
+def validate(raw_cfg):
+    cfg = _with_optional_defaults(raw_cfg, allow_internal=True)
     if "legacy" in cfg:
-        fields(cfg, *DEFAULT, "key", "password", "legacy")
         restore.validate(cfg["legacy"], {a for m in CHANNELS.values() for a in m})
         check(cfg["password"] == cfg["legacy"]["remotes"]["history"]["password"], "snapshot")
-    else:
-        fields(cfg, *DEFAULT, "key", "password")
     for k, value in DEFAULT.items():
         check(type(cfg[k]) is type(value), "production")
     for k in ("key", "password"):
@@ -107,8 +178,24 @@ def validate(cfg):
     check(cfg["theta"] == "off" or cfg["theta"] in START, "license")
     names = cfg["indexes"]
     check(all(symbol in INDEXES for symbol in names) and len(set(names)) == len(names), "license")
-    check(cfg["ib"] or not (names or cfg["vx"] or cfg["archive_ib"]), "license")
-    check(cfg["theta"] != "off" or not cfg["archive_theta"], "license")
+    check(
+        cfg["ib"]
+        or not (
+            names
+            or cfg["vx"]
+            or cfg["archive_ib"]
+            or cfg["ib_cross_device"]
+            or cfg["ib_hosted_colab"]
+        ),
+        "license",
+    )
+    check(cfg["ib_cross_device"] or not cfg["ib_hosted_colab"], "license")
+    check(
+        cfg["theta"] != "off"
+        or not (cfg["archive_theta"] or cfg["theta_cross_device"] or cfg["theta_hosted_colab"]),
+        "license",
+    )
+    check(cfg["theta_cross_device"] or not cfg["theta_hosted_colab"], "license")
     if cfg["macro_source"]:
         check(
             TOKEN.fullmatch(cfg["macro_source"]) and TOKEN.fullmatch(cfg["macro_license"]),
@@ -116,8 +203,21 @@ def validate(cfg):
         )
         until = date.fromisoformat(cfg["macro_until"])
         check(str(until) == cfg["macro_until"] and until.year <= 2261, "license")
+        check(cfg["macro_cross_device"] or not cfg["macro_hosted_colab"], "license")
     else:
-        check(not any(cfg[k] for k in ("macro_license", "macro_until", "news_text")), "license")
+        check(
+            not any(
+                cfg[k]
+                for k in (
+                    "macro_license",
+                    "macro_until",
+                    "news_text",
+                    "macro_cross_device",
+                    "macro_hosted_colab",
+                )
+            ),
+            "license",
+        )
     if cfg["key"] or remote_enabled(cfg):
         check_folders(cfg)
         check(
@@ -127,30 +227,41 @@ def validate(cfg):
         )
     else:
         check(not any(cfg[k] for k in ("primary", "backup", "password")), "snapshot")
+    if research_snapshot_enabled(cfg) or cfg["research_dev"] or cfg["research_holdout"]:
+        check_research_folders(cfg)
     return encode(cfg)
 
 
 def current(config) -> dict:
     if not config.production.exists():
         return dict(DEFAULT, key="", password="")
-    cfg = decode(read(config.production))
-    validate(cfg)
-    return cfg
+    raw_cfg = decode(read(config.production))
+    validate(raw_cfg)
+    return _with_optional_defaults(raw_cfg, allow_internal=True)
 
 
 def summary(config):
     cfg = current(config)
     # Never return folder identifiers, storage paths, or key material.
     return dict(
-        {k: cfg[k] for k in DEFAULT if k not in ("primary", "backup", "cache")},
+        {
+            k: cfg[k]
+            for k in DEFAULT
+            if k not in ("primary", "backup", "cache", "research_dev", "research_holdout")
+        },
         remote=bool(cfg["key"]),
         external=bool(cfg["cache"]),
+        research_folders=bool(cfg["research_dev"] and cfg["research_holdout"]),
     )
 
 
-def prepare(config, values, *, uploaded=None):
-    fields(values, *DEFAULT)
+def prepare(config, raw_values, *, uploaded=None):
     old = current(config)
+    values = _with_optional_defaults(raw_values, allow_internal=False)
+    # Older consoles omit the entire snapshot section on unrelated edits.
+    for field in RESEARCH_SNAPSHOT_DEFAULTS:
+        if field not in raw_values:
+            values[field] = old[field]
     cfg: dict = dict(values, key=old["key"], password=old["password"])
     if "legacy" in old:
         cfg["legacy"] = old["legacy"]
@@ -158,9 +269,9 @@ def prepare(config, values, *, uploaded=None):
             check(cfg[name + "_license"] == old[name + "_license"], "license")
     if cfg["cache"] == "keep":
         cfg["cache"] = old["cache"]
-    for key in ("primary", "backup"):
+    for key in ("primary", "backup", "research_dev", "research_holdout"):
         cfg[key] = folder(cfg[key]) if cfg[key] else old[key]
-        # Switching an existing archive in place would strand the old catalog.
+        # Switching an existing archive or research vault in place would strand or mix partitions.
         check(not old[key] or old[key] == cfg[key], "drive_folder")
     if uploaded is not None:
         restore.import_history(cfg, uploaded, CHANNELS, REMOTE, product)
@@ -186,6 +297,8 @@ def prepare(config, values, *, uploaded=None):
         check(date.fromisoformat(cfg["macro_until"]) >= date.today(), "license")
     if remote_enabled(cfg):
         drive_profile(config, cfg)
+    if research_snapshot_enabled(cfg):
+        research_drive_profile(config, cfg)
     cache_directory(config, cfg)
     if fresh:
         restore.empty_folders(config, cfg)
@@ -203,10 +316,10 @@ def cache_directory(config, cfg):
 def drive_profile(config, cfg):
     raw = profile(read(config.directory / "setup-rclone.conf").decode(), "setup")
     check(b"scope = drive.readonly" not in raw, "drive_config")
-    used = {folder_id(raw)}
-    library = config.directory / "paper-strategies.conf"
-    if library.exists():
-        used.add(folder_id(read(library)))
+    used = {folder_id(raw)} | _other_configured_folders(config)
+    for research_key in ("research_dev", "research_holdout"):
+        if cfg.get(research_key):
+            used.add(f"root_folder_id = {cfg[research_key]}".encode())
     result = b""
     for name, key in (("history", "primary"), ("history-backup", "backup")):
         target = f"root_folder_id = {cfg[key]}".encode()
@@ -222,8 +335,34 @@ def drive_profile(config, cfg):
     return result
 
 
-def materialize(config, cfg):
+def research_drive_profile(config, cfg):
+    """Build plain Drive remotes for dev and holdout snapshots without crypt or history keys."""
+    check_research_folders(cfg)
+    raw = profile(read(config.directory / "setup-rclone.conf").decode(), "setup")
+    check(b"scope = drive.readonly" not in raw, "drive_config")
+    base_used = {folder_id(raw)}
+    for archive_key in ("primary", "backup"):
+        if cfg.get(archive_key):
+            base_used.add(f"root_folder_id = {cfg[archive_key]}".encode())
+    dev_used = base_used | _other_configured_folders(config, skip_research_dev_consumer=True)
+    holdout_used = base_used | _other_configured_folders(config, skip_research_dev_consumer=False)
+    result = b""
+    for remote_name, key, blocked in (
+        ("research-dev", "research_dev", dev_used),
+        ("research-holdout", "research_holdout", holdout_used),
+    ):
+        target = f"root_folder_id = {cfg[key]}".encode()
+        check(target not in blocked, "drive_folder")
+        holdout_used.add(target)
+        result += raw.replace(b"[setup]", f"[{remote_name}]".encode(), 1).replace(
+            folder_id(raw), target, 1
+        )
+    return result
+
+
+def materialize(config, raw_cfg):
     """Only the local owner writes these inputs, after stopping previous writers."""
+    cfg = _with_optional_defaults(raw_cfg, allow_internal=True)
     validate(cfg)
     cache = cache_directory(config, cfg)
     private = private_dir(config.directory / "production")
@@ -231,6 +370,8 @@ def materialize(config, cfg):
     history = private / "history.json"
     macro = private / "macro.json"
     options = private / "options.json"
+    research_conf = private / "research-snapshot.conf"
+    research_spec = private / "research-snapshot.json"
     if remote_enabled(cfg):
         save(drive, drive_profile(config, cfg))
     else:
@@ -273,14 +414,16 @@ def materialize(config, cfg):
         )
     else:
         history.unlink(missing_ok=True)
+    macro_expires_ns = str(4_102_444_800 * 10**9)
     if cfg["macro_source"]:
         until = (date.fromisoformat(cfg["macro_until"]) + timedelta(days=1) - date(1970, 1, 1)).days
+        macro_expires_ns = str(until * 86400 * 10**9)
         grant = dict(
             **REMOTE,
             source=cfg["macro_source"],
             license=cfg["macro_license"],
             version="v1",
-            expires_ns=str(until * 86400 * 10**9),
+            expires_ns=macro_expires_ns,
             retain_news_text=cfg["news_text"],
         )
         save(
@@ -318,6 +461,55 @@ def materialize(config, cfg):
         save(options, encode(settings))
     else:
         options.unlink(missing_ok=True)
+    if research_snapshot_enabled(cfg):
+        save(research_conf, research_drive_profile(config, cfg))
+        sources = {}
+        if cfg["ib"] and cfg["ib_cross_device"]:
+            sources["ibkr"] = dict(
+                license_id=cfg["ib_license"],
+                cross_device=cfg["ib_cross_device"],
+                hosted_colab=cfg["ib_hosted_colab"],
+                display_allowed=True,
+                derive_allowed=True,
+                expires_at_ns=str(4_102_444_800 * 10**9),
+            )
+        if cfg["theta"] != "off" and cfg["theta_cross_device"]:
+            sources["thetadata"] = dict(
+                license_id=cfg["theta_license"],
+                cross_device=cfg["theta_cross_device"],
+                hosted_colab=cfg["theta_hosted_colab"],
+                display_allowed=True,
+                derive_allowed=True,
+                expires_at_ns=str(4_102_444_800 * 10**9),
+            )
+        if cfg["macro_source"] and cfg["macro_cross_device"]:
+            sources["macro"] = dict(
+                source=cfg["macro_source"],
+                license_id=cfg["macro_license"],
+                cross_device=cfg["macro_cross_device"],
+                hosted_colab=cfg["macro_hosted_colab"],
+                display_allowed=False,
+                derive_allowed=True,
+                expires_at_ns=macro_expires_ns,
+            )
+        save(
+            research_spec,
+            encode(
+                dict(
+                    schema="production-research-snapshot.v1",
+                    rclone_config=str(research_conf),
+                    dev_remote="research-dev",
+                    dev_folder_id=cfg["research_dev"],
+                    holdout_remote="research-holdout",
+                    holdout_folder_id=cfg["research_holdout"],
+                    state_dir=str(cache / "research-snapshot"),
+                    sources=sources,
+                )
+            ),
+        )
+    else:
+        research_conf.unlink(missing_ok=True)
+        research_spec.unlink(missing_ok=True)
     return private
 
 

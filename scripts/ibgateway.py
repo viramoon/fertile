@@ -1,4 +1,5 @@
 """Run the loopback-only, read-only Gateway with a persistent login budget."""
+
 import configparser
 import errno
 import io
@@ -18,10 +19,19 @@ from threading import Event, Thread
 import time
 from contextlib import contextmanager
 
-from ibkr_config import AUTO_RESTART_TIME, GATEWAY_ADDRESS, GatewayError, check_ibkr_secret, gateway_settings, load_ibkr
+from ibkr_config import (
+    AUTO_RESTART_TIME,
+    GATEWAY_ADDRESS,
+    GatewayError,
+    check_ibkr_secret,
+    gateway_settings,
+    load_dual_channels,
+    load_ibkr,
+)
 from runtime_root import resolve_root
 
 ROOT = resolve_root().resolve()
+CHANNEL: str | None = None
 RUN = ROOT / "run/ibgateway"
 DATA = ROOT / "data/ibgateway"
 LOG = ROOT / "logs/ibgateway"
@@ -30,6 +40,24 @@ INI = RUN / "config.ini"
 POLICY = ROOT / "tools/ibgateway/loopback.so"
 DISPLAY = ":87"
 BUDGET = 3
+
+
+def select_channel(channel: str | None) -> None:
+    global CHANNEL, RUN, DATA, LOG, STATE, INI, DISPLAY
+    if channel is None:
+        return
+    if channel not in ("paper", "live"):
+        raise GatewayError("invalid_account_mode")
+    CHANNEL = channel
+    suffix = "-live" if channel == "live" else "-paper"
+    RUN = ROOT / f"run/ibgateway{suffix}"
+    DATA = ROOT / f"data/ibgateway{suffix}-channel"
+    LOG = ROOT / f"logs/ibgateway{suffix}"
+    STATE = RUN / "state.json"
+    INI = RUN / "config.ini"
+    DISPLAY = ":88" if channel == "live" else ":87"
+
+
 LOGIN_TIMEOUT = 150
 LIVE_2FA_TIMEOUT = 180
 WAITING_FOR_2FA = "waiting_for_2fa"
@@ -44,7 +72,9 @@ PROBE_ERRORS = {
     b"IB_API_NOT_READ_ONLY": "invalid_readonly_api",
 }
 PERMANENT_PROBE_ERRORS = {*PROBE_ERRORS.values(), "unsafe_listener"}
-IBC_LINE = re.compile(rb"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}:[0-9]{3} IBC: ([^\r\n]*)\r?\n")
+IBC_LINE = re.compile(
+    rb"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}:[0-9]{3} IBC: ([^\r\n]*)\r?\n"
+)
 IBC_2FA = {
     b"Second Factor Authentication initiated",
     b"Login frame has now become SecondFactorAuthenticationDialog",
@@ -93,14 +123,23 @@ def locked(name, blocking=True):
 
 def configuration(read=True):
     settings = gateway_settings(ROOT)
-    return load_ibkr(ROOT, address=settings.get(GATEWAY_ADDRESS),
-                     restart_time=settings.get(AUTO_RESTART_TIME), read=read)
+    if CHANNEL is not None:
+        dual = load_dual_channels(ROOT, read=read, restart_time=settings.get(AUTO_RESTART_TIME))
+        if CHANNEL not in dual:
+            raise GatewayError("needs_credentials")
+        return dual[CHANNEL]
+    return load_ibkr(
+        ROOT,
+        address=settings.get(GATEWAY_ADDRESS),
+        restart_time=settings.get(AUTO_RESTART_TIME),
+        read=read,
+    )
 
 
 def property_value(value):
     # Preserve literal spaces, backslashes and non-ASCII without shell interpolation.
     raw = value.encode("utf-16-be")
-    return "".join("\\u%04x" % int.from_bytes(raw[n:n+2], "big") for n in range(0, len(raw), 2))
+    return "".join("\\u%04x" % int.from_bytes(raw[n : n + 2], "big") for n in range(0, len(raw), 2))
 
 
 def ibc_properties(config):
@@ -108,13 +147,20 @@ def ibc_properties(config):
     properties = {
         "IbLoginId": property_value(config.values["IBKR_USERNAME"]),
         "IbPassword": property_value(config.values["IBKR_PASSWORD"]),
-        "TradingMode": config.mode, "ReadOnlyApi": "yes", "OverrideTwsApiPort": str(config.port),
+        "TradingMode": config.mode,
+        "ReadOnlyApi": "yes",
+        "OverrideTwsApiPort": str(config.port),
         # IBC dismisses the new session with this action and leaves the existing one in place.
-        "ExistingSessionDetectedAction": "secondary", "AcceptIncomingConnectionAction": "reject",
-        "ReloginAfterSecondFactorAuthenticationTimeout": "no", "ExitAfterSecondFactorAuthenticationTimeout": "yes",
-        "SecondFactorAuthenticationTimeout": str(LIVE_2FA_TIMEOUT if config.mode == "live" else 120),
+        "ExistingSessionDetectedAction": "secondary",
+        "AcceptIncomingConnectionAction": "reject",
+        "ReloginAfterSecondFactorAuthenticationTimeout": "no",
+        "ExitAfterSecondFactorAuthenticationTimeout": "yes",
+        "SecondFactorAuthenticationTimeout": str(
+            LIVE_2FA_TIMEOUT if config.mode == "live" else 120
+        ),
         "AutoRestartTime": f"{hour % 12 or 12:02d}:{minute:02d} {'AM' if hour < 12 else 'PM'}",
-        "LogStructureWhen": "never", "CommandServerPort": "0",
+        "LogStructureWhen": "never",
+        "CommandServerPort": "0",
     }
     return "".join(f"{key}={val}\n" for key, val in properties.items())
 
@@ -125,11 +171,16 @@ def verify_readonly(config):
         actual = INI.read_bytes()
     except OSError:
         raise GatewayError("invalid_readonly_api") from None
-    if actual.splitlines().count(b"ReadOnlyApi=yes") != 1 or actual != ibc_properties(config).encode():
+    if (
+        actual.splitlines().count(b"ReadOnlyApi=yes") != 1
+        or actual != ibc_properties(config).encode()
+    ):
         raise GatewayError("invalid_readonly_api")
 
 
 def settings_dir(config):
+    if CHANNEL is not None:
+        return DATA
     return DATA.with_name("ibgateway-live") if config.mode == "live" else DATA
 
 
@@ -141,8 +192,10 @@ def configure(config):
     cfg = configparser.RawConfigParser(strict=False)
     cfg.optionxform = str
     cfg.read(jts)
-    for section, options in {"IBGateway": {"TrustedIPs": "127.0.0.1", "ApiOnly": "true"},
-                             "Logon": {"Locale": "en", "TimeZone": "UTC", "UseSSL": "true"}}.items():
+    for section, options in {
+        "IBGateway": {"TrustedIPs": "127.0.0.1", "ApiOnly": "true"},
+        "Logon": {"Locale": "en", "TimeZone": "UTC", "UseSSL": "true"},
+    }.items():
         if not cfg.has_section(section):
             cfg.add_section(section)
         for key, value in options.items():
@@ -164,7 +217,11 @@ def listeners(port=4002):
             listening_port = int(raw_port, 16)
             if fields[3] != "0A" or listening_port not in (4001, 4002):
                 continue
-            if listening_port != port or addr != "0100007F" or name != "tcp":
+            if addr != "0100007F" or name != "tcp":
+                raise GatewayError("unsafe_listener")
+            if listening_port != port:
+                if CHANNEL is not None:
+                    continue
                 raise GatewayError("unsafe_listener")
             result.append(addr)
     return bool(result)
@@ -176,18 +233,25 @@ def probe(config=None):
         raise GatewayError("not_listening")
     verify_readonly(config)
     env = {name: val for name, val in os.environ.items() if not name.startswith(("IBKR_", "IB_"))}
-    env.update(IB_GATEWAY_ADDRESS=config.address, IB_ACCOUNT_MODE=config.mode, IB_LIVE_TEST="1",
-               FINANCE_CONFIG_DIR=str(ROOT / "current/finance/config"))
+    env.update(
+        IB_GATEWAY_ADDRESS=config.address,
+        IB_ACCOUNT_MODE=config.mode,
+        IB_LIVE_TEST="1",
+        FINANCE_CONFIG_DIR=str(ROOT / "current/finance/config"),
+    )
     if config.allowed_account is not None:
         env["IB_ALLOWED_ACCOUNT"] = config.allowed_account
     with locked("probe.lock"):
         try:
-            proc = subprocess.run([ROOT / "current/bin/finance-ib", "probe"], env=env,
-                                  capture_output=True, timeout=12)
+            proc = subprocess.run(
+                [ROOT / "current/bin/finance-ib", "probe"], env=env, capture_output=True, timeout=12
+            )
             if proc.returncode:
                 # Only recognize finance's fixed diagnostic tokens and never show its output.
-                error = re.match(rb"(?:IBKR probe failed after [0-9]+ ms: (?:configuration: )?)?(IB_[A-Z_]+):",
-                                 proc.stderr)
+                error = re.match(
+                    rb"(?:IBKR probe failed after [0-9]+ ms: (?:configuration: )?)?(IB_[A-Z_]+):",
+                    proc.stderr,
+                )
                 raise GatewayError(PROBE_ERRORS.get(error[1] if error else None, "probe_failed"))
             report = json.loads(proc.stdout)
         except (subprocess.SubprocessError, ValueError, OSError):
@@ -196,9 +260,16 @@ def probe(config=None):
         raise GatewayError("probe_failed")
     accounts = report.get("managed_accounts")
     prefix = "U" if config.mode == "live" else "DU"
-    masked_pattern = r"U\*{3}(?:[0-9]{3})?" if config.mode == "live" else r"DU\*{3}(?:[A-Za-z0-9]{3})?"
-    if not isinstance(accounts, list) or not accounts or not all(
-        isinstance(account, str) and re.fullmatch(masked_pattern, account) for account in accounts
+    masked_pattern = (
+        r"U\*{3}(?:[0-9]{3})?" if config.mode == "live" else r"DU\*{3}(?:[A-Za-z0-9]{3})?"
+    )
+    if (
+        not isinstance(accounts, list)
+        or not accounts
+        or not all(
+            isinstance(account, str) and re.fullmatch(masked_pattern, account)
+            for account in accounts
+        )
     ):
         raise GatewayError("invalid_account_identity")
     if config.allowed_account is not None:
@@ -209,12 +280,22 @@ def probe(config=None):
     server_time = report.get("server_time_unix")
     if type(server_time) is not int or server_time <= 0:
         raise GatewayError("invalid_server_time")
-    return {"state": "ready", "address": config.address, "account_mode": config.mode,
-            "account_prefix": prefix, "accounts": len(accounts), "server_time_unix": server_time}
+    return {
+        "state": "ready",
+        "address": config.address,
+        "account_mode": config.mode,
+        "account_prefix": prefix,
+        "accounts": len(accounts),
+        "server_time_unix": server_time,
+    }
 
 
 def display_environment():
-    env = {name: os.environ[name] for name in ("HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE") if name in os.environ}
+    env = {
+        name: os.environ[name]
+        for name in ("HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE")
+        if name in os.environ
+    }
     return dict(env, DISPLAY=DISPLAY, XAUTHORITY=str(RUN / "Xauthority"), TZ="UTC")
 
 
@@ -225,10 +306,17 @@ def xvfb():
     cookie = RUN / "Xauthority"
     write_private(cookie, "")
     # xauth reads the cookie on stdin; shell history and process arguments stay clean.
-    subprocess.run(["xauth", "-q", "-f", str(cookie)], input=f"add {DISPLAY} . {secrets.token_hex(16)}\n",
-                   text=True, check=True)
-    os.execvpe("Xvfb", ["Xvfb", DISPLAY, "-screen", "0", "1024x768x24", "-nolisten", "tcp",
-                         "-auth", str(cookie)], display_environment())
+    subprocess.run(
+        ["xauth", "-q", "-f", str(cookie)],
+        input=f"add {DISPLAY} . {secrets.token_hex(16)}\n",
+        text=True,
+        check=True,
+    )
+    os.execvpe(
+        "Xvfb",
+        ["Xvfb", DISPLAY, "-screen", "0", "1024x768x24", "-nolisten", "tcp", "-auth", str(cookie)],
+        display_environment(),
+    )
 
 
 def stop_group(child):
@@ -252,13 +340,18 @@ def verify_bind(port=4002):
         if sock.getsockname() != ("127.0.0.1", port):
             raise GatewayError("invalid_loopback_policy")
     inactive = 4001 if port == 4002 else 4002
-    for family, host, forbidden in ((socket.AF_INET, "0.0.0.0", inactive),
-                                    (socket.AF_INET6, "::", port), (socket.AF_INET6, "::", inactive)):
+    for family, host, forbidden in (
+        (socket.AF_INET, "0.0.0.0", inactive),
+        (socket.AF_INET6, "::", port),
+        (socket.AF_INET6, "::", inactive),
+    ):
         try:
             with socket.socket(family) as sock:
                 sock.bind((host, forbidden))
         except OSError as err:
-            if err.errno == errno.EACCES or (family == socket.AF_INET6 and err.errno == errno.EAFNOSUPPORT):
+            if err.errno == errno.EACCES or (
+                family == socket.AF_INET6 and err.errno == errno.EAFNOSUPPORT
+            ):
                 continue
             raise
         raise GatewayError("invalid_loopback_policy")
@@ -390,8 +483,18 @@ def monitor_ibc(child, config, attempts, java_guard, signals):
             state(WAITING_FOR_2FA, before_login, CONFIRMATION_REQUIRED)
             waiting_until = time.monotonic() + LIVE_2FA_TIMEOUT
         current = configuration(read=False)
-        if (config.secret_version, config.mode, config.allowed_account, config.address, config.restart_time) != (
-            current.secret_version, current.mode, current.allowed_account, current.address, current.restart_time
+        if (
+            config.secret_version,
+            config.mode,
+            config.allowed_account,
+            config.address,
+            config.restart_time,
+        ) != (
+            current.secret_version,
+            current.mode,
+            current.allowed_account,
+            current.address,
+            current.restart_time,
         ):
             raise GatewayError("ibkr_configuration_changed")
         generation = java_generation(java_guard) if java_guard else None
@@ -412,7 +515,9 @@ def monitor_ibc(child, config, attempts, java_guard, signals):
             if str(err) in PERMANENT_PROBE_ERRORS:
                 raise
         else:
-            if not java_guard or (generation is not None and generation == java_generation(java_guard)):
+            if not java_guard or (
+                generation is not None and generation == java_generation(java_guard)
+            ):
                 if attempts or waiting_until is not None or generation != ready_generation:
                     attempts = before_login = 0
                     waiting_until = None
@@ -433,15 +538,23 @@ def run_ibc(config, attempts, args, env, java, java_guard):
     signals = LiveSignals()
     if java_guard:
         (java_guard / "java").symlink_to(Path(__file__).resolve().with_name("ibgateway-java"))
-        env.update(FERTILE_IB_REAL_JAVA=str(java), FERTILE_IB_JAVA_GUARD_DIR=str(java_guard),
-                   FERTILE_IB_INI_SHA256=hashlib.sha256(ibc_properties(config).encode()).hexdigest())
+        env.update(
+            FERTILE_IB_REAL_JAVA=str(java),
+            FERTILE_IB_JAVA_GUARD_DIR=str(java_guard),
+            FERTILE_IB_INI_SHA256=hashlib.sha256(ibc_properties(config).encode()).hexdigest(),
+        )
     args.append(f"--java-path={java_guard or java.parent}")
     with locked("login.lock"):
         verify_readonly(config)
         state("startup", attempts + 1)
-        child = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE if java_guard else subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True)
+        child = subprocess.Popen(
+            args,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if java_guard else subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
         marker = RUN / "process.json"
         reader = None
         try:
@@ -491,28 +604,52 @@ def gateway_loop():
         ibc_ver = os.environ.get("IBC_VERSION", "")
         java = ROOT / "tools/ibgateway" / gw_ver / "jre/bin/java"
         ibc = ROOT / "tools/ibc" / ibc_ver
-        if not all(path.is_file() for path in (java, ibc / "scripts/ibcstart.sh", ibc / "IBC.jar",
-                                              ROOT / "current/bin/finance-ib", POLICY)):
+        if not all(
+            path.is_file()
+            for path in (
+                java,
+                ibc / "scripts/ibcstart.sh",
+                ibc / "IBC.jar",
+                ROOT / "current/bin/finance-ib",
+                POLICY,
+            )
+        ):
             raise GatewayError("needs_installation")
         # An ignored or broken LD_PRELOAD must prevent login, even when the file exists.
-        env = dict(display_environment(), LD_PRELOAD=str(POLICY), FERTILE_IB_API_PORT=str(config.port))
+        env = dict(
+            display_environment(), LD_PRELOAD=str(POLICY), FERTILE_IB_API_PORT=str(config.port)
+        )
         if config.mode == "paper":
             env["JAVA_TOOL_OPTIONS"] = "-Djava.net.preferIPv4Stack=true"
-        checked = subprocess.run([sys.executable, __file__, "--verify-bind", str(config.port)], env=env,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        checked = subprocess.run(
+            [sys.executable, __file__, "--verify-bind", str(config.port)],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         if checked.returncode:
             raise GatewayError("invalid_loopback_policy")
         configure(config)
         for _ in range(15):
-            x_ready = subprocess.run(["xdpyinfo"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            x_ready = subprocess.run(
+                ["xdpyinfo"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
             if not x_ready.returncode:
                 break
             time.sleep(1)
         else:
             raise GatewayError("xvfb_unavailable")
-        args = [ibc / "scripts/ibcstart.sh", gw_ver, "--gateway", f"--tws-path={ROOT}/tools",
-                f"--tws-settings-path={settings_dir(config)}", f"--ibc-path={ibc}", f"--ibc-ini={INI}",
-                f"--mode={config.mode}", "--on2fatimeout=exit"]
+        args = [
+            ibc / "scripts/ibcstart.sh",
+            gw_ver,
+            "--gateway",
+            f"--tws-path={ROOT}/tools",
+            f"--tws-settings-path={settings_dir(config)}",
+            f"--ibc-path={ibc}",
+            f"--ibc-ini={INI}",
+            f"--mode={config.mode}",
+            "--on2fatimeout=exit",
+        ]
         if config.mode == "live":
             with tempfile.TemporaryDirectory(prefix="java-", dir=RUN) as guard:
                 run_ibc(config, attempts, args, env, java, Path(guard))
@@ -536,7 +673,7 @@ def main(command):
                     raise GatewayError("reset_requires_attention_state")
                 print(json.dumps(state("stopped")))
         elif command == "status":
-            check_ibkr_secret(ROOT)
+            check_ibkr_secret(ROOT, channel=CHANNEL)
             print(json.dumps(read_state()))
         elif command == "check":
             config = configuration()
@@ -561,12 +698,21 @@ def main(command):
             configuration(read=False)
             startup()
         else:
-            print("Usage: ibgateway.sh {xvfb|run|check|status|reset}", file=sys.stderr)
+            print(
+                "Usage: ibgateway.sh [--channel paper|live] {xvfb|run|check|status|reset}",
+                file=sys.stderr,
+            )
             return 2
     except BlockingIOError:
         print(json.dumps({"state": "already_running"}))
         return 1
-    except (GatewayError, OSError, ValueError, configparser.Error, subprocess.SubprocessError) as err:
+    except (
+        GatewayError,
+        OSError,
+        ValueError,
+        configparser.Error,
+        subprocess.SubprocessError,
+    ) as err:
         name = str(err) if isinstance(err, GatewayError) else "invalid_runtime_configuration"
         if command == "run":
             if name == "needs_credentials":
@@ -584,4 +730,8 @@ if __name__ == "__main__":
         sys.exit(0)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
-    sys.exit(main(sys.argv[1] if len(sys.argv) == 2 else ""))
+    argv = sys.argv[1:]
+    if len(argv) == 3 and argv[0] == "--channel" and argv[1] in ("paper", "live"):
+        select_channel(argv[1])
+        argv = argv[2:]
+    sys.exit(main(argv[0] if len(argv) == 1 else ""))

@@ -14,6 +14,7 @@ import tempfile
 import time
 
 from host_config import Refused, check, decode, exclusive, fields, private_dir, read, write, sync
+from host_subaccounts import DualChannelSubAccountSupervisor
 from ibkr_config import load_ibkr
 from runtime_root import (
     host_database_binding,
@@ -78,6 +79,7 @@ class Strategy:
         self.permit = None
         self.binding = ""
         self.live_deadline = None
+        self.subaccounts = DualChannelSubAccountSupervisor(self)
 
     def data_source(self):
         if not os.path.lexists(self.local_feed):
@@ -471,6 +473,8 @@ class Strategy:
             raise
 
     def resume(self):
+        # Never auto-restore Paper or Live order execution on boot or service restart.
+        self.subaccounts.on_boot_reset()
         if self.auto.exists():
             try:
                 check(read(self.auto).decode() == self.stamp(), "changed")
@@ -541,6 +545,7 @@ class Strategy:
             self.permit = time.monotonic() + 90
             return
         check(action == "orders" and args["confirm"] == cfg.mode.upper(), "confirm")
+        check(not self.subaccounts.globally_stopped(), "stop_new_orders")
         check(self.permit and time.monotonic() < self.permit, "probe")
         self.permit = None
         self.failure = ""
@@ -589,10 +594,20 @@ class Strategy:
                         os.killpg(child.pid, signal.SIGKILL)
                     child.wait(timeout=5)
             del self.children[name]
+        try:
+            self.subaccounts.disarm_channel("live")
+        finally:
+            self.subaccounts.disarm_channel("paper")
+            if shutdown:
+                self.subaccounts.close()
 
     def poll(self):
+        self.subaccounts.poll()
         if not self.children:
             return
+        if "orders" in self.children and self.subaccounts.globally_stopped():
+            self.stop(orders_only=True)
+            self.failure = "stop_new_orders"
         if self.live_deadline is not None and time.monotonic() >= self.live_deadline:
             self.stop(orders_only=True)
             self.failure = "expired"
@@ -641,4 +656,5 @@ class Strategy:
             "selected": summary is not None,
             "probed": bool(self.permit and time.monotonic() < self.permit),
             "failure": self.failure,
+            "channels": self.subaccounts.summary(),
         }

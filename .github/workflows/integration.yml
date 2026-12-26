@@ -74,6 +74,8 @@ jobs:
           python3 -B tests/research_launcher_test.py
           python3 -I -B tests/research_service_test.py
           python3 -B tests/component_guard_test.py
+          python3 -I -B tests/host_channels_test.py
+          python3 -I -B tests/e2e_closed_loop_acceptance.py
           source deploy/toolchain.env
           test "$(git -C finance/vendor/nautilus_trader rev-parse HEAD)" = "$NAUTILUS_COMMIT"
       - name: Verify isolated Colab tools and synthetic research without Google access
