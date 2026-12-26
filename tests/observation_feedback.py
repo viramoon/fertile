@@ -3,7 +3,9 @@
 import argparse
 from contextlib import closing
 from datetime import datetime, timezone, timedelta
+from functools import partial
 import hashlib
+import sqlite3
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from diagnostic_events import HOUR, encoded, load, record_checks
+from observation_inputs import finance_window
 from observation_store import MINUTE, connect, cycle, sync
 
 
@@ -103,6 +106,48 @@ for num,outcome in enumerate(('disconnect','timeout','timeout','success','rate_l
         1,
     )
     record_checks(conf, {"market:fresh": {"state": "ok"}}, start + 2000, 1)
+    # Synthetic partition observations and two distinct visibility partitions.
+    radar = conf.data / "market-radar"
+    radar.mkdir(mode=0o700)
+    with closing(sqlite3.connect(radar / "minutes-v1.sqlite")) as ledger:
+        ledger.executescript((sources / "sql/market-minutes.sql").read_text())
+        ledger.executemany(
+            """INSERT INTO jobs(day,symbol,venue,asset,source,expected,actual,state,cause,updated_ns,archive)
+                VALUES('2026-03-20',?,'TEST','stock','ibkr',390,?,?,?,?,?)""",
+            [
+                (
+                    "PRIVATE_EXAMPLE",
+                    390,
+                    "complete",
+                    None,
+                    start * 1000000,
+                    "synthetic",
+                ),
+                ("TEST-B", 12, "retry", "partial", start * 1000000, None),
+                ("TEST-C", 0, "blocked", "not_entitled", start * 1000000, None),
+            ],
+        )
+        ledger.commit()
+    cache = root / "cache/history"
+    state = cache / "research-snapshot"
+    state.mkdir(mode=0o700, parents=True)
+    with closing(sqlite3.connect(cache / "cache.sqlite3")) as archive:
+        archive.execute("CREATE TABLE cache(key,series,day,receipt,touched)")
+        archive.execute(
+            "INSERT INTO cache VALUES('synthetic','ibkr.underlying.bars.1m',NULL,?,NULL)",
+            (encoded({"available": (start + 1) * 1000000}).strip(),),
+        )
+        archive.commit()
+    with closing(sqlite3.connect(state / "publish_watermarks.sqlite3")) as marks:
+        marks.execute(
+            "CREATE TABLE publish_watermarks(kind,object_id,visibility_partition,updated_at_ns,max_first_available_ts_ns)"
+        )
+        marks.executemany(
+            "INSERT INTO publish_watermarks VALUES('dataset_bars','us/core',?,?,NULL)",
+            [("dev", (start + 2) * 1000000), ("holdout", (start + 3) * 1000000)],
+        )
+        marks.commit()
+    export = partial(finance_window, history_cache_root=cache)
     remote = MemoryDrive()
 
     def sampler(*args):
@@ -111,8 +156,22 @@ for num,outcome in enumerate(('disconnect','timeout','timeout','success','rate_l
         ), {}
 
     with closing(connect(conf)) as db:
-        cycle(db, conf, start + MINUTE * 3, sources=sources_dir, sampler=sampler)
-        cycle(db, conf, start + HOUR + MINUTE * 3, sources=sources_dir, sampler=sampler)
+        cycle(
+            db,
+            conf,
+            start + MINUTE * 3,
+            sources=sources_dir,
+            sampler=sampler,
+            export=export,
+        )
+        cycle(
+            db,
+            conf,
+            start + HOUR + MINUTE * 3,
+            sources=sources_dir,
+            sampler=sampler,
+            export=export,
+        )
         assert sync(db, remote, start + HOUR + MINUTE * 4)["failed"] == 1
     with closing(connect(conf)) as db:
         assert sync(db, remote, start + HOUR + MINUTE * 6, limit=100)["pending"] == 0
@@ -123,6 +182,18 @@ for num,outcome in enumerate(('disconnect','timeout','timeout','success','rate_l
         for o in observations
     )
 
+    hourly = next(
+        o
+        for o in observations
+        if o.get("period") == "hourly" and o["start_ms"] == start
+    )
+    item = hourly["collection"][0]
+    assert (
+        item["verified_archive_ms"] == start + 1
+        and item["research_snapshot_ms"] == start + 2
+    )
+    assert item["states"] == {"verified": 1, "partial": 1, "permission": 1}
+    assert item["causes"] == {"partial": 1, "permission": 1}
     review = agent / "scripts/research_review.py"
     journal = agent / "scripts/research_journal.py"
     data = json.loads(python(review, "--example", "--end", cutoff))
@@ -157,6 +228,11 @@ for num,outcome in enumerate(('disconnect','timeout','timeout','success','rate_l
     assert day["sources"]["ibkr_history"]["errors"]["timeout"] == 2
     assert day["system"]["attempts"] == week["system"]["attempts"] == len(rows)
     assert week["studies"]["started"] == 2 and week["studies"]["falsified"] == 1
+    assert (
+        day["last_collection_by_product"]["ib"]["statistical_validity"]
+        == "not_evaluated"
+    )
+    assert week["studies"]["waiting_ms"] == 10800000
     assert week["recommendations"] and day["recommendations"]
     return result
 

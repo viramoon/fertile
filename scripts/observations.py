@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 import fcntl
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from diagnostic_events import HOUR, load, require, secure_dir, secure_open, strict_json
 from observation_drive import Drive, object_key
+from observation_inputs import finance_window
 from observation_store import connect, context, cycle, get, set_value, status, sync, sync_state
 from runtime_root import resolve_root
 
@@ -56,7 +58,17 @@ def follow(db, conf, args, sources):
         threading.Thread(target=worker, args=(conf, args.max_mib, stop), daemon=True).start()
     while not stop.is_set():
         try:
-            output(cycle(db, conf, millis(), sources=sources, ledger=args.ledger, kind=args.kind))
+            output(
+                cycle(
+                    db,
+                    conf,
+                    millis(),
+                    sources=sources,
+                    ledger=args.ledger,
+                    kind=args.kind,
+                    export=args.export,
+                )
+            )
         except Exception:
             output({"error": "sampling_failed"})
         stop.wait(max(1, 60 - time.time() % 60))
@@ -82,10 +94,23 @@ def main(argv=None):
         "--ledger", type=Path, help="authorized Finance execution ledger for aggregate counts"
     )
     parser.add_argument("--kind", choices=("research", "synthetic", "debug", "acceptance"))
+    parser.add_argument(
+        "--history-cache-root",
+        type=Path,
+        help="authorized dual archive receipts and dev snapshot state",
+    )
+    parser.add_argument("--macro-index-path", type=Path, help="authorized macro index SQLite")
     parser.add_argument("--event-id")
     parser.add_argument("--hours", type=int, default=24)
     parser.add_argument("--max-mib", type=int, default=256)
     args = parser.parse_args(argv)
+    if (args.history_cache_root or args.macro_index_path) and not args.sources:
+        parser.error("watermarks require --sources")
+    args.export = partial(
+        finance_window,
+        history_cache_root=args.history_cache_root,
+        macro_index_path=args.macro_index_path,
+    )
     if bool(args.ledger) != bool(args.kind):
         parser.error("--ledger and --kind must be supplied together")
     if not 1 <= args.hours <= 24 * 365 or (args.action == "sync" and not args.drive):
@@ -152,7 +177,15 @@ def main(argv=None):
                     follow(db, conf, args, sources)
                     return 0
                 if args.action == "once":
-                    cycle(db, conf, now, sources=sources, ledger=args.ledger, kind=args.kind)
+                    cycle(
+                        db,
+                        conf,
+                        now,
+                        sources=sources,
+                        ledger=args.ledger,
+                        kind=args.kind,
+                        export=args.export,
+                    )
                 if args.drive:
                     upload(db, conf.root, now)
                 state = status(db, now)

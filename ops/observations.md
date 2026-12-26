@@ -38,6 +38,8 @@ python3 -I -B scripts/observations.py check --sources --drive
 python3 -I -B scripts/observations.py follow --sources --drive --max-mib 256
 ~~~
 
+需要核对双副本和开发快照时，给 `--sources` 追加 `--history-cache-root "$FERTILE_ROOT/cache/history"`，外置缓存换成已授权的实际缓存根。只取缓存回执和其 `research-snapshot` 状态库中 dev 的水位。可用 `--macro-index-path "$AUTHORIZED_INDEX"` 指定受权的宏观投影 SQLite，禁止传入原始消息、留出集或未经许可的存储路径。未提供时不查询附加水位库。
+
 要计入同机计算，在 follow 命令后追加 `--ledger "$AUTHORIZED_LEDGER" --kind research`。调试、合成和验收分别指定 debug、synthetic、acceptance。流程使用个人授权的单一运行身份，前台循环每分钟采样，独立线程限速发送，不注册定时任务或修改服务。生产账户授权不依赖此进程。不能将主机角色配置复制到节点。
 
 - UTC 毫秒，窗口左闭右开。每小时结束后预留两分钟再封存，午夜另产生日汇总。首次从上一小时开始，停机后每轮最多追三小时，保留窗外标记 unobserved_hours。缺失和无权限不能当作正常零值。版本为封存或发现时当前构建标识，追补历史需另核部署时间。
@@ -59,7 +61,7 @@ python3 -I -B tests/observation_feedback.py --sources "$SOURCES_TREE" --receipts
 
 完整合成报告输出到标准输出。测试模拟超时后重启恢复，实际运行本地合成 CPU 任务、追加和恢复两份独立研究档案、生成日报和周报。示例摘要如下。
 
-> **合成日报**　24 小时内只有 1 小时有样本，证据不足。IBKR 历史接口替身两次超时后出现成功记录，限频和权限事件仍需核查。P1 优先核对采样与同步中断，按来源检查补数积压。
+> **合成日报**　24 小时内只有 1 小时有样本，证据不足。IBKR 历史接口替身两次超时后出现成功记录，限频和权限事件仍需核查。3 个预期分区中 1 个已核验、1 个部分覆盖、1 个权限不足，尚未做统计评价。P1 优先核对采样与同步中断，按来源检查补数积压。
 >
 > **合成周报**　发起 2 个课题，1 个被证伪，另 1 个无需计算、仍在进行。计算尝试 2 次。两段各两小时的等待重叠一小时，合计等待 3 小时。历史未确认，环比未知。
 

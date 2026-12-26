@@ -120,7 +120,18 @@ def finance_export(conf, module, *args):
         return spool.read()
 
 
-def finance_window(conf, directory, start, end):
+def finance_window(conf, directory, start, end, *, history_cache_root=None, macro_index_path=None):
+    options = []
+    if history_cache_root is not None:
+        cache = history_cache_root
+        require(cache.is_absolute() and cache.resolve(strict=True) == cache and cache.is_dir())
+        state = cache / "research-snapshot"
+        require(state.resolve() == state)
+        options.extend(["--history-cache-root", cache, "--snapshot-state-dir", state])
+    if macro_index_path is not None:
+        path = macro_index_path
+        require(path.is_absolute() and path.resolve(strict=True) == path and path.is_file())
+        options.extend(["--macro-index-path", path])
     reply = finance_export(
         conf,
         "source_observations",
@@ -132,6 +143,7 @@ def finance_window(conf, directory, start, end):
         str(start),
         "--end-ms",
         str(end),
+        *options,
     )
     return projection(strict_json(reply), start, end)
 
