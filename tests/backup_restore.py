@@ -468,6 +468,20 @@ class Snapshots(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "symlink"):
             list(backup.payload_files(other, "research"))
 
+    def test_retired_history_scan_never_opens_either_research_control_directory(self):
+        research = self.root / "research"
+        for name in ("research-v2", "drive-colab"):
+            (research / name).mkdir(mode=0o700, parents=True)
+        with patch.object(backup, "retired_dataset", side_effect=AssertionError):
+            self.assertFalse(backup.has_retired_payload(research, "research"))
+        # Keep the independent guard against restoring on top of live state.
+        with self.assertRaisesRegex(ValueError, "research inbox"):
+            backup.check_restore_tree(research)
+        sample = research / "retired"
+        sample.mkdir()
+        (sample / "dataset.json").write_text('{"source":"yahoo-daily"}')
+        self.assertTrue(backup.has_retired_payload(research, "research"))
+
     def test_drive_coordinator_ledger_and_plaintext_are_outside_general_snapshots(self):
         research = self.root / "research"
         private = research / "drive-colab"

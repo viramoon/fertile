@@ -374,7 +374,7 @@ def has_retired_payload(tree, kind):
         return any(
             retired_dataset(path)
             for path in tree.iterdir()
-            if path.name != RESEARCH_INBOX and not path.is_symlink() and path.is_dir()
+            if path.name not in RESEARCH_CONTROLS and not path.is_symlink() and path.is_dir()
         )
     return False
 
