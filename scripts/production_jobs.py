@@ -379,6 +379,12 @@ if __name__ == "__main__":
         if sys.argv[1] == "drive-colab":
             check(has_coordinator(base), "production")
             raise SystemExit(drive_colab(root))
-        {"vx": contracts, "macro": macro, "research-snapshot": research_snapshot}[sys.argv[1]](root)
+        elif sys.argv[1] == "macro-feed":
+            from production_macro import dispatch
+            from datetime import UTC
+
+            dispatch(root, base, sys.argv[2], now=datetime.now(UTC))
+        else:
+            {"vx": contracts, "macro": macro, "research-snapshot": research_snapshot}[sys.argv[1]](root)
     except Exception:
         sys.exit("production job unavailable")

@@ -16,6 +16,7 @@ from ibkr_config import load_ibkr
 from production_backfill import Backfill, LIFETIME
 from production_jobs import colab_environment, has_coordinator
 import production_policy as policy
+import production_macro
 from production_status import observe, query
 
 RETRY = 60
@@ -483,6 +484,26 @@ class Production:
         states["macro"] = "disabled"
         if cfg["macro_source"]:
             states["macro"] = self.job("macro", [*jobs, "macro"], 300)
+        # Private source workers are independent of Drive, Web and each other.
+        try:
+            feeds = production_macro.schedule(self.root)
+        except (OSError, ValueError, KeyError, TypeError):
+            feeds = ()
+            states["macro"] = "attention"
+        for name in (*feeds, "report") if feeds else ():
+            result = self.job(
+                "macro-" + name,
+                [*jobs, "macro-feed", name],
+                3600 if name == "report" else 30,
+                env={
+                    "FERTILE_ROOT": str(self.root),
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": str(self.root),
+                },
+            )
+            if states["macro"] == "disabled" or result == "retrying":
+                states["macro"] = result
+
         # Recovery may take the radar directory's exclusive lock. Only cold
         # creation waits for it. An installed local ledger always wins.
         cold = False
@@ -554,7 +575,7 @@ class Production:
             archive.append(
                 self.job("trim", [self.bin / "finance-history", "--config", history, "trim"], 600)
             )
-        if cfg["macro_source"]:
+        if cfg["macro_source"] or feeds:
             archive.append(states["macro"])
         if policy.research_snapshot_enabled(cfg) and (private / "research-snapshot.json").exists():
             archive.append(self.job("research-snapshot", [*jobs, "research-snapshot"], 120))

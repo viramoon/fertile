@@ -761,7 +761,7 @@ class RuntimePlan(unittest.TestCase):
     def test_calendar_is_forwarded_only_to_the_rendered_web_process(self):
         # The child is a local substitute. No API key or provider is involved.
         probe = ("import json,os; print(json.dumps({k:v for k,v in os.environ.items() "
-                 "if k.startswith('WEB_OPENAI_CALENDAR_')}))")
+                 "if k.startswith('WEB_OPENAI_')}))")
         rows = [
             {"name": name, "directory": str(self.root), "command": [sys.executable, "-I", "-B", "-c", probe]}
             for name in ("web", "web-notifier", "finance-api", "finance-backtest-worker", "healthwatch")
@@ -771,6 +771,8 @@ class RuntimePlan(unittest.TestCase):
             "WEB_OPENAI_CALENDAR_MODEL": "offline-provider",
             "WEB_OPENAI_CALENDAR_KEY_FILE": str(self.root / "private/calendar.key"),
             "WEB_OPENAI_CALENDAR_RESERVE_MICROUSD": "100000000",
+            "WEB_OPENAI_RATE_CARD": '{"model":"offline-provider"}',
+            "WEB_OPENAI_OTHER_RESERVED_MICROUSD": "200000",
         }
         path = self.root / "config/runtime.env"
         for current in ({}, settings, {}):
