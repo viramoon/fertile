@@ -24,7 +24,7 @@ DATA = set(
     "ingest_archive ingest_continuity ingest_index ingest_snapshots "
     "macro_archive macro_partitions macro_seed portfolio_inputs research_catalog "
     "research_drive_snapshot research_snapshot watermark_io "
-    "replay_session session_calendar".split()
+    "replay_session session_calendar source_plan".split()
 )
 ENGINES = set(
     "strategy_backtest portfolio_backtest research_backtest fill_audit history macro".split()
