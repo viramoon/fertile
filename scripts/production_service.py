@@ -113,14 +113,6 @@ class Production:
             FERTILE_RESEARCH_ROOT=str(self.data / "research"),
         )
         self.env.pop("FINANCE_BACKFILL_HEALTH", None)
-        # The operator opts in by provisioning an isolated source journal.
-        # An absent or unsafe destination must not affect acquisition.
-        sources = self.data / "private-diagnostics/sources"
-        with suppress(OSError, ValueError, RuntimeError):
-            if sources.is_dir() and sources.resolve() == sources:
-                info = sources.stat()
-                if info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700:
-                    self.env["FINANCE_SOURCE_OBSERVATIONS"] = str(sources)
         check(
             read(self.config.directory / "production.enabled") == b"production-v1\n", "production"
         )
@@ -130,6 +122,16 @@ class Production:
             console.strategy.settings.get(flag) == "1"
             for flag in ("FERTILE_ENABLE_MARKET_RADAR", "FERTILE_ENABLE_OPTION_HISTORY")
         )
+        # The operator opts in by provisioning an isolated source journal.
+        # An absent or unsafe destination must not affect acquisition.
+        self.env.pop("FINANCE_SOURCE_OBSERVATIONS", None)
+        sources = self.data / "private-diagnostics/sources"
+        with suppress(OSError, ValueError, RuntimeError):
+            if sources.is_dir() and sources.resolve() == sources:
+                for path in (sources.parent, sources):
+                    info = path.stat()
+                    check(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700)
+                self.env["FINANCE_SOURCE_OBSERVATIONS"] = str(sources)
         self.gateway_due = 0
         self.gateway_status = "unconfigured"
         self.gateway_observed = 0
