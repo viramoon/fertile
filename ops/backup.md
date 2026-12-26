@@ -190,7 +190,7 @@ supervisord 管理的 web 使用外部 PG 时，运行账户需将自动备份�
 | `FERTILE_BACKUP_RCLONE` | `/usr/bin/rclone` | rclone v1.76.0 可执行文件的绝对路径。 |
 | `FERTILE_BACKUP_WAL_BIN` | 空 | F3 实例填写 `finance-market-wal` 可执行文件的绝对路径。异地备份检测到 F3 数据时需要该配置。 |
 | `FERTILE_BACKUP_WAL_PRODUCTS` | 未设置 | 可选，逗号分隔的 `source/product` 精确列表。省略时要求 F3 枚举的所有产品均获准备份。 |
-| `FERTILE_BACKUP_HISTORICAL_SOURCES` | 空 | 逗号分隔的异地许可来源，可选 `yahoo-daily`、`ibkr-minute`、`binance`、`hyperliquid`、`binance-spot-trades`。 |
+| `FERTILE_BACKUP_HISTORICAL_SOURCES` | 空 | 逗号分隔的异地许可来源，可选 `ibkr-minute`、`binance`、`hyperliquid`、`binance-spot-trades`。 |
 
 本机快照在 `snapshot.json` 中用 `instance_id` 记录来源、数据与 catalog 路径、研究根、数据库端点及库名的摘要。日调度与新鲜度只认当前实例有数据库的常规快照。恢复前的 `before-restore` 快照与不同实例分别轮转。旧快照没有实例摘要，独立保留，升级后首次到期会补一份。未来时间戳不计入完成时间或轮转名额。
 
@@ -265,4 +265,12 @@ python3 tests/backup_restore.py
 
 演练包含精确 PG 金额、中文记录、序列、ACL、SQLite WAL、定点 Parquet、硬链接、秘密排除、删库恢复和 SIGKILL 中断重试。独立目标演练检查 dry-run 对空库和非空库的处理、空库恢复、改名恢复、原库与原目录的隔离，以及覆盖失败后的回滚。缺 PG 服务端工具时，离线校验、目录占用和轮转用例照常执行。只有真实 Parquet 演练依赖 PyArrow。
 
-研究日线使用运行配置 FERTILE_RESEARCH_ROOT 指向的持久 catalog。快照包含已发布的 Parquet、每标的 `dataset.json` 和存在时的 `yahoo-lineage.json`，排除导入暂存目录。验证恢复时同时核对来源 SHA、拆股审核记录、区间、作业队列与回测摘要。恢复早于研究功能的旧快照会保留当前研究目录。需要切换数据批次时先停止接单并让作业结束，再由 Ruler 执行快照和配置切换。
+研究日线使用运行配置 FERTILE_RESEARCH_ROOT 指向的持久 catalog。快照包含已发布的 Parquet、每标的 `dataset.json`，排除导入暂存目录。验证恢复时同时核对来源 SHA、拆股审核记录、区间、作业队列与回测摘要。恢复早于研究功能的旧快照会保留当前研究目录。需要切换数据批次时先停止接单并让作业结束，再由 Ruler 执行快照和配置切换。
+
+## 已停用来源的历史备份
+
+新建本地与远端快照都排除已停用的 Yahoo 历史分区、扫描状态和对应研究快照。先从 `FERTILE_BACKUP_HISTORICAL_SOURCES` 移除旧条目。旧原件和已有快照仍按原始许可单独保全，按原保留周期轮转前确认是否需要单独留存。
+
+旧快照仍校验全树摘要、来源配对及代际指针。先用 `scripts/restore.sh "$snapshot" --dry-run` 只验包。需要复核时另选空的隔离目录、未使用的数据库名和独立运行环境，再按本手册执行显式目标恢复。禁止指定活动目录、活动数据库或单独映射研究根。旧行情只保留归档指针与证据，不重建可用的 current 链接。严禁将隔离根接入工作进程。含停用数据的已有目录受保护，覆盖模式也不能替换。
+
+如需回滚，停用新任务并恢复先前审核过的脚本与配置，维持停用来源关闭。独立迁移须另行核验许可、场所、公司行动和时间证据，再生成新快照。生产启用依赖 Finance 对应 PR 合入后的发布版本，本变更不切换指针。

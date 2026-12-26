@@ -104,17 +104,73 @@ class Snapshots(unittest.TestCase):
         extra.touch()
         assert_failure("unexpected " + repr("config/extra\u2028line"), [])
 
+    def test_retired_inputs_only_restore_to_isolation(self):
+        root = self.root / "box"
+        data = root / "data"
+        retired = Path("catalog/historical/yahoo/SYN.XNYS")
+        generation = "generation-" + "a" * 32
+        published = data / retired / generation
+        published.mkdir(parents=True)
+        (published / "dataset.json").write_text(json.dumps({
+            "schema": 1, "source": "yahoo", "series_id": "SYN.XNYS",
+        }))
+        (published / "source.parquet").write_bytes(b"synthetic only")
+        (published.parent / "current").symlink_to(generation)
+        (published.parent / ".lock").touch()
+        state = data / "finance-state/historical/yahoo-daily/1-DAY-LAST"
+        state.mkdir(parents=True)
+        (state / "catalog.json").write_text("{}")
+        research = data / "research/SYN.XNYS"
+        research.mkdir(parents=True)
+        (research / "dataset.json").write_text('{"price_basis":"yahoo_chart_split_normalized"}')
+        (research / "yahoo-lineage.json").write_text('{"evidence":"synthetic"}')
+        (research / "bars.parquet").write_bytes(b"old synthetic")
+        with (patch.dict(os.environ, {"FERTILE_ROOT": str(root)}, clear=True),
+              patch.object(backup.Box, "exists", return_value=False),
+              patch.object(backup.Box, "sql", return_value="0")):
+            box = backup.Box()
+            for remote in (True, False):
+                new = self.root / f"capture-{remote}"
+                new.mkdir()
+                backup.capture_snapshot(box, new, remote=remote, recovery=True)
+                self.assertFalse((new / retired).exists())
+                self.assertFalse((new / state.relative_to(data)).exists())
+                self.assertFalse((new / research.relative_to(data)).exists())
+            self.assertTrue((published / "source.parquet").exists())
+            old = self.root / "archive"
+            shutil.copytree(new, old)
+            saved = old / retired
+            shutil.copytree(published, saved / generation)
+            (saved / "current.json").write_text(json.dumps({"generation":generation}))
+            shutil.copytree(research, old / "research/SYN.XNYS")
+            write_checksums(old)
+            with self.assertRaisesRegex(ValueError, "isolated"):
+                backup.verify_restore(box, old, (box.data, "separate", None))
+            with self.assertRaisesRegex(ValueError, "isolated"):
+                backup.verify_restore(box, old, (self.root / "unused", box.db, None))
+            with self.assertRaisesRegex(ValueError, "retired"):
+                backup.verify_restore(box, new, (box.data, box.db, None))
+            target = self.root / "quarantine"
+            targets = target, "isolated_web", None
+            meta = backup.verify_restore(box, old, targets)
+            backup.restore(box, old, meta, False, targets)
+            self.assertFalse((target / retired / "current").exists())
+            for path in (retired / "current.json", retired / generation / "source.parquet",
+                         Path("research/SYN.XNYS/yahoo-lineage.json"), Path("research/SYN.XNYS/bars.parquet")):
+                self.assertEqual((target / path).read_bytes(), (old / path).read_bytes())
+            self.assertEqual(backup.verify(old), meta)
+
     def test_versioned_history_round_trip_without_postgres(self):
         root = self.root / "box"
         data = root / "data"
-        series_rel = Path("historical/yahoo/SYN.XNYS")
+        series_rel = Path("historical/fred/SYN.XNYS")
         series = data / "catalog" / series_rel
         current, previous = ("generation-" + letter * 32 for letter in ("a", "b"))
         for name in (current, previous, ".staging"):
             generation = series / name
             generation.mkdir(parents=True)
             (generation / "dataset.json").write_text(json.dumps({
-                "schema": 1, "source": "yahoo", "series_id": "SYN.XNYS",
+                "schema": 1, "source": "fred", "series_id": "SYN.XNYS",
             }))
             (generation / "source.parquet").write_bytes(b"generated " + name.encode())
         (series / ".lock").touch()
@@ -122,8 +178,8 @@ class Snapshots(unittest.TestCase):
         research_root = data / "research"
         research = research_root / "SYN.XNYS"
         research.mkdir(parents=True)
-        (research / "dataset.json").write_text('{"price_basis":"yahoo_chart_split_normalized"}')
-        (research / "yahoo-lineage.json").write_text('{"evidence":"synthetic"}')
+        (research / "dataset.json").write_text('{"price_basis":"raw_unadjusted"}')
+        (research / "price.parquet").write_bytes(b"synthetic bars")
         with patch.dict(os.environ, {"FERTILE_ROOT": str(root), "FERTILE_RESEARCH_ROOT": str(research_root)}, clear=True):
             box = backup.Box()
             copy_payload = backup.copy_payload_file
@@ -142,8 +198,8 @@ class Snapshots(unittest.TestCase):
                 archived = snapshot / "catalog" / series_rel
                 self.assertEqual(set(p.name for p in archived.iterdir()), {"current.json", current})
                 self.assertEqual(json.loads((archived / "current.json").read_bytes()), {"generation": current})
-                self.assertEqual((snapshot / "research/SYN.XNYS/yahoo-lineage.json").read_bytes(),
-                                 (research / "yahoo-lineage.json").read_bytes())
+                self.assertEqual((snapshot / "research/SYN.XNYS/price.parquet").read_bytes(),
+                                 (research / "price.parquet").read_bytes())
                 target = self.root / "restored"
                 targets = target, "restored_web", None
                 meta = backup.verify_restore(box, snapshot, targets)
@@ -156,8 +212,8 @@ class Snapshots(unittest.TestCase):
         self.assertEqual((restored / "current/dataset.json").read_bytes(),
                          (archived / current / "dataset.json").read_bytes())
         self.assertFalse((restored / "current.json").exists())
-        self.assertEqual((target / "research/SYN.XNYS/yahoo-lineage.json").read_bytes(),
-                         (research / "yahoo-lineage.json").read_bytes())
+        self.assertEqual((target / "research/SYN.XNYS/price.parquet").read_bytes(),
+                         (research / "price.parquet").read_bytes())
         self.assertEqual(backup.verify(snapshot), meta)
 
         (archived / "current.json").write_text('{"generation":"../../elsewhere"}')
@@ -171,8 +227,8 @@ class Snapshots(unittest.TestCase):
         root = self.root / "box"
         data = root / "data"
         trades = Path("catalog/historical/binance-spot-trades/BTCUSDT.BINANCE")
-        bars = Path("catalog/historical/yahoo-daily/1-DAY-LAST")
-        state = Path("finance-state/historical/yahoo-daily/1-DAY-LAST")
+        bars = Path("catalog/historical/ibkr-minute/1-MINUTE-LAST")
+        state = Path("finance-state/historical/ibkr-minute/1-MINUTE-LAST")
         for folder in (trades / ".staging", bars / ".finance-collector/active", bars / "data/bar/SYN", state):
             (data / folder).mkdir(parents=True)
         locks = [data / trades / ".writer.lock", data / bars / ".finance-collector/writer.lock"]
@@ -180,7 +236,7 @@ class Snapshots(unittest.TestCase):
             lock.touch()
         for private in (trades / ".staging", bars / ".finance-collector/active"):
             (data / private / "unpublished.parquet").write_bytes(b"unpublished")
-        metadata = json.dumps({"source": "yahoo-daily", "spec": "1-DAY-LAST", "id": "synthetic"})
+        metadata = json.dumps({"source": "ibkr-minute", "spec": "1-MINUTE-LAST", "id": "synthetic"})
         (data / bars / ".finance-collector/source.json").write_text(metadata)
         (data / state / "catalog.json").write_text(metadata)
         (data / state / "watermarks.json").write_text("{}")
@@ -208,7 +264,7 @@ class Snapshots(unittest.TestCase):
             box = backup.Box()
             with self.assertRaisesRegex(ValueError, "FERTILE_BACKUP_HISTORICAL_SOURCES"):
                 backup.copy_tree_payload(data / "catalog", self.root / "rejected", "catalog", None, remote=True)
-            box.historical_sources = {"binance-spot-trades", "yahoo-daily"}
+            box.historical_sources = {"binance-spot-trades", "ibkr-minute"}
             for remote in (False, True):
                 archive = self.root / f"snapshot-{remote}"
                 archive.mkdir()
@@ -235,7 +291,7 @@ class Snapshots(unittest.TestCase):
 
     def test_historical_backup_refuses_non_local_current_pointer(self):
         catalog = self.root / "catalog"
-        series = catalog / "historical/yahoo/SYN.XNYS"
+        series = catalog / "historical/fred/SYN.XNYS"
         series.mkdir(parents=True)
         (series / ".lock").touch()
         (series / "current").symlink_to("../other")

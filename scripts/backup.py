@@ -44,8 +44,10 @@ F3_TREES = {"finance-state": {"market-wal", "market-projection"}, "catalog": {"m
 HISTORICAL_GENERATION = re.compile(r"generation-[0-9a-f]{32}")
 HISTORICAL_POINTER = "current.json"
 TRADE_ARCHIVE = "binance-spot-trades"
-BAR_ARCHIVES = {"yahoo-daily", "ibkr-minute", "binance", "hyperliquid"}
-RESEARCH_METADATA = {"dataset.json", "yahoo-lineage.json"}
+BAR_ARCHIVES = {"ibkr-minute", "binance", "hyperliquid"}
+RESEARCH_METADATA = {"dataset.json"}
+# Detection only. These names must never grant capture or activation permission.
+RETIRED_HISTORY = {"yahoo", "yahoo-daily"}
 IB_GATEWAY_STATE_DIRS = ("data/ibgateway", "data/ibgateway-live")
 RESEARCH_CONTROLS = {"research-v2", "drive-colab"}
 PRIVATE_RUNTIME_DIRS = {
@@ -355,6 +357,28 @@ def secret_name(name):
     )
 
 
+def retired_dataset(path):
+    if (path / "yahoo-lineage.json").exists():
+        return True
+    manifest = path / "dataset.json"
+    if not manifest.exists():
+        return False
+    require(not manifest.is_symlink() and manifest.is_file(), "unsafe research manifest")
+    return b"yahoo" in manifest.read_bytes().lower()
+
+
+def has_retired_payload(tree, kind):
+    if kind in {"catalog", "finance-state"}:
+        return any(os.path.lexists(tree / "historical" / name) for name in RETIRED_HISTORY)
+    if kind == "research" and tree.exists():
+        return any(
+            retired_dataset(path)
+            for path in tree.iterdir()
+            if path.name != RESEARCH_INBOX and not path.is_symlink() and path.is_dir()
+        )
+    return False
+
+
 def payload_files(tree, kind, *, remote=False):
     check_backup_path(tree)
     require(stat.S_ISDIR(tree.lstat().st_mode), f"invalid {kind} root: {tree}")
@@ -370,7 +394,18 @@ def payload_files(tree, kind, *, remote=False):
                 dirs.remove(name)
                 continue
             check_backup_path(path)
-            if kind == "catalog" and path == tree / "historical":
+            if kind == "finance-state" and base == tree / "historical" and name in RETIRED_HISTORY:
+                require(not path.is_symlink(), "unsafe retired scan state")
+                dirs.remove(name)
+            elif (
+                kind == "research"
+                and base == tree
+                and not name.startswith(".")
+                and not path.is_symlink()
+                and retired_dataset(path)
+            ):
+                dirs.remove(name)
+            elif kind == "catalog" and path == tree / "historical":
                 # Capture versioned series separately, under their publication locks.
                 dirs.remove(name)
             elif (
@@ -564,6 +599,8 @@ def copy_historical_catalog(src, dst, reuse, *, remote=False, historical_sources
     require(historical.is_dir(), "invalid catalog historical root")
     for source in sorted(historical.iterdir()):
         require(source.is_dir() and not source.is_symlink(), "invalid historical source directory")
+        if source.name in RETIRED_HISTORY:
+            continue
         for series in sorted(source.iterdir()):
             require(
                 series.is_dir() and not series.is_symlink(), "invalid historical series directory"
@@ -648,6 +685,8 @@ def activate_historical_catalog(catalog):
                 history_lock(series).touch(mode=0o600, exist_ok=False)
     for pointer, generation in archived_historical_generations(catalog):
         series = pointer.parent
+        if series.parent.name in RETIRED_HISTORY:
+            continue
         (series / ".lock").touch(mode=0o600, exist_ok=False)
         (series / "current").symlink_to(generation.name)
         pointer.unlink()
@@ -673,7 +712,8 @@ def copy_tree_payload(src, dst, kind, reuse, *, remote=False, historical_sources
 
 
 def check_provenance(snapshot):
-    for source in BAR_ARCHIVES:
+    # Old archived pairs still need their original provenance check.
+    for source in BAR_ARCHIVES | {"yahoo-daily"}:
         catalog = snapshot / "catalog/historical" / source
         state = snapshot / "finance-state/historical" / source
         series = {
@@ -1035,6 +1075,7 @@ def check_restore_trees(box, meta):
     for key, path in box.trees.items():
         if key in meta["trees"]:
             check_restore_tree(path)
+            require(not has_retired_payload(path, key), "restore would overwrite retired data")
 
 
 def remove_tree(path):
@@ -1180,6 +1221,19 @@ def verify_restore(box, snapshot, targets):
             "archive database differs from snapshot manifest",
         )
     if targets is not None:
+        if any(has_retired_payload(snapshot / key, key) for key in meta["trees"]):
+            data, database, research = targets
+            require(
+                valid_database(database)
+                and database != box.db
+                and research is None
+                and data != box.data
+                and data.is_absolute()
+                and data == data.resolve()
+                and (not data.exists() or data.is_dir() and not any(data.iterdir()))
+                and not box.exists(database),
+                "retired history requires an empty isolated root and separate new database",
+            )
         box.select_targets(*targets)
         require(
             all(not overlaps(snapshot.resolve(), path) for path in (box.data, *box.trees.values())),
