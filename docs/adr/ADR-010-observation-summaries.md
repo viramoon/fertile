@@ -1,4 +1,4 @@
-# ADR-009 分离运行摘要、故障证据与研究判断
+# ADR-010 分离运行摘要、故障证据与研究判断
 
 提议于 2026-12-26，适用于总仓 [#158](https://github.com/viramoon/fertile/issues/158)。沿用 [ADR-004](ADR-004-private-observations.md) 与 [ADR-008](ADR-008-research-service.md)。
 

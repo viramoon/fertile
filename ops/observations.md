@@ -1,6 +1,6 @@
 # 生产运行摘要与故障定位
 
-[设计决策](../docs/adr/ADR-009-observation-summaries.md) · [本机诊断与加密归档](accounts-diagnostics.md) · [CLI](../scripts/observations.py)
+[设计决策](../docs/adr/ADR-010-observation-summaries.md) · [本机诊断与加密归档](accounts-diagnostics.md) · [CLI](../scripts/observations.py)
 
 该入口默认关闭。生产机仅提供运行证据。日常运维可读脱敏统计，逐任务回执另按研究授权交付。研究假设、清洗判断、档案、复盘和报告用 [Agent 仓库](https://github.com/viramoon/agent) 的已合入版本。不得把研究档案或留出集挂到本进程。
 
