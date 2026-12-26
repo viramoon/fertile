@@ -729,19 +729,6 @@ def main(argv):
                     expected.extend(["--options-config", private / "options.json"])
                 self.assertEqual(args, list(map(str, expected)))
 
-    def test_opt_in_source_directory_is_local_and_never_inherited(self):
-        key = "FINANCE_SOURCE_OBSERVATIONS"
-        self.assertNotIn(key, self.owner.env)
-        journal = private_dir(self.root / "data/private-diagnostics")
-        source = private_dir(journal / "sources")
-        with patch.dict(self.app.strategy.env, {key: "inherited"}):
-            self.assertEqual(service.Production(self.app).env[key], str(source))
-            source.chmod(0o755)
-            self.assertNotIn(key, service.Production(self.app).env)
-            source.rename(journal / "unsafe")
-            source.symlink_to(journal / "unsafe", target_is_directory=True)
-            self.assertNotIn(key, service.Production(self.app).env)
-
     def test_role_entry_and_protected_legacy_upgrade(self):
         record = {"root": str(self.root)}
         cli.check_role(record, "production", self.root)
@@ -1140,6 +1127,19 @@ def main(argv):
         self.assertEqual(spawn.call_count, 6)
         self.assertIn("production archive-ib start_failed retry_in=900s", logs.getvalue())
         self.assertNotIn("private", logs.getvalue())
+
+    def test_opt_in_source_directory_is_local_and_never_inherited(self):
+        key = "FINANCE_SOURCE_OBSERVATIONS"
+        self.assertNotIn(key, self.owner.env)
+        journal = private_dir(self.root / "data/private-diagnostics")
+        source = private_dir(journal / "sources")
+        with patch.dict(self.app.strategy.env, {key: "inherited"}):
+            self.assertEqual(service.Production(self.app).env[key], str(source))
+            source.chmod(0o755)
+            self.assertNotIn(key, service.Production(self.app).env)
+            source.rename(journal / "unsafe")
+            source.symlink_to(journal / "unsafe", target_is_directory=True)
+            self.assertNotIn(key, service.Production(self.app).env)
 
     def test_failing_job_retries_without_busy_loop_or_duplicate_workers(self):
         now = 1
