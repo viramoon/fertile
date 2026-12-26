@@ -2,6 +2,8 @@
 
 该功能默认关闭，已有单个 `macro_source` 的 Drive 收件和四小时 Web 日历仍分别运行。主机只启动本机任务，不向 Finance、研究节点或回测提供 OpenAI 凭据。实现决定见 [ADR-0154](../docs/adr/ADR-0154-macro-schedule.md)。
 
+各来源任务和周报只继承主机根目录、用户目录及系统工具路径，按任务加载各自获准的配置。调度配置损坏会让宏观状态提示需处理，原有 Drive 研究任务和增量快照继续按各自授权运行。
+
 ## 启用前
 
 先确认运行版本已经集成 [Finance 版本采集](https://github.com/viramoon/finance/issues/256)、[官方来源](https://github.com/viramoon/finance/issues/257)及所需的 [Web 证据命令](https://github.com/viramoon/web/issues/178)。开发分支本身不切换子模块。按目标版本核对迁移、权限、主机时钟、归档容量与双副本读回。每个数据源单独核对注册有效期、频率、存储、备份、衍生及展示用途。禁止把同一份来源配置成两个独立写入者。

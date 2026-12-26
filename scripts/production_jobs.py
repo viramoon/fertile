@@ -385,6 +385,8 @@ if __name__ == "__main__":
 
             dispatch(root, base, sys.argv[2], now=datetime.now(UTC))
         else:
-            {"vx": contracts, "macro": macro, "research-snapshot": research_snapshot}[sys.argv[1]](root)
+            {"vx": contracts, "macro": macro, "research-snapshot": research_snapshot}[sys.argv[1]](
+                root
+            )
     except Exception:
         sys.exit("production job unavailable")
