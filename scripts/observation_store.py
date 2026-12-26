@@ -328,6 +328,7 @@ def summary(db, start, end, external, release):
         len(rows) == expected
         and metrics["health_samples"] == expected
         and not invalid
+        and "compute_error" not in external
         and len(events) <= 256
         and external.get("source_evidence") == {"missing_hours": 0, "invalid_records": 0}
     )

@@ -191,7 +191,17 @@ def task_summary(raw, kind, start, end):
                 "retry_count",
             ),
         ).items():
-            if value is not None:
+            if value is None:
+                continue
+            if key == "duration_ms":
+                basis = item.get("duration_basis")
+                require(basis in (None, "worker", "attempt", "discovery", "submission"))
+                totals[f"duration_{basis or 'unknown'}_ms"].append(value)
+            elif key == "retry_count":
+                # This is the attempt ordinal. A third attempt is one retry in
+                # the current window, even if the first two predate it.
+                totals["retry_attempts"].append(int(value > 0))
+            else:
                 totals[key].append(value)
     return dict(
         kind=kind,

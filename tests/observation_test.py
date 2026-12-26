@@ -374,6 +374,88 @@ class Observations(unittest.TestCase):
         self.assertNotIn("cpu_ppm", row["host"])
         self.assertNotIn("PRIVATE_EXAMPLE", json.dumps(row))
 
+    def test_unavailable_ledger_is_partial_even_with_every_minute(self):
+        def export(*args):
+            return dict(
+                sources=[],
+                collection=[],
+                source_evidence={"invalid_records": 0, "missing_hours": 0},
+            )
+
+        for minute in range(60):
+            self.tick(NOW + minute * MINUTE, sources=self.sources, export=export)
+        self.tick(
+            NOW + HOUR + 2 * MINUTE,
+            sources=self.sources,
+            export=export,
+            ledger=self.root / "missing",
+            kind="synthetic",
+        )
+        hour = self.reports("hourly")[-1]
+        self.assertEqual(
+            (hour["samples"], hour["evidence"], hour["compute_error"]),
+            (60, "partial", "unavailable"),
+        )
+        self.assertIsNone(hour["compute"])
+
+    def test_retry_ordinal_is_not_a_window_total(self):
+        start = 1768089600000
+        attempts = [
+            encoded(
+                dict(
+                    schema="research-execution.v1",
+                    kind="synthetic",
+                    status="failed",
+                    attempt_id=str(i) * 64,
+                    retry_count=ordinal,
+                    updated_at="2026-01-11T00:00:00Z",
+                )
+            )
+            for i, ordinal in enumerate((0, 1, 2, None))
+        ]
+
+        def measured(raw):
+            return task_summary(raw, "synthetic", start, start + HOUR)["measured"]
+
+        self.assertEqual(
+            measured(b"".join(attempts))["retry_attempts"], {"n": 3, "sum": 2}
+        )
+        self.assertEqual(measured(attempts[2])["retry_attempts"], {"n": 1, "sum": 1})
+        self.assertNotIn("retry_attempts", measured(attempts[3]))
+
+    def test_duration_basis_stays_separate_during_upgrade(self):
+        def row(attempt, basis, ms):
+            return encoded(
+                dict(
+                    schema="research-execution.v1",
+                    kind="synthetic",
+                    status="succeeded",
+                    attempt_id=attempt * 64,
+                    duration_basis=basis,
+                    duration_ms=ms,
+                    updated_at="2026-01-11T00:00:00Z",
+                )
+            )
+
+        start = 1768089600000
+        data = (
+            row("1", "worker", 1000)
+            + row("2", "attempt", 2000)
+            + row("3", "attempt", 3000)
+        )
+        totals = task_summary(data, "synthetic", start, start + HOUR)["measured"]
+        self.assertEqual(
+            totals,
+            {
+                "duration_worker_ms": {"n": 1, "sum": 1000},
+                "duration_attempt_ms": {"n": 2, "sum": 5000},
+            },
+        )
+        with self.assertRaises(EvidenceError):
+            task_summary(
+                row("a", "PRIVATE_EXAMPLE", 1), "synthetic", start, start + HOUR
+            )
+
     def test_workload_receipts_are_aggregated_and_deduplicated(self):
         row = dict(
             schema="research-execution.v1",
