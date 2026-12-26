@@ -187,6 +187,82 @@ class Observations(unittest.TestCase):
         with self.assertRaises(EvidenceError):
             sync(self.db, self.remote, NOW + DAY)
 
+    def test_external_evidence_survives_missing_sampler(self):
+        def export(*args):
+            return dict(
+                collection=[dict(product="ib", expected=36, actual=12, pending=24)],
+                sources=[],
+                source_evidence={"missing_hours": 1, "invalid_records": 0},
+            )
+
+        self.tick(NOW + 3 * MINUTE, sources=self.sources, export=export)
+        hour = self.reports("hourly")[0]
+        self.assertEqual(
+            (hour["samples"], hour["segments"], hour["evidence"]), (0, 0, "partial")
+        )
+        self.assertEqual(hour["collection"][0]["pending"], 24)
+        self.assertTrue(hour["snapshot_only"])
+        self.tick(NOW + 4 * HOUR, ledger=self.root / "missing", kind="synthetic")
+        with patch("observation_store.receipt_window", return_value={"attempts": 2}):
+            self.tick(NOW + 5 * HOUR, ledger=self.root / "fixture", kind="synthetic")
+        hour = self.reports("hourly")[-1]
+        self.assertEqual(
+            (hour["samples"], hour["compute"]["attempts"], hour["evidence"]),
+            (0, 2, "partial"),
+        )
+        self.assertFalse(hour["snapshot_only"])
+
+    def test_only_dated_collection_updates_count_toward_observed_hours(self):
+        def export(conf, root, start, end):
+            return dict(
+                collection=[dict(product="ib", expected=10, completed_in_window=1)],
+                sources=[],
+                source_evidence={"missing_hours": 1, "invalid_records": 0},
+            )
+
+        self.tick(NOW + 3 * MINUTE, sources=self.sources, export=export)
+        hour = self.reports("hourly")[0]
+        self.assertEqual((hour["samples"], hour["evidence"]), (0, "partial"))
+        self.assertFalse(hour["snapshot_only"])
+
+    def test_long_corruption_and_interrupted_tail_do_not_hide_valid_events(self):
+        path = self.sources / f"sources-{NOW // HOUR}.jsonl"
+
+        def line(at, outcome):
+            return encoded(dict(at_ms=NOW + at, source="ibkr_history", outcome=outcome))
+
+        data = b"x" * 13000 + b"\n" + line(1, "disconnect") + line(3, "success")
+        write(path, data[:-5])
+        self.tick(NOW + 3 * MINUTE, sources=self.sources)
+        self.assertEqual([x["code"] for x in self.reports("incidents")], ["disconnect"])
+        self.reopen()
+        write(path, data + b'{"unfinished":')
+        self.tick(NOW + 4 * MINUTE, sources=self.sources)
+        self.tick(NOW + HOUR + 2 * MINUTE, sources=self.sources)
+        self.assertEqual(self.reports("incidents")[-1]["recovery_ms"], 2)
+        self.assertEqual(self.reports("hourly")[-1]["invalid_records"], 2)
+
+    def test_concurrent_events_and_late_record_after_restart(self):
+        path = self.sources / f"sources-{NOW // HOUR}.jsonl"
+
+        def line(at, outcome, name="ibkr_history"):
+            return encoded(dict(at_ms=NOW + at, source=name, outcome=outcome))
+
+        write(path, line(20, "success") + line(10, "timeout"))
+        self.tick(NOW + 3 * MINUTE, sources=self.sources)
+        self.assertEqual(self.reports("incidents")[-1]["recovery_ms"], 10)
+        self.reopen()
+        write(
+            path, path.read_bytes() + line(12, "timeout") + line(9, "network", "colab")
+        )
+        self.tick(NOW + HOUR + 2 * MINUTE, sources=self.sources)
+        row = self.reports("hourly")[-1]
+        self.assertEqual((row["invalid_records"], row["evidence"]), (1, "partial"))
+        self.assertEqual(
+            [x["module"] for x in row["incidents"] if x["recovered_ms"] is None],
+            ["colab"],
+        )
+
     def test_conflict_never_overwritten(self):
         self.tick(NOW + 3 * MINUTE)
         sync(self.db, self.remote, NOW)

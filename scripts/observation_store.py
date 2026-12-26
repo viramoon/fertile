@@ -264,7 +264,25 @@ def decode_event(raw, stream, hour):
     )
 
 
-def consume(db, conf, hour, release, sources=None):
+def reduce_events(db, events, release, watermarks):
+    """Keep incident transitions chronological without buffering a whole journal."""
+    late = 0
+    for event in sorted(events, key=lambda e: e[3]):
+        group, code, category, at, trace = event
+        key = "/".join(group)
+        if at < watermarks.get(key, 0):
+            # A notice may already have been delivered. Never reopen an old
+            # outage or dismiss a current one on the basis of late evidence.
+            late += 1
+            continue
+        incident(db, group, code, category, at, trace, release)
+        watermarks[key] = at
+    events.clear()
+    return late
+
+
+def consume(db, conf, hour, release, sources=None, *, sealed=False):
+    watermarks = get(db, "event_times", {})
     for name in ("system", "finance", "sources"):
         directory = sources if name == "sources" else conf.directory
         if directory is None:
@@ -273,6 +291,7 @@ def consume(db, conf, hour, release, sources=None):
             "SELECT offset,invalid FROM segments WHERE hour=? AND stream=?", (hour, name)
         ).fetchone()
         offset, invalid = prev or (0, 0)
+        pending = []
         try:
             path = secure_dir(directory) / f"{name}-{hour}.jsonl"
             with secure_open(path) as handle:
@@ -280,21 +299,30 @@ def consume(db, conf, hour, release, sources=None):
                 require(end >= offset)
                 handle.seek(offset)
                 while handle.tell() < end:
-                    raw = handle.readline(1025)
-                    if len(raw) > 1024:
-                        invalid += 1
-                        handle.seek(end)
-                        break
+                    start = handle.tell()
+                    raw = handle.readline(min(1025, end - start))
+                    oversized = len(raw) > 1024
+                    while not raw.endswith(b"\n") and handle.tell() < end:
+                        raw = handle.readline(min(4096, end - handle.tell()))
+                        require(raw)
                     if not raw.endswith(b"\n"):
-                        invalid += 1
+                        # A concurrent append can still finish before sealing.
+                        invalid += int(sealed)
+                        handle.seek(start)
                         break
+                    if oversized:
+                        invalid += 1
+                        continue
                     try:
                         event = decode_event(raw, name, hour)
                     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
                         invalid += 1
                         continue
                     if event:
-                        incident(db, *event, release)
+                        pending.append(event)
+                        if len(pending) == 4096:
+                            invalid += reduce_events(db, pending, release, watermarks)
+                            offset = handle.tell()
                 offset = handle.tell()
         except FileNotFoundError:
             if not prev:
@@ -302,7 +330,10 @@ def consume(db, conf, hour, release, sources=None):
             invalid += 1
         except (ValueError, OSError):
             invalid += 1
+            pending.clear()
+        invalid += reduce_events(db, pending, release, watermarks)
         db.execute("INSERT OR REPLACE INTO segments VALUES(?,?,?,?)", (hour, name, offset, invalid))
+    set_value(db, "event_times", watermarks)
 
 
 def summary(db, start, end, external, release):
@@ -324,6 +355,31 @@ def summary(db, start, end, external, release):
     ).fetchone()
     expected = (end - start) // MINUTE
     metrics = summarize(rows)
+    # Current partition counts help triage a missing window, but they do
+    # not reconstruct the past. Only timestamped progress belongs to it.
+    in_window = (
+        rows
+        or segments
+        or (external.get("compute") or {}).get("attempts")
+        or any(
+            product.get("completed_in_window")
+            or any(
+                start <= (product.get(k) or -1) < end
+                for k in ("latest_data_ms", "verified_archive_ms", "research_snapshot_ms")
+            )
+            for product in external.get("collection", [])
+        )
+        or any(
+            source.get("requests") is not None or source.get("connection", "unknown") != "unknown"
+            for source in external.get("sources", [])
+        )
+    )
+    observed = (
+        in_window
+        or external.get("collection")
+        or external.get("compute") is not None
+        or any(s.get("backlog") is not None for s in external.get("sources", []))
+    )
     complete = (
         len(rows) == expected
         and metrics["health_samples"] == expected
@@ -339,7 +395,8 @@ def summary(db, start, end, external, release):
         end_ms=end,
         samples=len(rows),
         expected_samples=expected,
-        evidence="complete" if complete else ("partial" if rows or segments else "missing"),
+        evidence="complete" if complete else ("partial" if observed else "missing"),
+        snapshot_only=bool(observed and not in_window),
         invalid_records=invalid,
         segments=segments,
         incidents_truncated=len(events) > 256,
@@ -418,7 +475,7 @@ def cycle(
                         external["compute_error"] = "unavailable"
                 windows.append((width, external))
         with db:
-            consume(db, conf, h, release, sources)
+            consume(db, conf, h, release, sources, sealed=sealed)
             for width, external in windows:
                 record = summary(db, end - width, end, external, release)
                 stage(db, record["period"], end, record)
