@@ -23,6 +23,18 @@ SCRIPTS = {
     "nautilus_inputs.py": "ed86bc118c4f7130ca261c59084f72bca57c9205e00f2499ba67e89eeec65fdb",
     "nautilus_security.py": "b3cac963b97e20264a0d6aa8aa02bb817ef8baf9506b5ddbcb57273f27846a20",
 }
+# Keep the existing Finance gitlink usable until the integration PR lands.
+# Review each set as a unit. Mixing the old and new programs is not allowed.
+MIRROR_SCRIPTS = {
+    "nautilus-audit.sh": SCRIPTS["nautilus-audit.sh"],
+    "nautilus_upstream.py": "46ea3acbfb8938926a273ce69e073117d5ec1a6b5e9703f30cca566b41609d51",
+    "nautilus_inputs.py": "b1f48da1bd96f104a96ad243d77f3f31f5e53e8494eeccfe06130c36db89ce41",
+    "nautilus_security.py": "dbc9f9306c98ce45dc13ee374dcdf8c6672ca37e5de5d5eecffb29af385b1b3f",
+}
+REVIEWED_SOURCES = {
+    "4c18222a9f32a7b947a147d03002f674f18a33284fab55c9f807ea209f28e245": SCRIPTS,
+    "aff5c2995a90421484b9222bc3f5a012ac3a35fbdb6d633cd503c2ffab38a6f0": MIRROR_SCRIPTS,
+}
 RELEASES = "https://api.github.com/repos/nautechsystems/nautilus_trader/releases"
 REPORTS = (
     "upstream.json",
@@ -64,7 +76,9 @@ def pins():
         "NAUTILUS_COMMIT",
     ):
         require(values[name] == finance[name], f"Finance toolchain mismatch: {name}")
-    for name, expected in SCRIPTS.items():
+    scripts = REVIEWED_SOURCES.get(digest(FINANCE / ".gitmodules"))
+    require(scripts is not None, "Finance source changed, review before authorizing")
+    for name, expected in scripts.items():
         require(
             digest(FINANCE / "scripts" / name) == expected,
             f"Finance audit changed, review before authorizing: {name}",

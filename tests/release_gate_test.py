@@ -22,6 +22,7 @@ import approved_wheels as wheels
 import release_approval as approval
 import release_bundle as bundle
 import release_identity as identity
+import release_notices as notices
 from release_control import REPOSITORY, archive_name
 from release_identity import digest
 from release_observe import summarize
@@ -150,6 +151,33 @@ class Approval(unittest.TestCase):
             scan["yanked"][0]["name"] = "finance-dep"
             bundle.registry_coverage(security)
             security["locks"]["Cargo.lock"] = SUM
+            with self.assertRaisesRegex(ValueError, "coverage"):
+                bundle.registry_coverage(security)
+
+    def test_git_package_evidence_matches_the_exact_finance_lock(self):
+        rev = "a" * 40
+        source = f"git+https://github.com/viramoon/rust-ibapi.git?rev={rev}#{rev}"
+        sdk = {"name": "ibapi", "version": "3.2.0", "source": source}
+        with TemporaryDirectory() as temp, patch.object(bundle, "REPO", Path(temp)):
+            security = {"registry": {}, "locks": {}, "warnings": {}, "finance_warnings": {}}
+            for project, name in bundle.RUST_LOCKS.items():
+                lock = Path(temp, "finance", name)
+                lock.parent.mkdir(parents=True, exist_ok=True)
+                contents = (
+                    '[[package]]\nname="dep"\nversion="1.0.0"\n'
+                    'source="registry+https://github.com/rust-lang/crates.io-index"\n'
+                )
+                if project == "finance":
+                    contents += f'[[package]]\nname="ibapi"\nversion="3.2.0"\nsource="{source}"\n'
+                lock.write_text(contents)
+                security["locks"][name] = digest(lock)
+                security["registry"][project] = {"registry_packages": 1, "yanked": []}
+            with self.assertRaisesRegex(ValueError, "coverage"):
+                bundle.registry_coverage(security)
+            scan = security["registry"]["finance"]
+            scan["git_packages"] = [sdk]
+            bundle.registry_coverage(security)
+            scan["git_packages"] = [sdk | {"source": source.replace(rev, "b" * 40)}]
             with self.assertRaisesRegex(ValueError, "coverage"):
                 bundle.registry_coverage(security)
 
@@ -459,6 +487,103 @@ Name: GLIBC_2.36
             self.assertRaises(ValueError),
         ):
             wheels.bind_reports({}, self.base)
+
+
+class LibraryNotices(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.finance = self.root / "finance"
+        self.finance.mkdir()
+        self.cargo = self.root / "cargo"
+        self.enterContext(patch.object(notices, "REPO", self.root))
+        self.enterContext(patch.dict(os.environ, CARGO_HOME=str(self.cargo)))
+        self.url = f"https://github.com/viramoon/rust-ibapi.git?rev={SHA}"
+        self.source = f"git+{self.url}#{SHA}"
+        self.checkout = self.cargo / "git/checkouts/ibapi/selected"
+        self.checkout.mkdir(parents=True)
+        self.license = self.checkout / "LICENSE"
+        self.license.write_text("Synthetic MIT license")
+        self.package = {
+            "name": "ibapi",
+            "version": "3.2.0",
+            "license": "MIT",
+            "manifest_path": str(self.checkout / "Cargo.toml"),
+            "source": self.source,
+        }
+
+    def inventory(self, location=None, *, include_registry=False):
+        def cargo(cwd, tool, action, *args):
+            self.assertEqual(tool, "cargo")
+            self.assertIn("--locked", args)
+            if action == "metadata":
+                self.assertEqual(cwd, self.finance)
+                self.assertIn("--offline", args)
+                return json.dumps({"packages": [self.package]})
+            self.assertEqual(action, "tree")
+            if cwd == self.root / notices.UPSTREAM and include_registry:
+                return "ibapi v3.2.0 MIT\n"
+            if cwd != self.finance:
+                return ""
+            return f"ibapi v3.2.0 ({location or self.url + '#' + SHA[:8]}) MIT\n"
+
+        with patch.object(notices, "command", side_effect=cargo):
+            return notices.rust(self.root / "notices", {"compiler": {"cargo": "cargo build --lib"}})
+
+    def test_ibapi_license_follows_metadata_not_registry_or_another_checkout(self):
+        for stale in ("registry/src/index.crates.io-test/ibapi-3.2.0", "git/checkouts/ibapi/stale"):
+            directory = self.cargo / stale
+            directory.mkdir(parents=True)
+            (directory / "LICENSE").write_text("stale")
+        with patch.object(notices, "IBAPI_LICENSE", digest(self.license)):
+            row, registry = self.inventory(include_registry=True)
+        self.assertEqual(row["source"], self.source)
+        self.assertEqual(row["used_by"], ["finance"])
+        self.assertEqual(row["license"], "MIT")
+        self.assertEqual(row["files"], ["LICENSE"])
+        copied = self.root / "notices" / row["notice_path"] / "LICENSE"
+        self.assertEqual(copied.read_bytes(), self.license.read_bytes())
+        self.assertEqual(
+            registry["source"], "registry+https://github.com/rust-lang/crates.io-index"
+        )
+        self.assertEqual(registry["used_by"], [notices.UPSTREAM])
+        self.assertEqual(registry["notice_path"], "cargo/ibapi-3.2.0")
+        registry_copy = self.root / "notices" / registry["notice_path"] / "LICENSE"
+        self.assertEqual(registry_copy.read_text(), "stale")
+
+    def test_ibapi_rejects_mismatched_pin_unapproved_source_and_changed_license(self):
+        for source in (self.source[:-1] + "b", self.source.replace("viramoon", "unknown")):
+            self.package["source"] = source
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "ibapi source"):
+                self.inventory()
+        self.package["source"] = self.source
+        with self.assertRaisesRegex(ValueError, "ibapi license"):
+            self.inventory()
+
+    def test_legacy_finance_path_dependency(self):
+        vendored = self.finance / "third_party/ibapi"
+        vendored.parent.mkdir()
+        self.checkout.rename(vendored)
+        self.package.update(source=None, manifest_path=str(vendored / "Cargo.toml"))
+        with patch.object(notices, "IBAPI_LICENSE", digest(vendored / "LICENSE")):
+            (row,) = self.inventory(vendored)
+        self.assertEqual(row["source"], "finance/third_party/ibapi")
+
+    def test_nautilus_notice_identifies_the_pinned_submodule_repository(self):
+        for owner in ("nautechsystems", "viramoon", "unknown"):
+            url = f"https://github.com/{owner}/nautilus_trader"
+            (self.finance / ".gitmodules").write_text(
+                f'[submodule "vendor/nautilus_trader"]\nurl = {url}.git\n'
+            )
+            if owner == "unknown":
+                with self.assertRaisesRegex(ValueError, "Nautilus"):
+                    notices.nautilus_source(SHA)
+            else:
+                self.assertEqual(notices.nautilus_source(SHA), f"{url}/tree/{SHA}")
+
+    def test_library_archive_includes_finance_source_configuration(self):
+        with patch.object(notices, "command", side_effect=[SHA, "", ""]):
+            paths = dict(notices.source_files({"nautilus_commit": SHA}, self.root / "notices"))
+        self.assertEqual(paths["finance/.gitmodules"], self.finance / ".gitmodules")
 
 
 class WheelReuse(unittest.TestCase):
