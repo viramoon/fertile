@@ -123,18 +123,7 @@ def gateway(release, work, database, finance_origin, *, port=None, library=None,
         "WEB_STATIC_ROOT": str(release / "static"),
     }
     if study_matrix:
-        # Match Web's study_evidence drill for the burst of negative cases.
-        # Every other instance uses the unmodified release and production limits.
         require(library is not None, "the study matrix requires an isolated reading copy")
-        config = work / "web-config"
-        config.mkdir(mode=0o700)
-        source = release / "web/config"
-        (config / "base.yaml").write_bytes((source / "base.yaml").read_bytes())
-        (config / "stable.yaml").write_bytes(
-            (source / "stable.yaml").read_bytes()
-            + b"\nsecurity:\n  max_requests: 96\n  window_ms: 1000\n"
-        )
-        env["WEB_CONFIG_DIR"] = str(config)
     binary = release / "bin/web"
     subprocess.run([binary, "migrate"], cwd=work, env=env, check=True, timeout=30)
     if library is not None:

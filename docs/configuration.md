@@ -140,7 +140,7 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 
 ## 生产机 Drive 研究调度
 
-在生产机[本机设置](../ops/host-setup.md#配置-drive-研究任务)保存。以下字段仅用于生产机私有 `secrets/production.json`，不得写入 `runtime.env`、安装参数、旧研究节点或浏览器存储。当前锁定的 Finance 缺少新协调入口，保存后可检查主机配置和采样，启用时协调作业保持等待。
+在生产机[本机设置](../ops/host-setup.md#配置-drive-研究任务)保存。以下字段仅用于生产机私有 `secrets/production.json`，不得写入 `runtime.env`、安装参数、旧研究节点或浏览器存储。这三个目录不得与历史双副本、开发与留出快照、研究交换区或隔离调度器的目录重合。缺少 Finance 协调入口的旧发布保持等待。
 
 | 配置 | 约束 |
 | --- | --- |
@@ -161,7 +161,7 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 | `io_ms`、`clock_error` | 两个目录中较慢的同步写入毫秒数、内核报告的时钟误差整秒上界 |
 | `ibkr_ready`、`theta_ready` | 分别核对同源双副本授权、Gateway 与雷达、Terminal 与期权采集状态。一个来源不可用时另一来源仍可独立就绪 |
 
-拟集成的 Finance 仅在 CPU 忙碌度不超过 7500 基点、归一负载不超过 8500 基点、可用内存至少 1 GiB、已用 Swap 不超过 512 MiB、两盘各剩至少 2 GiB、同步写入不超过 50 毫秒且时钟误差不超过 1 秒时考虑提权。还要对应来源就绪并有实际请求余量。ThetaData 的历史请求独立走 Terminal HTTP，无需等待 IBKR 或 Pro 实时流。生产机不会代替 Finance 判断行情是否完整。详见[Drive 研究任务](research-workflow.md#drive-研究任务)和[异常处理](research-operations.md#故障处理)。
+Finance 仅在 CPU 忙碌度不超过 7500 基点、归一负载不超过 8500 基点、可用内存至少 1 GiB、已用 Swap 不超过 512 MiB、两盘各剩至少 2 GiB、同步写入不超过 50 毫秒且时钟误差不超过 1 秒时考虑提权。还要对应来源就绪并有实际请求余量。ThetaData 的历史请求独立走 Terminal HTTP，无需等待 IBKR 或 Pro 实时流。生产机不会代替 Finance 判断行情是否完整。详见[Drive 研究任务](research-workflow.md#drive-研究任务)和[异常处理](research-operations.md#故障处理)。
 
 ## 研究与战绩
 

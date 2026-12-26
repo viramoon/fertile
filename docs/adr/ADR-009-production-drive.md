@@ -1,6 +1,6 @@
 # ADR-009 由生产机协调 Drive 研究任务
 
-提议于 2026-12-26，适用于生产机、Finance、Web 与前端的集成边界。关联 [#150](https://github.com/viramoon/fertile/issues/150)。[ADR-008](ADR-008-research-service.md) 的离线角色和已有账本保持独立。
+采纳于 2026-12-26，适用于生产机、Finance、Web 与前端的集成边界。关联 [#150](https://github.com/viramoon/fertile/issues/150)。[ADR-008](ADR-008-research-service.md) 的离线角色和已有账本保持独立。
 
 ## 背景
 
@@ -14,8 +14,8 @@
 
 ## 影响与验证
 
-默认关闭。当前 gitlink 没有 Finance 新入口，启用后生产状态仅将已有 `research` 标为等待。保持 Web 的四个顶层字段。配置、权限、失效、重试、快照恢复和来源隔离见[生产回归](../../tests/production_test.py)与[主机回归](../../tests/host_setup_test.py)。合成验证未使用真实授权或算力。
+默认关闭。生产状态沿用 `research` 组件，并保留隔离调度器的可选 `research_dispatcher` 摘要。Drive 协调器缺失时等待，停机回收或错误不能被另一条正常的调度状态掩盖。两条调度路径必须使用彼此独立的出入目录，历史归档、开发与留出快照及研究明文目录也必须分开。配置、权限、失效、重试、快照恢复和来源隔离见[生产回归](../../tests/production_test.py)与[主机回归](../../tests/host_setup_test.py)。合成验证未使用真实授权或算力。
 
 ## 后续工作
 
-先人工评审 Finance，再由 Web 更新已合入提交、生成客户端并导出契约，前端随后重新生成 SDK。三仓均合入后再由总仓更新主线 gitlink、执行契约导出和全栈集成验收。真实行情、明文数据许可和托管执行须另行核准。
+按 Finance、Web、前端顺序固定已合入版本，重新生成客户端，随总仓 gitlink 核验契约。历史记录保留只读回查。独立评价者在已有授权和经核验的发布清单范围内维护自身镜像，不能向主收件箱登记新请求。真实行情、明文数据许可和托管执行须另行核准。

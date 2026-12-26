@@ -65,16 +65,16 @@ sequenceDiagram
 
 ## Drive 研究任务
 
-新任务只从 Google Drive 的 `research-in` 投递。Web 与前端在新流程中只读进度。当前总仓保留已合入的子模块，尚未切到这套跨仓接口。生产机可先[配置目录、授权与负载信号](configuration.md#生产机-drive-研究调度)。未找到 Finance 协调器时显示 `waiting`，不会启动 Colab，原有行情采集、宏观导入和加密归档继续工作。以下流程须待三仓依次集成验收。
+新任务只从 Google Drive 的 `research-in` 投递。Web 与前端在新流程中只读进度。生产机先[配置目录、授权与负载信号](configuration.md#生产机-drive-研究调度)。未找到 Finance 协调器时显示 `waiting`，不会启动 Colab，原有行情采集、宏观导入和加密归档继续工作。
 
 1. 上游发布不可变任务包。清单声明任务身份、所需来源、标的、交易日、频率、Colab 硬件与超时。研究载荷只在专用云端执行。只由一台生产机消费该入口。Finance 在本地持锁并按清单摘要、任务身份核对进度，重启先对账，同名异内容记冲突。
 2. Finance 按 XNYS 交易日核对 `research-data`。已校验的云端分区直接复用。缺云端分区时，先查双副本 History 和本机分钟或期权账本。已有数据只补归档、导出和回读，无需再次请求供应商。行情价格、数量和成交量保留精确十进制，真实稀疏或无成交记录不补零。研究清洗、有效性判定和实验切分由外部研究端负责。
 3. 双端均缺时，按来源登记异步需求。正股和指数走 IBKR，期权历史只走 ThetaData，OPRA 仅预留给引擎复查。宏观资料独立在 Drive 维护。先检查主机新鲜信号，再检查对应来源的可用资源。IBKR 受 100 条行情线的安全余量、节流冷却、前台确认与写入积压约束。ThetaData 独立核对 Terminal、订阅档位和请求限制。高负载时不提权，常规采集仍可运行。
 4. 所需分区均在研究盘校验通过后，Finance 先写本地会话锁和 `research-out` 认领，再申请 Colab。仅提交清单与小型研究载荷，行情由研究身份直接读取。回执与产出写入 `research-out`。完成、异常或超时后均须停止会话，重启先核对未回收记录与活动实例，确认归零后才可继续。
 
-下文记录当前 gitlink 的既有模板、收件箱和离线回归流程，用于维护旧记录与复现测试。它们不向新的 Drive 协调器投递任务。旧交换区与新流程的三个文件夹必须分开。
+下文记录既有模板、收件箱和离线回归流程，用于维护旧记录与复现测试。它们不向新的 Drive 协调器投递任务。旧交换区与新流程的三个文件夹必须分开。
 
-## 阅读、预览和确认
+## 阅读与历史核对
 
 ~~~mermaid
 sequenceDiagram
@@ -86,18 +86,15 @@ sequenceDiagram
     P->>P: 试算、加锁、原子发布、回读
     W->>P: 共享锁核验快照、读取凭据和历史
     W-->>A: 正文、原表、出处和数据缺口
-    A->>W: 选择卡片，审阅声明原文
-    W->>R: preview
-    R-->>A: 规范文本和摘要，尚未登记
-    A->>W: 确认相同文本
-    W->>R: register
-    R-->>W: 固定版本和修订号
+    A->>W: 选择卡片，核对关联历史
+    W->>R: GET /api/v1/research/plans
+    R-->>W: 版本、修订、已核验结果与 Drive 进度
 ~~~
 
 1. 逐父目录分页列出已获准原件，核对文件身份、标签或 gid、修订与范围。说明行、空行和表头按每个区域定义。显示精度和原始坐标留在阅读层。按[资料配置](configuration.md#研究与战绩)在发布目录执行 `--dry-run`、`--publish`、`--verify`。不执行 ZIP、HTML、单元格或文档指令。
 2. 管理员在 `/research-library` 通过 `GET /api/v1/research/library` 查正文、引用、原表和缺口。检索正文后按节号与段号核对上下文。点击研究卡中的原表，按原表行号展开，核查日期、单位、编号、缺失值和完整精度。旧版单文件只用于阅读。
-3. 选择研究卡的「预填合成模拟」仅核对计算流程。需要核查原表时，先按下节准备获准的非零快照。`study_ready` 为真时才能选择「预填真实研究计划」。原卡代号、版本、摘要、模板、成本、截止纳秒和核准映射必须与计划相符。研究结论不会改写原卡。
-4. 在 `/strategies?library=studies` 核对预填的卡片、版本、训练与验证区间、成本等只读值，填写快照、到期时间、窗口和尝试数。也可以导入同版 JSON。点「校验并预览」通过 `POST /api/v1/research/plans/preview` 核对规范内容、输入、成本、期限和候选。此时没有登记。本人核对授权、时点、切分和冻结条件后再勾选确认，向 `POST /api/v1/research/plans` 提交同一文本。改动字段后重新预览并确认。预览后撤权时停止登记。遇到超时先用 GET 按摘要和修订回读。控制使用 `/api/v1/research/plans/control`，不能靠改文件重开已取消任务。
+3. `study_ready` 反映当前派生许可与映射，任何值均不开放预填或写操作。核对原卡代号、版本、摘要、模板、成本、截止纳秒和核准映射。研究结论不改写原卡。
+4. 在 `/strategies?library=studies` 通过 `GET /api/v1/research/plans` 查看任务、规范内容、修订和控制流水。日线与事件证据保留成本原文，矩阵任务核对分片、版本和计算回执。Drive 任务按清单摘要区分同名项。浏览器不导入、预览、登记或控制计划。
 5. 从同一卡片「查看关联计划与报告」。核对报告摘要、有效观察、排除项、来源、开发、留出和代码版本，再从计划回到同版原表和原文。结束时「退出管理员会话」，返回页面应要求重新登录。
 
 | 当前证据 | 读回结果 |
@@ -116,51 +113,19 @@ sequenceDiagram
 1. 按[资料手册](https://github.com/viramoon/web/blob/main/docs/library.md)为每个数据区域核实派生许可。由资料管理员用制品中的 `web/scripts/research_library.py --typed MANIFEST OUTPUT --policy POLICY` 向新私有文件导出。对照 `library-values.v1` 的版本、适用期、修订、区域、列定义和原行号。展示许可不能替代派生许可。
 2. 按[模板与投影规则](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)建立受控记录，保留来源修订和原行定位。只采用可核实的事前时点、对照和结算证据。缺项先登记缺口，禁止猜测公布时间、补造结算或从卡片文字执行公式。
 3. 用同版 `scripts/research.py` 执行 `review-input --spec SPEC --records RECORDS --input-sha256 HASH`。`SPEC` 是内层规范文本，`HASH` 来自独立核对的输入字节。审核人核对设计、行数、期限和许可证后方可批准 `projection-grant.v1`。全零快照只作离线编译占位。按相同输入执行 `project --spec SPEC --records RECORDS --approval APPROVAL --source DEV --holdout-source HOLDOUT`，开发与留出分根保管。
-4. 只把 `project` 输出的 `content` 交给上节的预览和登记流程，保留返回的请求摘要复核。逐角色核准 `study-grant.v2` 后，发布者按 `--request` 仅同步该请求及其开发分区，计算者只运行 `--phase candidate`。由唯一评价者核实选择、持久揭示史和独立留出，再运行 `--phase holdout`。`sync --verify --verify-existing` 必须核实最终回执后才能回写完成。
+4. 对照 `project` 输出的 `content` 和原请求摘要复核历史记录。逐角色核准 `study-grant.v2` 后，发布者按 `--request` 仅同步该请求及其开发分区，计算者只运行 `--phase candidate`。由唯一评价者核实选择、持久揭示史和独立留出，再运行 `--phase holdout`。`sync --verify --verify-existing` 必须核实最终回执后才能回写完成。
 
 用[交接清单](research-operations.md#改动和交接清单)中的 `--browser` 命令在无业务环境演练两条路径。原表、授权、健康信号和远端均使用临时合成数据。投影场景按真实格式校验权限和分区，不能据此对真实资料下结论。
 
 ## 同版合成演练
 
-在无业务数据的 Linux 账户上运行。`CANDIDATE` 是已核验、已展开的完整制品目录。命令使用新建的私有绝对目录，禁止替换为现网根。退出后保留目录供本机复核。每次重试整体演练使用新目录。
+在无业务数据的 Linux 账户上，从对应提交的完整递归检出运行。`CANDIDATE` 是已核验、已展开的同版制品。需要锁定的 PostgreSQL 工具、前端依赖和 Chromium。演练使用独立私有临时目录、同版 Finance 读模型和合成历史库，不会向真实研究目录写入。
 
 ~~~bash
-set -eu
-umask 077
-bundle=$(readlink -f "$CANDIDATE")
-python="$bundle/runtime/venv/bin/python"
-study=("$python" -I -B "$bundle/fertile/scripts/research.py" --release "$bundle")
-area=$(mktemp -d /var/tmp/fertile-synthetic.XXXXXXXX)
-mkdir "$area/inbox"
-"${study[@]}" example --template event-surprise-v1 > "$area/document"
-"${study[@]}" preview "$area/inbox" < "$area/document" > "$area/preview"
-"${study[@]}" list "$area/inbox"
-"${study[@]}" register "$area/inbox" < "$area/document" > "$area/entry"
-digest=$("$python" -I -B -c 'import json,sys;print(json.load(sys.stdin)["plan"]["digest"])' < "$area/entry")
-scope=(--fixture "$area/share" --request "$digest")
-sync_args=(--registry "$area/inbox" "${scope[@]}")
-"${study[@]}" sync "${sync_args[@]}" --root "$area/publisher"
-"${study[@]}" worker "${scope[@]}" --root "$area/compute" --phase candidate --steps 5
-"${study[@]}" sync "${sync_args[@]}" --root "$area/evaluator" --verify --verify-existing
-"${study[@]}" worker "${scope[@]}" --root "$area/evaluator" --steps 1
-"${study[@]}" sync "${sync_args[@]}" --root "$area/evaluator" --verify --verify-existing
-"${study[@]}" list "$area/inbox" > "$area/index"
-"$python" -I -B - "$area" <<'PY'
-from hashlib import sha256
-import json, pathlib, sys
-root = pathlib.Path(sys.argv[1])
-item, = json.loads((root / "index").read_bytes())["items"]
-assert item["plan"] == json.loads((root / "preview").read_bytes())
-progress = item["progress"]
-assert (progress["status"], progress["verdict"]) == ("complete", "simulation")
-raw = (root / "evaluator" / ("report-" + progress["report"] + ".json")).read_bytes()
-assert sha256(raw).hexdigest() == progress["report"]
-assert json.loads(raw)["request"] == item["plan"]["digest"]
-print("合成报告回读通过")
-PY
+python3 -B tests/research_acceptance.py --release "$CANDIDATE" --browser
 ~~~
 
-三项候选完成后首次核验应显示 `running`，没有最终回执不得完成。合成演练只剩最后一步时，由独立空目录中的 worker 按精确请求生成合成留出。总仓禁止把 `--fixture` 和受保护的 `--source` 混用。真实数据只允许独立评价者带 `--phase holdout --request` 与获准 `--source` 执行。`sync --stops-only` 只传播停止，禁止与核验混用。
+检查日线和事件报告、历史控制、同版回链、分离留出与授权变化。Web 的计划提交返回 405，预览和控制返回 404。独立计算端须从已有证据恢复，取消后保留报告和历史流水。总仓禁止把 `--fixture` 和受保护的 `--source` 混用。真实数据只允许独立评价者带 `--phase holdout --request` 与获准 `--source` 执行。`sync --stops-only` 只传播停止，禁止与核验混用。
 
 ## 双机自动接续
 
@@ -222,7 +187,7 @@ FINANCE_PYTHON="$python" "${macro[@]}" read --cutoff-ns "$AS_OF_NS" --visibility
   --source "$DEVELOPMENT" --holdout-source "$HOLDOUT" > "$BOUND"
 ~~~
 
-登记时只选 `BOUND` 中的 `content`，重新预览确认。逐项核对[投影契约](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)。`public` 严格按已有发布证据，`recorded` 还要求当时已收录。缺交易带、无有效首报、已撤回、不可成交、窗口重叠和等待结算分别记录。修订生成新版本，历史复算仍指定原检查点。
+用 `BOUND` 中的 `content` 和请求摘要核对历史证据。逐项核对[投影契约](https://github.com/viramoon/finance/blob/main/docs/study-evidence.md)。`public` 严格按已有发布证据，`recorded` 还要求当时已收录。缺交易带、无有效首报、已撤回、不可成交、窗口重叠和等待结算分别记录。修订生成新版本，历史复算仍指定原检查点。
 
 ## 审核、回测和 Paper
 

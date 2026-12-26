@@ -10,8 +10,8 @@
 | 派生，`--typed` | `library-values.v1` 仅含数据区域。编号保留文本，百分数保留百分单位，十进制字符串用 Decimal，明确声明的缺失才转空值 | 新建独立受控文件。核对来源、当前已发布卡、许可有效期和派生用途。不能从阅读快照猜测公式与交易时点 |
 | 行情与历史，Finance `data_layer/` | `historical_catalog.py` 管理 `D/catalog/historical`，`historical_factors.py` 读取 Ken French 和 FRED。`research_catalog.py`、`research_snapshot.py` 固定获准输入。`history_partitions.py`、`option_history/` 处理历史分区。区分观测日、首次可见和交易会话 | 研究导入须用隔离根。日线快照、分钟、期权、实收和补录各查来源与授权。`load_fred` 保持同观测日唯一，更多修订先由原生归档按时点选取。见[隔离历史作业](../ops/ruler-runbook.md#6-隔离验收官方四窗口历史作业) |
 | 宏观和财报，Finance `scripts/finance-macro` | `macro-config.v1` 区分来源。`macro.v1` 按来源、序列、指标、期间和事件版本保留原单位、空值和修订。公告号可对应多行。`available_ns` 是有证据的可见时刻，`recorded_ns` 是首次收录。`public` 受前者约束，`recorded` 同时受两者约束 | 种子只作核账和导入。核验每个流、双副本与外存检查点后才可使用。重放保留首次收录。按[归档恢复](https://github.com/viramoon/finance/blob/main/docs/macro-history.md)处理损坏。滚动日历、调查和事后回查不代表真实首报 |
-| 计划，Finance `research_plans/`、`core/study_request.py` | `Q/research-v2/requests.sqlite` 存确认过的计划和修订。`research.v2` 绑定 `daily-ridge-v1`。`research.v3` 以精确文本绑定模板、卡、成本、样本、冻结和输入。预览不创建请求 | API 和授权发布者共用受限收件箱。控制用原摘要和当前修订。登记未确认时先读回，不能重复换摘要。收件箱独立冷备 |
-| Drive 新任务，等待 Finance 集成 | 专用 `research-in` 接收不可变清单与载荷。Finance 使用本机 `Q/drive-colab/colab-tasks-v1.sqlite` 记录身份、缺口、会话和回执，按摘要与任务身份防重 | 每个入口仅由一台生产机消费，控制根 0700，SQLite 只留本地。停机后另行保护原账本及锁对应的完整目录。配置快照不能重建活动会话和认领历史 |
+| 计划，Finance `research_plans/`、`core/study_request.py` | `Q/research-v2/requests.sqlite` 存确认过的计划和修订。`research.v2` 绑定 `daily-ridge-v1`。`research.v3` 以精确文本绑定模板、卡、成本、样本、冻结和输入。矩阵 `research.v4` 记录对象引用与分片证据 | Web 和 CLI 只回读已存在的请求。控制流水以原摘要和对应修订为准。收件箱独立冷备 |
+| Drive 新任务，需授权 | 专用 `research-in` 接收不可变清单与载荷。Finance 使用本机 `Q/drive-colab/colab-tasks-v1.sqlite` 记录身份、缺口、会话和回执，按摘要与任务身份防重 | 每个入口仅由一台生产机消费，控制根 0700，SQLite 只留本地。停机后另行保护原账本及锁对应的完整目录。配置快照不能重建活动会话和认领历史 |
 | 投影与证据，Finance `runtime/research/` | `projection-grant.v1` 核准设计和输入。规范 JSONL 依 `(decision_ns, ref)` 严格递增。实验绑定计划、版本、输入、分片、选择和回执。`study-evidence.v2` 是日线证据，`event-evidence.v1` 是事件报告 | 开发、留出和最终报告分根。发布前核实许可，撤权后停发。评价者从 `report-<摘要>.json` 逐字节复核报告及其请求，再按请求、卡和来源反查。Web 只读批准的有限统计 |
 | 因子，Finance `runtime/research/factor_store.py`、`domain/factor_dag.py` | `factor-review.v1` 记录定义、版本、状态和证据。`factor-publication.v1` 批准一次增量发布，绑定外存 head、旧摘要和逐项许可。读端 `S/factor-research/read-v1.json`。`factor_definition`、`factor_panel`、`factor_corr_matrix` 与 `model_artifact` 统一采用不可变 `ObjectRef`（`fertile://<kind>/<id>@<version>#sha256:<digest>`）与血缘信封 | 审核者私有目录与 API 读目录分离。按[因子手册](https://github.com/viramoon/finance/blob/main/docs/factor-research.md)恢复同一代目录、外部 head 和报告，复核旧项后原子发布。撤权先隔离读服务 |
 | Drive 研究快照与七类目录，Finance `data_layer/research_drive_snapshot.py`、`drive_library_migration.py` | 目录索引覆盖七大逻辑类别（行情、期权衍生品、宏观与财报事件、研究资料、因子、研究计划与结果、策略），强制精确 `Decimal` 与 PIT `first_available_ts_ns`，按时点与许可将 `dev` 与 `holdout` 分发至两个物理隔离 Drive 文件夹 | 生产机 `production_jobs.py research-snapshot` 独占增量发布，绝不写入 `catalog_key`；研究端仅持 `dev` 只读凭据按需拉取并逐分区校验 SHA-256。旧批次通过 `rehearse-migration` 在隔离目录验证后原子切换指针 |
@@ -37,7 +37,7 @@
 
 `study_scope` 由资料维护者核准并随卡保存。十一项涵盖类型和核实级别（`category`、`verification`）、可见口径与来源（`visibility`、`source_id`）、标的（`instrument`）、窗口和延迟（`window_ns`、`latency_ns`）、时区（`timezone`）、基准（`baseline`）、训练和验证长度（`train`、`validation`）。不得根据自然语言推断映射。
 
-`study_ready` 由 Web 每次按当前授权计算，不写回快照。未映射的旧卡缺少该字段。真实投影要求 `historical`、无数据缺口、至少一个有值的数据区域、所涉原表都获准派生、阅读版本有效且未失效。`snapshot` 不能全零，`expires_at` 不得超过 `valid_until`。预览、登记、恢复或调优先级时重新核对。撤权后保留暂停、缩减预算和取消，按[原表投影流程](research-workflow.md#从获准原表到独立报告)复核既有证据。
+`study_ready` 由 Web 每次按当前授权计算，不写回快照。未映射的旧卡缺少该字段。真实投影要求 `historical`、无数据缺口、至少一个有值的数据区域、所涉原表都获准派生、阅读版本有效且未失效。`snapshot` 不能全零，`expires_at` 不得超过 `valid_until`。历史查看不会授予写权限。撤权后保留既有控制流水，按[原表投影流程](research-workflow.md#从获准原表到独立报告)复核既有证据。
 
 单资产结论最多支持相应事件报告。截面目录按 `research → out_of_sample_validation → observe_only → backtest_selectable` 逐级人工审批。依次核对冻结协议、同版样本外有效 IC、至少一期超过九个配对资产的有效截面及审核理由。退回观察后停止新选用。复算方法、精度与反例见[数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md)。回测、Paper 和 Live 分别审批。
 
@@ -102,13 +102,13 @@ python3 -I -B "$SERVICE" status --home "$ROLE_HOME"
 | 现象 | 先做什么 | 恢复条件 |
 | --- | --- | --- |
 | 安装找不到签名资产 | 停止并核对目标、来源、签名和本机平台 | 按[安装](../deploy/installation.md)使用已审核来源。不得把普通源码包当签名制品 |
-| 生产机 `research` 显示 `disabled`、`waiting` 或 `unconfigured` | 查[本机开关](../ops/host-setup.md#配置-drive-研究任务)、所选发布内的 Finance 协调器和专用 CLI 目录 | 默认关闭。当前 gitlink 缺少模块时等待。待上游经审核合入并随总仓集成后再验证。工具缺失时由管理员准备，禁止自动登录 |
+| 生产机 `research` 显示 `disabled`、`waiting` 或 `unconfigured` | 查[本机开关](../ops/host-setup.md#配置-drive-研究任务)、所选发布内的 Finance 协调器和专用 CLI 目录 | 默认关闭。发布缺少模块时等待。若同时运行隔离调度器，单独核对 `research_dispatcher` 摘要。工具缺失时由管理员准备，禁止自动登录 |
 | 研究任务未提权 | 查独立的 [backfill 信号](configuration.md#生产机-drive-研究调度)、有效期、系统时钟、归档许可和对应采集服务 | 等待两次有效采样。分别检查 IBKR 节流与行情线余量、ThetaData 档位与 Terminal。不得复制旧信号、填零或改用 OPRA 补期权历史 |
 | 生产机 `research` 显示 `attention`、`retrying`，或会话状态不明 | 检查目录隔离、权限、账号摘要、配置与本地账本。保留 `research-out` 的认领和回执 | 先核实原账号活动会话与费用，确认回收并对账。失败子进程独立退避，不能重投同名新任务或清空历史。主机 `running` 只说明进程运行，不代表任务已完成 |
 | `library_unconfigured`、`library_unavailable` | 查 Web 独有路径、当前身份、锁、读取凭据、索引和期限 | 在原授权内整套验证，必要时隔离重发。匿名拒绝属于正常行为 |
 | `source_changed`、`published_pending_recovery`、`withdrawal_pending` | 停止分发，核对来源、事务与撤回标记。出现 `stop_service_required` 时先停读服务 | 按资料手册恢复或继续撤权。禁止手删标记或单拷快照 |
 | `derivation_denied`、`study_not_permitted` 或 `permission` | 依次核实原表派生权、当前卡和映射、资料期限、投影及角色授权 | 原授权不足时保持停止。重新核准后复查快照与请求，不能复制另一身份的许可 |
-| HTTP 429 `rate_limited` | 核对管理员共享写入限额和 `Retry-After` | 生产默认每分钟 10 次。先查登记状态，待窗口恢复后只执行必要步骤 |
+| HTTP 429 `rate_limited` | 核对管理员共享写入限额和 `Retry-After` | 生产默认每分钟 10 次。先查操作回执，待窗口恢复后只执行必要步骤 |
 | `calendar_unavailable` | 核对当前 Python、`exchange_calendars` 和 XNYS。检查是否加载了 `research-node-env.sh` | 按[最小安装](research-workflow.md#先选主机)恢复锁定依赖，执行 `doctor research-node` 和该目录的 `doctor --home`。期间保持市场时段保护 |
 | CLI 有最终报告，Web 读计划报 502 | 核对同版 Finance 与 Web 契约、受限报告字段和三个 gitlink | 运行下列契约与同版回读测试。不要删除回执、放宽验证或再次揭示留出 |
 | `waiting`、`offline`、`warming` | 查资源信号、当日时段、配置归属、策略、余额及授权 | 等新鲜信号与实际额度，不能伪造时间、改离线模式或跳过日历 |
@@ -137,7 +137,7 @@ python3 -B tests/research_acceptance.py --release "$CANDIDATE" --browser
 python3 -I -B tests/research_service_acceptance.py --release "$CANDIDATE"
 ~~~
 
-3. 按[验收说明](distributed-research.md)核对两条权限路径、同卡预览与登记、分根执行、失败接续、报告回读和撤权。`tests/research_evidence.py` 保留待数据卡的合成模拟，另用未改配置的独立 Web 核实前 10 次错误卡返回 403、第 11 次为 429、收件箱仍为空。`tests/research_projection.py` 的密集权限反例单用临时配置（每秒 96 次）。`tests/research_browser.mjs` 点验两条路径和退出清理。另核对双模式构建及两系统安装、重启、升级与回退。各自留存同版任务链接、公开制品身份和缺口。
+3. 按[验收说明](distributed-research.md)核对两条权限路径、同卡历史与禁写检查、分根执行、失败接续、报告回读和撤权。`tests/research_evidence.py` 保留待数据卡的合成模拟，另用未改配置的独立 Web 核实前 10 次不完整策略校验返回 422、第 11 次为 429、收件箱仍为空。`tests/research_projection.py` 验证撤权前后写入均被拒绝。`tests/research_browser.mjs` 点验两条路径和退出清理。另核对双模式构建及两系统安装、重启、升级与回退。各自留存同版任务链接、公开制品身份和缺口。
 
-浏览器验收按已显示的表名定位行号框和明细，在同版原表上核对原始数值。JSON 导入和原生表单分别使用独立收件箱。若出现 `history-filter` 或 `prediction-filter`，先核实页面已显示对应表名，再查原表行号。`history-row` 和 `prediction-row` 表示核对展开行或原值时失败。`preview`、`revoke`、`register` 分别对应预览、撤权拦截和确认登记。只记录验收路径和阶段码，禁止复制认证数据、请求原文和浏览器堆栈。
+浏览器验收按已显示的表名定位行号框和明细，在同版原表上核对原始数值。分别检查合成历史、获准投影、撤权与恢复。若出现 `history-filter` 或 `prediction-filter`，先核实页面已显示对应表名，再查原表行号。`history-row` 和 `prediction-row` 表示核对展开行或原值时失败。`history`、`revoke`、`renew` 分别对应历史核对、撤权和恢复。只记录验收路径和阶段码，禁止复制认证数据、请求原文和浏览器堆栈。
 4. 真实只读核账、专用交换区、交易、付费与正式发布授权互相独立。合成、私有环境、生产主机分别记录。缺授权时写明未测范围。遵守[发版规则](release.md)，提交版本准备不授予打标签或发布权限。

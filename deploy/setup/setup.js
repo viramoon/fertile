@@ -9,7 +9,7 @@ const errors = {
   changed: "本机配置、快照或策略已变化，请刷新后重新核对。",
   gateway: "请先停止原网关，核对端口、账户采集和未结订单。",
   drive_config: "需专用 Drive 配置，含 root_folder_id、token 和刷新令牌。",
-  drive_folder: "配置盘、历史主目录、副本、策略库、研究 dev/holdout 、研究交换目录及 Drive 任务的三个目录须分别使用不同的专用 Drive 文件夹。",
+  drive_folder: "配置盘、历史主目录、副本、策略库、研究 dev/holdout、研究交换目录及 Drive 任务的三个目录须分别使用不同的专用 Drive 文件夹。",
   research_grant: "研究调度需要明确授权明文保存和托管执行，至少一个行情源须获准双副本归档。",
   colab: "请填写专用研究账号的 64 位小写 SHA-256 摘要，以及隔离 CLI 环境的目录名。",
   production: "请检查生产机组件及采集设置。",

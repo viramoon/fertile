@@ -245,6 +245,73 @@ class Production(unittest.TestCase):
         self.assertFalse(path.exists())
         self.assertEqual(read(private / "history.conf").count(b"type = crypt"), 2)
 
+    def test_drive_colab_and_snapshot_grants_keep_separate_folders_and_profiles(self):
+        self.remote()
+        snapshot = dict(
+            research_snapshot=True,
+            research_dev="synthetic-dev",
+            research_holdout="synthetic-holdout",
+            ib_cross_device=True,
+        )
+        before = read(self.cfg.production)
+        for key in policy.RESEARCH_FOLDERS:
+            for field in ("research_dev", "research_holdout"):
+                with self.subTest(key=key, field=field), self.assertRaisesRegex(Refused, "drive_folder"):
+                    self.update(**{**RESEARCH, **snapshot, field: RESEARCH[key]})
+        write(
+            self.secrets / "research-dispatcher-rclone.conf",
+            b"[research-dev]\nroot_folder_id = synthetic-dev\n"
+            b"[research-in]\nroot_folder_id = dispatcher-input\n"
+            b"[research-out]\nroot_folder_id = dispatcher-output\n",
+        )
+        write(
+            self.secrets / "research-exchange.conf",
+            b"[exchange]\nroot_folder_id = exchange-input\n",
+        )
+        for forbidden in ("dispatcher-input", "dispatcher-output", "exchange-input", "synthetic-dev"):
+            with self.subTest(folder=forbidden), self.assertRaisesRegex(Refused, "drive_folder"):
+                self.update(**{**RESEARCH, "research_in": forbidden})
+        with self.assertRaisesRegex(Refused, "drive_folder"):
+            self.update(**{**snapshot, "research_dev": "other-dev", "research_holdout": "synthetic-dev"})
+        self.assertEqual(read(self.cfg.production), before)
+        # Only the read-only dev consumer may share the snapshot publisher's dev folder.
+        status = self.update(**RESEARCH, **snapshot)
+        cfg = policy.current(self.cfg)
+        private = policy.materialize(self.cfg, cfg)
+        coordinator = read(private / "research.conf").decode()
+        snapshots = read(private / "research-snapshot.conf").decode()
+        for key in ("research_dev", "research_holdout", *policy.RESEARCH_FOLDERS):
+            self.assertNotIn(cfg[key], json.dumps(status))
+            self.assertEqual(cfg[key] in coordinator, key in policy.RESEARCH_FOLDERS)
+            self.assertEqual(cfg[key] in snapshots, key not in policy.RESEARCH_FOLDERS)
+        self.update(drive_colab_enabled=False, approved_research_data=False)
+        policy.materialize(self.cfg, policy.current(self.cfg))
+        self.assertFalse((private / "research.conf").exists())
+        self.assertEqual(read(private / "research-snapshot.conf").decode(), snapshots)
+
+    def test_dispatcher_status_never_masks_drive_coordinator_failure_or_recovery(self):
+        for drive, dispatcher, expected in (
+            ("disabled", "running", "running"),
+            ("running", "attention", "attention"),
+            ("attention", "running", "attention"),
+            ("retrying", "running", "retrying"),
+            ("recovering", "running", "recovering"),
+            ("running", "disabled", "running"),
+        ):
+            detail = dict(
+                coverage=[], symbols=[], storage={}, research_dispatcher={"status": dispatcher}
+            )
+            with (
+                self.subTest(drive=drive, dispatcher=dispatcher),
+                patch.object(self.owner, "schedule", return_value={"research": drive}),
+                patch("production_service.observe", return_value=(detail, set())),
+            ):
+                self.owner.refresh = 0
+                self.owner.tick()
+                status = json.loads(read(self.owner.run / "status.json"))
+                self.assertEqual(status["research_dispatcher"], detail["research_dispatcher"])
+                self.assertEqual(status["services"], [dict(component="research", state=expected)])
+
     def test_plaintext_and_execution_require_approval_and_a_matching_history_source(self):
         self.remote()
         for invalid in (
