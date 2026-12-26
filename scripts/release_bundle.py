@@ -150,11 +150,17 @@ def registry_coverage(security):
             for row in packages
             if row.get("source") == "registry+https://github.com/rust-lang/crates.io-index"
         }
+        git_packages = [
+            {key: row[key] for key in ("name", "version", "source")}
+            for row in packages
+            if row.get("source", "").startswith("git+")
+        ]
         check = registry[project]
         withdrawn = [(row["name"], row["version"]) for row in check["yanked"]]
         warnings = security["warnings" if project == "nautilus" else "finance_warnings"]
         require(
             digest(path) == security["locks"][name]
+            and check.get("git_packages", []) == git_packages
             and 0 < len(versions) == check["registry_packages"]
             and len(withdrawn) == len(set(withdrawn)) == warnings.get("yanked", 0)
             and set(withdrawn) <= versions,
@@ -223,6 +229,15 @@ def audit_summary(folder, identity):
         )
     upstream = report("upstream")
     validate_upstream(upstream)
+    source = release_notices.nautilus_remote(REPO / "finance")
+    official = "https://github.com/nautechsystems/nautilus_trader.git"
+    origins = {"source_url": source, "upstream_url": official}
+    # The previously pinned official checkout predates explicit source URLs.
+    if source != official or origins.keys() & upstream.keys():
+        require(
+            all(upstream.get(k) == v for k, v in origins.items()),
+            "Nautilus report does not match the declared source and upstream",
+        )
     finance = report("finance-rustsec")["vulnerabilities"]["list"]
     require(
         upstream["pinned"]["commit"] == identity["nautilus_commit"]
@@ -240,6 +255,7 @@ def audit_summary(folder, identity):
         "finance_advisories": sorted({item["advisory"]["id"] for item in finance}),
         "adverse": report("uv-audit")["adverse_statuses"],
         "upstream": {
+            **origins,
             "pinned": upstream["pinned"],
             "stable": upstream["stable"],
             "preview": upstream.get("preview"),

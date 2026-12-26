@@ -1,6 +1,8 @@
 # 重新编译和替换 NautilusTrader
 
-与二进制同时提供的独立源码包包含上游库、Cargo 工作区和 Python/Cython 构建输入、许可证、补丁登记和锁。排除行情捕获与测试夹具。确切上游 commit 见 NOTICE 和 finance/toolchain.env。Fertile 不限制为调试修改而进行的逆向工程。替换库可单独安装到自管环境，与正式签名和验收记录分开。
+与二进制同时提供的独立源码包包含上游库、Cargo 工作区和 Python/Cython 构建输入、许可证、补丁登记和锁。排除行情捕获与测试夹具。NOTICE 按随包的 `finance/.gitmodules` 标明 NautilusTrader 的官方仓库或维护镜像，确切提交见 NOTICE 和 finance/toolchain.env。Fertile 不限制为调试修改而进行的逆向工程。替换库可单独安装到自管环境，与正式签名和验收记录分开。
+
+二进制包的 `notices/third-party.json` 按来源分别列出 Finance 与 NautilusTrader 使用的 ibapi。即使版本相同，也需按各项的 `source`、`used_by` 和相对 `notices/` 的 `notice_path` 核对许可证。打包时通过锁定的 Cargo 元数据定位 Finance 的固定 Git 提交或旧版仓内源码，校验 MIT 许可证摘要。
 
 在 Debian 12 x86_64 上以普通用户解压经校验的 nautilus-source.tar.zst，在解压目录执行。预留 40 GiB，可提前由管理员安装 `--dry-run` 所列软件包。bootstrap 及首次构建需要访问工具链、PyPI 和 crates.io。
 

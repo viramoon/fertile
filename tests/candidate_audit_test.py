@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from unittest.mock import patch
 import urllib.request
@@ -70,8 +71,10 @@ case "$name" in
     fi
     exec "$PY" "$@" ;;
   git)
+    if [[ $1 == config ]]; then exec /usr/bin/git "$@"; fi
+    if [[ $1 == rev-parse ]]; then echo "$PIN"; exit; fi
     case "${3:-}" in
-      config) echo https://github.com/nautechsystems/nautilus_trader.git ;;
+      config) exec /usr/bin/git "$@" ;;
       rev-parse) echo "$PIN" ;;
       ls-remote) echo "$PIN refs/tags/v1.231.0"; echo "$PIN refs/tags/v1.232.0-rc.1" ;;
       ls-tree) echo pyproject.toml ;;
@@ -84,7 +87,9 @@ case "$name" in
     if [[ $1 == tree ]]; then echo 'fixture v1.0.0'; fi ;;
   cargo-audit)
     if [[ $2 == --version ]]; then echo 'cargo-audit 0.23.0'; exit; fi
-    echo '{"vulnerabilities":{"count":0,"list":[],"found":false},"lockfile":{"dependency-count":1},
+    count=1
+    if [[ ${!#} == Cargo.lock ]]; then count=$FINANCE_PACKAGES; fi
+    echo '{"vulnerabilities":{"count":0,"list":[],"found":false},"lockfile":{"dependency-count":'"$count"'},
       "database":{"advisory-count":1},"settings":{"ignore":[]},"warnings":{}}' ;;
   uv)
     if [[ $1 == --version ]]; then echo "uv $UV"; exit; fi
@@ -112,6 +117,8 @@ class CandidateAudit(unittest.TestCase):
             "tests/candidate_audit.py",
             "deploy/toolchain.env",
             "finance/toolchain.env",
+            "finance/.gitmodules",
+            "finance/Cargo.toml",
             "finance/patches/nautilus.json",
             *("finance/scripts/" + name for name in audit.SCRIPTS),
         ]:
@@ -124,6 +131,14 @@ class CandidateAudit(unittest.TestCase):
                 '[[package]]\nname="fixture"\nversion="1.0.0"\n'
                 'source="registry+https://github.com/rust-lang/crates.io-index"\n'
             )
+        manifest = tomllib.loads((root / "finance/Cargo.toml").read_text())
+        sdk = manifest["workspace"].get("dependencies", {}).get("ibapi")
+        if sdk:
+            with (root / "finance/Cargo.lock").open("a") as lockfile:
+                lockfile.write(
+                    '[[package]]\nname="ibapi"\nversion="3.2.0"\n'
+                    f'source="git+{sdk["git"]}?rev={sdk["rev"]}#{sdk["rev"]}"\n'
+                )
         tools = root / "audit-tools"
         (tools / "bin").mkdir(parents=True)
         (tools / "rust-version").write_text(versions["RUST_VERSION"])
@@ -144,6 +159,7 @@ class CandidateAudit(unittest.TestCase):
             GITHUB_RUN_ATTEMPT="2",
             STATUS="200",
             PIN=versions["NAUTILUS_COMMIT"],
+            FINANCE_PACKAGES="2" if sdk else "1",
             UV=versions["UV_VERSION"],
         )
 
@@ -238,6 +254,19 @@ class CandidateAudit(unittest.TestCase):
         intent = release_approval.intent({"review": review, "release": release}, "a" * 64)
         self.assertEqual(intent["review_sha256"], release_approval.fingerprint(review))
         self.assertEqual({p.name: p.read_bytes() for p in self.output.iterdir()}, evidence)
+
+    def test_packaged_review_binds_the_checkout_and_official_release_source(self):
+        self.assess(success=True)
+        path = self.output / "upstream.json"
+        report = json.loads(path.read_bytes())
+        review = self.package()["upstream"]
+        official = "https://github.com/nautechsystems/nautilus_trader.git"
+        self.assertEqual(review["source_url"], report.get("source_url", official))
+        self.assertEqual(review["upstream_url"], official)
+        for field in ("source_url", "upstream_url"):
+            path.write_text(json.dumps(report | {field: "https://example.invalid/other.git"}))
+            with self.assertRaisesRegex(ValueError, "declared source"):
+                self.package()
 
     def test_empty_recent_list_is_explicit_in_the_packaged_review(self):
         self.check_review([])
@@ -379,6 +408,11 @@ class CandidateAudit(unittest.TestCase):
         (self.output / "old").unlink()
         (self.root / "finance/scripts/nautilus_inputs.py").write_text("# modified")
         self.assertIn("Finance audit changed", self.assess())
+        self.assertNotIn("https://", self.trace.read_text())
+
+    def test_modified_source_declaration_stops_before_upstream_calls(self):
+        (self.root / "finance/.gitmodules").write_text("# unreviewed source")
+        self.assertIn("Finance source changed", self.assess())
         self.assertNotIn("https://", self.trace.read_text())
 
     def test_toolchain_and_executable_mismatches_are_rejected(self):

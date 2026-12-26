@@ -13,6 +13,7 @@ from release_identity import digest, require
 
 UPSTREAM = "finance/vendor/nautilus_trader"
 REPO = Path(__file__).resolve().parents[1]
+IBAPI_LICENSE = "a871ee487f4cc317c9312ed0ee91fb3718fe8bf8436259e5d8a9d54ce71a5bbf"
 PUBLIC_UV = {
     "LICENSE-APACHE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
     "LICENSE-MIT": "860e3d7a86b84e6a7012c7a635fc64df475cebc6cce34dfeb73a5982ec58176c",
@@ -41,6 +42,54 @@ def notices(directory, component, source):
     return sorted(names)
 
 
+def ibapi_source(version, display):
+    # Cargo tree abbreviates Git revisions. Resolve the actual locked checkout
+    # for the same target prefetched by validate-candidate.sh.
+    raw = command(
+        REPO / "finance",
+        "cargo",
+        "metadata",
+        "--format-version",
+        "1",
+        "--locked",
+        "--offline",
+        "--filter-platform",
+        "x86_64-unknown-linux-gnu",
+    )
+    (package,) = (p for p in json.loads(raw)["packages"] if p["name"] == "ibapi")
+    path = Path(package["manifest_path"]).parent
+    source = package["source"]
+    if source is None:
+        source = "finance/third_party/ibapi"
+        require(path == REPO / source, "unexpected local ibapi source")
+        label = str(path)
+    else:
+        require(
+            re.fullmatch(
+                r"git\+https://github\.com/viramoon/rust-ibapi\.git\?rev=([0-9a-f]{40})#\1", source
+            )
+            and path.resolve().is_relative_to(
+                Path(os.environ["CARGO_HOME"]).resolve() / "git/checkouts"
+            ),
+            "unexpected ibapi source",
+        )
+        url, commit = source.removeprefix("git+").split("#")
+        label = f"{url}#{commit[:8]}"
+    require(
+        version == package["version"] == "3.2.0" and display == f"({label}) MIT",
+        "mismatched ibapi source",
+    )
+    license_file = path / "LICENSE"
+    require(
+        package["license"] == "MIT"
+        and not license_file.is_symlink()
+        and license_file.is_file()
+        and digest(license_file) == IBAPI_LICENSE,
+        "unexpected ibapi license",
+    )
+    return path, source
+
+
 def rust(directory, proof):
     inventory = {}
     flags = proof["compiler"]["cargo"].split()[3:]
@@ -65,12 +114,19 @@ def rust(directory, proof):
             if not match:
                 raise ValueError("unrecognized Cargo tree row")
             name, version, license_text = match.groups()
-            key = f"{name}-{version}"
             license_text = license_text.removeprefix("(proc-macro) ")
-            if license_text.startswith("(/"):
+            finance_ibapi = repo == "finance" and name == "ibapi"
+            if not finance_ibapi and license_text.startswith("(/"):
                 continue  # local application and submodule crates
+            # Nautilus can select the same ibapi version from crates.io.
+            key = ("finance/" if finance_ibapi else "") + f"{name}-{version}"
             if key not in inventory:
-                (source,) = registry.glob(f"index.crates.io-*/{key}")
+                if finance_ibapi:
+                    source, origin = ibapi_source(version, license_text)
+                    license_text = "MIT"
+                else:
+                    (source,) = registry.glob(f"index.crates.io-*/{key}")
+                    origin = "registry+https://github.com/rust-lang/crates.io-index"
                 inventory[key] = {
                     "name": name,
                     "version": version,
@@ -78,6 +134,9 @@ def rust(directory, proof):
                     "files": notices(directory, "cargo/" + key, source),
                     "used_by": [],
                 }
+                if name == "ibapi":
+                    inventory[key]["source"] = origin
+                    inventory[key]["notice_path"] = "cargo/" + key
             if repo not in inventory[key]["used_by"]:
                 inventory[key]["used_by"].append(repo)
     return list(inventory.values())
@@ -123,6 +182,33 @@ def transport():
     return dict(version=version, archive_sha256=checksum, binary_sha256=binary)
 
 
+def nautilus_remote(finance):
+    remote = command(
+        finance,
+        "git",
+        "config",
+        "-f",
+        ".gitmodules",
+        "-z",
+        "--get-all",
+        "submodule.vendor/nautilus_trader.url",
+    ).removesuffix("\0")
+    require(
+        remote
+        in {
+            "https://github.com/nautechsystems/nautilus_trader.git",
+            "https://github.com/viramoon/nautilus_trader.git",
+        },
+        "unexpected Nautilus source",
+    )
+    return remote
+
+
+def nautilus_source(commit):
+    remote = nautilus_remote(REPO / "finance")
+    return f"{remote.removesuffix('.git')}/tree/{commit}"
+
+
 def build(folder, pg, wheels, proof, identity):
     folder.mkdir()
     shutil.copyfile("/usr/share/common-licenses/GPL-3", folder / "GPL-3")
@@ -158,7 +244,7 @@ def build(folder, pg, wheels, proof, identity):
     (folder / "NOTICE").write_text(
         "Fertile uses NautilusTrader, Copyright (C) 2015-2026 Nautech Systems Pty Ltd.\n"
         "NautilusTrader is licensed under LGPL-3.0-or-later. See LGPL-3 and GPL-3.\n"
-        f"Source https://github.com/nautechsystems/nautilus_trader/tree/{identity['nautilus_commit']}\n"
+        f"Source {nautilus_source(identity['nautilus_commit'])}\n"
         "The corresponding library sources and build inputs accompany this download in "
         "nautilus-source.tar.zst. Registry sources are identified by their locked digests.\n"
         "You may replace or modify the library and reverse engineer for debugging modifications.\n"
@@ -219,6 +305,7 @@ def source_files(identity, notices_dir):
         yield (UPSTREAM + "/" + name, source)
     for name in (
         "scripts/rebuild-nautilus.sh",
+        "finance/.gitmodules",
         "finance/scripts/build.sh",
         "finance/scripts/setup-llvm.sh",
         "finance/scripts/bootstrap-research.sh",
