@@ -6,7 +6,6 @@ import re
 import sys
 from typing import NoReturn
 
-PLANS = frozenset({"preview", "register", "list", "control"})
 PEER = frozenset({"worker", "inspect", "measure", "qualify", "weekly", "example", "demo"})
 TEMPLATES = frozenset(
     {
@@ -136,11 +135,11 @@ approved local evidence: --release DIR macro-input | review-input | project | fa
 offline evidence: paper drill | coverage drill | coverage check
 approved replay: --release DIR --mirror DIR paper compare ...
 synthetic comparison: benchmark [--details]
-approved package: preview ROOT | register ROOT | list ROOT | control ROOT | sync | coverage match
+approved package: list ROOT | sync | coverage match
 agent sdk (--workspace DIR): catalog | coverage | resolve | sample | factors | lineage | capacity | template | estimate | validate | submit | track | pause | resume | cancel | execute | results | reuse
 migration rehearsal: rehearse-migration --source-root DIR [--dry-run | --stage-isolated DIR | --verify | --switch-pointer | --rollback]
 Opt-in role service: python3 -I -B scripts/research_service.py --help
-Documents and controls use standard input. Pass --help after a peer operation for its options.
+Historical plans are read-only. Submit new tasks via the authorized Drive inbox. Pass --help after a peer operation for its options.
 """
 
 
@@ -419,7 +418,7 @@ def command(args: list[str]) -> tuple[list[str], dict[str, str]]:
         return [str(python), "-I", "-B", "-c", SDK_ENTRY, str(source), sdk_entry, *sdk_args], env
 
     op, *tail = args
-    if op in PLANS:
+    if op == "list":
         if bundle is None or len(tail) != 1 or not Path(tail[0]).is_absolute():
             raise ValueError
         return [str(bundle / "bin/finance-api"), "research", op, *tail], env

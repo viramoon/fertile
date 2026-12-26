@@ -9,6 +9,7 @@
 | 网关、资料发布、授权、提醒和托管 | Web 校验请求和返回值，按用途读 PostgreSQL、资料目录或 Finance HTTP | [Web 地图](https://github.com/viramoon/web/blob/main/docs/agent-map.md)、[资料手册](https://github.com/viramoon/web/blob/main/docs/library.md)、`src/lib.rs::check_access`、`src/auth.rs`、`src/research/`、`migrations/` |
 | 页面、会话、数据加载和退出 | 前端 `src/app` 路由 → `src/features` → `src/api` → 同源 Web | [前端地图](https://github.com/viramoon/frontend/blob/main/docs/agent-map.md)、[前端文档](https://github.com/viramoon/frontend/blob/main/docs/README.md)、`src/testing/routes.test.tsx`、`research-library.test.tsx`、`study-plans.test.tsx` |
 | 从阅读复核到独立实验 | 资料管理员 → 预览和确认 → 发布、计算、独立评价 → Web 或离线读者 | [研究流程](research-workflow.md)、[数据字典和任务清单](research-operations.md)、[旧计划与 Paper](distributed-research.md) |
+| Drive 新任务为什么还在等 | 生产机配置 → 负载信号与两路采集 → Finance 协调器 → 研究数据池 → Colab | [入口与前置条件](research-workflow.md#drive-研究任务)、[本机设置](../ops/host-setup.md#配置-drive-研究任务)、[决策](adr/ADR-009-production-drive.md) |
 
 下文“可用”指已有入口及合成验证。“需配置”还要求资源或明确授权。“实验”指隔离样本或未默认启用的集成模板。“计划”指没有可执行交付链的目标。合成测试、获准资料复算、外部互通和生产验收分别留证，任何一项均不替代另一项。
 
@@ -31,7 +32,8 @@
 | `finance-research-dispatcher`，需配置 | `FERTILE_ENABLE_RESEARCH_DISPATCHER` 默认关闭。`production_research_dispatcher.py` 以无特权、`Nice=10`、`NoNewPrivileges=yes` 运行，仅读 `Q`、专用 `R/data/research-dispatcher`、只读 `dev` 快照与 `research-in`/`research-out` 凭据及 `R/tools/colab`；零接触 IBKR/ThetaData 密钥、交易库、WAL、`private-accounts` 与委托网关。执行健康门控、Drive 短租约仲裁、并行 Colab 分片、`finally` 销毁和周期孤儿回收 | `tests/component_guard_test.py`、`tests/e2e_closed_loop_acceptance.py`。采集积压或交易告警时自动暂停新分配，不影响孤儿回收 |
 | `web-notifier`、外部日历，需配置 | 通知开关默认关，独立 SMTP 配置消费 PostgreSQL outbox。日历只在 Web 明确配置三项后抓取，以管理员路由读滚动缓存 | `tests/t3c_integration.py`、[日历](configuration.md#外部日历)。查出站限制和预算，演练用替身 |
 | `healthwatch`、`diagnostics`，按环境配置 | `healthwatch.py`、`http_deadline.py`、`http_origin.py` 执行有时限的本机和外部探测。`diagnostics.py`、`diagnostic_events.py`、`diagnostic_archive.py` 管理 `D/private-diagnostics` 与独立加密归档 | `tests/healthwatch_test.py`、`tests/diagnostics_test.py`、[诊断手册](../ops/accounts-diagnostics.md)。探测未运行与实际失败要区分 |
-| 研究四角色与 24h 节点，需配置 | `research_service.py` 独立控制有限步循环，受管节点由 `fertile-research.service` 与 `node_worker.py` 运行，支持 `--grant-policy` / `--revoke-policy`（`study-policy-grant.v1`）一次性策略自动授权及 `gpu_capabilities` / `node_selfcheck` 能力自检，兼容逐请求 `study-grant.v2`。读写权限见[角色表](research-operations.md#角色和隔离) | `tests/node_install_test.py`、`tests/research_service_test.py`、`tests/research_service_acceptance.py`。状态根和最终揭示账本需单独冷备 |
+| 研究四角色与 24h 节点，需配置 | `research_service.py` 独立控制有限步循环，默认关闭，不属于主生产启动目标，受管节点由 `fertile-research.service` 与 `node_worker.py` 运行，支持 `--grant-policy` / `--revoke-policy`（`study-policy-grant.v1`）一次性策略自动授权及 `gpu_capabilities` / `node_selfcheck` 能力自检，兼容逐请求 `study-grant.v2`。读写权限见[角色表](research-operations.md#角色和隔离) | `tests/node_install_test.py`、`tests/research_service_test.py`、`tests/research_service_acceptance.py`。状态根和最终揭示账本需单独冷备 |
+| Drive 研究任务，主机可配置 | `production_policy.py` 隔离三个 Drive 目录。`production_backfill.py` 采样到 `R/run/production/backfill.json`。`production_service.py` 管理单个 `production_jobs.py drive-colab` 子进程。Finance 负责账本、分源补数、云端核验与会话回收 | `tests/production_test.py`、`tests/host_setup_test.py`。默认关闭。发布缺少协调入口时 `research` 显示 `waiting`。不向生产状态文件增加组件、任务或路径 |
 
 ## 总仓代码定位
 

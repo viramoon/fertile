@@ -57,6 +57,9 @@ def verify_web(root, entries):
         private(secret, 0o600)
         token = secret.read_text().strip().split("=", 1)[1]
         assert json.loads(read(PLANS, 200, token=token)) == entries
+        for suffix, code in (("", 405), ("/preview", 404), ("/control", 404)):
+            read(PLANS + suffix, code, method="POST", token=token)
+        assert json.loads(read(PLANS, 200, token=token)) == entries
         assert b"library_unconfigured" in read(LIBRARY, 503, token=token)
         calendar = json.loads(read(CALENDAR, 200, token=token))
         assert calendar["status"] == "disconnected" and not calendar["events"]
@@ -103,14 +106,18 @@ def verify_registry(release, registry, seed):
     # A fixed synthetic expiry gives every guest and every boot the same
     # digest. Verification never recreates a lost request.
     document = study("example", "--expires-at", "4102444800")
-    plan = study("preview", registry, document=document)
-    assert sha256(plan["canonical"].encode()).hexdigest() == plan["digest"]
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from historical_studies import HistoricalStudies
+    spec = json.loads(document["content"])
+    canonical = json.dumps(spec, sort_keys=True, separators=(",", ":"))
+    key = sha256(canonical.encode()).hexdigest()
     if seed:
         verify_tools(release)
         assert study("list", registry) == {"items": []}
-        record = study("register", registry, document=document)
-        assert record["plan"] == plan
-        assert study("register", registry, document=document) == record
+        history = HistoricalStudies(release, registry)
+        record = history.seed(document)
+        history.verify_closed(document, key)
+        assert history.read()["items"] == [record]
         sample = study("demo")
         assert sample["source"] == "synthetic" and sample["completed"] == 4
         assert sample["status"] == "complete" and sample["verdict"] == "simulation"
@@ -119,7 +126,8 @@ def verify_registry(release, registry, seed):
     private(registry / "research-v2/requests.sqlite", 0o600)
     entries = study("list", registry)
     (item,) = entries["items"]
-    assert item["state"] == "active" and item["plan"] == plan
+    assert item["state"] == "active" and item["plan"]["canonical"] == canonical
+    assert item["plan"]["digest"] == key and item["revision"] == 0 and item["actions"] == []
     return entries
 
 

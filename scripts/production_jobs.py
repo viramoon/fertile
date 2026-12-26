@@ -6,9 +6,11 @@ from datetime import date, datetime, timedelta
 import json
 import sqlite3
 import hashlib
+from importlib import import_module
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -19,8 +21,80 @@ sys.path.insert(0, str(HERE.parent))
 if __name__ == "__main__":
     base = HERE.parents[1] if (HERE.parents[1] / ".git").exists() else HERE.parents[2]
     sys.path.insert(0, str(base / "finance/python"))
-from host_config import check, private_dir, read, write
-from production_policy import encode
+from host_config import Config, check, private_dir, read, write
+from production_policy import current, encode
+
+COORDINATOR = "fertile_finance.runtime.research.drive_colab"
+
+
+def has_coordinator(release):
+    entry = release / "finance/python" / COORDINATOR.replace(".", "/")
+    # Mirror Python's package-before-module resolution, without executing any
+    # optional code in the console process.
+    for candidate in (entry / "__init__.py", entry.with_suffix(".py")):
+        if os.path.lexists(candidate):
+            return candidate.is_file() and candidate.resolve() == candidate
+    return False
+
+
+def colab_environment(root, cfg):
+    """Only an administrator-provisioned tool directory, never a command from a task."""
+    tools = root / "tools/colab"
+    env = tools / cfg["colab_env"]
+    home = env / "home"
+    cli = env / "bin/colab"
+    check(env.parent == tools and ":" not in str(env) and cli.resolve() == cli, "colab")
+    for path in (tools, env, env / "bin", home):
+        info = path.lstat()
+        check(
+            stat.S_ISDIR(info.st_mode)
+            and info.st_uid == os.getuid()
+            and not info.st_mode & (0o077 if path in (env, home) else 0o022),
+            "colab",
+        )
+    info = cli.lstat()
+    check(
+        stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 1
+        and info.st_uid == os.getuid()
+        and not info.st_mode & 0o022
+        and os.access(cli, os.X_OK),
+        "colab",
+    )
+    return dict(PATH=f"{env}/bin:/usr/bin:/bin", HOME=str(home), LANG="C.UTF-8")
+
+
+def drive_colab(root):
+    """Invoke only the local release. Finance owns task locks, claims and session cleanup."""
+    config = Config(root)
+    cfg = current(config)
+    check(cfg["drive_colab_enabled"] and cfg["approved_research_data"], "research_grant")
+    env = colab_environment(root, cfg)
+    check(Path.cwd() == Path(env["HOME"]), "colab")
+    check(all(os.environ.get(k) == v for k, v in env.items()), "colab")
+    os.environ.clear()
+    os.environ.update(env)
+    private = private_dir(config.directory / "production")
+    control = private_dir(root / "data/research")
+    args = [
+        "--root",
+        control,
+        "--data-root",
+        root / "data",
+        "--drive-config",
+        private / "research.conf",
+        "--history-config",
+        private / "history.json",
+        "--health",
+        root / "run/production/backfill.json",
+        "--colab-account-sha256",
+        cfg["colab_account_sha256"],
+        "--approved-research-data",
+        "--follow",
+    ]
+    if cfg["archive_theta"]:
+        args.extend(["--options-config", private / "options.json"])
+    return import_module(COORDINATOR).main(list(map(str, args)))
 
 
 def vx_expirations(today, session):
@@ -44,8 +118,6 @@ def vx_expirations(today, session):
 
 
 def contracts(root):
-    from importlib import import_module
-
     get_calendar = import_module("exchange_calendars").get_calendar
 
     today = datetime.now(ZoneInfo("America/New_York")).date()
@@ -57,8 +129,6 @@ def contracts(root):
 
 
 def macro(root):
-    from importlib import import_module
-
     MacroArchive = import_module("fertile_finance.data_layer.macro_archive").MacroArchive
     from production_status import coverage, EVENTS
 
@@ -306,6 +376,9 @@ if __name__ == "__main__":
         os.umask(0o077)
         root = Path(os.environ["FERTILE_ROOT"])
         check(root.is_absolute() and root == root.resolve() and os.geteuid() != 0)
+        if sys.argv[1] == "drive-colab":
+            check(has_coordinator(base), "production")
+            raise SystemExit(drive_colab(root))
         {"vx": contracts, "macro": macro, "research-snapshot": research_snapshot}[sys.argv[1]](root)
     except Exception:
         sys.exit("production job unavailable")

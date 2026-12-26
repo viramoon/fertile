@@ -412,6 +412,21 @@ class Snapshots(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "symlink"):
             list(backup.payload_files(other, "research"))
 
+    def test_drive_coordinator_ledger_and_plaintext_are_outside_general_snapshots(self):
+        research = self.root / "research"
+        private = research / "drive-colab"
+        private.mkdir(mode=0o700, parents=True)
+        for name in ("colab-tasks-v1.sqlite", "dataset.json", "staged.parquet"):
+            (private / name).write_bytes(b"synthetic")
+        before = filesystem_state(research)
+        for remote in (True, False):
+            self.assertEqual(list(backup.payload_files(research, "research", remote=remote)), [])
+        with self.assertRaisesRegex(ValueError, "Drive coordinator"):
+            backup.check_backup_path(private)
+        with self.assertRaisesRegex(ValueError, "Drive coordinator"):
+            backup.check_restore_tree(research)
+        self.assertEqual(filesystem_state(research), before)
+
     def test_private_ledger_and_log_sources_are_outside_ordinary_backup_and_restore(self):
         data = self.root / "data"
         data.mkdir()

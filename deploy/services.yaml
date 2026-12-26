@@ -175,7 +175,7 @@
       "command": ["/usr/bin/python3", "-I", "-B", "${release}/fertile/scripts/host_setup.py", "serve"],
       "requires_files": ["${release}/fertile/scripts/host_setup.py", "${root}/secrets/web.env"],
       "volumes": {"${root}/secrets": "rw", "${root}/strategy-session": "rw", "${data}/finance-state/decisions": "rw"},
-      "limits": {"nofile": 4096, "stop_seconds": 75}
+      "limits": {"nofile": 4096, "stop_seconds": 120}
     },
     {
       "name": "finance-research-dispatcher", "systemd": true, "role": "auxiliary",

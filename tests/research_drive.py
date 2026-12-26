@@ -2,10 +2,8 @@
 
 from dataclasses import asdict, replace
 from hashlib import sha256
-import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import time
@@ -33,21 +31,11 @@ def exercise(release, work):
     inbox = work / "inbox"
     inbox.mkdir()
     request = example(int(time.time()) + 3600)
-    registry = [release / "bin/finance-api", "research"]
-
-    def catalog(op, body=b""):
-        result = subprocess.run(
-            [*registry, op, inbox],
-            input=body,
-            cwd=work,
-            env={"LANG": "C.UTF-8", "PATH": os.defpath},
-            timeout=30,
-            capture_output=True,
-        )
-        require(result.returncode == 0, "temporary registry failed")
-        return json.loads(result.stdout)
-
-    catalog("register", encode({"content": encode(asdict(request)).decode()}))
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from historical_studies import HistoricalStudies
+    history = HistoricalStudies(release, inbox)
+    seeded = history.seed({"content": encode(asdict(request)).decode()})
+    require(seeded["plan"]["digest"] == request.key, "historical request identity")
     remote = SyntheticRemote()
     publications = []
 
@@ -131,7 +119,7 @@ def exercise(release, work):
     require(second["outcomes"] == {"accepted": 3, "idle": 1}, "peer did not resume")
     ready = run("publisher", "sync", "--verify")
     require(ready["studies"] == {request.key: "complete"}, "independent replay failed")
-    entry = catalog("list")["items"][0]["progress"]
+    entry = history.read()["items"][0]["progress"]
     brief = run("observer", "inspect", "--brief")["items"][0]
     key = entry["report"]
     require(

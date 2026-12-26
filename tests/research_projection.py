@@ -9,7 +9,8 @@ import shutil
 import subprocess
 
 from e2e_smoke import require
-from research_evidence import PLANS, create, encode
+from historical_studies import HistoricalStudies
+from research_evidence import PLANS, create, encode, reject_writes
 from t3b_integration import local_env
 
 SCOPE = {
@@ -245,7 +246,7 @@ def project(reading, catalog):
         "compiler mixed the candidate and holdout partitions",
     )
     document = {"content": bound["content"]}
-    preview = tools.study("preview", tools.registry, document=document)
+    preview = HistoricalStudies.inspect(tools.release, tools.registry, document)
     require(
         preview["canonical"] == bound["content"]
         and preview["digest"] == bound["request"]
@@ -468,9 +469,6 @@ def exercise_projection(
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
     (card,) = expected["cards"]
 
-    def post(path, body, status=200):
-        return http.read(path, data=encode(body), headers=headers, expected=status)
-
     def check_allowed(allowed, *, stale=False):
         mapped = {**card, "study_ready": allowed}
         wanted = {**expected, "cards": [mapped]}
@@ -483,12 +481,7 @@ def exercise_projection(
         return mapped
 
     def denied(body):
-        for endpoint in (PLANS + "/preview", PLANS):
-            rejected = post(endpoint, body, 403)
-            require(
-                rejected["error"]["code"] == "study_not_permitted",
-                "Web failed to enforce the current mapping",
-            )
+        reject_writes(http, token, body)
         require(
             plans() == tools.study("list", tools.registry) == {"items": []},
             "a rejected request reached the registry",
@@ -517,19 +510,13 @@ def exercise_projection(
 
     reading.check_stale(expected, inspect_stale=stale)
     check_allowed(True)
-    require(
-        post(PLANS + "/preview", document) == plan and plans() == {"items": []},
-        "approved preview changed or registered the projection",
-    )
+    denied(document)
     permission(reading, False)
     check_allowed(False)
     denied(document)
     permission(reading, True)
     check_allowed(True)
-    require(
-        post(PLANS + "/preview", document) == plan and plans() == {"items": []},
-        "renewal changed the approved request",
-    )
+    denied(document)
     if browser_step:
         def change_permission(allow):
             require(plans() == {"items": []}, "preview or revoked plan registered")
@@ -543,19 +530,17 @@ def exercise_projection(
             http,
             token,
             card=ready,
-            document=document,
             digest=plan["digest"],
             change_permission=change_permission if native else None,
         )
-    else:
-        require(
-            post(PLANS, document)["plan"] == plan, "wrong approved request registered"
-        )
+    history = HistoricalStudies(tools.release, tools.registry)
+    history.verify_closed(document, plan["digest"])
+    require(history.seed(document)["plan"] == plan, "historical projection changed")
     index = plans()
     (entry,) = index["items"]
     require(
         index == tools.study("list", tools.registry) and entry["plan"] == plan,
-        "projection registration differs from CLI",
+        "projection readback differs from CLI",
     )
     result = evaluate_projection(tools, plan, readback=plans)
     check_allowed(True)
@@ -572,7 +557,7 @@ def exercise_projection(
     reading.revoke()
     unavailable()
     before = plans()
-    post(PLANS, document, 503)
+    reject_writes(http, token, document)
     require(
         before == plans() == tools.study("list", tools.registry),
         "withdrawn catalog rewrote a registered request",
@@ -582,16 +567,17 @@ def exercise_projection(
         "expected_revision": entry["revision"],
         "value": 0,
     }
-    path = PLANS + "/control"
-    paused = post(path, {**control, "action": "pause"})
-    require(paused["state"] == "paused", "withdrawal prevented pause")
+    for action in ("pause", "resume", "priority", "cancel"):
+        http.read(PLANS + "/control", data=encode({**control, "action": action}),
+                  headers=headers, expected=404)
+    require(plans() == before, "control modified history after catalog withdrawal")
+    paused = history.append({**control, "action": "pause"})
+    require(paused["state"] == "paused" and plans()["items"] == [paused], "historical pause lost")
     control["expected_revision"] = paused["revision"]
-    post(path, {**control, "action": "resume"}, 503)
-    post(path, {**control, "action": "priority", "value": 2}, 503)
+    stopped = history.append({**control, "action": "cancel"})
     require(
-        post(path, {**control, "action": "cancel"})["state"] == "cancelled"
-        and plans() == tools.study("list", tools.registry),
-        "withdrawn input prevented cancellation or admitted another control",
+        stopped["state"] == "cancelled" and plans() == tools.study("list", tools.registry) == {"items": [stopped]},
+        "withdrawn catalog obscured the historical stop",
     )
     print(
         "PASS mapped synthetic source, typed projection, permissions, isolated report and stop"

@@ -2,6 +2,7 @@
 
 from datetime import date, timedelta
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -20,6 +21,16 @@ REMOTE = dict(
     record_local=True, derive_non_display=True, backup_personal_drive=True, archive_remote=True
 )
 GIB = 1024**3
+RESEARCH_FOLDERS = ("research_in", "research_data", "research_out")
+RESEARCH = dict(
+    drive_colab_enabled=False,
+    approved_research_data=False,
+    research_in="",
+    research_data="",
+    research_out="",
+    colab_account_sha256="",
+    colab_env="",
+)
 LEGACY_DEFAULT = dict(
     ib=False,
     ib_license="private-underlying",
@@ -49,7 +60,7 @@ RESEARCH_SNAPSHOT_DEFAULTS = dict(
     macro_cross_device=False,
     macro_hosted_colab=False,
 )
-DEFAULT = dict(LEGACY_DEFAULT, **RESEARCH_SNAPSHOT_DEFAULTS)
+DEFAULT = dict(LEGACY_DEFAULT, **RESEARCH_SNAPSHOT_DEFAULTS, **RESEARCH)
 CHANNELS = {
     "ib": {"ib-bars": "bars.1m", "ib-index": "ingest.rows"},
     "theta": {
@@ -80,8 +91,7 @@ def research_snapshot_enabled(cfg):
 
 
 def _with_optional_defaults(values, *, allow_internal) -> dict:
-    check(type(values) is dict)
-    merged = dict(RESEARCH_SNAPSHOT_DEFAULTS, **values)
+    merged = dict(RESEARCH_SNAPSHOT_DEFAULTS, **upgrade(values))
     expected = set(DEFAULT)
     if allow_internal:
         expected |= {"key", "password"}
@@ -93,6 +103,7 @@ def _with_optional_defaults(values, *, allow_internal) -> dict:
 
 def folder(value):
     # Accept a Drive folder's 'copy link' output without fetching that URL.
+    check(type(value) is str, "drive_folder")
     match = re.fullmatch(
         r"https://drive\.google\.com/drive/(?:u/\d+/)?folders/([\w-]+)(?:\?[^\s]*)?", value
     )
@@ -103,21 +114,22 @@ def folder(value):
 
 
 def check_folders(cfg):
+    targets = [cfg["primary"], cfg["backup"], *(cfg[k] for k in RESEARCH_FOLDERS if cfg[k])]
     check(
-        FOLDER.fullmatch(cfg["primary"])
-        and FOLDER.fullmatch(cfg["backup"])
-        and cfg["primary"] != cfg["backup"],
+        all(type(v) is str and FOLDER.fullmatch(v) for v in targets)
+        and len(set(targets)) == len(targets),
         "drive_folder",
     )
 
 
 def check_research_folders(cfg):
+    reserved = (cfg["primary"], cfg["backup"], *(cfg.get(k) for k in RESEARCH_FOLDERS))
     check(
         FOLDER.fullmatch(cfg["research_dev"])
         and FOLDER.fullmatch(cfg["research_holdout"])
         and cfg["research_dev"] != cfg["research_holdout"]
-        and cfg["research_dev"] not in (cfg["primary"], cfg["backup"])
-        and cfg["research_holdout"] not in (cfg["primary"], cfg["backup"]),
+        and cfg["research_dev"] not in reserved
+        and cfg["research_holdout"] not in reserved,
         "drive_folder",
     )
 
@@ -144,8 +156,12 @@ def _other_configured_folders(config, *, skip_research_dev_consumer: bool = Fals
         "research-exchange.conf",
     ):
         candidate = config.directory / name
-        if candidate.exists():
-            for sec, target in _rclone_section_folders(read(candidate)).items():
+        if os.path.lexists(candidate):
+            contents = read(candidate)
+            if name == "paper-strategies.conf":
+                used.add(folder_id(contents))
+                continue
+            for sec, target in _rclone_section_folders(contents).items():
                 if (
                     skip_research_dev_consumer
                     and name == "research-dispatcher-rclone.conf"
@@ -154,6 +170,28 @@ def _other_configured_folders(config, *, skip_research_dev_consumer: bool = Fals
                     continue
                 used.add(target)
     return used
+
+
+def upgrade(cfg):
+    """Only the complete pre-research shape receives defaults. Never repair partial grants."""
+    check(type(cfg) is dict, "production")
+    return cfg if cfg.keys() & RESEARCH.keys() else {**cfg, **RESEARCH}
+
+
+def check_research(cfg):
+    active = cfg["drive_colab_enabled"]
+    check(active == cfg["approved_research_data"], "research_grant")
+    if active:
+        check(cfg["archive_ib"] or cfg["archive_theta"], "research_grant")
+    if any(cfg[k] for k in RESEARCH):
+        check(all(cfg[k] for k in RESEARCH_FOLDERS) and cfg["key"], "drive_folder")
+        # A local administrator selects an existing directory under tools/colab.
+        # HTTP never chooses an executable, a shell command or an absolute path.
+        check(
+            re.fullmatch("[a-f0-9]{64}", cfg["colab_account_sha256"])
+            and re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}", cfg["colab_env"]),
+            "colab",
+        )
 
 
 def validate(raw_cfg):
@@ -229,15 +267,23 @@ def validate(raw_cfg):
         check(not any(cfg[k] for k in ("primary", "backup", "password")), "snapshot")
     if research_snapshot_enabled(cfg) or cfg["research_dev"] or cfg["research_holdout"]:
         check_research_folders(cfg)
+    check_research(cfg)
+    if not any(cfg[k] for k in RESEARCH):
+        # A host that never opted in can still roll back to the closed legacy format.
+        return encode({k: v for k, v in cfg.items() if k not in RESEARCH})
     return encode(cfg)
 
 
-def current(config) -> dict:
+def current(config, *, collection_only=False) -> dict:
     if not config.production.exists():
         return dict(DEFAULT, key="", password="")
-    raw_cfg = decode(read(config.production))
-    validate(raw_cfg)
-    return _with_optional_defaults(raw_cfg, allow_internal=True)
+    cfg = decode(read(config.production))
+    check(type(cfg) is dict, "production")
+    if collection_only:
+        cfg.update(RESEARCH)
+    cfg = _with_optional_defaults(cfg, allow_internal=True)
+    validate(cfg)
+    return cfg
 
 
 def summary(config):
@@ -247,8 +293,10 @@ def summary(config):
         {
             k: cfg[k]
             for k in DEFAULT
-            if k not in ("primary", "backup", "cache", "research_dev", "research_holdout")
+            if k not in RESEARCH
+            and k not in ("primary", "backup", "cache", "research_dev", "research_holdout")
         },
+        drive_colab_enabled=cfg["drive_colab_enabled"],
         remote=bool(cfg["key"]),
         external=bool(cfg["cache"]),
         research_folders=bool(cfg["research_dev"] and cfg["research_holdout"]),
@@ -273,11 +321,18 @@ def prepare(config, raw_values, *, uploaded=None):
         cfg[key] = folder(cfg[key]) if cfg[key] else old[key]
         # Switching an existing archive or research vault in place would strand or mix partitions.
         check(not old[key] or old[key] == cfg[key], "drive_folder")
+    for key in (*RESEARCH_FOLDERS, "colab_account_sha256", "colab_env"):
+        check(type(cfg[key]) is str, "production")
+        if not cfg[key]:
+            cfg[key] = old[key]
+        elif key in RESEARCH_FOLDERS:
+            cfg[key] = folder(cfg[key])
     if uploaded is not None:
         restore.import_history(cfg, uploaded, CHANNELS, REMOTE, product)
     fresh = remote_enabled(cfg) and not cfg["key"]
     if fresh:
         check_folders(cfg)
+        drive_template(config, cfg)
         cfg["key"] = secrets.token_hex(32)
         cfg["password"] = (
             subprocess.run(
@@ -295,8 +350,8 @@ def prepare(config, raw_values, *, uploaded=None):
     validate(cfg)
     if cfg["macro_source"]:
         check(date.fromisoformat(cfg["macro_until"]) >= date.today(), "license")
-    if remote_enabled(cfg):
-        drive_profile(config, cfg)
+    if remote_enabled(cfg) or cfg["research_in"]:
+        drive_template(config, cfg)
     if research_snapshot_enabled(cfg):
         research_drive_profile(config, cfg)
     cache_directory(config, cfg)
@@ -313,21 +368,39 @@ def cache_directory(config, cfg):
     return private_dir(volume / "fertile-history")
 
 
-def drive_profile(config, cfg):
+def drive_template(config, cfg):
     raw = profile(read(config.directory / "setup-rclone.conf").decode(), "setup")
-    check(b"scope = drive.readonly" not in raw, "drive_config")
+    if remote_enabled(cfg):
+        check(b"scope = drive.readonly" not in raw, "drive_config")
     used = {folder_id(raw)} | _other_configured_folders(config)
-    for research_key in ("research_dev", "research_holdout"):
-        if cfg.get(research_key):
-            used.add(f"root_folder_id = {cfg[research_key]}".encode())
+    for key in ("research_dev", "research_holdout"):
+        if cfg.get(key):
+            used.add(f"root_folder_id = {cfg[key]}".encode())
+    for key in ("primary", "backup", *RESEARCH_FOLDERS):
+        if cfg[key]:
+            target = f"root_folder_id = {cfg[key]}".encode()
+            check(target not in used, "drive_folder")
+            used.add(target)
+    return raw
+
+
+def drive_remote(raw, name, target):
+    # Replace entire canonical lines, even if an OAuth field contains similar text.
+    return b"\n".join(
+        f"[{name}]".encode()
+        if row == b"[setup]"
+        else f"root_folder_id = {target}".encode()
+        if row.startswith(b"root_folder_id = ")
+        else row
+        for row in raw.split(b"\n")
+    )
+
+
+def drive_profile(config, cfg):
+    raw = drive_template(config, cfg)
     result = b""
     for name, key in (("history", "primary"), ("history-backup", "backup")):
-        target = f"root_folder_id = {cfg[key]}".encode()
-        check(target not in used, "drive_folder")
-        used.add(target)
-        result += raw.replace(b"[setup]", f"[{name}-drive]".encode(), 1).replace(
-            folder_id(raw), target, 1
-        )
+        result += drive_remote(raw, name + "-drive", cfg[key])
         crypt = cfg["legacy"]["remotes"][name] if "legacy" in cfg else {"password": cfg["password"]}
         result += f"[{name}]\ntype = crypt\nremote = {name}-drive:\n".encode()
         for option, value in sorted(crypt.items()):
@@ -341,7 +414,7 @@ def research_drive_profile(config, cfg):
     raw = profile(read(config.directory / "setup-rclone.conf").decode(), "setup")
     check(b"scope = drive.readonly" not in raw, "drive_config")
     base_used = {folder_id(raw)}
-    for archive_key in ("primary", "backup"):
+    for archive_key in ("primary", "backup", *RESEARCH_FOLDERS):
         if cfg.get(archive_key):
             base_used.add(f"root_folder_id = {cfg[archive_key]}".encode())
     dev_used = base_used | _other_configured_folders(config, skip_research_dev_consumer=True)
@@ -354,15 +427,29 @@ def research_drive_profile(config, cfg):
         target = f"root_folder_id = {cfg[key]}".encode()
         check(target not in blocked, "drive_folder")
         holdout_used.add(target)
-        result += raw.replace(b"[setup]", f"[{remote_name}]".encode(), 1).replace(
-            folder_id(raw), target, 1
-        )
+        result += drive_remote(raw, remote_name, cfg[key])
     return result
 
 
-def materialize(config, raw_cfg):
+def materialize_research(config, cfg):
+    path = private_dir(config.directory / "production") / "research.conf"
+    if not cfg["drive_colab_enabled"]:
+        path.unlink(missing_ok=True)
+        return
+    validate(cfg)
+    raw = drive_template(config, cfg)
+    remotes = b"".join(
+        drive_remote(raw, key.replace("_", "-"), cfg[key]) for key in RESEARCH_FOLDERS
+    )
+    # This profile stays on the controller. Never share even its Drive token with Colab.
+    write(path, remotes)
+
+
+def materialize(config, raw_cfg, *, with_research=True):
     """Only the local owner writes these inputs, after stopping previous writers."""
     cfg = _with_optional_defaults(raw_cfg, allow_internal=True)
+    if not with_research:
+        cfg.update(RESEARCH)
     validate(cfg)
     cache = cache_directory(config, cfg)
     private = private_dir(config.directory / "production")
@@ -510,6 +597,8 @@ def materialize(config, raw_cfg):
     else:
         research_conf.unlink(missing_ok=True)
         research_spec.unlink(missing_ok=True)
+    if with_research:
+        materialize_research(config, cfg)
     return private
 
 

@@ -13,10 +13,15 @@ import time
 from host_config import check, decode, private_dir, read, write
 from host_drive import folder_id
 from ibkr_config import load_ibkr
+from production_backfill import Backfill, LIFETIME
+from production_jobs import colab_environment, has_coordinator
 import production_policy as policy
 from production_status import observe, query
 
 RETRY = 60
+# Allow Finance to reconcile and release a hosted runtime after SIGTERM.
+# This stays below the host-setup service manager's 120 second limit.
+RELEASE_GRACE = 100
 
 
 def listening(port):
@@ -41,6 +46,7 @@ class Job:
         self.success = False
         self.failed = False
         self.failures = 0
+        self.release_by = None
 
     def retry(self, now, reason):
         self.failed = True
@@ -95,6 +101,10 @@ class Production:
         self.data = self.root / "data"
         self.ledger = private_dir(self.data / "market-radar")
         self.run = private_dir(self.root / "run/production")
+        self.backfill = Backfill(self.run)
+        self.research_pending = True
+        self.research_invalid = False
+        self.research_stopping = False
         self.paused = self.run / "gateway.paused"
         self.env = dict(
             console.strategy.env,
@@ -102,6 +112,7 @@ class Production:
             FERTILE_DATA_ROOT=str(self.data),
             FERTILE_RESEARCH_ROOT=str(self.data / "research"),
         )
+        self.env.pop("FINANCE_BACKFILL_HEALTH", None)
         check(
             read(self.config.directory / "production.enabled") == b"production-v1\n", "production"
         )
@@ -113,6 +124,7 @@ class Production:
         )
         self.gateway_due = 0
         self.gateway_status = "unconfigured"
+        self.gateway_observed = 0
         self.gateway_installed = False
         self.jobs = {}
         self.shutdown = threading.Event()
@@ -153,6 +165,7 @@ class Production:
 
     def check_settings(self, cfg):
         check(not self.manual, "manual_collection")
+        cfg = policy.upgrade(cfg)
         policy.validate(cfg)
         previous = policy.current(self.config)
         if previous["key"]:
@@ -164,8 +177,8 @@ class Production:
         for rkey in ("research_dev", "research_holdout"):
             if previous.get(rkey):
                 check(cfg.get(rkey) == previous[rkey], "drive_folder")
-        if policy.remote_enabled(cfg):
-            policy.drive_profile(self.config, cfg)
+        if policy.remote_enabled(cfg) or cfg["research_in"]:
+            policy.drive_template(self.config, cfg)
         if policy.research_snapshot_enabled(cfg):
             policy.research_drive_profile(self.config, cfg)
         policy.cache_directory(self.config, cfg)
@@ -177,7 +190,13 @@ class Production:
         cfg = policy.current(self.config)
         excluded = [
             ("root_folder_id = " + cfg[k]).encode()
-            for k in ("primary", "backup", "research_dev", "research_holdout")
+            for k in (
+                "primary",
+                "backup",
+                "research_dev",
+                "research_holdout",
+                *policy.RESEARCH_FOLDERS,
+            )
             if cfg.get(k)
         ]
         if excluded:
@@ -187,17 +206,24 @@ class Production:
         if not self.manual:
             self.thread.start()
 
-    def close(self):
+    def request_shutdown(self):
         self.shutdown.set()
         self.changed()
+
+    def close(self):
+        self.request_shutdown()
         if self.thread.is_alive():
-            self.thread.join(timeout=30)
+            self.thread.join(timeout=RELEASE_GRACE + 10)
 
     def changed(self):
         self.dirty.set()
 
     def collect_ib(self):
-        return not self.manual and policy.current(self.config)["ib"] and self.config.ib.exists()
+        return (
+            not self.manual
+            and policy.current(self.config, collection_only=True)["ib"]
+            and self.config.ib.exists()
+        )
 
     def pause_gateway(self):
         write(self.paused, b"paused\n")
@@ -235,26 +261,62 @@ class Production:
                 }.get(state, "waiting")
         except Exception:
             self.gateway_status = "attention"
+        self.gateway_observed = time.monotonic()
 
     def stop(self, *names):
         children = []
         for name in names:
-            job = self.jobs.pop(name, None)
-            if job and job.process is not None:
-                signal_group(job.process, signal.SIGTERM)
-                children.append(job.process)
-        deadline = time.monotonic() + 16
-        for child in children:
+            job = self.jobs.get(name)
+            if not job or job.process is None:
+                self.jobs.pop(name, None)
+                continue
             try:
-                child.wait(timeout=max(0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                signal_group(child, signal.SIGKILL)
-                child.wait(timeout=4)
+                if job.release_by is None:
+                    signal_group(job.process, signal.SIGTERM)
+                    if name == "drive-colab":
+                        job.release_by = time.monotonic() + RELEASE_GRACE
+                children.append((name, job.process, job.release_by))
+            except OSError:
+                if name != "drive-colab":
+                    raise
+        deadline = time.monotonic() + 16
+        for name, child, release_by in sorted(children, key=lambda row: row[2] is not None):
+            try:
+                # Poll the retiring coordinator between regular collection
+                # passes. Only shutdown may wait for its full cleanup window.
+                remaining = max(0, (release_by or deadline) - time.monotonic())
+                polling = release_by is not None and remaining > 0 and not self.shutdown.is_set()
+                try:
+                    child.wait(timeout=0 if polling else remaining)
+                except subprocess.TimeoutExpired:
+                    if polling:
+                        continue
+                    signal_group(child, signal.SIGKILL)
+                    child.wait(timeout=4)
+            except (OSError, subprocess.TimeoutExpired):
+                if name != "drive-colab":
+                    raise
+            else:
+                self.jobs.pop(name)
+        if "drive-colab" in names:
+            # Keep ownership on an inconclusive stop. Retry that stop before
+            # replacing its private inputs or launching another coordinator.
+            self.research_stopping = "drive-colab" in self.jobs
+            if self.research_stopping:
+                self.backfill.reset()
 
     def job(self, name, argv, interval=None, **kwargs):
+        if self.shutdown.is_set():
+            return "disabled"
         self.required.add(name)
         job = self.jobs.setdefault(name, Job(name))
-        return job.tick(kwargs.pop("env", self.env), self.root, argv, interval=interval, **kwargs)
+        return job.tick(
+            kwargs.pop("env", self.env),
+            kwargs.pop("cwd", self.root),
+            argv,
+            interval=interval,
+            **kwargs,
+        )
 
     def done(self, name):
         return name in self.jobs and self.jobs[name].success
@@ -273,12 +335,18 @@ class Production:
                 else:
                     raise ValueError("radar already active")
 
-    def radar(self, settings, private, connection=None):
+    def market_environment(self, cfg):
+        env = self.env.copy()
+        if cfg["drive_colab_enabled"]:
+            env["FINANCE_BACKFILL_HEALTH"] = str(self.backfill.path)
+        return env
+
+    def radar(self, settings, private, cfg, connection=None):
         if not settings:
             self.last_radar = None
             return "waiting"
         path = private / "radar.json"
-        env = dict(self.env, FINANCE_MARKET_RADAR_FILE=str(path))
+        env = dict(self.market_environment(cfg), FINANCE_MARKET_RADAR_FILE=str(path))
         if "ib" in settings:
             if connection is None or not connection.allowed_account:
                 raise ValueError("missing collection account")
@@ -302,7 +370,57 @@ class Production:
             return "starting"
         return state
 
-    def schedule(self, cfg, private):
+    def research(self, cfg, cache, jobs, states):
+        # This optional integration has its own failure boundary. A missing
+        # release capability, CLI or private file must not stop market writers.
+        try:
+            if self.research_stopping:
+                return "attention"
+            if self.research_pending:
+                policy.materialize_research(self.config, cfg)
+                self.research_pending = False
+            if self.research_invalid:
+                return "attention"
+            if not cfg["drive_colab_enabled"]:
+                return "disabled"
+            self.backfill.sample(
+                self.ledger,
+                cache,
+                ibkr=(
+                    cfg["archive_ib"]
+                    and states["ibkr"] == states["gateway"] == "running"
+                    and 0 <= time.monotonic() - self.gateway_observed < LIFETIME
+                    and "ibkr" not in self.errors
+                ),
+                theta=(
+                    cfg["archive_theta"]
+                    # The history client uses Terminal HTTP. A Pro stream or
+                    # shared radar restart must not gate independent history.
+                    and states["terminal"] == states["options"] == "running"
+                    and "options" not in self.errors
+                ),
+            )
+            if not has_coordinator(self.release):
+                return "waiting"
+            try:
+                env = colab_environment(self.root, cfg)
+            except FileNotFoundError:
+                return "unconfigured"
+            # Start independently of provider availability so that cleanup and
+            # cloud-only requests never wait for an unrelated market source.
+            return self.job(
+                "drive-colab",
+                [*jobs, "drive-colab"],
+                env=dict(env, FERTILE_ROOT=str(self.root)),
+                cwd=env["HOME"],
+            )
+        except Exception:
+            self.required.discard("drive-colab")
+            self.research_pending = True
+            self.backfill.reset()
+            return "attention"
+
+    def schedule(self, cfg, private, cache):
         states = {}
         jobs = [self.env["FINANCE_PYTHON"], "-I", "-B", self.scripts / "production_jobs.py"]
         ingest = [self.bin / "finance-ingest", "--data-root", self.data]
@@ -355,10 +473,6 @@ class Production:
         states["macro"] = "disabled"
         if cfg["macro_source"]:
             states["macro"] = self.job("macro", [*jobs, "macro"], 300)
-        states["research"] = (
-            "running" if (self.data / "research/research-v2").is_dir() else "waiting"
-        )
-
         # Recovery may take the radar directory's exclusive lock. Only cold
         # creation waits for it. An installed local ledger always wins.
         cold = False
@@ -473,7 +587,7 @@ class Production:
                 states["universe"] = "attention"
         theta_ready = theta and restored["theta"]
         settings = policy.radar(cfg, ib_ready, theta_ready, contracts)
-        states["radar"] = self.radar({} if cold else settings, private, connection)
+        states["radar"] = self.radar({} if cold else settings, private, cfg, connection)
         if not ib and not theta:
             states["radar"] = "unconfigured"
         states["ibkr"] = (
@@ -507,36 +621,58 @@ class Production:
                     "sync",
                     "--follow",
                 ],
+                env=self.market_environment(cfg),
             )
             if (self.ledger / "tape-v1.sqlite").exists() and cfg["theta"] == "pro":
                 result = self.job("snapshots", [*ingest, "snapshots", "--follow"])
                 if result == "retrying":
                     states["options"] = result
+        for key in self.errors:
+            states[key] = "attention"
+        states["research"] = self.research(cfg, cache, jobs, states)
         return states
 
     def tick(self):
         self.required = set()
-        if self.dirty.is_set():
-            self.dirty.clear()
-            self.generation = None
-        generation = []
-        for path in self.config.paths.values():
+        dirty = self.dirty.is_set()
+        self.dirty.clear()
+        generation = {}
+        for name, path in self.config.paths.items():
             try:
                 info = path.lstat()
-                generation.append((info.st_ino, info.st_ctime_ns))
+                generation[name] = (info.st_ino, info.st_ctime_ns)
             except FileNotFoundError:
-                generation.append(None)
-        if self.generation != generation:
-            self.stop(*(k for k in self.jobs if not k.startswith("install-")))
-            cfg = policy.current(self.config)
-            self.private = policy.materialize(self.config, cfg)
+                generation[name] = None
+        if dirty or self.generation != generation:
+            self.backfill.reset()
+            self.research_pending = True
+            try:
+                cfg = policy.current(self.config)
+                self.research_invalid = False
+            except (ValueError, KeyError, TypeError):
+                # Reject malformed research grants but still require a fully
+                # valid closed collection policy before touching either source.
+                cfg = policy.current(self.config, collection_only=True)
+                self.research_invalid = True
+            research_only = (
+                self.generation is not None
+                and self.generation["production"] != generation["production"]
+                and all(self.generation[k] == generation[k] for k in ("ibkr", "theta"))
+                and {**self.cfg, **policy.RESEARCH} == {**cfg, **policy.RESEARCH}
+            )
+            if research_only:
+                self.stop("drive-colab")
+                if self.cfg["drive_colab_enabled"] != cfg["drive_colab_enabled"]:
+                    # Only these two processes inherit the opt-in health path.
+                    self.stop("radar", "options")
+            else:
+                self.stop(*(k for k in self.jobs if not k.startswith("install-")))
+                self.private = policy.materialize(self.config, cfg, with_research=False)
+                self.last_radar = None
+                self.refresh = 0
             self.generation = generation
             self.cfg = cfg
-            self.last_radar = None
-            self.refresh = 0
         cache = policy.cache_directory(self.config, self.cfg)
-        states = self.schedule(self.cfg, self.private)
-        self.stop(*(self.jobs.keys() - self.required))
         if time.monotonic() >= self.refresh:
             self.detail, self.errors = observe(
                 self.ledger, cache, self.cfg["budget_gib"], run_dir=self.run
@@ -559,10 +695,22 @@ class Production:
                         pass
                 self.detail["coverage"].append(macro_cov)
             self.refresh = time.monotonic() + 60
-        for key in self.errors:
-            states[key] = "attention"
-        if "research_dispatcher" in self.detail:
-            states["research"] = str(self.detail["research_dispatcher"]["status"])
+        states = self.schedule(self.cfg, self.private, cache)
+        self.stop(*(self.jobs.keys() - self.required))
+        if self.research_stopping:
+            deadline = self.jobs["drive-colab"].release_by
+            states["research"] = (
+                "recovering"
+                if deadline is not None and time.monotonic() < deadline
+                else "attention"
+            )
+        # Keep the isolated dispatcher's own detail. Its healthy state must
+        # never mask a failed Drive coordinator or an inconclusive stop.
+        dispatcher = self.detail.get("research_dispatcher")
+        if dispatcher is not None:
+            status = str(dispatcher["status"])
+            if states["research"] == "disabled" or status == "attention":
+                states["research"] = status
         services = [dict(component=name, state=value) for name, value in states.items()]
         write(self.run / "status.json", policy.encode(dict(self.detail, services=services)))
         pending_total = sum(int(row.get("pending", 0)) for row in self.detail.get("coverage", []))
@@ -594,12 +742,14 @@ class Production:
                 try:
                     self.tick()
                 except Exception:
+                    self.backfill.reset()
                     self.stop(*self.jobs)
                     self.generation = None
                     print("production configuration or storage unavailable", flush=True)
                     self.shutdown.wait(30)
                 self.dirty.wait(3)
         finally:
+            self.backfill.reset()
             self.stop(*self.jobs)
             self.gateway_installed = False
             (self.run / "status.json").unlink(missing_ok=True)

@@ -878,6 +878,38 @@ class PlatformAndState(Workspace):
             self.assertFalse((runtime.snapshot(tx) / "failed-data").exists())
             self.assertFalse(runtime.snapshot("b" * 32).exists())
 
+    def test_coordinator_lock_and_claim_history_protect_stopped_snapshot_and_rollback(self):
+        data = self.path / "data"
+        control = data / "research/drive-colab"
+        control.mkdir(mode=0o700)
+        ledger = control / "colab-tasks-v1.sqlite"
+        ledger.write_bytes(b"synthetic release")
+        tx = "b" * 32
+        with patch.object(runtime.os, "sync"):
+            expected = self.stopped_backup(tx)
+            fd = os.open(control, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaisesRegex(ValueError, "stop research services"):
+                    runtime.backup("a" * 32)
+                with self.assertRaisesRegex(ValueError, "stop research services"):
+                    runtime.restore(tx, expected)
+            finally:
+                os.close(fd)
+            ledger.write_bytes(b"synthetic updated claim")
+            with self.assertRaisesRegex(ValueError, "Drive coordinator changed"):
+                runtime.restore(tx, expected)
+            self.assertEqual(ledger.read_bytes(), b"synthetic updated claim")
+            self.assertFalse((runtime.snapshot(tx) / "failed-data").exists())
+            ledger.write_bytes(b"synthetic release")
+            with runtime.guard_data(data) as verify:
+                control.rename(data / "research/retired")
+                with self.assertRaisesRegex(ValueError, "Drive coordinator changed"):
+                    verify()
+                (data / "research/retired").rename(control)
+            runtime.restore(tx, expected)
+            self.assertEqual(ledger.read_bytes(), b"synthetic release")
+
     def backtest_database(self, relative):
         path = self.path / "data" / relative
         path.parent.mkdir(parents=True, exist_ok=True)

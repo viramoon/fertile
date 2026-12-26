@@ -9,6 +9,7 @@ from urllib.error import HTTPError
 from urllib.request import Request
 
 from e2e_smoke import require
+from historical_studies import HistoricalStudies
 from published_queue_readback import ephemeral_port
 from t3b_integration import child, gateway, local_env, postgres
 
@@ -365,13 +366,13 @@ class Reading:
         )
 
 
-def preview(tools, card):
+def inspect_card(tools, card):
     examples = {}
     for template in TEMPLATES:
         doc = tools.study(
             "example", "--template", template, "--expires-at", "4102444800"
         )
-        plan = tools.study("preview", tools.registry, document=doc)
+        plan = HistoricalStudies.inspect(tools.release, tools.registry, doc)
         require(
             doc["content"] == plan["canonical"]
             and sha256(doc["content"].encode()).hexdigest() == plan["digest"],
@@ -393,7 +394,7 @@ def preview(tools, card):
         "example crossed the synthetic input boundary",
     )
     doc = {"content": encode(spec).decode()}
-    plan = tools.study("preview", tools.registry, document=doc)
+    plan = HistoricalStudies.inspect(tools.release, tools.registry, doc)
     require(
         plan["canonical"] == doc["content"]
         and plan["digest"] == sha256(doc["content"].encode()).hexdigest()
@@ -534,11 +535,17 @@ def private_read(http, path, *, status, token=None, method="GET", origin=None):
         return json.loads(body)
 
 
+def reject_writes(http, token, document):
+    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+    for suffix in ("/preview", "/control"):
+        result = http.read(PLANS + suffix, data=encode(document), headers=headers, expected=404)
+        require(result["error"]["code"] == "not_found", "unexpected legacy write response")
+    _, body = http.read(PLANS, data=encode(document), headers=headers, expected=405, json_body=False)
+    require(not body, "unexpected study write body")
+
+
 def check_default_quota(tools, library, database, origin):
-    """A fresh gateway uses the unmodified stable profile and the same isolated API."""
-    doc = tools.study(
-        "example", "--template", TEMPLATES[0], "--expires-at", "4070908800"
-    )
+    """Use a non-mutating strategy validation on the same default write budget."""
     with gateway(tools.release, tools.work, database, origin, library=library) as (
         http,
         token,
@@ -549,21 +556,21 @@ def check_default_quota(tools, library, database, origin):
         }
         for i in range(11):
             rejected = http.read(
-                PLANS + "/preview",
-                data=encode(doc),
+                "/api/v1/strategies/validate",
+                data=encode({}),
                 headers=headers,
-                expected=403 if i < 10 else 429,
+                expected=422 if i < 10 else 429,
             )
             require(
                 rejected["error"]["code"]
-                == ("study_not_permitted" if i < 10 else "rate_limited"),
+                == ("invalid_request" if i < 10 else "rate_limited"),
                 "stable gateway no longer enforces the default write quota",
             )
         require(
             private_read(http, PLANS, status=200, token=token) == {"items": []},
             "default limit test registered a request",
         )
-    print("PASS unmodified stable Web profile rejects the eleventh study preview")
+    print("PASS unmodified stable Web profile rejects the eleventh strategy validation")
 
 
 def exercise_library(release, work, catalog, *, browser_step=None, projected=False, native=False):
@@ -642,29 +649,20 @@ def exercise_library(release, work, catalog, *, browser_step=None, projected=Fal
         catalog_copy = read()
         require(catalog_copy == expected, "Web lost the repaired catalog")
         (card,) = catalog_copy["cards"]
-        doc, plan = preview(tools, card)
-        headers = {
-            "Authorization": "Bearer " + token,
-            "Content-Type": "application/json",
-        }
-        require(
-            http.read(PLANS + "/preview", data=encode(doc), headers=headers) == plan
-            and plans() == {"items": []},
-            "Web preview diverged from the CLI or registered a request",
-        )
+        doc, plan = inspect_card(tools, card)
+        reject_writes(http, token, doc)
+        require(plans() == {"items": []}, "disabled study routes changed the inbox")
         if browser_step:
-            browser_step(
-                work, http, token, card=card, document=doc, digest=plan["digest"]
-            )
-        else:
-            registered = http.read(PLANS, data=encode(doc), headers=headers)
-            require(registered["plan"] == plan, "Web registered a different card")
+            browser_step(work, http, token, card=card, digest=plan["digest"])
+        history = HistoricalStudies(release, tools.registry)
+        history.verify_closed(doc, plan["digest"])
+        require(history.seed(doc)["plan"] == plan, "historical card changed")
         registered_index = plans()
         require(
             registered_index == tools.study("list", tools.registry)
             and len(registered_index["items"]) == 1
             and registered_index["items"][0]["plan"] == plan,
-            "registration not visible to the same-version CLI",
+            "historical plan not visible to the same-version CLI",
         )
         result = evaluate(tools, plan, readback=plans)
         if browser_step:
@@ -681,5 +679,5 @@ def exercise_library(release, work, catalog, *, browser_step=None, projected=Fal
         reading.revoke()
         unavailable()
         print(
-            "PASS managed reading, v3 preview, independent holdout, verified Web report and revocation"
+            "PASS managed reading, v3 history, independent holdout, verified Web report and revocation"
         )

@@ -399,16 +399,25 @@ class Console:
                 raise Refused("invalid")
         return {}
 
+    def stop_services(self, *, shutdown=False):
+        # Release hosted compute in parallel with the strategy and Gateway.
+        # A long Colab stop must never hold an order process open.
+        if self.production and not shutdown:
+            self.production.request_shutdown()
+        try:
+            self.strategy.stop(shutdown=shutdown)
+            self.gateway.stop()
+        finally:
+            if self.production:
+                self.production.close()
+
     def monitor(self):
         if self.lock.acquire(blocking=False):
             try:
                 try:
                     check(self.current_key() == self.key)
                 except Exception:
-                    if self.production:
-                        self.production.close()
-                    self.strategy.stop()
-                    self.gateway.stop()
+                    self.stop_services()
                     with self.auth_lock:
                         self.sessions.clear()
                     return
@@ -561,11 +570,11 @@ def main():
         finally:
             app.closing = True
             ready.unlink(missing_ok=True)
+            # Do not let an in-flight console request consume the cleanup window.
             if app.production:
-                app.production.close()
+                app.production.request_shutdown()
             with app.lock:
-                app.strategy.stop(shutdown=True)
-                app.gateway.stop()
+                app.stop_services(shutdown=True)
 
 
 if __name__ == "__main__":

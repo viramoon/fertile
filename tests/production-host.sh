@@ -40,7 +40,8 @@ for test in "${cases[@]}"; do
   docker cp tests/production-guest.sh "$guest:/opt/drill/guest.sh"
   docker cp tests/host_setup_guest.py "$guest:/opt/drill/host_setup_guest.py"
   docker cp tests/production_research.py "$guest:/opt/drill/production_research.py"
-  docker exec "$guest" chmod 0644 /opt/drill/production_research.py
+  docker cp tests/historical_studies.py "$guest:/opt/drill/historical_studies.py"
+  docker exec "$guest" chmod 0644 /opt/drill/production_research.py /opt/drill/historical_studies.py
   if [[ $mode == offline ]]; then
     docker cp "$RUNNER_TEMP/output/candidate" "$guest:/opt/drill/candidate"
     if [[ $test == fresh ]]; then

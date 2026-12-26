@@ -96,6 +96,21 @@
 <label>原历史归档连接<input type="file" id="legacyRemotes" accept=".conf"></label></details></div>
 <p id="historySaved" hidden>已绑定两个历史目录。关闭归档会保留远端数据和密钥。</p>
 </div></div>
+<div class="row"><div><h2>Drive 研究任务与 Colab</h2>
+<p>只从 research-in 接收新任务。正股和指数由 IBKR 补齐，期权历史只用 ThetaData。宏观资料单独维护。</p>
+<p>至少为一个行情源启用双副本归档。研究使用独立明文数据池，核验所需分区后才能启动 Colab。当前版本缺少协调器时保持等待。</p></div>
+<div><label class="check"><input name="drive_colab_enabled" type="checkbox">在本机独占监听并调度研究任务</label>
+<fieldset id="researchSettings" hidden disabled>
+<legend>三个独立 Drive 文件夹</legend>
+<p>不得与配置盘、策略库或两个历史目录重合。已保存的值不会回显，留空沿用原绑定。</p>
+<label>任务入口 · research-in<input name="research_in" placeholder="Google Drive 文件夹链接或 ID"></label>
+<label>明文数据池 · research-data<input name="research_data" placeholder="Google Drive 文件夹链接或 ID"></label>
+<label>回执与产出 · research-out<input name="research_out" placeholder="Google Drive 文件夹链接或 ID"></label>
+<label>专用研究账号邮箱的 SHA-256 摘要<input name="colab_account_sha256" pattern="[a-f0-9]{64}" placeholder="64 位小写十六进制，请勿输入邮箱"></label>
+<label>独立 CLI 环境目录名<input name="colab_env" maxlength="96" placeholder="tools/colab 下的子目录名"></label>
+<small>由管理员在本机预先安装工具并登录专用账号。请先核对研究账号的可见范围和算力预算。</small>
+<label class="check"><input name="approved_research_data" type="checkbox" required>已获准将所选历史行情明文存入研究盘，并由专用 Colab 账号托管执行任务，可能产生费用。</label>
+</fieldset></div></div>
 <div class="row"><div><h2>宏观、日历和新闻</h2>
 <p>可选。定期读取配置盘下 macro/来源标识/ 中的授权事件包。许可到期自动停止。历史内容保留可用时间和修订记录。</p></div>
 <div><label>宏观来源标识<input name="macro_source" placeholder="留空停用"></label>
@@ -125,7 +140,7 @@
 </section>
 <section id="history" class="panel" hidden>
 <div class="row"><div><h2>恢复主机配置</h2>
-<p>先核对快照内容，再确认覆盖对应凭据。未包含的项目保持不变。恢复不会启动策略或授权委托。</p>
+<p>先核对快照内容，再确认覆盖对应凭据。未包含的项目保持不变。恢复不会启动策略或授权委托。恢复采集设置后须重新授权 Colab 调度。</p>
 <button id="reload">重新查找快照</button></div>
 <form id="restore" method="post" autocomplete="off">
 <label>配置快照 · UTC<select name="name" id="snapshots" required><option value="">请先连接配置盘</option></select></label>

@@ -44,6 +44,14 @@ try {
   assert.ok(!state.orders && !state.signals && !state.theta);
   await page.click('#collectionTab');
   const form=page.locator('#collectForm');
+  const research=form.locator('[name="drive_colab_enabled"]');
+  const approval=form.locator('[name="approved_research_data"]');
+  assert.equal(state.production.drive_colab_enabled,false);
+  assert.ok(!(await research.isChecked()) && !(await approval.isVisible()));
+  await research.check();
+  assert.ok(await approval.isVisible());
+  assert.ok(!(await form.evaluate(el => el.checkValidity())));
+  await approval.check();
   await form.locator('select[name="theta"]').selectOption('standard');
   await form.locator('[name="budget_gib"]').fill('16');
   await form.locator('[name="ib"]').check();
@@ -53,7 +61,10 @@ try {
     await page.setViewportSize({width,height:800});
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   }
+  await research.uncheck();
+  assert.ok(!(await approval.isChecked()) && !(await approval.isVisible()));
   const updated=await submit('#collectForm button','production');
+  assert.equal(updated.production.drive_colab_enabled,false);
   assert.equal(updated.production.theta,'standard');
   assert.deepEqual(updated.production.indexes,['VIX']);
   assert.ok(updated.production.vx && updated.production.ib && !updated.orders && !updated.signals);

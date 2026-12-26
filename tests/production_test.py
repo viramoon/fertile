@@ -1,12 +1,16 @@
 """Offline installation, private configuration and host orchestration contracts."""
 
+from configparser import ConfigParser
 from contextlib import redirect_stdout
 from datetime import date
 from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,6 +19,8 @@ from unittest.mock import Mock, patch
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 import fertile_admin as cli
+import production_backfill as health
+import production_jobs as jobs
 import production_policy as policy
 import production_service as service
 from host_config import Refused, admin_token, initialize, private_dir, read, write
@@ -24,6 +30,15 @@ from production_jobs import vx_expirations
 from production_status import observe
 
 DRIVE = b'[setup]\ntype = drive\nroot_folder_id = test-folder-only\ntoken = {"access_token":"example","refresh_token":"fake-token"}\n'
+RESEARCH = dict(
+    drive_colab_enabled=True,
+    approved_research_data=True,
+    research_in="https://drive.google.com/drive/u/1/folders/synthetic-input?usp=sharing",
+    research_data="synthetic-pool",
+    research_out="synthetic-output",
+    colab_account_sha256="b" * 64,
+    colab_env="cli-synthetic",
+)
 
 
 class Production(unittest.TestCase):
@@ -78,6 +93,574 @@ class Production(unittest.TestCase):
                 macro_until="2099-12-31",
                 budget_gib=16,
             )
+
+    def update(self, **kw):
+        cfg = policy.current(self.cfg)
+        values = {k: cfg[k] for k in policy.DEFAULT}
+        return self.invoke("production", value={**values, **kw})
+
+    def cli(self):
+        env = self.root / "tools/colab" / RESEARCH["colab_env"]
+        env.mkdir(mode=0o700, parents=True)
+        (env / "bin").mkdir(mode=0o700)
+        (env / "home").mkdir(mode=0o700)
+        tool = env / "bin/colab"
+        # A real CLI invocation would fail this test.
+        tool.write_text("#!/bin/sh\nexit 99\n")
+        tool.chmod(0o700)
+        return env
+
+    def services(self):
+        status = json.loads(read(self.owner.run / "status.json"))
+        self.assertEqual(set(status), {"services", "symbols", "storage", "coverage"})
+        rows = status["services"]
+        for item in rows:
+            self.assertEqual(set(item), {"component", "state"})
+            self.assertIn(
+                item["state"],
+                {
+                    "disabled",
+                    "waiting",
+                    "starting",
+                    "running",
+                    "recovering",
+                    "attention",
+                    "retrying",
+                    "unconfigured",
+                },
+            )
+        states = {s["component"]: s["state"] for s in rows}
+        self.assertEqual(len(states), len(rows))
+        self.assertEqual(
+            set(states),
+            {
+                "gateway",
+                "terminal",
+                "drive",
+                "universe",
+                "radar",
+                "ibkr",
+                "theta",
+                "options",
+                "macro",
+                "archive",
+                "research",
+            },
+        )
+        self.assertNotIn("synthetic", json.dumps(status))
+        self.assertNotIn(str(self.root), json.dumps(status))
+        return states
+
+    def test_existing_production_config_is_upgraded_in_memory_without_rotation(self):
+        self.accounts()
+        self.remote()
+        old = {k: v for k, v in policy.current(self.cfg).items() if k not in policy.RESEARCH}
+        old.update(ib_license="existing-ib", theta_license="existing-theta")
+        write(self.cfg.production, policy.encode(old))
+        ledger = self.owner.ledger / "local-only"
+        ledger.write_bytes(b"synthetic ledger")
+        initialize(self.secrets, "production", self.log)
+        self.assertEqual(policy.current(self.cfg), {**old, **policy.RESEARCH})
+        self.assertIs(self.owner.summary()["drive_colab_enabled"], False)
+        self.assertEqual(json.loads(read(self.cfg.production)), old)
+        form = {k: v for k, v in old.items() if k in policy.DEFAULT}
+        with patch("production_policy.secrets.token_hex", side_effect=AssertionError):
+            self.invoke("production", value=form)
+            self.assertEqual(json.loads(read(self.cfg.production)), old)
+            self.update(**RESEARCH)
+            self.update(drive_colab_enabled=False, approved_research_data=False)
+        self.assertEqual({k: policy.current(self.cfg)[k] for k in old}, old)
+        self.assertEqual(ledger.read_bytes(), b"synthetic ledger")
+        partial = dict(old, drive_colab_enabled=True)
+        with self.assertRaises(Refused):
+            self.app.save({"production": partial})
+        self.assertEqual(self.key, admin_token(self.secrets))
+
+    def test_research_bindings_are_disjoint_both_ways_and_never_reflected(self):
+        self.remote()
+        library = DRIVE.replace(b"test-folder-only", b"paper-synthetic")
+        self.invoke("library", profile=library.decode())
+        before = read(self.cfg.production)
+        for key in policy.RESEARCH_FOLDERS:
+            for other in ("history-only", "second-folder", "test-folder-only", "paper-synthetic"):
+                with (
+                    self.subTest(key=key, other=other),
+                    self.assertRaisesRegex(Refused, "drive_folder"),
+                ):
+                    self.update(**{**RESEARCH, key: other})
+            for other in policy.RESEARCH_FOLDERS:
+                if key != other:
+                    with self.assertRaisesRegex(Refused, "drive_folder"):
+                        self.update(**{**RESEARCH, key: policy.folder(RESEARCH[other])})
+        self.assertEqual(before, read(self.cfg.production))
+        status = self.update(**RESEARCH)
+        cfg = policy.current(self.cfg)
+        public = status["production"]
+        self.assertIs(public["drive_colab_enabled"], True)
+        self.assertEqual(public.keys() & policy.RESEARCH.keys(), {"drive_colab_enabled"})
+        for key in (
+            "primary",
+            "backup",
+            "key",
+            "password",
+            "colab_account_sha256",
+            "colab_env",
+            *policy.RESEARCH_FOLDERS,
+        ):
+            self.assertNotIn(cfg[key], json.dumps(status))
+        private = policy.materialize(self.cfg, cfg)
+        path = private / "research.conf"
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        raw = read(path).decode()
+        profiles = ConfigParser(interpolation=None)
+        profiles.read_string(raw)
+        self.assertEqual(profiles.sections(), ["research-in", "research-data", "research-out"])
+        for key in policy.RESEARCH_FOLDERS:
+            profile = profiles[key.replace("_", "-")]
+            self.assertEqual(set(profile), {"type", "root_folder_id", "token"})
+            self.assertEqual(profile["type"], "drive")
+            self.assertEqual(profile["root_folder_id"], policy.folder(RESEARCH[key]))
+            self.assertNotIn(cfg[key], read(private / "history.conf").decode())
+            for action in ("drive", "library"):
+                with self.assertRaisesRegex(Refused, "drive_folder"):
+                    self.invoke(
+                        action, profile=DRIVE.decode().replace("test-folder-only", cfg[key])
+                    )
+        for value in (
+            "crypt",
+            "password",
+            "[setup]",
+            "test-folder-only",
+            "paper-synthetic",
+            cfg["password"],
+            cfg["key"],
+            cfg["primary"],
+            cfg["backup"],
+        ):
+            self.assertNotIn(value, raw)
+        self.update(**{k: "" for k in RESEARCH if type(RESEARCH[k]) is str})
+        self.assertEqual(cfg, policy.current(self.cfg))
+        self.update(drive_colab_enabled=False, approved_research_data=False)
+        policy.materialize(self.cfg, policy.current(self.cfg))
+        self.assertFalse(path.exists())
+        self.assertEqual(read(private / "history.conf").count(b"type = crypt"), 2)
+
+    def test_plaintext_and_execution_require_approval_and_a_matching_history_source(self):
+        self.remote()
+        for invalid in (
+            dict(approved_research_data=False),
+            dict(drive_colab_enabled=1),
+            dict(archive_ib=False, archive_theta=False),
+            dict(colab_account_sha256="invalid"),
+            dict(colab_env="../other"),
+            dict(colab_env="/usr/bin"),
+            dict(colab_env="bad:bin"),
+            dict(research_data=""),
+            dict(research_out="https://invalid/folders/synthetic-bad"),
+        ):
+            with self.subTest(changed=list(invalid)), self.assertRaises(Refused):
+                self.update(**{**RESEARCH, **invalid})
+        self.assertFalse(self.owner.summary()["drive_colab_enabled"])
+
+    def test_backfill_cpu_load_and_swap_use_checked_integer_units(self):
+        self.assertEqual(health.busy_bps((0,) * 8, (1, 0, 0, 2, 0, 0, 0, 0)), 3334)
+        self.assertEqual(health.busy_bps((0,) * 8, (0, 0, 0, 0, 8, 0, 0, 1)), 10000)
+        for bad in ((0,) * 8, (0,) * 7, (9, 0, 0, -1, 0, 0, 0, 0)):
+            with self.assertRaises(ValueError):
+                health.busy_bps((0,) * 8, bad)
+        mem = "MemTotal: 1024 kB\nMemAvailable: 600 kB\nSwapTotal: 54 kB\nSwapFree: 21 kB\n"
+        with patch.object(Path, "read_text", return_value=mem) as source:
+            self.assertEqual(health.memory_bytes(), (600 * 1024, 33 * 1024))
+            for bad in (mem.split("SwapFree")[0], mem + mem, mem.replace("21", "55")):
+                source.return_value = bad
+                with self.assertRaises(ValueError):
+                    health.memory_bytes()
+        with (
+            patch.object(Path, "read_bytes", return_value=b"2.13 0.1 0.1"),
+            patch.object(os, "sched_getaffinity", return_value={0, 1}),
+        ):
+            self.assertEqual(health.load_bps(), 10650)
+
+    def test_backfill_replaces_private_snapshot_expires_and_revokes_on_errors(self):
+        agent = self.owner.backfill
+        path = agent.path
+        ticks = [0]
+        now = 100
+
+        def cpu():
+            ticks[0] += 1
+            n = ticks[0]
+            return (n, 0, 0, n * 3, 0, 0, 0, 0)
+
+        def sample(ib=True, theta=False):
+            agent.sample(self.owner.ledger, self.root / "cache", ibkr=ib, theta=theta)
+
+        with (
+            patch.object(health.time, "time", side_effect=lambda: now) as wall,
+            patch.object(health.time, "monotonic", side_effect=lambda: now),
+            patch.object(health, "cpu_ticks", side_effect=cpu),
+            patch.object(health, "memory_bytes", return_value=(2**33, 2**20)),
+            patch.object(health, "load_bps", return_value=5100),
+            patch.object(health.shutil, "disk_usage", return_value=Mock(free=2**34)),
+            patch.object(health, "delay", side_effect=lambda d: 5 if d == self.owner.ledger else 8),
+            patch.object(health, "clock_error", return_value=1) as clock,
+        ):
+            write(path, b"stale")
+            sample()
+            self.assertFalse(path.exists())
+            now += 10
+            sample()
+            first = path.lstat()
+            self.assertEqual(
+                (first.st_uid, first.st_nlink, stat.S_IMODE(first.st_mode)), (os.getuid(), 1, 0o600)
+            )
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+            self.assertEqual(
+                json.loads(read(path)),
+                dict(
+                    schema="production-backfill.v1",
+                    observed=110,
+                    valid_until=140,
+                    cpu_bps=2500,
+                    load_bps=5100,
+                    memory=2**33,
+                    swap=2**20,
+                    disk=2**34,
+                    cache_disk=2**34,
+                    io_ms=8,
+                    clock_error=1,
+                    ibkr_ready=True,
+                    theta_ready=False,
+                ),
+            )
+            now += 2
+            sample()
+            self.assertEqual(first.st_ino, path.stat().st_ino)
+            sample(False, True)
+            self.assertNotEqual(first.st_ino, path.stat().st_ino)
+            body = json.loads(read(path))
+            self.assertTrue(body["theta_ready"])
+            self.assertFalse(body["ibkr_ready"])
+            now = body["valid_until"]
+            sample(False, True)
+            self.assertFalse(path.exists())
+            now += 10
+            sample()
+            self.assertTrue(path.exists())
+            now += 10
+            clock.side_effect = OSError("no clock")
+            sample()
+            self.assertFalse(path.exists())
+            clock.side_effect = None
+            now += 10
+            sample()
+            now += 10
+            wall.side_effect = [now, now + 30]
+            sample()
+            self.assertFalse(path.exists())
+            wall.side_effect = lambda: now
+            now += 10
+            sample()
+            now += 10
+            sample()
+            self.assertTrue(path.exists())
+            now += 10
+            with patch("host_config.os.replace", side_effect=OSError("interrupted publish")):
+                sample()
+            self.assertFalse(path.exists())
+            self.assertEqual(list(path.parent.iterdir()), [])
+            write(path, b"stale")
+            wall.side_effect = OSError("clock unavailable")
+            sample()
+            self.assertFalse(path.exists())
+
+    def test_coordinator_capability_health_and_failure_do_not_interrupt_collection(self):
+        self.accounts()
+        self.remote()
+        owner = self.owner
+        spawned = []
+
+        def spawn(argv, **kwargs):
+            child = Mock(args=list(map(str, argv)), options=kwargs)
+            child.poll.return_value = None
+            spawned.append(child)
+            return child
+
+        with (
+            patch("production_service.subprocess.Popen", side_effect=spawn),
+            patch("production_service.signal_group") as stop,
+            patch("production_service.listening", return_value=False) as listening,
+            patch("production_service.has_coordinator", return_value=False) as capable,
+            patch.object(owner.backfill, "sample") as sample,
+        ):
+            owner.tick()
+            self.assertEqual(self.services()["research"], "disabled")
+            sample.assert_not_called()
+            running = owner.jobs
+            for name in ("resume-ib", "resume-theta", "install-terminal", "install-gateway"):
+                running[name].process.poll.return_value = 0
+            owner.tick()
+            listening.return_value = True
+            with sqlite3.connect(owner.ledger / "minutes-v1.sqlite") as db:
+                db.executescript("""
+                    CREATE TABLE handoff(id INTEGER, ib_license TEXT);
+                    CREATE TABLE listings(until_day);
+                    CREATE TABLE jobs(day,state,source,actual,archive);
+                """)
+                db.execute("INSERT INTO handoff VALUES(?, ?)", (1, policy.DEFAULT["ib_license"]))
+            owner.tick()
+            self.assertNotIn("FINANCE_BACKFILL_HEALTH", running["options"].process.options["env"])
+            terminal = running["terminal"].process
+            self.update(**RESEARCH)
+            owner.tick()
+            self.assertEqual(self.services()["research"], "waiting")
+            self.assertNotIn("drive-colab", running)
+            self.assertIs(terminal, running["terminal"].process)
+            market = {name: running[name].process for name in ("radar", "options", "archive-ib")}
+            for name in ("radar", "options"):
+                env = market[name].options["env"]
+                self.assertEqual(env["FINANCE_BACKFILL_HEALTH"], str(owner.backfill.path))
+            self.assertNotIn("FINANCE_BACKFILL_HEALTH", market["archive-ib"].options["env"])
+            capable.return_value = True
+            owner.tick()
+            self.assertEqual(self.services()["research"], "unconfigured")
+            self.assertNotIn("drive-colab", running)
+            cli = self.cli()
+            owner.tick()
+            self.assertEqual(self.services()["research"], "starting")
+            process = running["drive-colab"].process
+            self.assertEqual(process.args[-1], "drive-colab")
+            self.assertEqual(process.options["cwd"], str(cli / "home"))
+            self.assertEqual(set(process.options["env"]), {"PATH", "HOME", "LANG", "FERTILE_ROOT"})
+            self.assertNotIn(self.key, str(process.options))
+            self.assertNotIn("setup-rclone.conf", str(process.args))
+            owner.tick()
+            self.assertEqual(self.services()["research"], "running")
+            self.assertEqual(len([p for p in spawned if p.args[-1] == "drive-colab"]), 1)
+            self.assertFalse(sample.call_args.kwargs["ibkr"])
+            self.assertTrue(sample.call_args.kwargs["theta"])  # Pro history needs no radar socket.
+            with patch.object(Path, "is_socket", return_value=True):
+                owner.tick()
+                self.assertTrue(sample.call_args.kwargs["theta"])
+                self.assertFalse(sample.call_args.kwargs["ibkr"])
+                owner.gateway_status = "running"
+                owner.gateway_observed = service.time.monotonic()
+                owner.tick()
+                self.assertTrue(sample.call_args.kwargs["ibkr"])
+                self.assertTrue(sample.call_args.kwargs["theta"])
+                owner.errors.add("options")
+                owner.tick()
+                self.assertTrue(sample.call_args.kwargs["ibkr"])
+                self.assertFalse(sample.call_args.kwargs["theta"])
+            process.poll.return_value = 1
+            owner.tick()
+            self.assertEqual(self.services()["research"], "retrying")
+            owner.tick()
+            self.assertEqual(len([p for p in spawned if p.args[-1] == "drive-colab"]), 1)
+            running["drive-colab"].next = 0
+            owner.tick()
+            restarted = running["drive-colab"].process
+            self.assertIsNot(restarted, process)
+            capable.side_effect = RuntimeError("isolated coordinator fault")
+            owner.tick()
+            self.assertEqual(self.services()["research"], "attention")
+            self.assertNotIn("drive-colab", running)
+            stop.assert_any_call(restarted, service.signal.SIGTERM)
+            for name, child in market.items():
+                self.assertIs(running[name].process, child)
+            capable.side_effect = None
+            owner.tick()
+            uncertain = running["drive-colab"].process
+            stop.side_effect = PermissionError("not stopped")
+            capable.return_value = False
+            owner.tick()
+            self.assertEqual(self.services()["research"], "attention")
+            capable.return_value = True
+            owner.tick()
+            self.assertIs(running["drive-colab"].process, uncertain)
+            self.assertIs(market["options"], running["options"].process)
+            stop.side_effect = None
+            owner.tick()
+            self.assertNotIn("drive-colab", running)
+            owner.tick()
+            active = running["drive-colab"].process
+            active.wait.side_effect = subprocess.TimeoutExpired("synthetic", 0)
+            original = read(owner.private / "research.conf")
+            self.update(research_data="another-synthetic-pool")
+            owner.tick()
+            self.assertEqual(self.services()["research"], "recovering")
+            self.assertIs(market["options"], running["options"].process)
+            self.assertIs(active, running["drive-colab"].process)
+            self.assertEqual(read(owner.private / "research.conf"), original)
+            active.wait.side_effect = None
+            owner.tick()
+            owner.tick()
+            self.assertIn(b"another-synthetic-pool", read(owner.private / "research.conf"))
+            self.assertIsNot(active, running["drive-colab"].process)
+            active = running["drive-colab"].process
+            self.update(drive_colab_enabled=False, approved_research_data=False)
+            owner.tick()
+            stop.assert_any_call(active, service.signal.SIGTERM)
+            self.assertEqual(self.services()["research"], "disabled")
+            self.assertNotIn("drive-colab", running)
+            self.assertIs(terminal, running["terminal"].process)
+            self.assertFalse((owner.private / "research.conf").exists())
+            for key in ("radar", "options"):
+                self.assertNotIn("FINANCE_BACKFILL_HEALTH", running[key].process.options["env"])
+            owner.stop(*running)
+
+    def test_release_grace_is_nonblocking_until_shutdown_and_not_extended_by_retries(self):
+        owner = self.owner
+        child = Mock()
+        child.wait.side_effect = subprocess.TimeoutExpired("synthetic", 0)
+        owner.jobs["drive-colab"] = service.Job("drive-colab")
+        owner.jobs["drive-colab"].process = child
+        with (
+            patch("production_service.signal_group") as send,
+            patch("production_service.time.monotonic", return_value=100) as clock,
+        ):
+            owner.stop("drive-colab")
+            child.wait.assert_called_once_with(timeout=0)
+            self.assertTrue(owner.research_stopping)
+            clock.return_value += 95
+            owner.stop("drive-colab")
+            send.assert_called_once_with(child, service.signal.SIGTERM)
+            child.wait.assert_called_with(timeout=0)
+            clock.return_value += 6
+            child.wait.side_effect = [subprocess.TimeoutExpired("synthetic", 0), 0]
+            owner.stop("drive-colab")
+            send.assert_called_with(child, service.signal.SIGKILL)
+            self.assertFalse(owner.research_stopping)
+            self.assertNotIn("drive-colab", owner.jobs)
+
+            for name in ("drive-colab", "radar"):
+                owner.jobs[name] = service.Job(name)
+                owner.jobs[name].process = Mock()
+            release = owner.jobs["drive-colab"].process
+            radar = owner.jobs["radar"].process
+            owner.request_shutdown()
+            owner.stop(*owner.jobs)
+            radar.wait.assert_called_once_with(timeout=16)
+            self.assertGreaterEqual(release.wait.call_args.kwargs["timeout"], 90)
+            self.assertFalse(owner.jobs)
+
+    def test_invalid_optional_grant_or_private_profile_leaves_main_jobs_available(self):
+        self.remote()
+        self.update(**RESEARCH)
+        path = self.secrets / "production.json"
+        original = json.loads(read(path))
+        invalid = dict(original, colab_env="../unsupported")
+        write(path, policy.encode(invalid))
+        with (
+            patch("production_service.subprocess.Popen") as spawn,
+            patch("production_service.signal_group"),
+        ):
+            spawn.return_value.poll.return_value = None
+            self.owner.tick()
+            self.assertEqual(self.services()["research"], "attention")
+            self.assertTrue({"resume-ib", "resume-theta", "macro"} <= self.owner.jobs.keys())
+            self.assertNotIn("drive-colab", self.owner.jobs)
+            write(path, policy.encode(original))
+            (self.owner.private / "research.conf").symlink_to(self.secrets / "web.env")
+            self.owner.tick()
+            self.assertEqual(self.services()["research"], "attention")
+            self.assertEqual(admin_token(self.secrets), self.key)
+            self.assertTrue({"resume-ib", "resume-theta", "macro"} <= self.owner.jobs.keys())
+            self.assertNotIn("drive-colab", self.owner.jobs)
+            self.owner.stop(*self.owner.jobs)
+
+    def test_private_cli_rejects_writable_or_linked_environment(self):
+        self.remote()
+        self.update(**RESEARCH)
+        cfg = policy.current(self.cfg)
+        env = self.cli()
+        cli = env / "bin/colab"
+        for path, mode in ((env, 0o755), (env / "home", 0o750), (env / "bin", 0o770), (cli, 0o777)):
+            path.chmod(mode)
+            with self.assertRaisesRegex(Refused, "colab"):
+                jobs.colab_environment(self.root, cfg)
+            path.chmod(0o700)
+        cli.rename(env / "another")
+        cli.symlink_to(env / "another")
+        with self.assertRaisesRegex(Refused, "colab"):
+            jobs.colab_environment(self.root, cfg)
+
+    def test_isolated_release_entry_gets_local_paths_and_only_the_authorized_options_source(self):
+        self.accounts()
+        self.remote()
+        env = self.cli()
+        (self.root / "data/research").chmod(0o700)
+        release = self.root / "release"
+        scripts = release / "fertile/scripts"
+        scripts.mkdir(parents=True)
+        for name in (
+            "production_jobs",
+            "production_policy",
+            "production_restore",
+            "host_config",
+            "host_drive",
+            "ibkr_config",
+        ):
+            shutil.copyfile(REPO / f"scripts/{name}.py", scripts / f"{name}.py")
+        self.assertFalse(jobs.has_coordinator(release))
+        module = release / "finance/python/fertile_finance/runtime/research/drive_colab.py"
+        module.parent.mkdir(parents=True)
+        package = module.with_suffix("")
+        package.mkdir()
+        init = package / "__init__.py"
+        init.write_text("# synthetic package")
+        self.assertTrue(jobs.has_coordinator(release))
+        init.unlink()
+        init.symlink_to(scripts / "production_jobs.py")
+        self.assertFalse(jobs.has_coordinator(release))
+        init.unlink()
+        module.write_text("""
+import json, os
+from pathlib import Path
+def main(argv):
+    assert set(os.environ) == {"HOME", "PATH", "LANG"}
+    assert Path.cwd() == Path.home() and Path.home().name == "home"
+    assert os.environ["PATH"].split(":")[0] == str(Path.home().parent / "bin")
+    root = Path(argv[argv.index("--root") + 1])
+    (root / "received").write_text(json.dumps(argv))
+    return 17
+""")
+        self.assertTrue(jobs.has_coordinator(release))
+        for ib, theta in ((True, False), (False, True), (True, True)):
+            self.update(**RESEARCH, archive_ib=ib, archive_theta=theta)
+            cfg = policy.current(self.cfg)
+            private = policy.materialize(self.cfg, cfg)
+            execution = jobs.colab_environment(self.root, cfg)
+            with self.subTest(ib=ib, theta=theta):
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", scripts / "production_jobs.py", "drive-colab"],
+                    env=dict(execution, FERTILE_ROOT=str(self.root), WEB_ADMIN_TOKEN=self.key),
+                    cwd=env / "home",
+                    capture_output=True,
+                    timeout=15,
+                )
+                self.assertEqual(result.returncode, 17)
+                self.assertEqual(result.stdout + result.stderr, b"")
+                args = json.loads((self.root / "data/research/received").read_text())
+                expected = [
+                    "--root",
+                    self.root / "data/research",
+                    "--data-root",
+                    self.root / "data",
+                    "--drive-config",
+                    private / "research.conf",
+                    "--history-config",
+                    private / "history.json",
+                    "--health",
+                    self.owner.backfill.path,
+                    "--colab-account-sha256",
+                    RESEARCH["colab_account_sha256"],
+                    "--approved-research-data",
+                    "--follow",
+                ]
+                if theta:
+                    expected.extend(["--options-config", private / "options.json"])
+                self.assertEqual(args, list(map(str, expected)))
 
     def test_role_entry_and_protected_legacy_upgrade(self):
         record = {"root": str(self.root)}
