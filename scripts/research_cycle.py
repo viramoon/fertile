@@ -219,7 +219,7 @@ def bridge(role, op, key="", stop=lambda: False):
         "OMP_NUM_THREADS": "1",
     }
     authorize = None
-    if op in {"read", "connect", "projection", "reconcile", "recovery-permission"}:
+    if op in {"read", "connect", "derive", "projection", "reconcile", "recovery-permission"}:
         keys = [key] if key else role.approvals()
         ids = role.transport()
 
@@ -294,7 +294,7 @@ def qualify(role, online=False, *, write=False, stop=lambda: False, expected_key
 def valid_grants(role, ids):
     approved = []
     blocked = Counter()
-    for key in role.approvals():
+    for key in role.access_keys(ids):
         try:
             role.approve(key, ids)
             approved.append(key)
@@ -526,6 +526,19 @@ def turn(role, key, path, ids, stop):
         heartbeat=measure,
     )
     outcome = worker_outcome(response)
+    if (
+        role.role == "worker"
+        and path.parent == role.derived_grants_dir
+        and set(response.get("waiting", {})) & {"holdout", "complete", "cancelled", "expired"}
+    ):
+        # The candidate node is done. Release its slot, retaining the full reservation
+        # for rolling budget checks rather than inventing a measured usage amount.
+        with role.policy_ledger() as ledger, ledger.db:
+            ledger.db.execute(
+                "UPDATE usage_charges SET state='released', settled_at=? "
+                "WHERE state='active' AND request_key=?",
+                (int(time.time()), key),
+            )
     if outcome == "idle" or (not evaluator and outcome == "complete"):
         return "idle"
     if evaluator:
@@ -534,6 +547,14 @@ def turn(role, key, path, ids, stop):
         measure()
         return publication(role, key, options, stop, measure)
     return "accepted"
+
+
+def _sync_policy_derived_grants(role, ids, stop=lambda: False):
+    """Bound discovery to the same guardian and grant renewal rules as all Drive reads."""
+    policies = role.active_policy_grants(ids)
+    if not policies:
+        return {}
+    return bridge(role, "derive", policies[0].key, stop)["denied"]
 
 
 def select(role, ids, state, stop):
@@ -559,11 +580,16 @@ def select(role, ids, state, stop):
             state["pending_controls"] = pending_count
         state["registered"] = len(plans)
     role.locations()
+    if role.role == "worker" and role.policy_ledger_db.is_file():
+        state["policy_denied"] = _sync_policy_derived_grants(role, ids, stop)
     keys = sorted(plans) if role.role == "publisher" else role.approvals()
     allowed, denied = scopes(role, ids, keys, plans)
-    state.update(approved=len(allowed), denied=dict(denied))
+    active_policies = [] if role.role == "publisher" else role.active_policy_grants(ids)
+    state.update(approved=len(allowed) + len(active_policies), denied=dict(denied))
     if not keys and role.role == "publisher":
         return None
+    if not allowed and active_policies and not denied:
+        return "idle"
     check(allowed, next(iter(denied), "missing_grant"))
     queue = role.home / "queue.json"
     private_state = stored(queue, {})

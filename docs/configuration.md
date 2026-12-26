@@ -23,6 +23,7 @@
 | FERTILE_ENABLE_STRATEGY_SYNC | 默认自动拉取[私有策略版本](#私有分钟策略同步)。省略时按专用配置启动，`0` 停用，`1` 要求配置到位。 |
 | FERTILE_ENABLE_STRATEGY_PUBLISH | 默认 0。仅在唯一发布机将本项和 `FERTILE_ENABLE_STRATEGY_SYNC` 都显式设为 `1`。独立于行情备份和诊断。 |
 | FERTILE_ENABLE_FINANCE_PROJECTOR、FERTILE_ENABLE_WEB_NOTIFIER | 值为 `1` 时启用对应进程。projector 需要 F3 模块和 WAL 命令，notifier 需要 W3 制品、已迁移的数据库及专用环境文件。默认关闭。[进程条件与交接](../deploy/hot-upgrade.md#宿主与持久目录) |
+| FERTILE_ENABLE_RESEARCH_DISPATCHER | 默认 0。设为 `1` 时启用硬隔离无特权进程 `finance-research-dispatcher`（`Nice=10`、`IOSchedulingClass=best-effort`），读取 `secrets/research-dispatcher.json` 与 `secrets/research-dispatcher-rclone.conf`，仅访问只读研究目录、专用 `data/research-dispatcher` 与 `tools/colab`，零访问券商密钥与交易数据。 |
 | FERTILE_HEALTH_CONFIG | 站点巡检覆盖文件的路径。可在未来生产服务器的文件里显式填写 `public_origin`。 |
 | FERTILE_PUBLIC_ORIGIN | 运维显式启用公网巡检的 HTTPS origin，如 `https://<your-origin>`。非空环境变量优先于覆盖文件。 |
 | FERTILE_BACKUP_HISTORICAL_SOURCES | 新增历史 K 线、逐笔日归档在私人 Drive 上的许可来源列表，默认空。仅在全部序列获准后配置。 [备份配置](../ops/backup.md#配置) |
@@ -77,7 +78,11 @@ v1 的固定文档与 v2 的角色模板都按同一套规范字节和摘要同�
 
 ## IBKR 账户模式
 
-运行账户在 `$FERTILE_ROOT/secrets/ibkr.env` 填写以下设置。新文件存在时优先使用。纸面实例仍可用旧版 `secrets/ibkr-paper.env`，其中仅填写两项登录凭据。使用 `FERTILE_MARKET_SOURCE=ib` 时，每个实例只使用一个账户模式。准备 live 专用第二用户名、开通权限及回退步骤见 [Gateway 运维](../ops/ibgateway.md)。
+运行账户在 `$FERTILE_ROOT/secrets/ibkr.env` 填写以下设置。新文件存在时优先使用。纸面实例仍可用旧版 `secrets/ibkr-paper.env`，其中仅填写两项登录凭据。使用 `FERTILE_MARKET_SOURCE=ib` 的旧单通道配置每个实例只使用一个账户模式。准备 live 专用第二用户名、开通权限及回退步骤见 [Gateway 运维](../ops/ibgateway.md)。
+
+主机 `:8091` 双通道配置与旧单通道受管网关互斥。Paper 和 Live 必须分别登录。先探测只读连接，再按账户重验管理员身份并确认限时委托许可。回放环境只演练许可，实际委托仍须通过独立执行进程及送单前复核。页面保存配置、查看对象或同步策略都不发单。过期、断连、注销或重启后重新核验。
+
+`stop-new-orders` 可选择全局、实体或子账户。主机与 Finance 通过 `private-subaccounts/subaccounts.sqlite3` 的同一持久围栏同步，在资金预留后、送单前再次复核。停单不撤在途单、不平仓，需在 `/portfolio` 和 `/portfolio/risk` 核对剩余风险。Paper 与 Live 的账户范围、凭据和许可分别验证。
 
 | 设置 | 取值 |
 | --- | --- |
@@ -175,8 +180,10 @@ publisher=("$bundle/runtime/venv/bin/python" -I -B "$bundle/web/scripts/research
 | secrets/web-database.env | 可选，web 专用的 DATABASE_URL。 |
 | secrets/web-rollback-database.env | supervisord 外部库迁移回退专用。属主为运行账户，权限 0600。`DATABASE_URL` 的 URI 路径须是恢复库名。 |
 | secrets/web-notifier.env | 启用 notifier 时配置固定 SMTP 中继、发件和收件地址及可选的凭据文件引用。notifier 与 web 使用同一 DATABASE_URL。 |
-| secrets/ibkr.env | 相对于 `$FERTILE_ROOT`。用于 paper 或 live 的 Gateway 登录、账户模式与白名单，详见 [IBKR 账户模式](#ibkr-账户模式)。 |
+| secrets/ibkr.env | 相对于 `$FERTILE_ROOT`。用于单通道 paper 或 live 的 Gateway 登录、账户模式与白名单，详见 [IBKR 账户模式](#ibkr-账户模式)。 |
 | secrets/ibkr-paper.env | 兼容的 paper 登录文件，在没有 `secrets/ibkr.env` 时使用。仅包含用户名和密码。 |
+| secrets/ibkr-paper-channel.env、secrets/ibkr-live-channel.env | 同机双通道独立配置：Paper（`4002` 只读／`4003` 模拟执行）与 Live（`4001` 只读／`4004` 独立实盘执行）。两通道同时存在时强制使用不同的 `IBKR_USERNAME` 和不同的账户号；Live 执行默认关闭，需通过只读探针、重验管理员令牌与临时本地授权方可开启，进程或主机重启后一律回到非委托状态。 |
+| secrets/research-dispatcher.json、secrets/research-dispatcher-rclone.conf | 启用 `finance-research-dispatcher` 时的专用 0600 配置与三目录纯 Drive 连接（`research-dev` 与 `research-in` 须为 `drive.readonly`，`research-out` 为受限写入，严禁包含 `holdout`、`crypt` 或交易密钥）。本机 `:8091` 配置页启用研究快照时另在 `secrets/production/` 生成物理隔离的 `dev`／`holdout` 快照发布配置。 |
 | secrets/alerts.env | 可选 ALERT_WEBHOOK_URL。默认告警写本机 JSONL。 |
 | secrets/backup-postgres.env | supervisord 选用外部 web 库时，自动备份专用的 libpq 参数。核对主机、端口、库名和显式 SSL 模式。切换目标后需同步配置并重新生成服务计划。 [配置与认证](../ops/backup.md#配置) |
 | secrets/backup.env | 启用异地备份时设置 `AGE_RECIPIENT` 和 `DRIVE_ACCOUNT`。 [空值模板](../deploy/backup.env.example) |
@@ -261,3 +268,13 @@ scanner:
 - 隔离验收 `tests/t3c_radar.py` 使用合成授权与离线预检覆盖默认和替代榜单、行数与数量上限、客户端编号与回放限制。真实进程只启用本地来源，验证网关权限与未启用时的空筛选。该测试不会连接券商。
 - `/healthz/ready` 不验证行情订阅。用有受限行情权限的 web 管理员在 `/market/radar` 核对数据源、日 RSI 可筛数、入池、实际订阅、实时、分钟就绪和停查状态。期权流另核对日内首末成交、中断和迟到计数。行情缺失时保留未知。盘后补录默认关闭，启用后只将完整交易时段计入补齐，回补不会改写已发出的信号。
 - 使用当日可见的实际期权根与到期日查看 ThetaData 日更 OI。做市商对侧张数仅从成交与有效前置 NBBO 估计，不能识别交易者或推导真实净持仓。保留期、口径和盘后限制见 finance 的说明。授权中止后关闭来源，按许可处置对应本地记录。
+
+## 研究快照和生产机调度器
+
+主机 `:8091` 配置研究快照时，指定与配置、历史双副本、策略、收发队列完全独立的 `dev` 和 `holdout` 根。另行核对 Drive ACL 和目录树，保证根之间没有父子继承或快捷方式串联。每个源须有 `cross_device` 许可才可导出，托管计算还须有 `hosted_colab`。旧配置默认关闭这些开关。快照作业首次运行将开发截止点（默认当时前 30 天）写到私有的 `secrets/production/research-cutoff.json`。备份时保留该文件及发布水位，重启不能滚动开放历史留出集。不可将一次性导入数据套用 IBKR 许可。发现混合源未释放的行情行时会拒绝发布。
+
+`FERTILE_ENABLE_RESEARCH_DISPATCHER` 默认关闭。只允许在支持专用 systemd 挂载隔离的生产机启用。按以下顺序准备，所有路径相对 `FERTILE_ROOT`。
+
+1. 以服务用户准备 0700 的 `data/research-dispatcher`（独立 HOME）、`run/research-dispatcher` 和 `run/production`。在 `tools/colab` 下核对唯一的 `cli-*/bin/colab` 与 `rclone-*/rclone`。不得复用个人 Colab 登录。
+2. 按上表准备 0600 的三目录配置与 `production-research-dispatcher.v1` 配置，使用专用 `colab_account_email`，指定 `policy_grant_file` 为 `secrets/research-dispatcher-policy.json` 的绝对路径，或用 `manual_grants_dir` 指向专用的 `secrets/research-dispatcher-grants`。策略须绑定实际收发目录。计算单元限额 `cu_budget_limit` 使用十进制文本。快照发布凭据和持仓目录均不可加入该配置。
+3. 以服务身份和最小环境运行 `python3 -I -B scripts/production_research_dispatcher.py preflight --config "$FERTILE_ROOT/secrets/research-dispatcher.json"`。预检不申请资源。真实运行还要求服务沙箱、独立凭据与外部计费授权。配置只读挂载，替换后须重启调度器。缺失或过期的 `run/production/research-health.json` 会阻止新分配。核对 `run/research-dispatcher/dispatcher-status.json`、受管会话及余额，勿以单元存活判断已完成计算。

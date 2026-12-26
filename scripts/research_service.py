@@ -30,6 +30,7 @@ from research_service_config import (
     locked,
     private,
     read,
+    record,
     save,
 )
 
@@ -54,6 +55,8 @@ def arguments():
         "backup",
         "restore",
         "reconcile",
+        "grant-policy",
+        "revoke-policy",
     ):
         sub = commands.add_parser(op, allow_abbrev=False)
         sub.add_argument(
@@ -101,6 +104,10 @@ def arguments():
         elif op in ("backup", "restore"):
             sub.add_argument("--snapshot", type=Path, required=True)
             sub.add_argument("--checkpoint", type=Path, required=True)
+        elif op == "grant-policy":
+            sub.add_argument("--policy-file", type=Path, required=True)
+        elif op == "revoke-policy":
+            sub.add_argument("--policy-id", required=True)
     return parser
 
 
@@ -403,6 +410,17 @@ def execute(args):
         return archive(role, op, args.snapshot, args.checkpoint)
     if op == "reconcile":
         return reconcile(role)
+    if op == "grant-policy":
+        with locked(role.home):
+            wait_idle(role)
+            ids = role.transport()
+            receipt = role.install_policy_grant(record(args.policy_file), ids)
+        return {"status": "configured", **receipt}
+    if op == "revoke-policy":
+        with locked(role.home):
+            wait_idle(role)
+            role.revoke_policy_grant(args.policy_id)
+        return {"status": "configured", "revoked_policy": args.policy_id}
     interrupted = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: interrupted.set())

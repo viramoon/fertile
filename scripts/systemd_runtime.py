@@ -32,10 +32,16 @@ STATES = {
 }
 
 
-def plan_for_release():
+def plan_for_release(*, dispatcher_only=False):
     release = ctl.SCRIPTS.parents[1]
     if release.parent != ctl.ROOT / "releases":
         raise ValueError("systemd launcher must be in a built release under FERTILE_ROOT/releases")
+    if dispatcher_only:
+        # The private mount namespace deliberately has no account configuration,
+        # market data or Web credentials. Do not construct plans for those readers.
+        return ctl.build_plan(
+            release=release, names=("finance-research-dispatcher",), use_pins=False
+        )
     available = {row["name"] for row in host_rows(release)}
     # An installed worker may still be publishing after exec even if its
     # launcher is later lost. Keep it in status and check the real unit.
@@ -72,7 +78,10 @@ def start(plan, action, name):
         raise RuntimeError(
             "unfinished restore; run scripts/restore.sh to recover before starting services"
         )
-    if ctl.daemon_pid():
+    dispatcher = name == "finance-research-dispatcher"
+    # This unit cannot open Unix sockets. Its unit conditions check the host's
+    # manager socket before entering the private mount namespace.
+    if not dispatcher and ctl.daemon_pid():
         raise RuntimeError("stop the existing supervisord stack before starting systemd units")
     service = plan["services"][name]
     release = Path(service["release"]).name
@@ -89,8 +98,9 @@ def start(plan, action, name):
         ctl.preflight_account_worker(plan)
         return 0
     if action == "prepare":
-        ctl.check_queue_compatibility(plan)
-        ctl.prepare_data_root(plan)
+        if not dispatcher:
+            ctl.check_queue_compatibility(plan)
+            ctl.prepare_data_root(plan)
         ctl.preflight_observer(name, service)
         if service["env"].get("FERTILE_ENABLE_ACCOUNTS") == "1":
             ctl.preflight_account_worker(plan)
@@ -176,6 +186,7 @@ def report(plan):
                     "finance-accounts",
                     "finance-api",
                     "finance-options",
+                    "finance-research-dispatcher",
                     "finance-strategy-sync",
                     "web",
                 ) and (
@@ -216,7 +227,9 @@ def main():
     # must not probe different ports because its caller exported overrides.
     for key in ctl.SUPPORTED:
         os.environ.pop(key, None)
-    plan = plan_for_release()
+    plan = plan_for_release(
+        dispatcher_only=getattr(args, "name", None) == "finance-research-dispatcher"
+    )
     if args.action == "status":
         data = report(plan)
         if args.json:

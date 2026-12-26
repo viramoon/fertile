@@ -37,7 +37,7 @@ RESEARCH_TOOLS = {
 # Keep this static so inspecting a candidate never executes its Python.
 # The recursive checkout test compares both worker archives and the entry
 # points and search implementation used to bind their engines.
-RESEARCH_MODULES = (
+LEGACY_RESEARCH_MODULES = (
     "core/macro_event.py",
     "core/research_decimal.py",
     "core/research_plan.py",
@@ -71,6 +71,28 @@ RESEARCH_MODULES = (
     "runtime/research/package.py",
     "runtime/research/worker.py",
 )
+RESEARCH_MODULES = LEGACY_RESEARCH_MODULES + (
+    "core/object_ref.py",
+    "core/research_dataset.py",
+    "core/study_v4.py",
+    "data_layer/drive_library_migration.py",
+    "data_layer/research_drive_snapshot.py",
+    "domain/factor_corr_matrix.py",
+    "domain/factor_dag.py",
+    "domain/matrix_deep_learning.py",
+    "domain/matrix_factor_combination.py",
+    "domain/matrix_factor_correlation.py",
+    "domain/model_artifact.py",
+    "domain/matrix_factor_mining.py",
+    "runtime/research/agent_sdk.py",
+    "runtime/research/colab_bootstrap.py",
+    "runtime/research/colab_dispatcher.py",
+    "runtime/research/colab_reaper.py",
+    "runtime/research/gpu_capabilities.py",
+    "runtime/research/node_selfcheck.py",
+    "runtime/research/policy_grant.py",
+    "runtime/research/vram_scheduler.py",
+)
 RESEARCH_WHEELS = frozenset(
     {"apsw", "exchange-calendars", "pyarrow", "scipy", "statsmodels", "tzdata"}
 )
@@ -90,7 +112,12 @@ def verify_research_tools(root, *, checkout=None):
     """Check public files only. Never import or execute a candidate here."""
     declared = json.loads((root / "fertile/deploy/services.yaml").read_bytes())
     require(declared.get("research_tools") == RESEARCH_TOOLS, "invalid research tool inventory")
-    modules = (f"finance/python/fertile_finance/{name}" for name in RESEARCH_MODULES)
+    has_dispatcher = any(
+        service.get("name") == "finance-research-dispatcher"
+        for service in declared.get("services", [])
+    )
+    inventory = RESEARCH_MODULES if has_dispatcher else LEGACY_RESEARCH_MODULES
+    modules = (f"finance/python/fertile_finance/{name}" for name in inventory)
     for name in (*RESEARCH_TOOLS.values(), *modules):
         path = root / name
         require(

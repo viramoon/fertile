@@ -5,15 +5,21 @@
 每台无券商凭据的独立研究机使用[已验证的安装器](installation.md)执行 `sudo ./install.sh research`。安装后 `fertile-research.service` 自动启动，等待配置。使用 `sudo fertile setup`，按提示输入从受信设备导出的研究专用 rclone 配置和本机任务授权目录的绝对路径。回车可保留已导入的一项。也可非交互导入。
 
 ~~~bash
+sudo fertile setup --drive-config "$DRIVE_FILE" --grant-policy "$POLICY_GRANT_FILE"
 sudo fertile setup --drive-config "$DRIVE_FILE" --grants "$GRANT_DIR"
+sudo fertile setup --revoke-policy "$POLICY_ID"
 sudo fertile status --json
 sudo fertile doctor
 sudo fertile logs research
 ~~~
 
-授权文件须由当前用户或 root 持有，权限 0600。沿用下方的 `study-grant.v2`，按请求摘要命名。研究机只从 `research-in` 读计划和授权数据，向独立的 `research-out` 写结果和回执。两端需独立凭据与目录。生产配置盘、原始历史根和券商密钥不要传给研究机。不同主机分配各自的许可，每台串行执行，空闲时等待。网络恢复后按原进度继续。离线指计算和数据来源隔离，Drive 同步需要网络。
+授权文件须由当前用户或 root 持有，权限 0600。上面的 setup 命令分别用于策略授权、逐单授权和撤销，按需选用。研究机用独立凭据只读 `research-in`、受限写回 `research-out`。只允许可信的 `research_orchestrator` 写入专用收件箱，须在 Drive 上单独限制写入者。不要传入生产配置盘、完整历史根、留出集或券商凭据。
 
-`waiting_drive`、`waiting_grant` 表示尚缺授权。程序和工具按提交存放，`/var/lib/fertile/worker` 保留原角色配置、任务和状态。用 `sudo fertile stop` 暂停，`sudo fertile start` 恢复开机自启。受管节点不需要再运行下方的手动初始化。
+`--grant-policy` 导入的 `study-policy-grant.v1` 须设置 `role=worker`、允许提交者 `research_orchestrator`，并绑定本机实际使用的输入输出根。有效策略使节点退出 `waiting_grant`。受管 worker 从原有 Exchange 自动发现 v2/v3，核验模板、数据范围、预算和期限，对每条请求摘要派生授权，账本在 `worker/policy-ledger/policy_grants.sqlite`。同一请求重试不重复扣减。撤销的策略 ID 不能再导入。手工 `--grants` 独立有效，需要停机时另行停用。v4 分片租约在[调度器验收](../docs/research-workflow.md#增量研究快照统一-agent-cli-与并行算力闭环)中单独验证，未接入常驻 worker 的自动发现。
+
+`sudo fertile status --json` 探测并输出 `capabilities`，`sudo fertile doctor` 另在临时隔离目录运行七项自检。核对 `gpu-capability-manifest.v1` 的验证模式、时间和设备。模拟或 CPU 验证不能证明真实 CUDA、远端授权或跨机吞吐。
+
+`waiting_drive`、`waiting_grant` 表示尚缺授权。程序和工具按提交存放，`/var/lib/fertile/worker` 保留原角色配置、策略账本、任务和状态，升级绝不重置已有账本。用 `sudo fertile stop` 暂停，`sudo fertile start` 恢复开机自启。受管节点不需要再运行下方的手动初始化（手动角色亦可通过 `research_service.py grant-policy --home "$ROLE_HOME" --policy-file "$POLICY_GRANT_FILE"` 与 `revoke-policy --home "$ROLE_HOME" --policy-id "$POLICY_ID"` 管理同款策略授权）。
 
 ## 手动角色与非 root 部署
 

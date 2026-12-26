@@ -32,7 +32,7 @@
 <div>策略信号<strong id="signals">—</strong></div>
 <div>委托通道<strong id="orders">—</strong></div>
 </div>
-<nav aria-label="配置分区"><button data-tab="connections" aria-pressed="true">连接与凭据</button><button id="collectionTab" data-tab="collection" aria-pressed="false" hidden>采集与存储</button><button data-tab="history" aria-pressed="false">备份与恢复</button><button data-tab="strategy" aria-pressed="false">策略执行</button></nav>
+<nav aria-label="配置分区"><button data-tab="connections" aria-pressed="true">连接与凭据</button><button id="collectionTab" data-tab="collection" aria-pressed="false" hidden>采集与存储</button><button data-tab="history" aria-pressed="false">备份与恢复</button><button data-tab="strategy" aria-pressed="false">策略执行</button><button data-tab="channels" aria-pressed="false">双通道与停单</button></nav>
 <section id="connections" class="panel">
 <div class="row"><div><h2>rclone · Google Drive <span id="drive" class="state"></span></h2>
 <p>连接私有配置文件夹后，可在「备份与恢复」选择已有快照。请使用只含一个 Drive 后端的配置文件，包含文件夹 ID 和 OAuth 授权。</p></div>
@@ -102,6 +102,20 @@
 <div class="pair"><label>归档许可标识<input name="macro_license"></label><label>有效至（UTC）<input name="macro_until" type="date"></label></div>
 <label class="check"><input type="checkbox" name="news_text">许可允许同时保留新闻正文</label>
 <small>填写以上许可表示允许记录、计算和双副本云端归档。</small></div></div>
+<div class="row"><div><h2>研究数据快照</h2>
+<p>可选。把已验证行情和事件增量发布为研究列式分区，物理隔离开发（dev）与留出（holdout）两个独立 Drive 文件夹，绝不导出归档解密密钥或与配置盘、历史目录、策略库、研究队列共用。</p></div>
+<div><label class="check"><input type="checkbox" name="research_snapshot">启用增量 Drive 研究数据快照</label>
+<div id="researchFolders"><label>研究开发目录（dev）<input name="research_dev" placeholder="独立 Google Drive 文件夹链接或 ID"></label>
+<label>独立留出目录（holdout）<input name="research_holdout" placeholder="另一个物理隔离文件夹链接或 ID"></label></div>
+<p id="researchSaved" hidden>已绑定物理隔离的 dev 与 holdout 研究目录。关闭快照会保留已发布分区。</p>
+<fieldset class="permissions"><legend>按数据源授权跨机研究与托管 Colab</legend>
+<label class="check"><input name="ib_cross_device" type="checkbox">IBKR 允许跨机 24h 研究节点</label>
+<label class="check"><input name="ib_hosted_colab" type="checkbox">IBKR 允许托管 Colab GPU 按需拉取 dev</label>
+<label class="check"><input name="theta_cross_device" type="checkbox">ThetaData 允许跨机 24h 研究节点</label>
+<label class="check"><input name="theta_hosted_colab" type="checkbox">ThetaData 允许托管 Colab GPU 按需拉取 dev</label>
+<label class="check"><input name="macro_cross_device" type="checkbox">宏观事件允许跨机 24h 研究节点</label>
+<label class="check"><input name="macro_hosted_colab" type="checkbox">宏观事件允许托管 Colab GPU 按需拉取 dev</label>
+</fieldset></div></div>
 <div class="row"><div><h2>保存与启动</h2><p>不会启动交易或变更账户权限。后台可查看采集、缺口和归档进度。</p></div>
 <div><details><summary>已有账本的许可标识</summary><p>新安装可保留默认值。迁移时应与原始许可一致，勿填密钥或账号。</p>
 <div class="pair"><label>IBKR<input name="ib_license" value="private-underlying" required></label>
@@ -125,6 +139,37 @@
 <button class="primary">加密备份并校验</button>
 </form></div>
 </section>
+<section id="channels" class="panel" hidden>
+<div class="notice" id="channelNotice"></div>
+<div class="row"><div><h2>Paper 与 Live</h2>
+<p id="paperChannel"></p><p id="liveChannel"></p>
+<p>两个通道须用不同的 IBKR 用户名。各自的登录凭据只保存在本机，不随单账户快照恢复。</p></div>
+<div><label>当前操作通道<select id="channel"><option value="paper">Paper · 模拟</option><option value="live">Live · 实盘</option></select></label>
+<form id="channelProfile" method="post" autocomplete="off">
+<label>允许的唯一账号<input type="password" name="account" required autocomplete="off"></label>
+<div class="pair"><label>登录用户名<input type="password" name="username" required autocomplete="off"></label>
+<label>登录密码<input type="password" name="password" required autocomplete="new-password"></label></div>
+<button id="channelSave">保存所选通道</button></form></div></div>
+<div class="row"><div><h2 id="channelTitle">本机许可</h2>
+<p>只读检查通过后，90 秒内重新验证管理员身份。Live 许可一小时有效。更换凭据、停止网关或重启后须重新验证。</p>
+<p>许可本身不会下单。实体账户和子账户还需单独配置执行模式、风险限制与审批。</p>
+<div class="actions"><button id="channelLogin">登录只读网关</button><button id="channelLogout">停止网关</button></div></div>
+<form id="channelGrant" method="post" autocomplete="off">
+<button type="button" id="channelProbe">只读检查</button>
+<label>再次输入允许的唯一账号<input type="password" name="account" required autocomplete="off"></label>
+<label>确认通道<input name="confirm" required autocomplete="off" placeholder="输入 PAPER 或 LIVE"></label>
+<label>重新验证管理员密钥<input type="password" name="key" required autocomplete="off"></label>
+<div class="actions"><button id="channelArm" class="danger">授予本机许可</button><button id="channelStop" type="button">停止当前通道委托</button></div>
+</form></div>
+<div class="row"><div><h2>停止新增委托</h2>
+<p>按别名定位账户，全局停单同时覆盖两个通道。停单会持续到另行解除，不会撤单或平仓。请核对未结订单与剩余持仓。</p>
+<p id="fenceReport" role="status"></p></div>
+<form id="stopFence" method="post" autocomplete="off">
+<label>停单范围<select id="scope" name="scope"><option value="global">全局</option><option value="entity">实体账户</option><option value="sub_account">虚拟子账户</option></select></label>
+<label id="entityTarget" hidden>实体账户别名<input name="account_id" disabled required></label>
+<label id="subTarget" hidden>虚拟子账户别名<input name="sub_account_id" disabled required></label>
+<button class="danger">立即停止新增委托</button>
+</form></div></section>
 <section id="strategy" class="panel" hidden>
 <div class="notice" id="strategyInfo"></div>
 <div class="row" id="sourceRow"><div><h2>只读 IB 行情</h2>

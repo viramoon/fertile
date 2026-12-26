@@ -17,12 +17,13 @@ ROOT = runtime.ROOT
 TOOLS = ROOT / "tools/research"
 SCRIPTS = {"node_worker.py", "release_identity.py"}
 DATA = set(
-    "collector_store event_projection historical_catalog historical_records historical_factors "
-    "history_archive history_partitions history_storage ingest_minutes ingest_universe "
+    "collector_store drive_library_migration event_projection historical_catalog "
+    "historical_records historical_factors history_archive history_partitions history_storage "
+    "ingest_minutes ingest_universe "
     # History.study verifies the signed index and uses the shared SQLite schemas.
     "ingest_archive ingest_continuity ingest_index ingest_snapshots "
-    "macro_archive macro_partitions macro_seed portfolio_inputs research_catalog research_snapshot "
-    "yahoo_daily".split()
+    "macro_archive macro_partitions macro_seed portfolio_inputs research_catalog "
+    "research_drive_snapshot research_snapshot yahoo_daily".split()
 )
 ENGINES = set(
     "strategy_backtest portfolio_backtest research_backtest fill_audit history macro".split()

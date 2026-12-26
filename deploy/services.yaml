@@ -178,6 +178,34 @@
       "limits": {"nofile": 4096, "stop_seconds": 75}
     },
     {
+      "name": "finance-research-dispatcher", "systemd": true, "role": "auxiliary",
+      "availability": "finance-research-dispatcher",
+      "enable_setting": "FERTILE_ENABLE_RESEARCH_DISPATCHER",
+      "availability_artifact": "${release}/finance/python/fertile_finance/runtime/research/colab_dispatcher.py",
+      "directory": "${release}/finance",
+      "command": [
+        "${release}/runtime/venv/bin/python", "-I", "-B",
+        "${release}/fertile/scripts/production_research_dispatcher.py", "run",
+        "--config", "${root}/secrets/research-dispatcher.json"
+      ],
+      "requires_bins": ["${release}/runtime/venv/bin/python"],
+      "requires_files": [
+        "${release}/fertile/scripts/production_research_dispatcher.py",
+        "${root}/secrets/research-dispatcher.json",
+        "${root}/secrets/research-dispatcher-rclone.conf"
+      ],
+      "nice": 10,
+      "io_scheduling_class": "best-effort",
+      "io_scheduling_priority": 7,
+      "volumes": {
+        "${research}": "ro",
+        "${root}/data/research-dispatcher": "rw",
+        "${root}/run/research-dispatcher": "rw",
+        "${root}/tools/colab": "ro"
+      },
+      "limits": {"nofile": 2048, "stop_seconds": 90}
+    },
+    {
       "name": "xvfb", "role": "auxiliary", "ib": true,
       "command": ["${release}/fertile/scripts/ibgateway.sh", "xvfb"],
       "requires_bins": ["Xvfb", "xauth"]

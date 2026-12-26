@@ -1,6 +1,10 @@
 """Bounded host jobs using the verified release's research/market runtime."""
 
+from contextlib import closing
+from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, timedelta
+import json
+import sqlite3
 import hashlib
 import os
 from pathlib import Path
@@ -134,11 +138,174 @@ def macro(root):
         write(work / "events.json", encode(coverage("macro", repo.index(head), EVENTS)))
 
 
+def _rfc3339_utc_now() -> str:
+    return datetime.now(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def research_snapshot(root: Path) -> None:
+    from importlib import import_module
+    import time
+    from host_config import decode
+
+    snap_mod = import_module("fertile_finance.data_layer.research_drive_snapshot")
+    obj_mod = import_module("fertile_finance.core.object_ref")
+    LicensePolicy = obj_mod.LicensePolicy
+
+    work = private_dir(root / "run/production")
+    spec_path = root / "secrets/production/research-snapshot.json"
+    spec = decode(read(spec_path))
+    check(spec.get("schema") == "production-research-snapshot.v1")
+    snap_mod.ensure_sanitized_publisher_config(spec)
+
+    if "local_dev_dir" in spec and "local_holdout_dir" in spec:
+        dev_transport = snap_mod.LocalDirectoryTransport(Path(spec["local_dev_dir"]))
+        holdout_transport = snap_mod.LocalDirectoryTransport(Path(spec["local_holdout_dir"]))
+    else:
+        rclone_cfg = Path(spec["rclone_config"])
+        dev_transport = snap_mod.RcloneScopedDriveTransport(
+            spec["dev_remote"],
+            spec["dev_folder_id"],
+            rclone_config=rclone_cfg,
+        )
+        holdout_transport = snap_mod.RcloneScopedDriveTransport(
+            spec["holdout_remote"],
+            spec["holdout_folder_id"],
+            rclone_config=rclone_cfg,
+        )
+    snap_mod.assert_disjoint_targets(dev_transport, holdout_transport)
+
+    publisher = snap_mod.DriveResearchSnapshotPublisher(
+        dev_transport=dev_transport,
+        holdout_transport=holdout_transport,
+        state_dir=Path(spec["state_dir"]),
+        publisher_config=spec,
+    )
+
+    now_ns = time.time_ns()
+    # Once data enters holdout, an ordinary restart or a later publication
+    # must not silently declassify it. Persist the first boundary outside cache.
+    boundary = spec_path.parent / "research-cutoff.json"
+    if not boundary.exists():
+        cutoff = spec.get("dev_cutoff_ns", now_ns - 30 * 86_400 * 10**9)
+        check(type(cutoff) is int and 0 < cutoff <= now_ns)
+        write(boundary, encode({"dev_cutoff_ns": cutoff}))
+    cutoff = decode(read(boundary))["dev_cutoff_ns"]
+    check(
+        type(cutoff) is int and 0 < cutoff <= now_ns and spec.get("dev_cutoff_ns", cutoff) == cutoff
+    )
+    ledger_dir = root / "data/market-radar"
+    sources = spec["sources"]
+    check(isinstance(sources, dict))
+    state_dir = private_dir(Path(spec["state_dir"]))
+    watermarks_path = work / "research-snapshot-status.json"
+    watermarks: dict[str, str] = {}
+
+    def publish(product, kind, object_id, rows):
+        if not rows:
+            return
+        entry = sources[product]
+        check(entry["cross_device"] is True and type(entry["hosted_colab"]) is bool)
+        license_policy = LicensePolicy(
+            license_id=entry["license_id"],
+            cross_device=entry["cross_device"],
+            hosted_colab=entry["hosted_colab"],
+            display_allowed=entry["display_allowed"],
+            derive_allowed=entry["derive_allowed"],
+            expires_at_ns=int(entry["expires_at_ns"]),
+        )
+        check(license_policy.is_active(now_ns) and license_policy.derive_allowed, "license")
+        # Never reuse a version for changed data. Unchanged input does not
+        # create new immutable manifests or advance the observed publication time.
+        digest = hashlib.sha256(
+            encode(
+                [
+                    kind,
+                    object_id,
+                    entry,
+                    cutoff,
+                    dev_transport.target_identity(),
+                    holdout_transport.target_identity(),
+                ]
+            )
+        )
+        for row in rows:
+            record = asdict(row) if is_dataclass(row) and not isinstance(row, type) else row
+            digest.update(json.dumps(record, sort_keys=True, default=str).encode("utf-8"))
+            digest.update(b"\n")
+        stamp = state_dir / f"{product}-published.json"
+        previous = decode(read(stamp)) if stamp.exists() else {}
+        if previous.get("input") != digest.hexdigest():
+            result = publisher.publish_dataset(
+                kind=kind,
+                object_id=object_id,
+                version=f"1.0.0-{now_ns}",
+                source=entry.get("source", product),
+                license_policy=license_policy,
+                dev_cutoff_ns=cutoff,
+                rows=rows,
+                export_target="hosted_colab"
+                if entry["hosted_colab"]
+                else "research_node_cross_device",
+                created_at_ns=now_ns,
+            )
+            previous = dict(
+                input=digest.hexdigest(),
+                published_at=_rfc3339_utc_now() if result.dev_manifest else None,
+            )
+            write(stamp, encode(previous))
+        published_at = previous.get("published_at")
+        if isinstance(published_at, str):
+            watermarks[product] = published_at
+
+    if "ibkr" in sources and (ledger_dir / "minutes-v1.sqlite").is_file():
+        minutes = ledger_dir / "minutes-v1.sqlite"
+        # The Finance extractor accepts complete rows from ANY broker.
+        # Do not publish one-off seed imports under an IBKR entitlement.
+        with closing(sqlite3.connect(f"{minutes.as_uri()}?mode=ro", uri=True)) as db:
+            check(
+                not db.execute(
+                    "SELECT 1 FROM jobs WHERE source!='ibkr' AND bars IS NOT NULL LIMIT 1"
+                ).fetchone(),
+                "license",
+            )
+        publish(
+            "ibkr",
+            "dataset_bars",
+            "ibkr/us_equities_1m",
+            snap_mod.extract_minutes_ledger_bars(minutes),
+        )
+
+    if "thetadata" in sources and (ledger_dir / "tape-v1.sqlite").is_file():
+        rows = snap_mod.extract_options_ledger_rows(ledger_dir / "tape-v1.sqlite")
+        publish("thetadata", "dataset_options", "thetadata/options_prints", rows)
+        if "thetadata" in watermarks:
+            watermarks["flow"] = watermarks["theta"] = watermarks.pop("thetadata")
+
+    macro_cfg_path = root / "secrets/production/macro.json"
+    if "macro" in sources and macro_cfg_path.is_file():
+        archive = import_module("fertile_finance.data_layer.macro_archive").MacroArchive(
+            macro_cfg_path
+        )
+        if archive.resume("events").get("status") != "pending" and archive._open("events").active():
+            events = archive.read("events", cutoff_ns=str(now_ns), visibility="recorded")
+            publish(
+                "macro",
+                "dataset_macro",
+                f"macro/{sources['macro']['source']}",
+                snap_mod.extract_macro_archive_records(events),
+            )
+
+    write(
+        watermarks_path,
+        encode({"products": watermarks, "updated_at": _rfc3339_utc_now()}),
+    )
+
+
 if __name__ == "__main__":
     try:
         os.umask(0o077)
         root = Path(os.environ["FERTILE_ROOT"])
         check(root.is_absolute() and root == root.resolve() and os.geteuid() != 0)
-        {"vx": contracts, "macro": macro}[sys.argv[1]](root)
+        {"vx": contracts, "macro": macro, "research-snapshot": research_snapshot}[sys.argv[1]](root)
     except Exception:
         sys.exit("production job unavailable")
