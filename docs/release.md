@@ -81,19 +81,19 @@ scripts/release.sh --dry-run
 
 `scripts/check-submodules.sh` 核实各 gitlink 位于对应远端 main 的历史中，并检查嵌套 Nautilus 及各工作树。公开仓库可直接用 HTTPS 取回。正式发布时，Web 的 Finance 来源和前端的 Web 来源都必须与总仓指针精确匹配。通过各消费仓的生成脚本更新来源，见[契约检查](../contracts/README.md)。
 
-研究工具的静态清单见 [release_identity.py](../scripts/release_identity.py) 的 `RESEARCH_MODULES`。核对整包身份后，逐项比对同一检出的源码，包括日线和事件计算包、隔离入口、搜索代码及事件净收益模块 `domain/event_returns.py`。检查器不执行候选中的 Python。在干净递归检出中运行 `python3 -I -B tests/research_launcher_test.py`，按 Finance 实际生成的日线及七个事件模板工作包复核清单和源码。另运行 `python3 -I -B tests/release_gate_test.py` 逐项验证缺失和异版均会阻断。若有不符，停用相关角色，按锁定来源重建同版整包，保留[历史、控制与账本](../deploy/research-service.md#专用冷备恢复和回退)，禁止从其他版本单独补文件。
+研究工具的静态清单见 [release_identity.py](../scripts/release_identity.py) 的 `RESEARCH_MODULES` 与 `RESEARCH_V4_MODULES`。核对整包身份后，逐项比对同一检出的源码，包括日线和事件计算包、隔离入口、搜索代码、事件净收益模块 `domain/event_returns.py` 以及 v4 研究快照、策略授权、Colab 调度器与统一 Agent SDK 模块。检查器不执行候选中的 Python。在干净递归检出中运行 `python3 -I -B tests/research_launcher_test.py`，按 Finance 实际生成的日线及七个事件模板工作包复核清单和源码。另运行 `python3 -I -B tests/release_gate_test.py` 逐项验证缺失和异版均会阻断。若有不符，停用相关角色，按锁定来源重建同版整包，保留[历史、控制与账本](../deploy/research-service.md#专用冷备恢复和回退)，禁止从其他版本单独补文件。
 
 ## 告警与回测组件升级
 
 将 `finance-collector` 和同一制品内的 `python/fertile_finance/collector_store.py` 一起升级或回退。新版采集器以 `--managed` 启动目录写入进程。整组正常停机时，由采集器排空缓冲、接收写入确认并关闭管道。检查 `finance-state/collector/status.json` 中的 `state` 为 `stopped`、`buffered` 为零。异常断电后先核对目录和回补水位，待本次订阅的心跳发布成功，再核对采集器就绪和 Web 市场摘要。集成 CI 在九标的隔离回放与数据库恢复演练结束后，单独停止采集器，检查终态和缓冲，并从目录逐一核对每个标的从起点至最终写入水位的所有时间戳。
 
-锁定 Web 提交时同步核对 [部署清单](../deploy/service.yaml) 的 `migration_head`。集成 CI 在编译前用 `"$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/web-database.py --check-migrations` 比对锁定源码的正向迁移终点。制品启动演练还会用 PostgreSQL 验证实际迁移台账、旧库升级和恢复。
+锁定 Web 提交时同步核对 [部署清单](../deploy/service.yaml) 的 `migration_head`（当前终点 `20261226000000`）。集成 CI 在编译前用 `"$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/web-database.py --check-migrations` 比对锁定源码的正向迁移终点。制品启动演练还会用 PostgreSQL 验证实际迁移台账、旧库升级和恢复。
 
-从 web `5c45707` 升级至 `0b19f9d` 没有新增 PostgreSQL 迁移。若从 `507e494` 升级，仍需下列三项迁移。按[整栈升级和回退流程](../ops/ruler-runbook.md#从升级前快照回滚并切回新版)安排维护窗口。已应用前两项的数据库只需补齐第三项，保留原有迁移台账及校验和。
+从 web `94ffd06` 升级至 `6b57a5f` 新增一项追加式审计迁移 `20261226000000`（建立只追加的 `app.subaccount_execution_audit` 表、索引与禁止修改删除触发器）。从 web `5c45707` 升级至 `0b19f9d` 没有新增 PostgreSQL 迁移；若从更早的 `507e494` 升级，还包含下方三项历史迁移。凡涉及新增迁移的升级均按[整栈升级和回退流程](../ops/ruler-runbook.md#从升级前快照回滚并切回新版)安排维护窗口，先保存迁移前备份，再顺序执行 `web migrate`。
 
 1. 清点待发、静默及在途投递，暂停 notifier，排空并停止旧写入进程。核对回测队列、运行中尝试及本地存储。保存迁移前 PostgreSQL 与授权数据根的同一恢复点，并在隔离目标演练恢复。使用实时权利金告警时，新旧键无法从旧记录互相推导。选择过去一个 `lookback_seconds` 窗口无触发的时段切换，降低旧观察重复发信的风险。
-2. 以新版 `web migrate` 按顺序应用迁移。`20261212001000` 增加告警变更序号、提交时更新的计数器和索引，`20261212001100` 补齐活跃周期起点及静默状态函数。独立写入角色需能读写 `app.alert_change_clock`、读取告警 ID 并更新 `app.alert_events.change_sequence`。备份范围包括计数器表。`20261213000000` 为 `app.notification_outbox` 的已抑制记录建立局部索引。普通建索引会阻塞写入，按表规模预留停写时间和磁盘空间，核对 SQLx 台账和索引有效性后再启动服务。
-3. 用同一版本的后端、worker 和静态资源核对管理端依赖检查、回测提交与重试、分页、期权续读、行情缺口处理、告警确认后的事件推送、静默与恢复。finance API 与 worker 首次打开不完整的 SQLite 队列时在同一事务中补齐对象，完整队列只读检查，不需要转换 WAL 文件。核对 outbox 后再恢复投递。新加入的独立模拟执行功能不属于本轮自动启动服务。
+2. 以新版 `web migrate` 按顺序应用迁移。`20261212001000` 增加告警变更序号、提交时更新的计数器和索引，`20261212001100` 补齐活跃周期起点及静默状态函数。独立写入角色需能读写 `app.alert_change_clock`、读取告警 ID 并更新 `app.alert_events.change_sequence`。备份范围包括计数器表。`20261213000000` 为 `app.notification_outbox` 的已抑制记录建立局部索引。`20261226000000` 创建子账户执行审计表 `app.subaccount_execution_audit` 并向运行角色授予 `SELECT, INSERT`。普通建索引会阻塞写入，按表规模预留停写时间和磁盘空间，核对 SQLx 台账和索引有效性后再启动服务。
+3. 用同一版本的后端、worker 和静态资源核对管理端依赖检查、回测提交与重试、分页、期权续读、行情缺口处理、告警确认后的事件推送、静默与恢复。finance API 与 worker 首次打开不完整的 SQLite 队列时在同一事务中补齐对象，完整队列只读检查，不需要转换 WAL 文件。核对 outbox 后再恢复投递。新加入的独立模拟执行与双通道监督功能默认不自动启动任何委托。
 4. 如需回退，将迁移前备份恢复到独立的 `data-paper-rollback-<sha>` 和 `web_rollback_<sha>`，仅让旧版访问这对恢复目标。保留新版数据及投递台账供对账，禁止旧服务连接新版写过的数据库。
 
 ### 行情投影与推送验收

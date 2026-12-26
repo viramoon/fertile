@@ -23,6 +23,7 @@
 | FERTILE_ENABLE_STRATEGY_SYNC | 默认自动拉取[私有策略版本](#私有分钟策略同步)。省略时按专用配置启动，`0` 停用，`1` 要求配置到位。 |
 | FERTILE_ENABLE_STRATEGY_PUBLISH | 默认 0。仅在唯一发布机将本项和 `FERTILE_ENABLE_STRATEGY_SYNC` 都显式设为 `1`。独立于行情备份和诊断。 |
 | FERTILE_ENABLE_FINANCE_PROJECTOR、FERTILE_ENABLE_WEB_NOTIFIER | 值为 `1` 时启用对应进程。projector 需要 F3 模块和 WAL 命令，notifier 需要 W3 制品、已迁移的数据库及专用环境文件。默认关闭。[进程条件与交接](../deploy/hot-upgrade.md#宿主与持久目录) |
+| FERTILE_ENABLE_RESEARCH_DISPATCHER | 默认 0。设为 `1` 时启用硬隔离无特权进程 `finance-research-dispatcher`（`Nice=10`、`IOSchedulingClass=best-effort`），读取 `secrets/research-dispatcher.json` 与 `secrets/research-dispatcher-rclone.conf`，仅访问只读研究目录、专用 `data/research-dispatcher` 与 `tools/colab`，零访问券商密钥与交易数据。 |
 | FERTILE_HEALTH_CONFIG | 站点巡检覆盖文件的路径。可在未来生产服务器的文件里显式填写 `public_origin`。 |
 | FERTILE_PUBLIC_ORIGIN | 运维显式启用公网巡检的 HTTPS origin，如 `https://<your-origin>`。非空环境变量优先于覆盖文件。 |
 | FERTILE_BACKUP_HISTORICAL_SOURCES | 新增历史 K 线、逐笔日归档在私人 Drive 上的许可来源列表，默认空。仅在全部序列获准后配置。 [备份配置](../ops/backup.md#配置) |
@@ -175,8 +176,10 @@ publisher=("$bundle/runtime/venv/bin/python" -I -B "$bundle/web/scripts/research
 | secrets/web-database.env | 可选，web 专用的 DATABASE_URL。 |
 | secrets/web-rollback-database.env | supervisord 外部库迁移回退专用。属主为运行账户，权限 0600。`DATABASE_URL` 的 URI 路径须是恢复库名。 |
 | secrets/web-notifier.env | 启用 notifier 时配置固定 SMTP 中继、发件和收件地址及可选的凭据文件引用。notifier 与 web 使用同一 DATABASE_URL。 |
-| secrets/ibkr.env | 相对于 `$FERTILE_ROOT`。用于 paper 或 live 的 Gateway 登录、账户模式与白名单，详见 [IBKR 账户模式](#ibkr-账户模式)。 |
+| secrets/ibkr.env | 相对于 `$FERTILE_ROOT`。用于单通道 paper 或 live 的 Gateway 登录、账户模式与白名单，详见 [IBKR 账户模式](#ibkr-账户模式)。 |
 | secrets/ibkr-paper.env | 兼容的 paper 登录文件，在没有 `secrets/ibkr.env` 时使用。仅包含用户名和密码。 |
+| secrets/ibkr-paper-channel.env、secrets/ibkr-live-channel.env | 同机双通道独立配置：Paper（`4002` 只读／`4003` 模拟执行）与 Live（`4001` 只读／`4004` 独立实盘执行）。两通道同时存在时强制使用不同的 `IBKR_USERNAME` 和不同的账户号；Live 执行默认关闭，需通过只读探针、重验管理员令牌与临时本地授权方可开启，进程或主机重启后一律回到非委托状态。 |
+| secrets/research-dispatcher.json、secrets/research-dispatcher-rclone.conf | 启用 `finance-research-dispatcher` 时的专用 0600 配置与三目录纯 Drive 连接（`research-dev` 与 `research-in` 须为 `drive.readonly`，`research-out` 为受限写入，严禁包含 `holdout`、`crypt` 或交易密钥）。本机 `:8091` 配置页启用研究快照时另在 `secrets/production/` 生成物理隔离的 `dev`／`holdout` 快照发布配置。 |
 | secrets/alerts.env | 可选 ALERT_WEBHOOK_URL。默认告警写本机 JSONL。 |
 | secrets/backup-postgres.env | supervisord 选用外部 web 库时，自动备份专用的 libpq 参数。核对主机、端口、库名和显式 SSL 模式。切换目标后需同步配置并重新生成服务计划。 [配置与认证](../ops/backup.md#配置) |
 | secrets/backup.env | 启用异地备份时设置 `AGE_RECIPIENT` 和 `DRIVE_ACCOUNT`。 [空值模板](../deploy/backup.env.example) |

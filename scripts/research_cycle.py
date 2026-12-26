@@ -536,6 +536,60 @@ def turn(role, key, path, ids, stop):
     return "accepted"
 
 
+def _sync_policy_derived_grants(role, ids):
+    """Derive request-bound study-grant.v2 receipts from active PolicyGrantV1 policies."""
+    policies = role.active_policy_grants(ids)
+    if not policies or role.role != "worker":
+        return
+    from importlib import import_module
+
+    lib_str = str(role.library)
+    if lib_str not in sys.path:
+        sys.path.insert(0, lib_str)
+    try:
+        ex_mod = import_module("fertile_finance.runtime.research.exchange")
+        st_mod = import_module("fertile_finance.runtime.research.storage")
+        pol_mod = import_module("fertile_finance.runtime.research.policy_grant")
+    except ImportError:
+        return
+    state = st_mod.Local(role.root)
+    old_path = os.environ.get("PATH")
+    os.environ["PATH"] = str(role.rclone.parent)
+    try:
+        ex = ex_mod.Exchange.connect(state, role.drive, None)
+        manifests = ex.manifests(isolate=True)
+    except Exception:
+        return
+    finally:
+        if old_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = old_path
+
+    role.derived_grants_dir.mkdir(mode=0o700, exist_ok=True)
+    private(role.derived_grants_dir, directory=True)
+    now = int(time.time())
+    ledger = pol_mod.PolicyGrantLedger(role.policy_ledger_db)
+    try:
+        for req_key, manifest in sorted(manifests.items()):
+            if (role.grants / f"{req_key}.json").exists() or (
+                role.derived_grants_dir / f"{req_key}.json"
+            ).exists():
+                continue
+            for policy in policies:
+                res = ledger.evaluate_and_derive(
+                    policy,
+                    manifest.request,
+                    purpose="research",
+                    now_ts=now,
+                )
+                if res.approved and res.derived_grant_v2 is not None:
+                    save(role.derived_grants_dir / f"{req_key}.json", res.derived_grant_v2)
+                    break
+    finally:
+        ledger.close()
+
+
 def select(role, ids, state, stop):
     plans = {}
     if role.role == "publisher":
@@ -559,11 +613,16 @@ def select(role, ids, state, stop):
             state["pending_controls"] = pending_count
         state["registered"] = len(plans)
     role.locations()
-    keys = sorted(plans) if role.role == "publisher" else role.approvals()
+    if role.role != "publisher" and role.policy_ledger_db.is_file():
+        _sync_policy_derived_grants(role, ids)
+    keys = sorted(plans) if role.role == "publisher" else role.request_approvals()
     allowed, denied = scopes(role, ids, keys, plans)
-    state.update(approved=len(allowed), denied=dict(denied))
+    active_policies = [] if role.role == "publisher" else role.active_policy_grants(ids)
+    state.update(approved=len(allowed) + len(active_policies), denied=dict(denied))
     if not keys and role.role == "publisher":
         return None
+    if not allowed and active_policies and not denied:
+        return "idle"
     check(allowed, next(iter(denied), "missing_grant"))
     queue = role.home / "queue.json"
     private_state = stored(queue, {})

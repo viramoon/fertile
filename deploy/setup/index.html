@@ -102,6 +102,20 @@
 <div class="pair"><label>归档许可标识<input name="macro_license"></label><label>有效至（UTC）<input name="macro_until" type="date"></label></div>
 <label class="check"><input type="checkbox" name="news_text">许可允许同时保留新闻正文</label>
 <small>填写以上许可表示允许记录、计算和双副本云端归档。</small></div></div>
+<div class="row"><div><h2>研究数据快照</h2>
+<p>可选。把已验证行情和事件增量发布为研究列式分区，物理隔离开发（dev）与留出（holdout）两个独立 Drive 文件夹，绝不导出归档解密密钥或与配置盘、历史目录、策略库、研究队列共用。</p></div>
+<div><label class="check"><input type="checkbox" name="research_snapshot">启用增量 Drive 研究数据快照</label>
+<div id="researchFolders"><label>研究开发目录（dev）<input name="research_dev" placeholder="独立 Google Drive 文件夹链接或 ID"></label>
+<label>独立留出目录（holdout）<input name="research_holdout" placeholder="另一个物理隔离文件夹链接或 ID"></label></div>
+<p id="researchSaved" hidden>已绑定物理隔离的 dev 与 holdout 研究目录。关闭快照会保留已发布分区。</p>
+<fieldset class="permissions"><legend>按数据源授权跨机研究与托管 Colab</legend>
+<label class="check"><input name="ib_cross_device" type="checkbox">IBKR 允许跨机 24h 研究节点</label>
+<label class="check"><input name="ib_hosted_colab" type="checkbox">IBKR 允许托管 Colab GPU 按需拉取 dev</label>
+<label class="check"><input name="theta_cross_device" type="checkbox">ThetaData 允许跨机 24h 研究节点</label>
+<label class="check"><input name="theta_hosted_colab" type="checkbox">ThetaData 允许托管 Colab GPU 按需拉取 dev</label>
+<label class="check"><input name="macro_cross_device" type="checkbox">宏观事件允许跨机 24h 研究节点</label>
+<label class="check"><input name="macro_hosted_colab" type="checkbox">宏观事件允许托管 Colab GPU 按需拉取 dev</label>
+</fieldset></div></div>
 <div class="row"><div><h2>保存与启动</h2><p>不会启动交易或变更账户权限。后台可查看采集、缺口和归档进度。</p></div>
 <div><details><summary>已有账本的许可标识</summary><p>新安装可保留默认值。迁移时应与原始许可一致，勿填密钥或账号。</p>
 <div class="pair"><label>IBKR<input name="ib_license" value="private-underlying" required></label>

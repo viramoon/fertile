@@ -106,6 +106,7 @@ ENABLE_SETTINGS = {
     "FERTILE_ENABLE_FINANCE_PROJECTOR",
     "FERTILE_ENABLE_MARKET_RADAR",
     "FERTILE_ENABLE_OPTION_HISTORY",
+    "FERTILE_ENABLE_RESEARCH_DISPATCHER",
     "FERTILE_ENABLE_WEB_NOTIFIER",
     "FERTILE_ENABLE_STRATEGY_SYNC",
     "FERTILE_ENABLE_STRATEGY_PUBLISH",
@@ -708,7 +709,7 @@ def preflight_market_radar(service):
 def preflight_observer(name, service):
     """Use the selected release's offline validator before replacing a worker."""
     if (
-        name not in ("finance-accounts", "finance-options", "diagnostics")
+        name not in ("finance-accounts", "finance-options", "diagnostics", "finance-research-dispatcher")
         or not service
         or service.get("skip") == "disabled"
     ):
@@ -720,10 +721,14 @@ def preflight_observer(name, service):
             raise ValueError("option history writer is missing configuration guards")
         local_environment(service)
         return
-    option = "--check" if name == "finance-accounts" else "check"
+    if name == "finance-research-dispatcher":
+        argv = [*service["command"][:4], "preflight", *service["command"][5:]]
+    else:
+        option = "--check" if name == "finance-accounts" else "check"
+        argv = [service["command"][0], option]
     try:
         result = subprocess.run(
-            [service["command"][0], option],
+            argv,
             cwd=service["directory"],
             env=local_environment(service),
             stdin=subprocess.DEVNULL,

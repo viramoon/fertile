@@ -14,6 +14,7 @@ import tempfile
 import time
 
 from host_config import Refused, check, decode, exclusive, fields, private_dir, read, write, sync
+from host_subaccounts import DualChannelSubAccountSupervisor
 from ibkr_config import load_ibkr
 from runtime_root import (
     host_database_binding,
@@ -78,6 +79,7 @@ class Strategy:
         self.permit = None
         self.binding = ""
         self.live_deadline = None
+        self.subaccounts = DualChannelSubAccountSupervisor(self)
 
     def data_source(self):
         if not os.path.lexists(self.local_feed):
@@ -471,6 +473,8 @@ class Strategy:
             raise
 
     def resume(self):
+        # Never auto-restore Paper or Live order execution on boot or service restart.
+        self.subaccounts.on_boot_reset()
         if self.auto.exists():
             try:
                 check(read(self.auto).decode() == self.stamp(), "changed")
@@ -568,6 +572,8 @@ class Strategy:
     def stop(self, *, orders_only=False, shutdown=False):
         self.permit = None
         self.live_deadline = None
+        for ch in ("paper", "live"):
+            self.subaccounts.disarm_channel(ch)
         if not orders_only and not shutdown:
             self.auto.unlink(missing_ok=True)
         for name in ("orders",) if orders_only else ("orders", "signals", "feed", "collector"):
@@ -591,6 +597,7 @@ class Strategy:
             del self.children[name]
 
     def poll(self):
+        self.subaccounts.poll()
         if not self.children:
             return
         if self.live_deadline is not None and time.monotonic() >= self.live_deadline:
@@ -641,4 +648,5 @@ class Strategy:
             "selected": summary is not None,
             "probed": bool(self.permit and time.monotonic() < self.permit),
             "failure": self.failure,
+            "channels": self.subaccounts.summary(),
         }

@@ -9,11 +9,16 @@ import stat
 
 UNIFIED_SECRET = "ibkr.env"
 LEGACY_SECRET = "ibkr-paper.env"
+CHANNEL_SECRETS = {
+    "paper": "ibkr-paper-channel.env",
+    "live": "ibkr-live-channel.env",
+}
 GATEWAY_ADDRESS = "IB_GATEWAY_ADDRESS"
 AUTO_RESTART_TIME = "IB_GATEWAY_AUTO_RESTART_TIME"
 LOGIN_KEYS = {"IBKR_USERNAME", "IBKR_PASSWORD"}
 ACCOUNT_KEYS = {"IB_ACCOUNT_MODE", "IB_ALLOWED_ACCOUNT", "IB_PAPER_ACCOUNT_PREFIX"}
 PORTS = {"paper": 4002, "live": 4001}
+DEDICATED_PORTS = {"paper": 4003, "live": 4004}
 
 
 class GatewayError(RuntimeError):
@@ -56,9 +61,11 @@ def gateway_settings(root):
 
 
 @contextmanager
-def _open_secret(root):
+def _open_secret(root, *, channel=None):
     # Open relative to the verified directory descriptor to avoid following a
     # replaced secrets directory between the path check and the file open.
+    if channel is not None and channel not in CHANNEL_SECRETS:
+        raise GatewayError("invalid_account_mode")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         directory = os.open(root / "secrets", flags | os.O_DIRECTORY)
@@ -67,17 +74,26 @@ def _open_secret(root):
     except OSError:
         raise GatewayError("invalid_credentials_permissions") from None
     try:
-        name = UNIFIED_SECRET
-        try:
+        if channel is not None:
+            name = CHANNEL_SECRETS[channel]
             try:
                 fd = os.open(name, flags, dir_fd=directory)
             except FileNotFoundError:
-                name = LEGACY_SECRET
-                fd = os.open(name, flags, dir_fd=directory)
-        except FileNotFoundError:
-            raise GatewayError("needs_credentials") from None
-        except OSError:
-            raise GatewayError("invalid_credentials_permissions") from None
+                raise GatewayError("needs_credentials") from None
+            except OSError:
+                raise GatewayError("invalid_credentials_permissions") from None
+        else:
+            name = UNIFIED_SECRET
+            try:
+                try:
+                    fd = os.open(name, flags, dir_fd=directory)
+                except FileNotFoundError:
+                    name = LEGACY_SECRET
+                    fd = os.open(name, flags, dir_fd=directory)
+            except FileNotFoundError:
+                raise GatewayError("needs_credentials") from None
+            except OSError:
+                raise GatewayError("invalid_credentials_permissions") from None
     finally:
         os.close(directory)
     with os.fdopen(fd, "rb") as stream:
@@ -91,9 +107,9 @@ def _open_secret(root):
         yield stream, name, (info.st_dev, info.st_ino, info.st_mtime_ns)
 
 
-def check_ibkr_secret(root):
+def check_ibkr_secret(root, *, channel=None):
     """Check file metadata without reading credentials."""
-    with _open_secret(root):
+    with _open_secret(root, channel=channel):
         pass
 
 
@@ -106,7 +122,9 @@ def _read_secret(stream, name):
     except (OSError, UnicodeError):
         raise GatewayError("invalid_credentials_file") from None
     allowed = LOGIN_KEYS | (
-        {"IB_ACCOUNT_MODE", "IB_ALLOWED_ACCOUNT"} if name == UNIFIED_SECRET else set()
+        {"IB_ACCOUNT_MODE", "IB_ALLOWED_ACCOUNT"}
+        if name in {UNIFIED_SECRET, *CHANNEL_SECRETS.values()}
+        else set()
     )
     values = {}
     for line in lines:
@@ -121,20 +139,28 @@ def _read_secret(stream, name):
     return values
 
 
-def load_ibkr(root, *, address=None, restart_time=None, read=True, required=True):
+def load_ibkr(
+    root,
+    *,
+    address=None,
+    restart_time=None,
+    read=True,
+    required=True,
+    channel=None,
+):
     try:
-        with _open_secret(root) as (stream, name, version):
+        with _open_secret(root, channel=channel) as (stream, name, version):
             values = _read_secret(stream, name)
     except GatewayError as error:
         if required or str(error) != "needs_credentials":
             raise
         values, version = {}, None
 
-    mode = values.get("IB_ACCOUNT_MODE", "paper")
-    if mode not in PORTS:
+    mode = values.get("IB_ACCOUNT_MODE", channel or "paper")
+    if mode not in PORTS or (channel is not None and mode != channel):
         raise GatewayError("invalid_account_mode")
     account = values.get("IB_ALLOWED_ACCOUNT") or None
-    if mode == "live" and account is None:
+    if (mode == "live" or (channel is not None and version is not None)) and account is None:
         raise GatewayError("missing_allowed_account")
     pattern = r"U[0-9]+" if mode == "live" else r"DU[A-Za-z0-9]+"
     if account is not None and not re.fullmatch(pattern, account):
@@ -153,3 +179,24 @@ def load_ibkr(root, *, address=None, restart_time=None, read=True, required=True
         raise GatewayError("invalid_restart_time")
     login = {key: values[key] for key in LOGIN_KEYS if key in values} if read else {}
     return IbkrConfig(mode, account, f"127.0.0.1:{port}", port, restart_time, version, login)
+
+
+def load_dual_channels(root, *, read=True) -> dict[str, IbkrConfig]:
+    """Load configured Paper and Live channel profiles and enforce distinct IBKR logins."""
+    loaded: dict[str, IbkrConfig] = {}
+    full_logins: dict[str, IbkrConfig] = {}
+    for ch in ("paper", "live"):
+        secret_file = root / "secrets" / CHANNEL_SECRETS[ch]
+        if not os.path.lexists(secret_file):
+            continue
+        full_cfg = load_ibkr(root, read=True, required=True, channel=ch)
+        full_logins[ch] = full_cfg
+        loaded[ch] = full_cfg if read else load_ibkr(root, read=False, required=True, channel=ch)
+    if "paper" in full_logins and "live" in full_logins:
+        paper_user = full_logins["paper"].values["IBKR_USERNAME"].strip()
+        live_user = full_logins["live"].values["IBKR_USERNAME"].strip()
+        if paper_user.lower() == live_user.lower():
+            raise GatewayError("duplicate_channel_login")
+        if full_logins["paper"].allowed_account == full_logins["live"].allowed_account:
+            raise GatewayError("invalid_allowed_account")
+    return loaded

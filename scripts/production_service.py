@@ -161,8 +161,13 @@ class Production:
                 and cfg.get("legacy") == previous.get("legacy"),
                 "drive_folder",
             )
+        for rkey in ("research_dev", "research_holdout"):
+            if previous.get(rkey):
+                check(cfg.get(rkey) == previous[rkey], "drive_folder")
         if policy.remote_enabled(cfg):
             policy.drive_profile(self.config, cfg)
+        if policy.research_snapshot_enabled(cfg):
+            policy.research_drive_profile(self.config, cfg)
         policy.cache_directory(self.config, cfg)
         for key, value in self.existing_licenses():
             if cfg["ib"] if key == "ib_license" else cfg["theta"] != "off":
@@ -170,8 +175,12 @@ class Production:
 
     def check_drive(self, raw):
         cfg = policy.current(self.config)
-        if cfg["key"]:
-            excluded = [("root_folder_id = " + cfg[k]).encode() for k in ("primary", "backup")]
+        excluded = [
+            ("root_folder_id = " + cfg[k]).encode()
+            for k in ("primary", "backup", "research_dev", "research_holdout")
+            if cfg.get(k)
+        ]
+        if excluded:
             check(folder_id(raw) not in excluded, "drive_folder")
 
     def start(self):
@@ -423,6 +432,8 @@ class Production:
             )
         if cfg["macro_source"]:
             archive.append(states["macro"])
+        if policy.research_snapshot_enabled(cfg) and (private / "research-snapshot.json").exists():
+            archive.append(self.job("research-snapshot", [*jobs, "research-snapshot"], 120))
         states["archive"] = next(
             (s for s in ("retrying", "recovering", "starting", "running") if s in archive),
             "disabled",
@@ -527,18 +538,57 @@ class Production:
         states = self.schedule(self.cfg, self.private)
         self.stop(*(self.jobs.keys() - self.required))
         if time.monotonic() >= self.refresh:
-            self.detail, self.errors = observe(self.ledger, cache, self.cfg["budget_gib"])
+            self.detail, self.errors = observe(
+                self.ledger, cache, self.cfg["budget_gib"], run_dir=self.run
+            )
             if (
                 self.cfg["macro_source"]
                 and self.done("macro")
                 and (self.run / "events.json").exists()
             ):
-                self.detail["coverage"].append(decode(read(self.run / "events.json")))
+                macro_cov = decode(read(self.run / "events.json"))
+                wm_file = self.run / "research-snapshot-status.json"
+                if wm_file.exists():
+                    try:
+                        wm_products = decode(read(wm_file)).get("products", {})
+                        if isinstance(wm_products, dict) and isinstance(
+                            wm_products.get("macro"), str
+                        ):
+                            macro_cov["research_snapshot_at"] = wm_products["macro"]
+                    except Exception:
+                        pass
+                self.detail["coverage"].append(macro_cov)
             self.refresh = time.monotonic() + 60
         for key in self.errors:
             states[key] = "attention"
+        if "research_dispatcher" in self.detail:
+            states["research"] = str(self.detail["research_dispatcher"]["status"])
         services = [dict(component=name, state=value) for name, value in states.items()]
         write(self.run / "status.json", policy.encode(dict(self.detail, services=services)))
+        pending_total = sum(
+            int(row.get("pending", 0)) for row in self.detail.get("coverage", [])
+        )
+        trading_alert = bool(self.app.strategy.failure) or any(
+            states.get(k) == "attention" for k in ("gateway", "ibkr", "radar")
+        )
+        backlog_tripped = pending_total > 50 or bool(self.errors)
+        write(
+            self.run / "research-health.json",
+            policy.encode(
+                dict(
+                    healthy=not (backlog_tripped or trading_alert),
+                    ingest_backlog_count=pending_total,
+                    ingest_backlog_tripped=backlog_tripped,
+                    trading_health_alert=trading_alert,
+                    observed_at=int(time.time()),
+                    reason=(
+                        "trading_alert"
+                        if trading_alert
+                        else ("ingest_backlog_high" if backlog_tripped else "ok")
+                    ),
+                )
+            ),
+        )
 
     def loop(self):
         try:

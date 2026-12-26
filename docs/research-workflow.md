@@ -245,3 +245,10 @@ sequenceDiagram
 ~~~
 
 合成使用 `python3 -I -B scripts/research.py paper drill` 和 `python3 -I -B scripts/research.py coverage drill`。获批的离线比较须使用[独立镜像](distributed-research.md#在隔离副本核对-paper)。首次成交边界、执行额度、网关授权和账本均不能由研究结果放宽。
+
+## 增量研究快照、统一 Agent CLI 与并行算力闭环
+
+1. **三层数据水位与物理隔离快照**：生产机在完成本机采集与加密双副本归档后，可按源授权由 `production_jobs.py research-snapshot` 向物理隔离的 Drive `dev` 与 `holdout` 目录增量发布带 SHA-256 清单、精确 `Decimal` 与 PIT `first_available_ts_ns` 的研究快照（绝不导出 `catalog_key`）。即使所有交易子账户均处于关闭或只观察信号状态，采集、双副本归档与增量研究快照仍继续独立运行。
+2. **统一研究 Agent CLI 与旧库无损迁移演练**：通过 `python3 -I -B scripts/research.py --workspace "$WORKSPACE"` 调用 `catalog`、`coverage`、`resolve`、`sample`、`factors`、`lineage`、`capacity`、`template`、`estimate`、`validate`、`submit`、`track`、`pause`、`cancel`、`results`、`reuse`，所有输出均为结构化分页 JSON，拒绝一切 `holdout` 抽样与未来时点前视。既有分批云盘目录可通过 `python3 -I -B scripts/research.py rehearse-migration --source-root "$LEGACY" --dry-run` 或 `--stage-isolated "$STAGED" --verify --switch-pointer --rollback` 在隔离根演练并原子切换。
+3. **Colab GPU 并行调度与 24h 研究节点协同**：生产机可选启用硬隔离无特权进程 `finance-research-dispatcher`（`Nice=10`，零访问券商密钥与交易库），在采集积压与交易健康门控通过后，对 `hosted_colab=true` 的 `research.v4` 计划先在 `research-out` 执行读-验-写 Drive 短租约仲裁，再启动 `colab new` 并按需拉取 `dev` 分区并行执行，在 `finally` 中立即销毁运行时并由孤儿回收器周期清理泄漏的 `research-*` 会话；`hosted_colab=false` 的计划仅路由至已通过 `sudo fertile setup --grant-policy` 一次性策略授权的本机 24h 研究节点，24h 节点在同分片竞争中确定性优先于付费 Colab。
+4. **合成全链路闭环验收**：在离线无账户环境运行 `python3 -B tests/e2e_closed_loop_acceptance.py`，以可控替身一次性验证阶段 B（快照隔离、篡改拒止、水位回执与旧库迁移回滚）、阶段 C（Agent CLI 检索抽样、24h 节点自检与策略授权撤销、Colab 并行分片、短租约仲裁与孤儿回收）、阶段 D（矩阵因子挖掘、神经网络前向反传、IC 相关性与组合复用）及阶段 E（双通道 Paper/Live 独立配置、多虚拟子账户同向合并与反向延迟、无跟踪号隔离、安全换策略及重启零自动委托）。

@@ -1,15 +1,37 @@
 """Numeric summaries of local evidence. No raw records or driver errors leave this process."""
 
 from contextlib import closing
+from datetime import UTC, datetime
 import os
+from pathlib import Path
+import re
 import shutil
 import sqlite3
 import stat
 import time
 
-from host_config import check
+from host_config import check, decode, read
 
 MIB = 1024**2
+MIN_EPOCH_S = 946_684_800
+MAX_EXACT = (1 << 53) - 1
+FORBIDDEN_CAUSES = frozenset(
+    {"password", "api_key", "api_token", "access_token", "client_secret"}
+)
+DISPATCHER_STATE_MAP = {
+    "unconfigured": "unconfigured",
+    "waiting": "waiting",
+    "paused": "waiting",
+    "starting": "starting",
+    "running": "running",
+    "idle": "running",
+    "recovering": "recovering",
+    "attention": "attention",
+    "degraded": "attention",
+    "error": "attention",
+    "retrying": "retrying",
+    "disabled": "disabled",
+}
 IB = """SELECT min(CASE WHEN actual>0 THEN day END),max(CASE WHEN actual>0 THEN day END),
     sum(state='complete'),sum(state IN ('waiting','running','retry')),sum(state IN ('retry','sparse')),
     sum(state='blocked'),sum(archive IS NOT NULL) FROM jobs WHERE source='ibkr'"""
@@ -23,7 +45,66 @@ EVENTS = """SELECT date(min(available)/1000000000,'unixepoch'),
     date(max(available)/1000000000,'unixepoch'),count(*),0,0,0,count(*) FROM events"""
 
 
-def query(path, sql):
+def valid_cause_slug(slug: str) -> bool:
+    return (
+        1 <= len(slug) <= 48
+        and slug[0].isascii()
+        and slug[0].islower()
+        and not slug.endswith(("_", "-"))
+        and "__" not in slug
+        and "--" not in slug
+        and bool(re.fullmatch(r"[a-z0-9_-]+", slug))
+        and slug not in FORBIDDEN_CAUSES
+    )
+
+
+def valid_gap_symbol(symbol: str) -> bool:
+    if (
+        not (1 <= len(symbol) <= 24)
+        or not (symbol[0].isascii() and symbol[0].isupper())
+        or symbol.endswith((".", "-"))
+        or ".." in symbol
+        or not re.fullmatch(r"[A-Z0-9.-]+", symbol)
+    ):
+        return False
+    tail = symbol.removeprefix("DU") if symbol.startswith("DU") else (
+        symbol[1:] if symbol.startswith("U") else ""
+    )
+    if tail and tail.isascii() and tail.isdigit():
+        return False
+    return True
+
+
+def _format_observed_ns(raw_ns: object, now_s: float, *, allow_future_days: int = 0) -> str | None:
+    if not isinstance(raw_ns, int) or raw_ns <= 0:
+        return None
+    ts_s = raw_ns / 1_000_000_000 if raw_ns > 10**13 else float(raw_ns)
+    max_s = now_s + (allow_future_days * 86400 if allow_future_days else 0)
+    if ts_s < MIN_EPOCH_S:
+        return None
+    if not allow_future_days and ts_s > now_s:
+        ts_s = now_s
+    elif ts_s > max_s:
+        return None
+    return datetime.fromtimestamp(int(ts_s), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_valid_rfc3339(value: object, now_s: float) -> str | None:
+    if not isinstance(value, str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value
+    ):
+        return None
+    try:
+        dt = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    ts_s = dt.timestamp()
+    if ts_s < MIN_EPOCH_S or ts_s > now_s + 2:
+        return None
+    return value
+
+
+def _connect_readonly(path: Path):
     info = path.lstat()
     check(
         path.resolve() == path
@@ -33,10 +114,15 @@ def query(path, sql):
         "unsafe",
     )
     deadline = time.monotonic() + 4
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0.5)) as db:
-        db.execute("PRAGMA query_only=ON")
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+    db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0.5)
+    db.execute("PRAGMA query_only=ON")
+    db.execute("PRAGMA trusted_schema=OFF")
+    db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+    return db
+
+
+def query(path, sql):
+    with closing(_connect_readonly(path)) as db:
         row = db.execute(sql).fetchone()
         if (
             sql == OPTIONS
@@ -50,9 +136,93 @@ def query(path, sql):
         return row
 
 
-def coverage(product, path, sql):
+def _enrich_ledger_coverage(product: str, path: Path, row: dict, now_s: float) -> None:
+    with closing(_connect_readonly(path)) as db:
+        table = {"ibkr": "jobs", "theta": "work", "flow": "tape_series"}.get(product)
+        if not table:
+            return
+        cols = {str(r[1]) for r in db.execute(f"PRAGMA table_info({table})").fetchall()}
+        where_src = " WHERE source='ibkr'" if product == "ibkr" and "source" in cols else ""
+
+        ts_col = next(
+            (c for c in ("updated_ns", "completed_ns", "recorded_ns") if c in cols), None
+        )
+        if ts_col:
+            (latest_val,) = db.execute(
+                f"SELECT max({ts_col}) FROM {table}{where_src}"
+            ).fetchone()
+            ts_str = _format_observed_ns(latest_val, now_s)
+            if ts_str:
+                row["latest_data_at"] = ts_str
+            if "archive" in cols:
+                arch_where = (
+                    f"{where_src} AND archive IS NOT NULL"
+                    if where_src
+                    else " WHERE archive IS NOT NULL"
+                )
+                (arch_val,) = db.execute(
+                    f"SELECT max({ts_col}) FROM {table}{arch_where}"
+                ).fetchone()
+                arch_str = _format_observed_ns(arch_val, now_s)
+                if arch_str:
+                    row["verified_archive_at"] = arch_str
+
+        retry_col = next((c for c in ("retry_ns", "next_ns", "retry_at") if c in cols), None)
+        if retry_col and "state" in cols:
+            retry_where = (
+                f"{where_src} AND state='retry' AND {retry_col}>0"
+                if where_src
+                else f" WHERE state='retry' AND {retry_col}>0"
+            )
+            (next_val,) = db.execute(
+                f"SELECT min({retry_col}) FROM {table}{retry_where}"
+            ).fetchone()
+            retry_str = _format_observed_ns(next_val, now_s, allow_future_days=365)
+            if retry_str:
+                row["next_retry_at"] = retry_str
+
+        if "cause" in cols and "state" in cols:
+            cause_where = (
+                f"{where_src} AND state IN ('retry','sparse','blocked','empty') AND cause IS NOT NULL"
+                if where_src
+                else " WHERE state IN ('retry','sparse','blocked','empty') AND cause IS NOT NULL"
+            )
+            causes: dict[str, int] = {}
+            for raw_cause, cnt in db.execute(
+                f"SELECT cause, count(*) FROM {table}{cause_where} GROUP BY cause ORDER BY count(*) DESC, cause ASC LIMIT 32"
+            ).fetchall():
+                slug = str(raw_cause).strip().lower()
+                if valid_cause_slug(slug) and isinstance(cnt, int) and 0 < cnt <= MAX_EXACT:
+                    causes[slug] = cnt
+            if causes:
+                row["backlog_by_cause"] = causes
+
+        sym_col = next((c for c in ("symbol", "root") if c in cols), None)
+        if sym_col and "state" in cols:
+            gap_where = (
+                f"{where_src} AND state IN ('retry','sparse','empty') AND {sym_col} IS NOT NULL"
+                if where_src
+                else f" WHERE state IN ('retry','sparse','empty') AND {sym_col} IS NOT NULL"
+            )
+            samples: list[str] = []
+            seen: set[str] = set()
+            for (raw_sym,) in db.execute(
+                f"SELECT DISTINCT {sym_col} FROM {table}{gap_where} ORDER BY {sym_col} ASC LIMIT 32"
+            ).fetchall():
+                sym = str(raw_sym).strip().upper()
+                if valid_gap_symbol(sym) and sym not in seen:
+                    seen.add(sym)
+                    samples.append(sym)
+                if len(samples) >= 16:
+                    break
+            if samples:
+                row["sample_gap_symbols"] = samples
+
+
+def coverage(product, path, sql, *, snapshot_watermarks=None, now_s=None):
+    current_s = time.time() if now_s is None else float(now_s)
     first, last, *values = query(path, sql)
-    return dict(
+    result = dict(
         product=product,
         first_day=first,
         last_day=last,
@@ -64,6 +234,55 @@ def coverage(product, path, sql):
             )
         ),
     )
+    _enrich_ledger_coverage(product, path, result, current_s)
+    if isinstance(snapshot_watermarks, dict):
+        snap_ts = _parse_valid_rfc3339(snapshot_watermarks.get(product), current_s)
+        if snap_ts:
+            result["research_snapshot_at"] = snap_ts
+    return result
+
+
+def read_research_dispatcher_status(status_file: Path, *, now_s: float | None = None) -> dict | None:
+    if not status_file.exists():
+        return None
+    current_s = time.time() if now_s is None else float(now_s)
+    try:
+        raw = decode(read(status_file))
+    except Exception:
+        return None
+    mapped_state = DISPATCHER_STATE_MAP.get(str(raw.get("status", "")))
+    if mapped_state is None:
+        return None
+    if raw.get("low_cu_alert") is True and mapped_state == "running":
+        mapped_state = "attention"
+    active = raw.get("active_colab_sessions")
+    maximum = raw.get("max_colab_sessions")
+    reaped = raw.get("reaped_orphans")
+    raw_nodes = raw.get("online_research_nodes", 0)
+    node_count = len(raw_nodes) if isinstance(raw_nodes, list) else raw_nodes
+    if (
+        type(active) is not int
+        or type(maximum) is not int
+        or type(reaped) is not int
+        or type(node_count) is not int
+        or not (0 <= active <= maximum <= 1024)
+        or not (0 <= node_count <= 1024)
+        or not (0 <= reaped <= MAX_EXACT)
+    ):
+        return None
+    summary: dict[str, object] = {
+        "status": mapped_state,
+        "active_colab_sessions": active,
+        "max_colab_sessions": maximum,
+        "reaped_orphans": reaped,
+        "online_research_nodes": node_count,
+    }
+    reap_at = _parse_valid_rfc3339(raw.get("last_orphan_reap_at"), current_s)
+    if reap_at is not None:
+        summary["last_orphan_reap_at"] = reap_at
+    elif raw.get("last_orphan_reap_at") is not None:
+        return None
+    return summary
 
 
 def storage(cache, budget):
@@ -85,7 +304,22 @@ def storage(cache, budget):
     )
 
 
-def observe(ledger, cache, budget):
+def observe(ledger, cache, budget, *, run_dir: Path | None = None, dispatcher_file: Path | None = None):
+    now_s = time.time()
+    snapshot_watermarks: dict[str, str] = {}
+    if run_dir is not None:
+        wm_file = run_dir / "research-snapshot-status.json"
+        if wm_file.exists():
+            try:
+                wm_data = decode(read(wm_file))
+                if isinstance(wm_data.get("products"), dict):
+                    snapshot_watermarks = {
+                        str(k): str(v)
+                        for k, v in wm_data["products"].items()
+                        if isinstance(v, str)
+                    }
+            except Exception:
+                snapshot_watermarks = {}
     rows = []
     errors = set()
     symbols = 0
@@ -101,7 +335,31 @@ def observe(ledger, cache, budget):
                     symbols = query(path, "SELECT count(*) FROM listings WHERE until_day IS NULL")[
                         0
                     ]
-                rows.append(coverage(key, path, sql))
+                rows.append(
+                    coverage(
+                        key,
+                        path,
+                        sql,
+                        snapshot_watermarks=snapshot_watermarks,
+                        now_s=now_s,
+                    )
+                )
         except (OSError, sqlite3.Error, ValueError):
             errors.add("ibkr" if key == "ibkr" else "options")
-    return dict(symbols=symbols, storage=storage(cache, budget), coverage=rows), errors
+    payload = dict(symbols=symbols, storage=storage(cache, budget), coverage=rows)
+    candidates = []
+    if dispatcher_file is not None:
+        candidates.append(dispatcher_file)
+    if run_dir is not None:
+        candidates.extend(
+            [
+                run_dir / "dispatcher-status.json",
+                run_dir.parent / "research-dispatcher/dispatcher-status.json",
+            ]
+        )
+    for candidate in candidates:
+        disp = read_research_dispatcher_status(candidate, now_s=now_s)
+        if disp is not None:
+            payload["research_dispatcher"] = disp
+            break
+    return payload, errors

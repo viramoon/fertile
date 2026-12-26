@@ -5,15 +5,17 @@
 每台无券商凭据的独立研究机使用[已验证的安装器](installation.md)执行 `sudo ./install.sh research`。安装后 `fertile-research.service` 自动启动，等待配置。使用 `sudo fertile setup`，按提示输入从受信设备导出的研究专用 rclone 配置和本机任务授权目录的绝对路径。回车可保留已导入的一项。也可非交互导入。
 
 ~~~bash
+sudo fertile setup --drive-config "$DRIVE_FILE" --grant-policy "$POLICY_GRANT_FILE"
 sudo fertile setup --drive-config "$DRIVE_FILE" --grants "$GRANT_DIR"
+sudo fertile setup --revoke-policy "$POLICY_ID"
 sudo fertile status --json
 sudo fertile doctor
 sudo fertile logs research
 ~~~
 
-授权文件须由当前用户或 root 持有，权限 0600。沿用下方的 `study-grant.v2`，按请求摘要命名。研究机只从 `research-in` 读计划和授权数据，向独立的 `research-out` 写结果和回执。两端需独立凭据与目录。生产配置盘、原始历史根和券商密钥不要传给研究机。不同主机分配各自的许可，每台串行执行，空闲时等待。网络恢复后按原进度继续。离线指计算和数据来源隔离，Drive 同步需要网络。
+授权文件须由当前用户或 root 持有，权限 0600。支持一次性策略自动授权 `study-policy-grant.v1`（`--grant-policy`，由本地 SQLite WAL `PolicyGrantLedger` 按任务类型、数据类别、预算上限与 `dev` 分区自动派生并扣减额度，导入后自动退出 `waiting_grant`，通过 `--revoke-policy` 即时永久撤销该 `policy_id`），同时 100% 兼容逐请求按摘要命名的 `study-grant.v2`（`--grants`）。研究机只从 `research-in` 读计划和授权 `dev` 数据，向独立的 `research-out` 写短租约、分片结果、节点能力清单和回执，永不接触 `holdout`。两端需独立凭据与目录。生产配置盘、原始历史根和券商密钥不要传给研究机。`sudo fertile doctor` 与 `sudo fertile status --json` 会运行本地自检并输出 `capabilities`（`gpu-capability-manifest.v1`），仅在探测到真实连接 NVIDIA GPU 时标记 `hardware_verified`，无物理 GPU 或模拟探针一律诚实标记 `simulated_verification`。
 
-`waiting_drive`、`waiting_grant` 表示尚缺授权。程序和工具按提交存放，`/var/lib/fertile/worker` 保留原角色配置、任务和状态。用 `sudo fertile stop` 暂停，`sudo fertile start` 恢复开机自启。受管节点不需要再运行下方的手动初始化。
+`waiting_drive`、`waiting_grant` 表示尚缺授权。程序和工具按提交存放，`/var/lib/fertile/worker` 保留原角色配置、策略账本、任务和状态，升级绝不重置已有账本。用 `sudo fertile stop` 暂停，`sudo fertile start` 恢复开机自启。受管节点不需要再运行下方的手动初始化（手动角色亦可通过 `research_service.py grant-policy --home "$ROLE_HOME" --policy-file "$POLICY_GRANT_FILE"` 与 `revoke-policy --home "$ROLE_HOME" --policy-id "$POLICY_ID"` 管理同款策略授权）。
 
 ## 手动角色与非 root 部署
 

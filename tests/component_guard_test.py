@@ -77,5 +77,78 @@ class ComponentGuardTests(unittest.TestCase):
         self.assertEqual(*installers)
 
 
+class ResearchDispatcherIsolationTests(unittest.TestCase):
+    def test_dispatcher_manifest_systemd_unit_and_env_guard_isolate_trading_secrets(self):
+        import sys
+
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import production_research_dispatcher as prd
+            import systemd_units as units
+        finally:
+            sys.path.pop(0)
+
+        manifest = json.loads((ROOT / "deploy/services.yaml").read_text())
+        rows = {row["name"]: row for row in manifest["services"]}
+        row = rows["finance-research-dispatcher"]
+        self.assertEqual(row["enable_setting"], "FERTILE_ENABLE_RESEARCH_DISPATCHER")
+        self.assertEqual(row["nice"], 10)
+        self.assertEqual(row["io_scheduling_class"], "best-effort")
+        self.assertFalse(row.get("ib"))
+        self.assertNotIn("env_file", row)
+        volumes = row["volumes"]
+        self.assertEqual(volumes["${research}"], "ro")
+        self.assertEqual(volumes["${root}/tools/colab"], "ro")
+        for forbidden in (
+            "private-accounts",
+            "private-strategies",
+            "private-subaccounts",
+            "market-wal",
+            "market-radar",
+            "decisions",
+            "postgres",
+            "secrets",
+            "ibgateway",
+        ):
+            self.assertNotIn(forbidden, json.dumps(volumes))
+
+        rendered = units.render(
+            Path("/var/lib/fertile"),
+            "a" * 40,
+            "fertile",
+            "fertile",
+            include_optional=True,
+            settings={},
+            mounts=set(),
+        )
+        units.validate_units(rendered)
+        unit_text = rendered["fertile-finance-research-dispatcher.service"]
+        self.assertIn("User=fertile\n", unit_text)
+        self.assertIn("NoNewPrivileges=yes\n", unit_text)
+        self.assertIn("Nice=10\n", unit_text)
+        self.assertIn("IOSchedulingClass=best-effort\n", unit_text)
+        self.assertIn("IOSchedulingPriority=7\n", unit_text)
+        for token in ("IB_", "IBKR_", "THETADATA", "private-accounts", "market-wal", "4001", "4004"):
+            self.assertNotIn(token, unit_text)
+
+        self.assertEqual(
+            prd.validate_environment({"FERTILE_ROOT": "/var/lib/fertile", "PATH": "/usr/bin"}),
+            {"FERTILE_ROOT": "/var/lib/fertile", "PATH": "/usr/bin"},
+        )
+        for bad_env in (
+            {"IB_ALLOWED_ACCOUNT": "DU123456"},
+            {"IBKR_PASSWORD": "secret"},
+            {"THETADATA_API_KEY": "secret"},
+            {"FINANCE_ACCOUNTS_FILE": "/var/lib/fertile/secrets/accounts.json"},
+            {"FINANCE_MARKET_RADAR_FILE": "/var/lib/fertile/secrets/market-radar.yaml"},
+            {"DATABASE_URL": "postgres://localhost/web"},
+            {"CUSTOM_PATH": "/var/lib/fertile/data/private-accounts"},
+            {"CUSTOM_PORT": "127.0.0.1:4004"},
+            {"CUSTOM_HOLD": "/mnt/holdout_vault"},
+        ):
+            with self.subTest(bad_env=bad_env), self.assertRaises(prd.DispatcherIsolationError):
+                prd.validate_environment(bad_env)
+
+
 if __name__ == "__main__":
     unittest.main()

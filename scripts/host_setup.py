@@ -145,6 +145,7 @@ class Console:
             "manualSync": self.strategy.manual_sync_allowed(),
             "source": self.strategy.source,
             "gateway": self.gateway.state(),
+            "channelGateways": self.gateway.dual_states(),
             "revision": self.config.revision(),
             **strategy,
         }
@@ -187,7 +188,14 @@ class Console:
         try:
             self.gateway.poll()
             self.strategy.poll()
-            fast = action in ("status", "stop", "stop-orders", "stop-gateway")
+            fast = action in (
+                "status",
+                "stop",
+                "stop-orders",
+                "stop-gateway",
+                "stop-channel-orders",
+                "stop-channel-gateway",
+            )
             check(fast or not self.closing, "busy")
             with nullcontext() if fast else exclusive(self.root / "run/control.lock"):
                 if not fast:
@@ -213,6 +221,48 @@ class Console:
         elif action in ("stop", "stop-orders"):
             fields(args)
             s.stop(orders_only=action == "stop-orders")
+        elif action == "stop-channel-orders":
+            fields(args, "channel")
+            s.subaccounts.disarm_channel(args["channel"])
+        elif action == "stop-channel-gateway":
+            fields(args, "channel")
+            s.subaccounts.disarm_channel(args["channel"])
+            self.gateway.stop_channel(args["channel"])
+        elif action == "login-channel-gateway":
+            fields(args, "channel", *(["retry"] if "retry" in args else []))
+            self.gateway.login_channel(args["channel"], bool(args.get("retry", False)))
+        elif action == "probe-channel":
+            fields(args, "channel")
+            s.subaccounts.record_channel_probe(args["channel"])
+            self.probed_by = digest(session)
+        elif action == "arm-channel-orders":
+            key = args.pop("key", None)
+            check(isinstance(key, str), "auth")
+            with self.auth_lock:
+                self.verify_key(digest(key), time.monotonic())
+            check(self.probed_by == digest(session), "probe")
+            self.probed_by = None
+            fields(
+                args,
+                "channel",
+                "account",
+                "confirm",
+                *(["duration_seconds"] if "duration_seconds" in args else []),
+            )
+            return {
+                "channelOrderGrant": s.subaccounts.arm_channel(
+                    args["channel"],
+                    account=args["account"],
+                    confirm=args["confirm"],
+                    duration_seconds=int(args.get("duration_seconds", 3600)),
+                )
+            }
+        elif action == "ibkr-channel":
+            fields(args, "channel", "value")
+            ch = args["channel"]
+            check(ch in ("paper", "live"), "account")
+            check(not self.gateway.channels[ch]["processes"], "gateway")
+            s.subaccounts.save_channel_profile(ch, args["value"])
         elif action == "stop-gateway":
             fields(args)
             check(not s.children, "busy")

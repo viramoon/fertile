@@ -176,6 +176,7 @@ def report(plan):
                     "finance-accounts",
                     "finance-api",
                     "finance-options",
+                    "finance-research-dispatcher",
                     "finance-strategy-sync",
                     "web",
                 ) and (

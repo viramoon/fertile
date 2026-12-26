@@ -18,10 +18,19 @@ from threading import Event, Thread
 import time
 from contextlib import contextmanager
 
-from ibkr_config import AUTO_RESTART_TIME, GATEWAY_ADDRESS, GatewayError, check_ibkr_secret, gateway_settings, load_ibkr
+from ibkr_config import (
+    AUTO_RESTART_TIME,
+    GATEWAY_ADDRESS,
+    GatewayError,
+    check_ibkr_secret,
+    gateway_settings,
+    load_dual_channels,
+    load_ibkr,
+)
 from runtime_root import resolve_root
 
 ROOT = resolve_root().resolve()
+CHANNEL: str | None = None
 RUN = ROOT / "run/ibgateway"
 DATA = ROOT / "data/ibgateway"
 LOG = ROOT / "logs/ibgateway"
@@ -30,6 +39,22 @@ INI = RUN / "config.ini"
 POLICY = ROOT / "tools/ibgateway/loopback.so"
 DISPLAY = ":87"
 BUDGET = 3
+
+
+def select_channel(channel: str | None) -> None:
+    global CHANNEL, RUN, DATA, LOG, STATE, INI, DISPLAY
+    if channel is None:
+        return
+    if channel not in ("paper", "live"):
+        raise GatewayError("invalid_account_mode")
+    CHANNEL = channel
+    suffix = "-live" if channel == "live" else "-paper"
+    RUN = ROOT / f"run/ibgateway{suffix}"
+    DATA = ROOT / f"data/ibgateway{suffix}"
+    LOG = ROOT / f"logs/ibgateway{suffix}"
+    STATE = RUN / "state.json"
+    INI = RUN / "config.ini"
+    DISPLAY = ":88" if channel == "live" else ":87"
 LOGIN_TIMEOUT = 150
 LIVE_2FA_TIMEOUT = 180
 WAITING_FOR_2FA = "waiting_for_2fa"
@@ -93,8 +118,20 @@ def locked(name, blocking=True):
 
 def configuration(read=True):
     settings = gateway_settings(ROOT)
-    return load_ibkr(ROOT, address=settings.get(GATEWAY_ADDRESS),
-                     restart_time=settings.get(AUTO_RESTART_TIME), read=read)
+    if CHANNEL is not None:
+        load_dual_channels(ROOT, read=True)
+        return load_ibkr(
+            ROOT,
+            restart_time=settings.get(AUTO_RESTART_TIME),
+            read=read,
+            channel=CHANNEL,
+        )
+    return load_ibkr(
+        ROOT,
+        address=settings.get(GATEWAY_ADDRESS),
+        restart_time=settings.get(AUTO_RESTART_TIME),
+        read=read,
+    )
 
 
 def property_value(value):
@@ -130,6 +167,8 @@ def verify_readonly(config):
 
 
 def settings_dir(config):
+    if CHANNEL is not None:
+        return DATA
     return DATA.with_name("ibgateway-live") if config.mode == "live" else DATA
 
 
@@ -164,7 +203,11 @@ def listeners(port=4002):
             listening_port = int(raw_port, 16)
             if fields[3] != "0A" or listening_port not in (4001, 4002):
                 continue
-            if listening_port != port or addr != "0100007F" or name != "tcp":
+            if addr != "0100007F" or name != "tcp":
+                raise GatewayError("unsafe_listener")
+            if listening_port != port:
+                if CHANNEL is not None:
+                    continue
                 raise GatewayError("unsafe_listener")
             result.append(addr)
     return bool(result)
@@ -536,7 +579,7 @@ def main(command):
                     raise GatewayError("reset_requires_attention_state")
                 print(json.dumps(state("stopped")))
         elif command == "status":
-            check_ibkr_secret(ROOT)
+            check_ibkr_secret(ROOT, channel=CHANNEL)
             print(json.dumps(read_state()))
         elif command == "check":
             config = configuration()
@@ -561,7 +604,7 @@ def main(command):
             configuration(read=False)
             startup()
         else:
-            print("Usage: ibgateway.sh {xvfb|run|check|status|reset}", file=sys.stderr)
+            print("Usage: ibgateway.sh [--channel paper|live] {xvfb|run|check|status|reset}", file=sys.stderr)
             return 2
     except BlockingIOError:
         print(json.dumps({"state": "already_running"}))
@@ -584,4 +627,8 @@ if __name__ == "__main__":
         sys.exit(0)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
-    sys.exit(main(sys.argv[1] if len(sys.argv) == 2 else ""))
+    argv = sys.argv[1:]
+    if len(argv) == 3 and argv[0] == "--channel" and argv[1] in ("paper", "live"):
+        select_channel(argv[1])
+        argv = argv[2:]
+    sys.exit(main(argv[0] if len(argv) == 1 else ""))

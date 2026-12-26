@@ -125,6 +125,13 @@ def main():
         ):
             if not (root / "fertile/scripts" / name).is_file():
                 raise ValueError(f"missing host console component: {name}")
+        if (
+            root / "fertile/scripts/host_strategy.py"
+        ).is_file() and b"host_subaccounts" in (
+            root / "fertile/scripts/host_strategy.py"
+        ).read_bytes():
+            if not (root / "fertile/scripts/host_subaccounts.py").is_file():
+                raise ValueError("missing host console component: host_subaccounts.py")
         for name in ("index.html", "setup.css", "setup.js", "requirements-sdk.txt"):
             if not (root / "fertile/deploy/setup" / name).is_file():
                 raise ValueError(f"missing host console resource: {name}")
@@ -138,6 +145,15 @@ def main():
                 raise ValueError(f"missing host console executable: {name}")
         if not (root / "finance/python/fertile_finance/runtime/live_execution.py").is_file():
             raise ValueError("missing dedicated execution module")
+    if b"finance-research-dispatcher" in declared:
+        for name in (
+            "fertile/scripts/production_research_dispatcher.py",
+            "finance/python/fertile_finance/runtime/research/colab_dispatcher.py",
+            "finance/python/fertile_finance/runtime/research/colab_reaper.py",
+            "finance/python/fertile_finance/runtime/research/policy_grant.py",
+        ):
+            if not (root / name).is_file():
+                raise ValueError(f"missing research dispatcher deployment file: {name}")
     if b"finance-options" in declared:
         worker = root / "finance/scripts/finance-options"
         if not worker.is_file() or not os.access(worker, os.X_OK):

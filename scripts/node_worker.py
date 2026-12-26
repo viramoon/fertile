@@ -88,8 +88,12 @@ def write_private(target, payload):
 
 
 def configure(role, data):
-    """Accept exported credentials and local per-request grants, never a remote grant."""
-    check(isinstance(data, dict) and data.keys() == {"drive", "grants"}, "setup_input")
+    """Accept exported credentials, local per-request grants, or one-time policy grants."""
+    check(
+        isinstance(data, dict)
+        and {"drive", "grants"} <= data.keys() <= {"drive", "grants", "policy_grant", "revoke_policy"},
+        "setup_input",
+    )
     with locked(role.home), tempfile.TemporaryDirectory(dir=role.home) as tmp:
         wait_idle(role)
         stage = Path(tmp)
@@ -120,23 +124,87 @@ def configure(role, data):
             check(role.transport() == ids, "drive_changed")
         supplied = data["grants"]
         check(isinstance(supplied, dict) and len(supplied) <= 64, "grant_inventory")
-        check(len(set(role.approvals()) | set(supplied)) <= 64, "grant_inventory")
+        check(len(set(role.manual_approvals()) | set(supplied)) <= 64, "grant_inventory")
         for key, text in supplied.items():
             check(KEY.fullmatch(key) and isinstance(text, str), "grant_digest")
             save(grants / (key + ".json"), decode(text))
             candidate.approve(key, ids)
+        policy_raw = data.get("policy_grant")
+        parsed_policy = None
+        if policy_raw is not None:
+            check(isinstance(policy_raw, str) and len(policy_raw) <= 65536, "grant_binding")
+            parsed_policy = decode(policy_raw)
+            check(isinstance(parsed_policy, dict), "grant_binding")
+        revoke_id = data.get("revoke_policy")
+        if revoke_id is not None:
+            check(isinstance(revoke_id, str) and 0 < len(revoke_id) <= 96, "missing_grant")
         if drive != role.drive:
             write_private(role.drive, read(drive))
         for key in supplied:
             save(role.grants / (key + ".json"), record(grants / (key + ".json")))
+        if parsed_policy is not None:
+            role.install_policy_grant(parsed_policy, ids)
+        if revoke_id is not None:
+            role.revoke_policy_grant(revoke_id)
+
+
+def _capabilities_available(role) -> bool:
+    return (role.library / "fertile_finance/runtime/research/gpu_capabilities.py").is_file()
+
+
+def probe_capabilities(role, *, run_selfcheck: bool = False) -> dict | None:
+    if not _capabilities_available(role):
+        return None
+    from importlib import import_module
+
+    lib_str = str(role.library)
+    if lib_str not in sys.path:
+        sys.path.insert(0, lib_str)
+    manual = role.manual_approvals()
+    grant_path = (role.grants / f"{manual[0]}.json") if manual else None
+    ledger_db = role.policy_ledger_db if role.policy_ledger_db.is_file() else None
+    with tempfile.TemporaryDirectory(prefix="node-cap-") as scratch:
+        scratch_dir = Path(scratch).resolve()
+        if run_selfcheck and (
+            role.library / "fertile_finance/runtime/research/node_selfcheck.py"
+        ).is_file():
+            sc_mod = import_module("fertile_finance.runtime.research.node_selfcheck")
+            suite = sc_mod.run_node_selfcheck(
+                scratch_dir,
+                node_id="research-node-24h",
+                grant_path=grant_path,
+                ledger_db_path=ledger_db,
+                publish_manifest_to_output=False,
+            )
+            check(suite.all_passed, "selfcheck_failed")
+            cap_dict = suite.capability_manifest.to_dict()
+        else:
+            gc_mod = import_module("fertile_finance.runtime.research.gpu_capabilities")
+            manifest = gc_mod.probe_gpu_capabilities(
+                scratch_dir,
+                node_id="research-node-24h",
+                grant_path=grant_path,
+                ledger_db_path=ledger_db,
+            )
+            cap_dict = manifest.to_dict()
+    return cap_dict
 
 
 def state(role):
     result = report(role)
+    caps = probe_capabilities(role, run_selfcheck=False)
     if not role.drive.exists():
-        return {"role": "worker", "status": "waiting_drive"}
+        base: dict[str, object] = {"role": "worker", "status": "waiting_drive"}
+        if caps is not None:
+            base["capabilities"] = caps
+        return base
     if not role.approvals():
-        return {"role": "worker", "status": "waiting_grant"}
+        base = {"role": "worker", "status": "waiting_grant"}
+        if caps is not None:
+            base["capabilities"] = caps
+        return base
+    if caps is not None:
+        result = {**result, "capabilities": caps}
     return result
 
 
@@ -187,10 +255,17 @@ def main(action, *args):
         from research_bridge import check_runtime
 
         check_runtime(role)
-        if action == "doctor" and role.drive.exists():
-            role.transport()
-            if role.approvals():
-                valid_grants(role, role.transport())
+        if action == "doctor":
+            if role.drive.exists():
+                role.transport()
+                if role.approvals():
+                    valid_grants(role, role.transport())
+            caps = probe_capabilities(role, run_selfcheck=True)
+            out = state(role)
+            if caps is not None:
+                out = {**out, "capabilities": caps}
+            print(json.dumps(out, sort_keys=True))
+            return
         print(json.dumps(state(role), sort_keys=True))
     else:
         raise Blocked("unsupported_action")

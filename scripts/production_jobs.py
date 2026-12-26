@@ -134,11 +134,145 @@ def macro(root):
         write(work / "events.json", encode(coverage("macro", repo.index(head), EVENTS)))
 
 
+def _rfc3339_utc_now() -> str:
+    return datetime.now(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def research_snapshot(root: Path) -> None:
+    from importlib import import_module
+    import time
+    from host_config import decode
+
+    snap_mod = import_module("fertile_finance.data_layer.research_drive_snapshot")
+    obj_mod = import_module("fertile_finance.core.object_ref")
+    LicensePolicy = obj_mod.LicensePolicy
+
+    work = private_dir(root / "run/production")
+    spec_path = root / "secrets/production/research-snapshot.json"
+    spec = decode(read(spec_path))
+    check(spec.get("schema") == "production-research-snapshot.v1")
+    snap_mod.ensure_sanitized_publisher_config(spec)
+
+    if "local_dev_dir" in spec and "local_holdout_dir" in spec:
+        dev_transport = snap_mod.LocalDirectoryTransport(Path(spec["local_dev_dir"]))
+        holdout_transport = snap_mod.LocalDirectoryTransport(Path(spec["local_holdout_dir"]))
+    else:
+        rclone_cfg = Path(spec["rclone_config"])
+        dev_transport = snap_mod.RcloneScopedDriveTransport(
+            spec["dev_remote"],
+            spec["dev_folder_id"],
+            rclone_config=rclone_cfg,
+        )
+        holdout_transport = snap_mod.RcloneScopedDriveTransport(
+            spec["holdout_remote"],
+            spec["holdout_folder_id"],
+            rclone_config=rclone_cfg,
+        )
+    snap_mod.assert_disjoint_targets(dev_transport, holdout_transport)
+
+    publisher = snap_mod.DriveResearchSnapshotPublisher(
+        dev_transport=dev_transport,
+        holdout_transport=holdout_transport,
+        state_dir=Path(spec["state_dir"]),
+        publisher_config=spec,
+    )
+
+    now_ns = time.time_ns()
+    default_cutoff_ns = int(spec.get("dev_cutoff_ns", max(1, now_ns - 30 * 86_400 * 10**9)))
+    ledger_dir = root / "data/market-radar"
+    sources = spec.get("sources", {})
+    check(isinstance(sources, dict))
+
+    watermarks_path = work / "research-snapshot-status.json"
+    watermarks: dict[str, str] = {}
+    if watermarks_path.exists():
+        loaded = decode(read(watermarks_path))
+        if isinstance(loaded.get("products"), dict):
+            watermarks.update(
+                {str(k): str(v) for k, v in loaded["products"].items() if isinstance(v, str)}
+            )
+
+    def _make_license(entry: dict) -> tuple[object, str]:
+        hosted = bool(entry.get("hosted_colab", False))
+        lic = LicensePolicy(
+            license_id=str(entry["license_id"]),
+            cross_device=bool(entry["cross_device"]),
+            hosted_colab=hosted,
+            display_allowed=bool(entry.get("display_allowed", True)),
+            derive_allowed=bool(entry.get("derive_allowed", True)),
+            expires_at_ns=int(entry["expires_at_ns"]),
+        )
+        target = "hosted_colab" if hosted else "research_node_cross_device"
+        return lic, target
+
+    if "ibkr" in sources and (ledger_dir / "minutes-v1.sqlite").is_file():
+        ib_lic, ib_target = _make_license(sources["ibkr"])
+        bars = snap_mod.extract_minutes_ledger_bars(ledger_dir / "minutes-v1.sqlite")
+        if bars:
+            publisher.publish_dataset(
+                kind="dataset_bars",
+                object_id="ibkr/us_equities_1m",
+                version="1.0.0",
+                source="ibkr",
+                license_policy=ib_lic,
+                dev_cutoff_ns=default_cutoff_ns,
+                rows=bars,
+                export_target=ib_target,
+                created_at_ns=now_ns,
+            )
+            watermarks["ibkr"] = _rfc3339_utc_now()
+
+    if "thetadata" in sources and (ledger_dir / "tape-v1.sqlite").is_file():
+        th_lic, th_target = _make_license(sources["thetadata"])
+        opt_rows = snap_mod.extract_options_ledger_rows(ledger_dir / "tape-v1.sqlite")
+        if opt_rows:
+            publisher.publish_dataset(
+                kind="dataset_options",
+                object_id="thetadata/options_prints",
+                version="1.0.0",
+                source="thetadata",
+                license_policy=th_lic,
+                dev_cutoff_ns=default_cutoff_ns,
+                rows=opt_rows,
+                export_target=th_target,
+                created_at_ns=now_ns,
+            )
+            watermarks["flow"] = _rfc3339_utc_now()
+            watermarks["theta"] = watermarks["flow"]
+
+    macro_cfg_path = root / "secrets/production/macro.json"
+    if "macro" in sources and macro_cfg_path.is_file():
+        MacroArchive = import_module("fertile_finance.data_layer.macro_archive").MacroArchive
+        m_arch = MacroArchive(macro_cfg_path)
+        if m_arch.resume("events").get("status") != "pending":
+            raw_events = list(m_arch.read("events", cutoff_ns=str(now_ns), visibility="public"))
+            macro_rows = snap_mod.extract_macro_archive_records(raw_events)
+            if macro_rows:
+                mc_lic, mc_target = _make_license(sources["macro"])
+                publisher.publish_dataset(
+                    kind="dataset_macro",
+                    object_id=f"macro/{sources['macro'].get('source', 'events')}",
+                    version="1.0.0",
+                    source=str(sources["macro"].get("source", "macro")),
+                    license_policy=mc_lic,
+                    dev_cutoff_ns=default_cutoff_ns,
+                    rows=macro_rows,
+                    export_target=mc_target,
+                    created_at_ns=now_ns,
+                )
+                watermarks["macro"] = _rfc3339_utc_now()
+
+    write(
+        watermarks_path,
+        encode({"products": watermarks, "updated_at": _rfc3339_utc_now()}),
+    )
+
+
 if __name__ == "__main__":
     try:
         os.umask(0o077)
         root = Path(os.environ["FERTILE_ROOT"])
         check(root.is_absolute() and root == root.resolve() and os.geteuid() != 0)
-        {"vx": contracts, "macro": macro}[sys.argv[1]](root)
+        {"vx": contracts, "macro": macro, "research-snapshot": research_snapshot}[sys.argv[1]](root)
     except Exception:
         sys.exit("production job unavailable")

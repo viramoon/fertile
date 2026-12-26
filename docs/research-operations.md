@@ -12,7 +12,9 @@
 | 宏观和财报，Finance `scripts/finance-macro` | `macro-config.v1` 区分来源。`macro.v1` 按来源、序列、指标、期间和事件版本保留原单位、空值和修订。公告号可对应多行。`available_ns` 是有证据的可见时刻，`recorded_ns` 是首次收录。`public` 受前者约束，`recorded` 同时受两者约束 | 种子只作核账和导入。核验每个流、双副本与外存检查点后才可使用。重放保留首次收录。按[归档恢复](https://github.com/viramoon/finance/blob/main/docs/macro-history.md)处理损坏。滚动日历、调查和事后回查不代表真实首报 |
 | 计划，Finance `research_plans/`、`core/study_request.py` | `Q/research-v2/requests.sqlite` 存确认过的计划和修订。`research.v2` 绑定 `daily-ridge-v1`。`research.v3` 以精确文本绑定模板、卡、成本、样本、冻结和输入。预览不创建请求 | API 和授权发布者共用受限收件箱。控制用原摘要和当前修订。登记未确认时先读回，不能重复换摘要。收件箱独立冷备 |
 | 投影与证据，Finance `runtime/research/` | `projection-grant.v1` 核准设计和输入。规范 JSONL 依 `(decision_ns, ref)` 严格递增。实验绑定计划、版本、输入、分片、选择和回执。`study-evidence.v2` 是日线证据，`event-evidence.v1` 是事件报告 | 开发、留出和最终报告分根。发布前核实许可，撤权后停发。评价者从 `report-<摘要>.json` 逐字节复核报告及其请求，再按请求、卡和来源反查。Web 只读批准的有限统计 |
-| 因子，Finance `runtime/research/factor_store.py` | `factor-review.v1` 记录定义、版本、状态和证据。`factor-publication.v1` 批准一次增量发布，绑定外存 head、旧摘要和逐项许可。读端 `S/factor-research/read-v1.json` | 审核者私有目录与 API 读目录分离。按[因子手册](https://github.com/viramoon/finance/blob/main/docs/factor-research.md)恢复同一代目录、外部 head 和报告，复核旧项后原子发布。撤权先隔离读服务 |
+| 因子，Finance `runtime/research/factor_store.py`、`domain/factor_dag.py` | `factor-review.v1` 记录定义、版本、状态和证据。`factor-publication.v1` 批准一次增量发布，绑定外存 head、旧摘要和逐项许可。读端 `S/factor-research/read-v1.json`。`factor_definition`、`factor_panel`、`factor_corr_matrix` 与 `model_artifact` 统一采用不可变 `ObjectRef`（`fertile://<kind>/<id>@<version>#sha256:<digest>`）与血缘信封 | 审核者私有目录与 API 读目录分离。按[因子手册](https://github.com/viramoon/finance/blob/main/docs/factor-research.md)恢复同一代目录、外部 head 和报告，复核旧项后原子发布。撤权先隔离读服务 |
+| Drive 研究快照与七类目录，Finance `data_layer/research_drive_snapshot.py`、`drive_library_migration.py` | `research-dataset-manifest.v1` 覆盖七大逻辑类别（行情、期权衍生品、宏观与财报事件、研究资料卡片、因子库、模型权重、历史实验与组合记录），强制精确 `Decimal` 与 PIT `first_available_ts_ns`，按时点与许可将 `dev` 与 `holdout` 分发至两个物理隔离 Drive 文件夹 | 生产机 `production_jobs.py research-snapshot` 独占增量发布，绝不写入 `catalog_key`；研究端仅持 `dev` 只读凭据按需拉取并逐分区校验 SHA-256。旧批次通过 `rehearse-migration` 在隔离目录验证后原子切换指针 |
+| `research.v4` 矩阵计划、策略授权与节点能力，Finance `core/study_v4.py`、`runtime/research/{policy_grant,gpu_capabilities,colab_dispatcher,colab_reaper}.py` | `research.v4` 声明四类矩阵任务、显存与 CU 预算和校验容差。`study-policy-grant.v1` 由 `PolicyGrantLedger` 持久扣减滚动额度并支持即时撤销。`gpu-capability-manifest.v1` 区分真实硬件探针 `hardware_verified` 与模拟/CPU 环境 `simulated_verification` | `finance-research-dispatcher` 与 24h 节点通过 `research-out` 上的短租约（`shard-lease.v1`）在 `colab new` 前完成读-验-写仲裁，24h 节点确定性优先；孤儿回收器按 `colab_sessions.sqlite` 清理泄漏的 `research-*` 会话且永不误杀既有非受管会话 |
 
 阅读快照上限 6 MiB、100 篇、100 表，每表最多 48 列、20,000 行，全库共 240,000 个数据单元格。导读、重复视图、空行与实际观测分别计数。按区域去重，超限时分选获准材料或留在研究存储。不得扩大上限或悄悄截断。
 
@@ -126,6 +128,7 @@ bash scripts/contract-diff.sh --check
 python3 -B tests/research_launcher_test.py
 python3 -I -B -S tests/research_calendar.py
 python3 -I -B scripts/research.py demo
+python3 -B tests/e2e_closed_loop_acceptance.py
 python3 -B tests/research_acceptance.py --release "$CANDIDATE" --browser
 python3 -I -B tests/research_service_acceptance.py --release "$CANDIDATE"
 ~~~

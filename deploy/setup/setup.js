@@ -9,7 +9,7 @@ const errors = {
   changed: "本机配置、快照或策略已变化，请刷新后重新核对。",
   gateway: "请先停止原网关，核对端口、账户采集和未结订单。",
   drive_config: "需专用 Drive 配置，含 root_folder_id、token 和刷新令牌。",
-  drive_folder: "配置盘、历史主目录、副本和策略库须分别使用不同的专用 Drive 文件夹。",
+  drive_folder: "配置盘、历史主目录、副本、策略库、研究 dev/holdout 及研究交换目录须分别使用不同的专用 Drive 文件夹。",
   production: "请检查生产机组件及采集设置。",
   archive_exists: "历史目录已有内容。请恢复原加密快照或导入旧版历史配置，勿为已有数据创建新密钥。",
   storage: "请核对缓存预算及挂载点。挂载点须位于 /mnt、/media 或 /srv，且服务用户可写。",
@@ -107,18 +107,22 @@ function renderCollection(s) {
   location.onchange();
   $("historyFolders").hidden=cfg.remote;
   $("historySaved").hidden=!cfg.remote;
+  $("researchFolders").hidden=!!cfg.research_folders;
+  $("researchSaved").hidden=!cfg.research_folders;
 }
 $("collectForm").onsubmit=event=>{
   event.preventDefault();
   run(async()=>{
     const data=new FormData($("collectForm"));
     const value=Object.fromEntries(data);
-    for(const key of ["ib","vx","archive_ib","archive_theta","news_text"]) value[key]=data.has(key);
+    for(const key of ["ib","vx","archive_ib","archive_theta","news_text","research_snapshot",
+      "ib_cross_device","ib_hosted_colab","theta_cross_device","theta_hosted_colab",
+      "macro_cross_device","macro_hosted_colab"]) value[key]=data.has(key);
     value.budget_gib=Number(value.budget_gib);
     value.indexes=data.getAll("indexes");
     value.cache=value.location==="mount"?value.cache.trim():value.location;
     delete value.location;
-    if((value.archive_ib||value.archive_theta||value.macro_source)&&!state.drive) throw new Error("drive_config");
+    if((value.archive_ib||value.archive_theta||value.macro_source||value.research_snapshot)&&!state.drive) throw new Error("drive_config");
     const history=$("legacyHistory").files[0], remotes=$("legacyRemotes").files[0];
     if(history||remotes) {
       if(!history||!remotes||history.size+remotes.size>60000) throw new Error("snapshot");

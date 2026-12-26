@@ -71,6 +71,23 @@ RESEARCH_MODULES = (
     "runtime/research/package.py",
     "runtime/research/worker.py",
 )
+RESEARCH_V4_MODULES = (
+    "core/object_ref.py",
+    "core/research_dataset.py",
+    "core/study_v4.py",
+    "data_layer/drive_library_migration.py",
+    "data_layer/research_drive_snapshot.py",
+    "domain/factor_dag.py",
+    "domain/matrix_factor_mining.py",
+    "runtime/research/agent_sdk.py",
+    "runtime/research/colab_bootstrap.py",
+    "runtime/research/colab_dispatcher.py",
+    "runtime/research/colab_reaper.py",
+    "runtime/research/gpu_capabilities.py",
+    "runtime/research/node_selfcheck.py",
+    "runtime/research/policy_grant.py",
+    "runtime/research/vram_scheduler.py",
+)
 RESEARCH_WHEELS = frozenset(
     {"apsw", "exchange-calendars", "pyarrow", "scipy", "statsmodels", "tzdata"}
 )
@@ -90,7 +107,11 @@ def verify_research_tools(root, *, checkout=None):
     """Check public files only. Never import or execute a candidate here."""
     declared = json.loads((root / "fertile/deploy/services.yaml").read_bytes())
     require(declared.get("research_tools") == RESEARCH_TOOLS, "invalid research tool inventory")
-    modules = (f"finance/python/fertile_finance/{name}" for name in RESEARCH_MODULES)
+    selected_modules = list(RESEARCH_MODULES)
+    dispatcher_script = root / "fertile/scripts/production_research_dispatcher.py"
+    if dispatcher_script.is_file():
+        selected_modules.extend(RESEARCH_V4_MODULES)
+    modules = (f"finance/python/fertile_finance/{name}" for name in selected_modules)
     for name in (*RESEARCH_TOOLS.values(), *modules):
         path = root / name
         require(

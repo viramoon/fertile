@@ -312,6 +312,21 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
         ready = f"ExecStartPost={command} ready {name}" if row.get("startup") == "postgres" else ""
         condition = f"ExecCondition={command} condition {name}"
         limits = row.get("limits", {})
+        sched_lines = []
+        if "nice" in row:
+            nice_val = row["nice"]
+            if type(nice_val) is not int or not -20 <= nice_val <= 19:
+                raise ValueError(f"{name}: invalid nice priority")
+            sched_lines.append(f"Nice={nice_val}")
+        if io_cls := row.get("io_scheduling_class"):
+            if io_cls not in ("idle", "best-effort", "realtime"):
+                raise ValueError(f"{name}: invalid io_scheduling_class")
+            sched_lines.append(f"IOSchedulingClass={io_cls}")
+        if "io_scheduling_priority" in row:
+            io_prio = row["io_scheduling_priority"]
+            if type(io_prio) is not int or not 0 <= io_prio <= 7:
+                raise ValueError(f"{name}: invalid io_scheduling_priority")
+            sched_lines.append(f"IOSchedulingPriority={io_prio}")
         units[service_unit(name)] = service.substitute(
             owner=marker,
             name=name,
@@ -328,6 +343,7 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
             nofile=limits.get("nofile", 1024),
             kill_mode="mixed" if name == "postgres" else "control-group",
             kill_signal="SIGINT" if name == "postgres" else "SIGTERM",
+            scheduling="\n".join(sched_lines),
         )
     units[TARGET] = target.substitute(owner=marker, units=" ".join(units))
     return units
@@ -715,6 +731,7 @@ def service_command(root, action, name):
             "finance-api",
             "finance-accounts",
             "finance-options",
+            "finance-research-dispatcher",
             "finance-strategy-sync",
             "web",
             "diagnostics",
@@ -722,7 +739,13 @@ def service_command(root, action, name):
             guards = installed_observation(root, unit, name)
             if (
                 radar
-                or name in {"finance-accounts", "finance-options", "diagnostics"}
+                or name
+                in {
+                    "finance-accounts",
+                    "finance-options",
+                    "finance-research-dispatcher",
+                    "diagnostics",
+                }
                 or guards.get("FERTILE_SYSTEMD_ACCOUNTS") == "1"
             ):
                 # Avoid invoking Web's database preparation on the incumbent.

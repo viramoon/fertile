@@ -492,7 +492,128 @@ class Profile:
             return {"research-out"}
         return set()
 
-    def approvals(self):
+    @property
+    def policy_ledger_dir(self) -> Path:
+        return self.home / "policy-ledger"
+
+    @property
+    def policy_ledger_db(self) -> Path:
+        return self.policy_ledger_dir / "policy_grants.sqlite"
+
+    @property
+    def derived_grants_dir(self) -> Path:
+        return self.policy_ledger_dir / "derived-grants"
+
+    def _policy_module(self):
+        from importlib import import_module
+
+        lib_str = str(self.library)
+        if lib_str not in sys.path:
+            sys.path.insert(0, lib_str)
+        return import_module("fertile_finance.runtime.research.policy_grant")
+
+    def install_policy_grant(
+        self, raw_policy: dict[str, Any], ids: list[str], *, now_ts: int | None = None
+    ) -> dict[str, Any]:
+        check(isinstance(raw_policy, dict), "grant_binding")
+        pol_mod = self._policy_module()
+        check(raw_policy.get("schema") == pol_mod.POLICY_GRANT_SCHEMA, "grant_binding")
+        try:
+            policy = pol_mod.PolicyGrantV1.from_dict(raw_policy)
+        except (ValueError, TypeError, PermissionError):
+            raise Blocked("grant_binding") from None
+        now = int(time.time()) if now_ts is None else now_ts
+        check(
+            [policy.input_folder, policy.output_folder] == ids,
+            "grant_binding",
+        )
+        purposes = ROLES[self.role] - ({"publish"} if self.observe_only else set())
+        check(
+            not policy.revoked
+            and policy.sole_evaluator is (self.role == "evaluator")
+            and purposes <= set(policy.allowed_purposes),
+            "grant_scope",
+        )
+        check(now < policy.expires_at <= 2**40, "grant_expired")
+        self.policy_ledger_dir.mkdir(mode=0o700, exist_ok=True)
+        private(self.policy_ledger_dir, directory=True)
+        self.derived_grants_dir.mkdir(mode=0o700, exist_ok=True)
+        private(self.derived_grants_dir, directory=True)
+        ledger = pol_mod.PolicyGrantLedger(self.policy_ledger_db)
+        try:
+            check(not ledger.is_policy_revoked(policy.policy_id), "grant_scope")
+            policy_key = ledger.register_policy(policy, now_ts=now)
+        finally:
+            ledger.close()
+        return {
+            "expires_at": policy.expires_at,
+            "policy_digest": policy_key,
+            "policy_id": policy.policy_id,
+        }
+
+    def revoke_policy_grant(self, policy_id: str, *, now_ts: int | None = None) -> None:
+        check(
+            isinstance(policy_id, str)
+            and bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", policy_id))
+            and self.policy_ledger_db.is_file(),
+            "missing_grant",
+        )
+        pol_mod = self._policy_module()
+        ledger = pol_mod.PolicyGrantLedger(self.policy_ledger_db)
+        try:
+            try:
+                ledger.revoke_policy(policy_id, now_ts=now_ts)
+            except PermissionError:
+                raise Blocked("missing_grant") from None
+            revoked_keys = [
+                str(r[0])
+                for r in ledger.db.execute(
+                    "SELECT request_key FROM derived_grants WHERE policy_id=?",
+                    (policy_id,),
+                ).fetchall()
+            ]
+        finally:
+            ledger.close()
+        if self.derived_grants_dir.is_dir():
+            for req_key in revoked_keys:
+                if KEY.fullmatch(req_key) and not (self.grants / f"{req_key}.json").exists():
+                    (self.derived_grants_dir / f"{req_key}.json").unlink(missing_ok=True)
+
+    def active_policy_grants(
+        self, ids: list[str] | None = None, *, now_ts: int | None = None
+    ) -> list[Any]:
+        if not self.policy_ledger_db.is_file():
+            return []
+        private(self.policy_ledger_dir, directory=True)
+        private(self.policy_ledger_db)
+        pol_mod = self._policy_module()
+        now = float(time.time()) if now_ts is None else float(now_ts)
+        purposes = ROLES[self.role] - ({"publish"} if self.observe_only else set())
+        active_list: list[Any] = []
+        ledger = pol_mod.PolicyGrantLedger(self.policy_ledger_db)
+        try:
+            rows = ledger.db.execute(
+                "SELECT canonical_json FROM policies WHERE revoked=0 ORDER BY policy_id ASC"
+            ).fetchall()
+        finally:
+            ledger.close()
+        for (raw_json,) in rows:
+            try:
+                policy = pol_mod.PolicyGrantV1.from_dict(decode(raw_json.encode("ascii")))
+            except Exception:
+                continue
+            if policy.revoked or not (now < policy.expires_at <= 2**40):
+                continue
+            if policy.sole_evaluator is not (self.role == "evaluator"):
+                continue
+            if not (purposes <= set(policy.allowed_purposes)):
+                continue
+            if ids is not None and [policy.input_folder, policy.output_folder] != ids:
+                continue
+            active_list.append(policy)
+        return active_list
+
+    def manual_approvals(self) -> list[str]:
         private(self.grants, directory=True)
         keys = []
         for file in self.grants.iterdir():
@@ -505,13 +626,39 @@ class Profile:
             keys.append(file.stem)
         return sorted(keys)
 
-    def approve(self, key, ids):
-        check(KEY.fullmatch(key), "grant_digest")
-        path = self.grants / (key + ".json")
-        try:
-            grant = record(path)
-        except FileNotFoundError:
-            raise Blocked("missing_grant") from None
+    def request_approvals(self) -> list[str]:
+        keys = set(self.manual_approvals())
+        if self.derived_grants_dir.is_dir() and self.policy_ledger_db.is_file():
+            private(self.derived_grants_dir, directory=True)
+            active_ids = {p.policy_id for p in self.active_policy_grants()}
+            if active_ids:
+                pol_mod = self._policy_module()
+                ledger = pol_mod.PolicyGrantLedger(self.policy_ledger_db)
+                try:
+                    valid_derived = {
+                        str(req_k)
+                        for (req_k, pol_id) in ledger.db.execute(
+                            "SELECT request_key, policy_id FROM derived_grants"
+                        ).fetchall()
+                        if str(pol_id) in active_ids
+                    }
+                finally:
+                    ledger.close()
+                for file in self.derived_grants_dir.iterdir():
+                    if file.name.startswith("."):
+                        continue
+                    if KEY.fullmatch(file.stem) and file.suffix == ".json" and file.stem in valid_derived:
+                        keys.add(file.stem)
+        return sorted(keys)
+
+    def approvals(self):
+        keys = set(self.request_approvals())
+        for policy in self.active_policy_grants():
+            keys.add(policy.key)
+        return sorted(keys)
+
+    def _validate_grant_v2_record(self, path: Path, key: str, ids: list[str]):
+        grant = record(path)
         check(
             set(grant) == GRANT_FIELDS
             and grant["schema"] == "study-grant.v2"
@@ -529,7 +676,8 @@ class Profile:
             and grant["redistribute"] is False
             and grant["sole_evaluator"] is (self.role == "evaluator")
             and type(grant["purposes"]) is list
-            and sorted(grant["purposes"]) == sorted(purposes),
+            and set(purposes) <= set(grant["purposes"])
+            and set(grant["purposes"]) <= (set(purposes) | {"gpu"}),
             "grant_scope",
         )
         check(
@@ -537,6 +685,63 @@ class Profile:
             "grant_expired",
         )
         return path, grant
+
+    def approve(self, key, ids):
+        check(KEY.fullmatch(key), "grant_digest")
+        manual_path = self.grants / (key + ".json")
+        if manual_path.exists():
+            grant = record(manual_path)
+            check(
+                set(grant) == GRANT_FIELDS
+                and grant["schema"] == "study-grant.v2"
+                and grant["request"] == key
+                and [grant["input"], grant["output"]] == ids
+                and KEY.fullmatch(grant["cohort"])
+                and (grant["snapshot"] == "synthetic" or KEY.fullmatch(grant["snapshot"])),
+                "grant_binding",
+            )
+            purposes = ROLES[self.role] - ({"publish"} if self.observe_only else set())
+            check(
+                grant["derive_non_display"] is True
+                and grant["cross_device"] is True
+                and grant["retain_outputs"] is True
+                and grant["redistribute"] is False
+                and grant["sole_evaluator"] is (self.role == "evaluator")
+                and type(grant["purposes"]) is list
+                and sorted(grant["purposes"]) == sorted(purposes),
+                "grant_scope",
+            )
+            check(
+                type(grant["expires_at"]) is int and time.time() < grant["expires_at"] <= 2**40,
+                "grant_expired",
+            )
+            return manual_path, grant
+
+        derived_path = self.derived_grants_dir / (key + ".json")
+        if derived_path.exists() and self.policy_ledger_db.is_file():
+            active_ids = {p.policy_id for p in self.active_policy_grants(ids)}
+            pol_mod = self._policy_module()
+            ledger = pol_mod.PolicyGrantLedger(self.policy_ledger_db)
+            try:
+                rows = ledger.db.execute(
+                    "SELECT policy_id FROM derived_grants WHERE request_key=?",
+                    (key,),
+                ).fetchall()
+            finally:
+                ledger.close()
+            if any(str(r[0]) in active_ids for r in rows):
+                return self._validate_grant_v2_record(derived_path, key, ids)
+
+        for policy in self.active_policy_grants(ids):
+            if policy.key == key:
+                return self.policy_ledger_db, {
+                    "expires_at": policy.expires_at,
+                    "input": policy.input_folder,
+                    "output": policy.output_folder,
+                    "policy_id": policy.policy_id,
+                    "schema": "study-policy-grant.v1",
+                }
+        raise Blocked("missing_grant")
 
 
 def initialize(args):

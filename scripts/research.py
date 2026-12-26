@@ -55,6 +55,59 @@ OPTIONS = {
     "check": {"manifest", "approval", "objects", "seats", "weekly", "previous"},
     "match": {"template", "binding", "proof", "report", "details", "data"},
 }
+AGENT_ROLES = frozenset({"read_only", "drive_inbox_only", "controller"})
+AGENT_TASK_TYPES = frozenset(
+    {
+        "factor_mining",
+        "factor_correlation",
+        "deep_learning_factor",
+        "factor_combination_search",
+    }
+)
+AGENT_GLOBAL_OPTIONS = frozenset({"workspace", "role", "policy-grant"})
+AGENT_SDK_OPTIONS: dict[str, set[str]] = {
+    "catalog": {
+        "category",
+        "kind",
+        "instrument",
+        "topic",
+        "review-state",
+        "limit",
+        "cursor",
+    },
+    "coverage": {"category", "kind", "limit", "cursor"},
+    "resolve": {"kind", "id", "version"},
+    "sample": {
+        "ref",
+        "kind",
+        "id",
+        "version",
+        "as-of-ns",
+        "columns",
+        "symbols",
+        "partition",
+        "limit",
+        "cursor",
+    },
+    "factors": {"id", "kind", "review-state", "limit", "cursor"},
+    "lineage": {"ref", "direction", "limit", "cursor"},
+    "capacity": {"now-ts"},
+    "template": {"task-type", "venue", "research-id", "request-id"},
+    "estimate": {"plan-file"},
+    "validate": {"plan-file", "submitter", "now-ts"},
+    "results": {"plan", "limit", "cursor"},
+    "submit": {"plan-file", "draft-id", "mode", "submitter", "now-ts"},
+    "track": {"plan", "limit", "cursor"},
+    "pause": {"plan", "reason"},
+    "resume": {"plan"},
+    "cancel": {"plan", "reason"},
+    "execute": {"plan", "backend", "now-ts"},
+    "reuse": {"upstream", "next-task", "research-id", "request-id", "output-file"},
+}
+MIGRATION_BOOL_FLAGS = frozenset({"dry-run", "verify", "switch-pointer", "rollback"})
+MIGRATION_VALUE_FLAGS = frozenset(
+    {"source-root", "stage-isolated", "staged-root", "release-id", "to-release"}
+)
 ENTRY = (
     "import runpy,sys;"
     "sys.path.insert(0,sys.argv.pop(1));"
@@ -67,9 +120,162 @@ offline evidence: paper drill | coverage drill | coverage check
 approved replay: --release DIR --mirror DIR paper compare ...
 synthetic comparison: benchmark [--details]
 approved package: preview ROOT | register ROOT | list ROOT | control ROOT | sync | coverage match
+agent sdk (--workspace DIR): catalog | coverage | resolve | sample | factors | lineage | capacity | template | estimate | validate | submit | track | pause | cancel | results | reuse
+migration rehearsal: rehearse-migration --source-root DIR [--dry-run | --stage-isolated DIR | --verify | --switch-pointer | --rollback]
 Opt-in role service: python3 -I -B scripts/research_service.py --help
 Documents and controls use standard input. Pass --help after a peer operation for its options.
 """
+
+
+def _require_clean_abs_path(value: str) -> None:
+    p = Path(value)
+    if not value or not p.is_absolute() or ".." in p.parts:
+        raise ValueError
+
+
+def _parse_agent_sdk_invocation(
+    args: list[str],
+) -> tuple[list[str], str] | None:
+    """Detect and strictly validate an Agent SDK invocation, normalizing global flags first."""
+    if not args:
+        return None
+    has_workspace = any(
+        w == "--workspace" or w.startswith("--workspace=") for w in args
+    )
+    first = args[0]
+    # Disambiguate `coverage` and `factors` when `--workspace` is omitted:
+    # legacy `coverage drill|check|match` and `factors --root=...` stay on their original paths.
+    if not has_workspace:
+        if first in ("coverage", "factors") or first not in AGENT_SDK_OPTIONS:
+            return None
+        if args[1:] not in (["--help"], ["-h"]):
+            raise ValueError
+
+    global_pairs: list[str] = []
+    seen_globals: set[str] = set()
+    subcmd: str | None = None
+    sub_tail: list[str] = []
+
+    idx = 0
+    while idx < len(args):
+        word = args[idx]
+        if not word.startswith("-"):
+            if subcmd is not None:
+                raise ValueError
+            if word not in AGENT_SDK_OPTIONS:
+                return None if not has_workspace else (_ for _ in ()).throw(ValueError())
+            subcmd = word
+            idx += 1
+            continue
+        if word in {"-h", "--help"}:
+            sub_tail.append(word)
+            idx += 1
+            continue
+        if not word.startswith("--"):
+            raise ValueError
+        raw_key, eq, val = word.partition("=")
+        key = raw_key.removeprefix("--")
+        if key in AGENT_GLOBAL_OPTIONS:
+            if key in seen_globals:
+                raise ValueError
+            seen_globals.add(key)
+            if not eq:
+                idx += 1
+                if idx >= len(args) or not args[idx] or args[idx].startswith("-"):
+                    raise ValueError
+                val = args[idx]
+            elif not val:
+                raise ValueError
+            if key in ("workspace", "policy-grant"):
+                _require_clean_abs_path(val)
+            elif key == "role" and val not in AGENT_ROLES:
+                raise ValueError
+            global_pairs.extend([f"--{key}", val])
+            idx += 1
+        else:
+            if subcmd is None:
+                raise ValueError
+            sub_tail.append(word)
+            if not eq and idx + 1 < len(args) and not args[idx + 1].startswith("-"):
+                sub_tail.append(args[idx + 1])
+                idx += 2
+            else:
+                idx += 1
+
+    if subcmd is None:
+        raise ValueError
+    if sub_tail in (["--help"], ["-h"]):
+        return [*global_pairs, subcmd, *sub_tail], subcmd
+    if "workspace" not in seen_globals:
+        raise ValueError
+
+    allowed = AGENT_SDK_OPTIONS[subcmd]
+    seen_sub: set[str] = set()
+    normalized_sub: list[str] = []
+    it = iter(sub_tail)
+    for word in it:
+        raw_key, eq, val = word.partition("=")
+        key = raw_key.removeprefix("--")
+        if not word.startswith("--") or key not in allowed:
+            raise ValueError
+        if key in seen_sub and key != "upstream":
+            raise ValueError
+        seen_sub.add(key)
+        if not eq:
+            val = next(it, "")
+        if not val or val.startswith("-"):
+            raise ValueError
+        if key in ("plan-file", "output-file"):
+            _require_clean_abs_path(val)
+        elif key in ("limit", "now-ts", "as-of-ns"):
+            if not re.fullmatch(r"[0-9]{1,20}", val):
+                raise ValueError
+        elif key in ("task-type", "next-task") and val not in AGENT_TASK_TYPES:
+            raise ValueError
+        elif key == "direction" and val not in {"forward", "reverse", "both"}:
+            raise ValueError
+        elif key == "mode" and val not in {"draft", "publish"}:
+            raise ValueError
+        normalized_sub.extend([f"--{key}", val])
+
+    return [*global_pairs, subcmd, *normalized_sub], subcmd
+
+
+def _parse_migration_flags(tail: list[str]) -> list[str]:
+    if tail in (["--help"], ["-h"]):
+        return list(tail)
+    if not tail:
+        raise ValueError
+    seen: set[str] = set()
+    normalized: list[str] = []
+    it = iter(tail)
+    for word in it:
+        raw_key, eq, val = word.partition("=")
+        key = raw_key.removeprefix("--")
+        if not word.startswith("--"):
+            raise ValueError
+        if key in MIGRATION_BOOL_FLAGS:
+            if eq or key in seen:
+                raise ValueError
+            seen.add(key)
+            normalized.append(f"--{key}")
+        elif key in MIGRATION_VALUE_FLAGS:
+            if key in seen and key != "source-root":
+                raise ValueError
+            seen.add(key)
+            if not eq:
+                val = next(it, "")
+            if not val or val.startswith("-"):
+                raise ValueError
+            if key in ("source-root", "stage-isolated", "staged-root"):
+                _require_clean_abs_path(val)
+            elif key in ("release-id", "to-release"):
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", val):
+                    raise ValueError
+            normalized.extend([f"--{key}", val])
+        else:
+            raise ValueError
+    return normalized
 
 
 def flags(operation: str, tail: list[str]) -> set[str]:
@@ -166,7 +372,6 @@ def command(args: list[str]) -> tuple[list[str], dict[str, str]]:
         args = args[2:]
     if not args:
         raise ValueError
-    op, *tail = args
     env = {
         "PATH": os.defpath,
         "LANG": "C.UTF-8",
@@ -174,12 +379,33 @@ def command(args: list[str]) -> tuple[list[str], dict[str, str]]:
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
     }
+    source = (bundle or Path(__file__).resolve().parents[1]) / "finance/python"
+    python = bundle / "runtime/venv/bin/python" if bundle else Path(sys.executable)
+
+    if args[0] == "rehearse-migration":
+        if mirror is not None or transport is not None:
+            raise ValueError
+        mig_args = _parse_migration_flags(args[1:])
+        mig_entry = "fertile_finance.data_layer.drive_library_migration"
+        if not (source / (mig_entry.replace(".", "/") + ".py")).is_file():
+            raise ValueError
+        return [str(python), "-I", "-B", "-c", ENTRY, str(source), mig_entry, *mig_args], env
+
+    agent_parsed = _parse_agent_sdk_invocation(args)
+    if agent_parsed is not None:
+        if mirror is not None or transport is not None:
+            raise ValueError
+        sdk_args, _ = agent_parsed
+        sdk_entry = "fertile_finance.runtime.research.agent_sdk"
+        if not (source / (sdk_entry.replace(".", "/") + ".py")).is_file():
+            raise ValueError
+        return [str(python), "-I", "-B", "-c", ENTRY, str(source), sdk_entry, *sdk_args], env
+
+    op, *tail = args
     if op in PLANS:
         if bundle is None or len(tail) != 1 or not Path(tail[0]).is_absolute():
             raise ValueError
         return [str(bundle / "bin/finance-api"), "research", op, *tail], env
-    source = (bundle or Path(__file__).resolve().parents[1]) / "finance/python"
-    python = bundle / "runtime/venv/bin/python" if bundle else Path(sys.executable)
     module = "distributed"
     if op == "benchmark":
         # The shared entry point always uses the same bounded synthetic matrix.
