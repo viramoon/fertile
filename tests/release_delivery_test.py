@@ -1422,6 +1422,61 @@ db.close()
             with self.assertRaisesRegex(ValueError, "research inbox changed"):
                 runtime.restore(tx, expected)
 
+    def test_replay_downgrade_requires_last_reviewed_upgrade_and_intact_data(self):
+        state = self.path / "state"
+        state.mkdir()
+        history = state / "history.json"
+        self.replace(trx, STATE=state, HISTORY=history)
+        prior = dict(
+            id="d" * 32, previous=trx.LEGACY, target=REV, backup="e" * 64,
+            web_data="f" * 64, result="accepted", new_schema=True, rollback=False,
+        )
+        history.write_text(json.dumps([prior]))
+        columns = ("id", "previous", "target", "backup", "web_data")
+        proof = {key: prior[key] for key in columns}
+        approval = state / f"reconciled-{prior['id']}.json"
+        ledger = [("20261213000000", "9" * 96), trx.AUDIT_MIGRATION]
+        self.replace(trx, schema=lambda sha: (ledger[0][0], []))
+        self.replace(host, trusted=lambda path: self.assertEqual(path, state))
+
+        def verify():
+            return trx.reviewed_snapshot(REV, trx.LEGACY, ledger)
+
+        with self.assertRaisesRegex(ValueError, "incompatible migration"):
+            verify()
+        approval.write_text(json.dumps(proof))
+        approval.chmod(0o600)
+        # Model only root ownership here. The guest exercises real root files.
+        original = Path.lstat
+
+        def owned(path):
+            info = original(path)
+            return type("Metadata", (), dict(
+                st_mode=info.st_mode, st_nlink=info.st_nlink, st_uid=0,
+                st_size=info.st_size, st_mtime=info.st_mtime,
+            ))()
+
+        with patch.object(Path, "lstat", owned), patch.object(host, "helper") as helper:
+            helper.return_value = prior["web_data"]
+            self.assertEqual(verify(), proof)
+            helper.assert_called_with("verify-archive", prior["id"], prior["backup"])
+            helper.return_value = "b" * 64
+            with self.assertRaisesRegex(ValueError, "incompatible migration"):
+                verify()
+            helper.return_value = prior["web_data"]
+            for change in ({"backup": "0"*64}, {"target": OLD}, {"id": "0"*32}):
+                approval.write_text(json.dumps(proof | change))
+                with self.assertRaisesRegex(ValueError, "incompatible migration"):
+                    verify()
+            approval.write_text(json.dumps(proof))
+            os.utime(approval, (1, 1))
+            with self.assertRaisesRegex(ValueError, "incompatible migration"):
+                verify()
+            os.utime(approval)
+            history.write_text(json.dumps([prior, prior | {"result": "recovered"}]))
+            with self.assertRaisesRegex(ValueError, "incompatible migration"):
+                verify()
+
     def test_incomplete_migration_and_runtime_mutation(self):
         folder = runtime.RELEASES / REV
         migration = folder / "web/migrations"

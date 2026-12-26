@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import time
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
@@ -281,6 +282,51 @@ def validate_schema(sha, applied, allow_new=False):
     return head != applied[-1][0]
 
 
+AUDIT_MIGRATION = (
+    "20261226000000",
+    "6d4bb7358e086de519c0a189689abcdaf9b88b0651d3103dfaf22317dace58f79a1871c7540a8fa6104119ffe044f5d0",
+)
+
+
+def reviewed_snapshot(active, target, applied):
+    """Only an explicitly reconciled replay upgrade can use a separate old cluster."""
+    blocked = "incompatible migration head, restore an isolated snapshot and reconcile"
+    require(target == LEGACY and len(applied) > 1 and applied[-1] == AUDIT_MIGRATION, blocked)
+    validate_schema(target, applied[:-1])
+    history = json.loads(HISTORY.read_bytes())
+    require(history, blocked)
+    prior = history[-1]
+    require(
+        prior["result"] == "accepted"
+        and prior["previous"] == target
+        and prior["target"] == active
+        and prior["new_schema"]
+        and not prior["rollback"]
+        and re.fullmatch(r"[a-f0-9]{32}", prior["id"])
+        and DIGEST.fullmatch(prior["backup"])
+        and DIGEST.fullmatch(prior.get("web_data", "")),
+        blocked,
+    )
+    expected = {key: prior[key] for key in ("id", "previous", "target", "backup", "web_data")}
+    host.trusted(STATE)
+    approval = STATE / f"reconciled-{prior['id']}.json"
+    require(os.path.lexists(approval), blocked)
+    info = approval.lstat()
+    require(
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == 0
+        and stat.S_IMODE(info.st_mode) == 0o600
+        and info.st_nlink == 1
+        and 0 <= time.time() - info.st_mtime <= 1800
+        and info.st_size <= 1024
+        and json.loads(approval.read_bytes()) == expected,
+        blocked,
+    )
+    require(host.helper("web-data", "audit", capture=True) == prior["web_data"], blocked)
+    host.helper("verify-archive", prior["id"], prior["backup"])
+    return expected
+
+
 def check_upgrade(previous, target, rollback):
     check_release_settings(host.ROOT, target)
     require(
@@ -295,6 +341,8 @@ def check_upgrade(previous, target, rollback):
     )
     applied = ledger()
     validate_schema(previous, applied)
+    if rollback and target == LEGACY and applied and applied[-1] == AUDIT_MIGRATION:
+        return reviewed_snapshot(previous, target, applied)
     return validate_schema(target, applied, allow_new=not rollback)
 
 
@@ -392,6 +440,16 @@ def activate(change):
     check_release_settings(host.ROOT, target)
     barrier(change, True)
     record(change, "switching")
+    if "isolated_restore" in change:
+        prior = change["isolated_restore"]
+        host.helper(
+            "restore-postgres",
+            prior["id"],
+            prior["backup"],
+            change["id"],
+            change["backup"],
+            prior["web_data"],
+        )
     host.helper("switch", target)
     install_units(target)
     record(change, "checking")
@@ -412,12 +470,12 @@ def apply(target, *, rollback=False):
         ready(target)
         host.launcher(controller(target))
         return
-    new_schema = False
+    migration = False
     if previous:
         adopt(previous)
         owned(previous)
         check_running(previous)
-        new_schema = check_upgrade(previous, target, rollback)
+        migration = check_upgrade(previous, target, rollback)
         # Reserve room for the stopped snapshot, an isolated restore and
         # additional writes. Recheck immediately before any writer is paused.
         required = int(host.helper("snapshot-size", capture=True))
@@ -434,9 +492,11 @@ def apply(target, *, rollback=False):
         "id": uuid.uuid4().hex,
         "previous": previous,
         "target": target,
-        "new_schema": new_schema,
+        "new_schema": bool(migration),
         "rollback": rollback,
     }
+    if isinstance(migration, dict):
+        change["isolated_restore"] = migration
     # Ledger and space checks may have taken time since compatibility preflight.
     check_release_settings(host.ROOT, target)
     record(change, "prepared")
@@ -445,6 +505,13 @@ def apply(target, *, rollback=False):
             record(change, "draining")
             systemctl("stop", "fertile-web.service", "fertile-finance-api.service")
             host.helper("drain", timeout=110)
+            if isinstance(migration, dict):
+                # The dry run is not an authorization. Revalidate under both
+                # operation locks after stopping the application writers.
+                require(check_upgrade(previous, target, rollback) == migration, "restore changed")
+            elif previous == LEGACY and migration and schema(target)[1][-1] == AUDIT_MIGRATION:
+                change["web_data"] = host.helper("web-data", "legacy", capture=True)
+                require(DIGEST.fullmatch(change["web_data"]), "invalid Web data fingerprint")
             record(change, "stopping")
             systemctl("stop", units.TARGET)
             record(change, "stopped")
