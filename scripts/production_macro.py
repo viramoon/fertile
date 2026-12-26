@@ -233,7 +233,7 @@ def _key(day, job):
 def weekly(root, now):
     """Build a local, credential-free review queue, even if Web is off."""
     day = now.astimezone(NY).date()
-    # Report the last completed Friday-to-Friday week, also after downtime.
+    # Report the last completed Saturday-to-Friday week, also after downtime.
     end = day - timedelta(days=(day.weekday() - 5) % 7)
     parent = private_dir(root / "macro-jobs")
     path = private_dir(parent / "report") / f"{end}.json"
@@ -271,7 +271,14 @@ def weekly(root, now):
             key = _key(when, _request(confirmed, "pre_release"))
             receipt = parent / "web" / key / "status.json"
             state = decode(read(receipt)) if receipt.exists() else {}
-            events.append(dict(slot=index, key=key, status=state.get("status", "missed")))
+            grant = confirmed.get("evidence") or {}
+            authorized = (
+                grant.get("enabled") is True
+                and TOKEN.fullmatch(grant.get("license", ""))
+                and date.fromisoformat(grant["until"]) >= when
+            )
+            status = state.get("status", "missed" if authorized else "unlicensed")
+            events.append(dict(slot=index, key=key, status=status))
         except (ValueError, KeyError, TypeError, OSError, ImportError, RuntimeError):
             events.append(dict(slot=index, status="unconfirmed"))
     write(
@@ -286,6 +293,11 @@ def _web(root, release, folder, events, now, run, env, session):
     day = now.astimezone(NY).date()
     for event in events:
         try:
+            # Calendar approval covers the clock only. The right to collect from
+            # this reviewed set of domains must also be current on every retry.
+            grant = event["evidence"]
+            check(grant["enabled"] is True and TOKEN.fullmatch(grant["license"]))
+            check(day <= date.fromisoformat(grant["until"]))
             event = _resolve(root, event, now)
             for window in due(event, now, session):
                 job = _request(event, window)
@@ -300,8 +312,8 @@ def _web(root, release, folder, events, now, run, env, session):
         if not request.exists():
             write(request, encode(job))
         check(read(request) == encode(job))
-        if out.exists():
-            continue
+        # A crash can leave a published file before the local success receipt.
+        # Let the Web ledger replay its cached result and verify the output.
         result = _execute(
             target,
             now,

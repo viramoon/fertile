@@ -33,6 +33,7 @@
     "calendar": "dates",
     "uid": "synthetic-uid",
     "allowed_domains": ["publisher.invalid"],
+    "evidence": {"enabled": false, "license": "reviewed-domains", "until": "2027-01-01"},
     "windows": ["pre_release", "pre_market", "after_close", "follow_up", "weekly"]
   }]
 }
@@ -45,6 +46,8 @@
 - 各来源以独立文件锁管理。启动前记尝试和冷却期。官方接口先写收件，再由下一轮 resume 发布。FRED 由自身的持久游标协调收件和双副本核验。异常时先复核回执和待发布批次，不要清除状态重跑。
 
 ## Web 专用交接
+
+每个事件的 evidence 单独登记允许收集和保存证据的域名组许可及美东到期日期。日历许可只用于确认时间。缺少有效证据许可时跳过该事件的 Web 请求，官方来源仍可独立采集。
 
 先完成[日历费率设置](../docs/configuration.md#外部日历)。仅在审批后开启 web。单独的 `secrets/web-macro.env` 每行一个 KEY=VALUE，不展开 shell。仅 Web 读取。写入与常驻服务相同的 DATABASE_URL、WEB_OPENAI_CALENDAR_KEY_FILE、WEB_OPENAI_CALENDAR_MODEL、WEB_OPENAI_CALENDAR_RESERVE_MICROUSD、WEB_OPENAI_RATE_CARD 和可选的 WEB_OPENAI_OTHER_RESERVED_MICROUSD，另设 WEB_MACRO_EVIDENCE_ENABLED=1。费率为单行 JSON，包含 model、valid_until、max_input_tokens、input_per_million_microusd、output_per_million_microusd 和 search_microusd。配置必须与批准的费率与限制匹配。
 

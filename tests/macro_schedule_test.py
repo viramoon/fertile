@@ -32,6 +32,7 @@ class Schedule(unittest.TestCase):
             unit="index",
             scheduled_at="2025-04-04T08:30:00-04:00",
             allowed_domains=["example.org"],
+            evidence=dict(enabled=True, license="local", until="2027-01-01"),
             source_ref="https://www.bea.gov/news/schedule",
             windows=["pre_release", "pre_market", "after_close", "follow_up", "weekly"],
         )
@@ -75,6 +76,15 @@ class Schedule(unittest.TestCase):
             run=self.run,
             session=lambda day: day.weekday() < 5,
         )
+
+    def test_web_does_not_inherit_public_calendar_rights(self):
+        self.cfg["web"] = True
+        self.event["evidence"]["until"] = "2025-04-03"
+        self.assertEqual(self.tick("web"), "waiting")
+        del self.event["evidence"]
+        self.assertEqual(self.tick("web"), "waiting")
+        self.run.assert_not_called()
+        self.assertEqual(self.tick(), "published")
 
     def test_denial_default_expiry_and_isolation(self):
         self.assertEqual(schedule(self.root), ())
