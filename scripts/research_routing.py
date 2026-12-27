@@ -142,9 +142,11 @@ def admitted_controller(
         )
         return HostedTarget(route, frozenset(sources))
 
-    def admission(task):
+    def admission(task, *, running=False):
         try:
             row = authority.status(bundle(task), now=api.clock(), target=target(task))
+            if running and row["state"] != "started":
+                return "unavailable"
             return "expired" if row["expired"] else row["control"]
         except Refused as exc:
             return "permission" if str(exc) == "hosted_use_mismatch" else "unavailable"
@@ -173,6 +175,37 @@ def admitted_controller(
             return pool.remote.store_file(name, data)
 
     data = ReviewedData()
+
+    class ReviewedMachine:
+        """Keep Finance's recovery path independent of approval, even after revocation."""
+
+        local = machine.local
+        recover = machine.recover
+
+        @property
+        def account(self):
+            return machine.account
+
+        @account.setter
+        def account(self, value):
+            machine.account = value
+
+        def run(self, task, name, manifest, payload, cancel, verify_result):
+            class LiveGrant:
+                def is_set(self):
+                    # The remote claim and idle check can both outlive the grant.
+                    # Finance checks this signal before allocation, uploads and exec.
+                    if stop.is_set() or admission(task, running=True) != "enabled":
+                        cancel.set()
+                    return cancel.is_set()
+
+                def wait(self, timeout):
+                    return cancel.wait(timeout) or self.is_set()
+
+            signal = LiveGrant()
+            if signal.is_set():
+                raise InterruptedError
+            return machine.run(task, name, manifest, payload, signal, verify_result)
 
     class AdmissionLedger(api.Ledger):
         def claim(self, task, name, body, now):
@@ -231,7 +264,7 @@ def admitted_controller(
         api.Pool(data, pool.sources),
         inbox,
         outbox,
-        machine,
+        ReviewedMachine(),
         health,
         stop,
     )

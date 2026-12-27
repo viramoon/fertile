@@ -3,11 +3,12 @@
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+import subprocess
 import sys
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO / p) for p in ("scripts", "finance/python", "finance/tests")]
@@ -18,6 +19,55 @@ import research_routing as routing  # noqa: E402
 import test_ingest_drive_colab as fixture  # noqa: E402
 from fertile_finance.runtime.research import drive_colab as api  # noqa: E402
 from fertile_finance.core.study_v4 import build_synthetic_v4_pair  # noqa: E402
+
+
+class StagedProjection(unittest.TestCase):
+    def test_real_node_archive_and_quarantined_revision(self):
+        import tempfile
+        import node_runtime
+
+        stage = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        node_runtime.source_files(stage, REPO)
+        library = stage / "release/finance/python"
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                """
+from decimal import Decimal
+from pathlib import Path
+import sys
+import unittest
+library = Path(sys.argv[1])
+sys.path[:0] = [str(library), sys.argv[2]]
+from fertile_finance.data_layer.research_drive_snapshot import extract_macro_archive_records
+if extract_macro_archive_records([]) != []:
+    raise ValueError("empty archive produced records")
+row = dict(event_id="first", series_id="demo", period="2026-11",
+           revision_seq=1, value="101.4", release_ts_ns=100)
+new = dict(row, event_id="next", revision_seq=2, value="203.1",
+           release_ts_ns=200, first_available_ts_ns=201, recorded_ts_ns=202)
+bad = dict(new, event_id="excluded", quarantined=True)
+rows = extract_macro_archive_records([row, new, bad])
+if [(r.event_id, r.value) for r in rows] != [("first", Decimal("101.4")), ("next", Decimal("203.1"))]:
+    raise ValueError("node projection lost a revision or included quarantine")
+# Use the pinned dual-replica archive fixtures, including their clock assertions.
+suite = unittest.defaultTestLoader.loadTestsFromName("test_macro_archive_projection")
+result = unittest.TextTestRunner().run(suite)
+if not result.testsRun or not result.wasSuccessful() or result.skipped:
+    raise ValueError("offline archive fixture failed")
+for name, module in sys.modules.copy().items():
+    if name.startswith("fertile_finance.") and getattr(module, "__file__", None):
+        if not Path(module.__file__).resolve().is_relative_to(library):
+            raise ImportError("Finance import outside staged package")
+""",
+                str(library),
+                str(REPO / "finance/tests"),
+            ],
+            check=True,
+        )
 
 
 class Recovery(unittest.TestCase):
@@ -384,6 +434,63 @@ class Routing(unittest.TestCase):
         self.assertEqual(self.status(), "released")
         self.assertNotIn("new", (self.f.root / "calls").read_text().splitlines())
         self.assertEqual(self.f.tasks.status(self.task.sha)["state"], "FAILED")
+
+    def test_revoke_during_claim_write_prevents_allocation_and_keeps_receipt(self):
+        self.publish()
+        controller = self.controller()
+        original = self.f.outbox.put
+
+        def revoke(name, body):
+            result = original(name, body)
+            if name.startswith("claim-"):
+                self.owner.control(self.req, "revoke", now=api.clock())
+            return result
+
+        self.f.outbox.put = revoke
+        self.f.sample()
+        try:
+            # Do not let the next poll hide the race between claim and machine start.
+            controller.discover()
+            (row,) = self.f.tasks.tasks()
+            controller.advance(self.task, row)
+        finally:
+            controller.close()
+        calls = (self.f.root / "calls").read_text().splitlines()
+        self.assertFalse({"new", "upload", "exec"} & set(calls))
+        self.assertEqual(self.status(), "released")
+        receipt = self.f.outbox.items[f"receipt-{self.task.sha}.json"]
+        self.assertEqual(api.document(receipt)["state"], "CANCELLED")
+        self.assertEqual(
+            self.owner.balance(now=api.clock()), a.Balance(2_000_000, 1_000_000, 0)
+        )
+
+    def test_revoke_during_allocation_prevents_upload_and_releases_once(self):
+        from fertile_finance.runtime.research import machine
+
+        self.publish()
+        controller = self.controller()
+        original = machine._colab
+
+        def revoke(local, command, *args, **kwargs):
+            result = original(local, command, *args, **kwargs)
+            if command == "new":
+                self.owner.control(self.req, "revoke", now=api.clock())
+            return result
+
+        self.f.sample()
+        with patch.object(machine, "_colab", revoke):
+            try:
+                controller.discover()
+                (row,) = self.f.tasks.tasks()
+                controller.advance(self.task, row)
+            finally:
+                controller.close()
+        calls = (self.f.root / "calls").read_text().splitlines()
+        self.assertEqual((calls.count("new"), calls.count("stop")), (1, 1))
+        self.assertFalse({"upload", "exec"} & set(calls))
+        self.assertIsNone(self.f.tasks.active())
+        self.assertEqual(self.status(), "released")
+        self.assertEqual(self.f.tasks.status(self.task.sha)["state"], "CANCELLED")
 
     def test_drive_cancellation_while_paused_is_terminal(self):
         self.publish()

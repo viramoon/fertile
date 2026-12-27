@@ -2,6 +2,20 @@
 
 从[四仓地图](agent-map.md)选入口，按[数据字典](research-operations.md)核对数据版本、使用目的和故障类型。先跑合成例子，再为每条实际输入核对展示、派生、跨机、留出和保存授权。研究结论不会更改历史卡、审批状态或交易权限。
 
+## 研究任务入口
+
+先确认安装的总仓提交和 Finance 锁定版本。以下按本仓锁定的 Finance `45b776a0` 说明。只有获准的发布者能投递，Web 和前端只读研究进度。各入口使用独立目录、授权和执行证据，登记统一准入账本也不会代为投递或开通算力。
+
+| 来源和入口 | 谁执行、如何授权 | 如何确认结果与释放 |
+| --- | --- | --- |
+| [Drive 任务包](#drive-研究任务) `colab-task.v1` | 发布者提交清单和载荷到专用 `research-in`。生产机在 8091 开启 `drive_colab_enabled` 并核准 `approved_research_data`、各源托管用途和研究账号。协调器按来源补数，按清单的 `colab.hardware` 申请资源 | 在 `research-out` 按清单摘要核对认领、输出和终态回执。确认专属会话释放，另以独立计量结算。回执本身不证明研究结论 |
+| Agent SDK 的 `research.v4` 计划 | `scripts/research.py --workspace … --role controller submit --mode publish --plan-file …` 写入本地工作区。默认 `local_worker` 和显式 `hosted_colab` 都需要另行执行或投递，按计划、数据许可和预算核准 | `published` 表示**已登记到本地队列**。用 `track` 对照 `inbox/drafts/`、`catalog/object_catalog.v1.json` 和 `queue/plans_queue.v1.json`。没有收件箱读回、分片及结果清单时，分别标记投递未确认、未计算、未核验 |
+| [生产机隔离调度器](configuration.md#研究快照和生产机调度器) 的 `research.v4` 托管计划 | 独立开关 `FERTILE_ENABLE_RESEARCH_DISPATCHER`，读取专用 `research-in/plans/`、策略许可及设备上限。当前版本缺少获准程序，保留检查和已有会话回收，新派单在预留和申请前阻断 | 查看 `held_reasons`、`colab_sessions.sqlite` 和 `run/research-dispatcher/dispatcher-status.json`。策略允许的档位不证明实时库存。研究页另读算力快照，缺少该快照时库存未知 |
+| 原有 `research.v2`、`research.v3` 常驻任务 | 只沿用原交换区、工作节点和原任务锁。按[旧任务控制](research-acceptance.md)查询、暂停或取消，原发布侧用 `sync --stops-only` 传播 | 按原请求摘要核对控制修订、远端确认和核验回执。未确认前保留原账本，不转为代码包或重新派发 |
+| Finance 旧版单会话 `research_runner.py` | `daily-ridge-v1` 控制端按计划选择设备，默认 CPU。只有 `run` 同时指定 `--allow-colab` 和 `--colab-account` 才可申请托管资源。真实快照另需 `--grant`，按原尝试次数和时长控制 | 用 `status` 查尝试及待处理记录，用 `verify` 独立复算。按[锁定版手册](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/docs/colab-research.md#旧控制端的-cli-启动和释放)核对释放 |
+
+先从下方的本地 `demo` 验证流程。判断真实运行时，依次核对收件箱读回、唯一认领、实际执行地点与输入、有效观测、独立核验和会话释放。只写元数据、空分片、远端校验成功及主机回退均不能证明远端已计算。遇到阻断，按[准入和回退说明](research-acceptance.md)保留证据并核实余量。
+
 ## 先选主机
 
 | 场景 | 入口和完成条件 |
@@ -67,7 +81,7 @@ sequenceDiagram
 
 先核对[协议路由、旧任务控制和准入](research-acceptance.md)。启用统一账本后必须取得本机独立授权。V1 在访问研究池前对照研究账号、三个 Drive 目录及每个请求来源的托管批准。没有额外托管权利的 IBKR 资料留在本人获准的本地环境。未完成的能力单独关闭，合成结果不参与排名。
 
-新任务只从 Google Drive 的 `research-in` 投递。Web 与前端在新流程中只读进度。生产机先[配置目录、授权与负载信号](configuration.md#生产机-drive-研究调度)。未找到 Finance 协调器时显示 `waiting`，不会启动 Colab，原有行情采集、宏观导入和加密归档继续工作。
+新的 `colab-task.v1` 代码包只从 Google Drive 的专用 `research-in` 投递。Web 与前端在新流程中只读进度。生产机先[配置目录、授权与负载信号](configuration.md#生产机-drive-研究调度)。未找到 Finance 协调器时显示 `waiting`，不会启动 Colab，原有行情采集、宏观导入和加密归档继续工作。
 
 1. 上游发布不可变任务包。清单声明任务身份、所需来源、标的、交易日、频率、Colab 硬件与超时。研究载荷只在专用云端执行。只由一台生产机消费该入口。Finance 在本地持锁并按清单摘要、任务身份核对进度，重启先对账，同名异内容记冲突。
 2. Finance 按 XNYS 交易日核对 `research-data`。已校验的云端分区直接复用。缺云端分区时，先查双副本 History 和本机分钟或期权账本。已有数据只补归档、导出和回读，无需再次请求供应商。行情价格、数量和成交量保留精确十进制，真实稀疏或无成交记录不补零。研究清洗、有效性判定和实验切分由外部研究端负责。
