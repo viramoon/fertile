@@ -240,7 +240,7 @@ function confirmSensitive() {
     dialog.showModal();
   });
 }
-const sensitive = new Set(["ibkr","ibkr-channel","theta","production","drive","library","restore","remove-credential"]);
+const sensitive = new Set(["ibkr","ibkr-channel","databento","theta","production","drive","library","restore","remove-credential"]);
 async function request(action,args={},auth=session,signal) {
   const payload={action,args,revision:state?.revision ?? ""};
   if(viaWeb) {

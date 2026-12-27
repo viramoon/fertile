@@ -20,6 +20,7 @@ SENSITIVE = {
     "ibkr",
     "ibkr-channel",
     "theta",
+    "databento",
     "production",
     "drive",
     "library",
@@ -28,6 +29,7 @@ SENSITIVE = {
 }
 ALLOWED = SENSITIVE | {
     "status",
+    "market-availability",
     "list",
     "backup",
     "preview",
@@ -81,6 +83,9 @@ def remove_credential(app, args):
         strategy.subaccounts.disarm_channel(target)
         app.channel_probes.pop(target, None)
         unlink_secret(cfg.directory / CHANNEL_SECRETS[target])
+    elif target == "databento":
+        check(not settings.get("databento", False), "busy")
+        unlink_secret(cfg.directory / "databento-key")
     elif target == "theta":
         check(settings["theta"] == "off", "busy")
         unlink_secret(cfg.theta)
