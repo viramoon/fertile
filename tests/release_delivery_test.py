@@ -1471,8 +1471,8 @@ db.close()
         self.replace(trx, schema=lambda sha: (ledger[0][0], []))
         self.replace(host, trusted=lambda path: self.assertEqual(path, state))
 
-        def verify():
-            return trx.reviewed_snapshot(REV, trx.LEGACY, ledger)
+        def verify(applied=ledger):
+            return trx.reviewed_snapshot(REV, trx.LEGACY, applied)
 
         with self.assertRaisesRegex(ValueError, "incompatible migration"):
             verify()
@@ -1492,10 +1492,27 @@ db.close()
             helper.return_value = prior["web_data"]
             self.assertEqual(verify(), proof)
             helper.assert_called_with("verify-archive", prior["id"], prior["backup"])
+            macro = ledger + [trx.MACRO_MIGRATION]
+            self.assertEqual(verify(macro), proof | {"layout": "macro"})
+            helper.assert_any_call("web-data", "macro", capture=True)
+            for invalid in (
+                [ledger[0], trx.MACRO_MIGRATION],
+                ledger + [(trx.MACRO_MIGRATION[0], "0" * 96)],
+                [ledger[0], (trx.AUDIT_MIGRATION[0], "0" * 96), trx.MACRO_MIGRATION],
+                ledger + [("20261226003000", "1" * 96), trx.MACRO_MIGRATION],
+                macro + [("20261227000000", "2" * 96)],
+            ):
+                with self.subTest(applied=invalid), self.assertRaisesRegex(ValueError, "incompatible migration"):
+                    verify(invalid)
             helper.return_value = "b" * 64
             with self.assertRaisesRegex(ValueError, "incompatible migration"):
                 verify()
+            with self.assertRaisesRegex(ValueError, "incompatible migration"):
+                verify(macro)
             helper.return_value = prior["web_data"]
+            approval.write_text(json.dumps(proof | {"layout": "audit"}))
+            with self.assertRaisesRegex(ValueError, "incompatible migration"):
+                verify(macro)
             for change in ({"backup": "0"*64}, {"target": OLD}, {"id": "0"*32}):
                 approval.write_text(json.dumps(proof | change))
                 with self.assertRaisesRegex(ValueError, "incompatible migration"):
@@ -1504,10 +1521,55 @@ db.close()
             os.utime(approval, (1, 1))
             with self.assertRaisesRegex(ValueError, "incompatible migration"):
                 verify()
+            with self.assertRaisesRegex(ValueError, "incompatible migration"):
+                verify(macro)
             os.utime(approval)
             history.write_text(json.dumps([prior, prior | {"result": "recovered"}]))
             with self.assertRaisesRegex(ValueError, "incompatible migration"):
                 verify()
+
+    def test_replay_checks_macro_before_excluding_only_the_empty_new_table(self):
+        with (
+            patch.object(runtime, "settings", return_value={}),
+            patch.object(runtime.subprocess, "check_output", return_value=b"f") as probe,
+            patch.object(runtime.subprocess, "Popen") as dump,
+        ):
+            with self.assertRaisesRegex(ValueError, "reconcile manually"):
+                runtime.web_data("macro")
+            dump.assert_not_called()
+            query = probe.call_args.args[0][-1]
+            self.assertIn("NOT EXISTS (SELECT FROM app.macro_evidence)", query)
+            self.assertIn("NOT EXISTS (SELECT FROM app.subaccount_execution_audit)", query)
+            self.assertIn("NOT (SELECT is_called FROM app.subaccount_execution_audit_audit_id_seq)", query)
+            probe.return_value = b"t"
+            for layout in ("legacy", "audit", "macro"):
+                with self.subTest(layout=layout):
+                    process = dump.return_value.__enter__.return_value
+                    process.stdout = BytesIO(b"budget")
+                    process.wait.return_value = 0
+                    self.assertEqual(runtime.web_data(layout), hashlib.sha256(b"budget").hexdigest())
+                    args = dump.call_args.args[0]
+                    self.assertEqual("--exclude-table=app.macro_evidence" in args, layout == "macro")
+                    self.assertNotIn("--exclude-table=app.market_calendar_budget", args)
+
+    def test_replay_rechecks_both_stopped_clusters_before_switching(self):
+        old, new = "1" * 32, "2" * 32
+        before, after = runtime.snapshot(old), runtime.snapshot(new)
+        args = (old, "a" * 64, new, "b" * 64, "c" * 64)
+        with (
+            patch.object(runtime, "verify_archive", side_effect=[before, after]),
+            patch.object(runtime, "cold_web_data", side_effect=[args[-1], "d" * 64]) as cold,
+            patch.object(runtime, "guard_data") as switch,
+        ):
+            with self.assertRaisesRegex(ValueError, "unknown rollback layout"):
+                runtime.restore_postgres(*args, "legacy")
+            with self.assertRaisesRegex(ValueError, "stopped PostgreSQL snapshots differ"):
+                runtime.restore_postgres(*args, "macro")
+            self.assertEqual(
+                [call.args for call in cold.call_args_list],
+                [(before, "legacy"), (after, "macro")],
+            )
+            switch.assert_not_called()
 
     def test_incomplete_migration_and_runtime_mutation(self):
         folder = runtime.RELEASES / REV

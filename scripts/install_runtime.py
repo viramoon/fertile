@@ -926,7 +926,7 @@ def copy_backup(name, verify, inbox):
 
 def web_data(mode, socket=None):
     """Compare replay business rows, large objects and sequence state, never export a dump."""
-    require(mode in ("legacy", "audit"), "unknown Web data layout")
+    require(mode in ("legacy", "audit", "macro"), "unknown Web data layout")
     port = str(int(settings().get("FERTILE_POSTGRES_PORT", 5432)))
     env_path = ACTIVE / "runtime/env.sh"
     env_path = env_path if env_path.exists() else ROOT / "env.sh"
@@ -936,17 +936,22 @@ def web_data(mode, socket=None):
         "SELECT NOT EXISTS (SELECT FROM pg_database WHERE datname NOT IN "
         "('web','postgres','template0','template1'))"
     )
-    if mode == "audit":
+    if mode in ("audit", "macro"):
         query += (
             " AND NOT EXISTS (SELECT FROM app.subaccount_execution_audit)"
             " AND NOT (SELECT is_called FROM app.subaccount_execution_audit_audit_id_seq)"
         )
+    if mode == "macro":
+        # A pending attempt is already evidence even when its candidates are NULL.
+        query += " AND NOT EXISTS (SELECT FROM app.macro_evidence)"
+    else:
+        query += " AND to_regclass('app.macro_evidence') IS NULL"
     require(
         subprocess.check_output(
             [*prefix, "psql", *connection, "-XAt", "-v", "ON_ERROR_STOP=1", "-c", query]
         ).strip()
         == b"t",
-        "additional database or audit activity, reconcile manually",
+        "additional database, audit or macro evidence activity, reconcile manually",
     )
     # Both toolchains use PostgreSQL 17.12. Pin only the random psql wrapper
     # for repeatable comparison. The stream is hashed, never saved or executed.
@@ -960,6 +965,10 @@ def web_data(mode, socket=None):
         "--exclude-table=app.subaccount_execution_audit",
         "--exclude-table=app.subaccount_execution_audit_audit_id_seq",
     ]
+    if mode == "macro":
+        # Only the empty new table has no pre-upgrade equivalent. The shared
+        # calendar budget must remain in both the online and stopped comparisons.
+        command.append("--exclude-table=app.macro_evidence")
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as dump:
         assert dump.stdout is not None
         result = hashlib.sha256()
@@ -1017,8 +1026,9 @@ def verify_archive(name, expected):
     return pg
 
 
-def restore_postgres(old, old_digest, transition, current_digest, approved_data):
+def restore_postgres(old, old_digest, transition, current_digest, approved_data, layout="audit"):
     """Promote a checked copy. No old process opens the migrated PostgreSQL files."""
+    require(layout in ("audit", "macro"), "unknown rollback layout")
     ensure_clear(drained=True)
     require(old != transition, "refusing to overwrite the migration snapshot")
     source = verify_archive(old, old_digest)
@@ -1030,7 +1040,7 @@ def restore_postgres(old, old_digest, transition, current_digest, approved_data)
     kept = folder / "migrated-postgres"
     require(not os.path.lexists(kept) and not os.path.lexists(staged), "restore already staged")
     require(
-        cold_web_data(source, "legacy") == approved_data == cold_web_data(saved, "audit"),
+        cold_web_data(source, "legacy") == approved_data == cold_web_data(saved, layout),
         "stopped PostgreSQL snapshots differ, reconcile manually",
     )
     with guard_data(data) as verify:

@@ -119,18 +119,41 @@ def reconcile_replay(host, trx, target):
     upgrade = json.loads(trx.HISTORY.read_bytes())[-1]
     assert upgrade["previous"] == OLD and upgrade["target"] == target
     assert upgrade["new_schema"] and upgrade["result"] == "accepted"
-    assert trx.ledger()[-1] == trx.AUDIT_MIGRATION
+    assert trx.ledger()[-2:] == [trx.AUDIT_MIGRATION, trx.MACRO_MIGRATION]
     assert sql(host, "SELECT count(*) FROM app.subaccount_execution_audit") == "0"
+    assert sql(host, "SELECT is_called FROM app.subaccount_execution_audit_audit_id_seq") == "f"
+    assert sql(host, "SELECT count(*) FROM app.macro_evidence") == "0"
     denied = expect_failure(CLI, "rollback", "--dry-run", "--commit", OLD)
     assert "incompatible migration head" in denied.stderr
     denied = expect_failure(CLI, "rollback", "--commit", OLD)
     assert "incompatible migration head" in denied.stderr
     check(host, trx, target)
-    assert host.helper("web-data", "audit", capture=True) == upgrade["web_data"]
+    assert host.helper("web-data", "macro", capture=True) == upgrade["web_data"]
     host.helper("verify-archive", upgrade["id"], upgrade["backup"])
     # Only this disposable, offline fixture has no external writers or orders.
     approval = {k: upgrade[k] for k in ("id", "previous", "target", "backup", "web_data")}
     host.save(trx.STATE / f"reconciled-{upgrade['id']}.json", approval, 0o600)
+    # Even an unfinished request with no candidates, or just a changed shared
+    # reservation, invalidates the operator's previous reconciliation.
+    sql(
+        host,
+        "INSERT INTO app.macro_evidence(snapshot_id, request_sha256, retry_after) "
+        "VALUES (repeat('a',64), repeat('b',64), now())",
+    )
+    denied = expect_failure(CLI, "rollback", "--dry-run", "--commit", OLD)
+    assert "macro evidence activity" in denied.stderr
+    assert trx.current() == target and not trx.PENDING.exists()
+    sql(host, "DELETE FROM app.macro_evidence WHERE snapshot_id = repeat('a',64)")
+    sql(
+        host,
+        "INSERT INTO app.market_calendar_budget(month_start, reserved_microusd) "
+        "VALUES ('2098-01-01', 1)",
+    )
+    denied = expect_failure(CLI, "rollback", "--dry-run", "--commit", OLD)
+    assert "incompatible migration head" in denied.stderr
+    assert trx.current() == target and not trx.PENDING.exists()
+    sql(host, "DELETE FROM app.market_calendar_budget WHERE month_start = '2098-01-01'")
+    assert host.helper("web-data", "macro", capture=True) == upgrade["web_data"]
     sql(host, "INSERT INTO public.fertile_drill VALUES (8, 'pending')")
     denied = expect_failure(CLI, "rollback", "--dry-run", "--commit", OLD)
     assert "incompatible migration head" in denied.stderr
@@ -142,9 +165,11 @@ def check_restored_cluster(host, trx):
     rollback = json.loads(trx.HISTORY.read_bytes())[-1]
     assert rollback["rollback"] and rollback["result"] == "accepted"
     assert rollback["isolated_restore"]["previous"] == OLD
+    assert rollback["isolated_restore"]["layout"] == "macro"
     kept = host.ROOT / "backups" / ("upgrade-" + rollback["id"]) / "migrated-postgres"
     assert (kept / "PG_VERSION").is_file() and not (kept / "postmaster.pid").exists()
     assert sql(host, "SELECT to_regclass('app.subaccount_execution_audit') IS NULL") == "t"
+    assert sql(host, "SELECT to_regclass('app.macro_evidence') IS NULL") == "t"
     assert trx.ledger()[-1][0] == "20261213000000"
     print("PASS isolated pre-migration cluster and retained migrated data", flush=True)
 
