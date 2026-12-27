@@ -15,6 +15,7 @@ from host_drive import folder_id
 from ibkr_config import load_ibkr
 from production_backfill import Backfill, LIFETIME
 from production_jobs import colab_environment, has_coordinator
+import production_market as market
 import production_policy as policy
 import production_macro
 from production_status import observe, query
@@ -143,6 +144,8 @@ class Production:
         self.thread = threading.Thread(target=self.loop, name="production", daemon=True)
         self.generation = None
         self.last_radar = None
+        self.source_states = {}
+        self.market_day = None
         self.refresh = 0
         self.detail: dict = {}
         self.errors = set()
@@ -151,7 +154,8 @@ class Production:
         if self.manual:
             return {"manual": True}
         try:
-            result = policy.summary(self.config)
+            result: dict = policy.summary(self.config)
+            result["source_states"] = dict(self.source_states)
             if not self.config.production.exists():
                 for key, value in self.existing_licenses():
                     result[key] = value
@@ -227,6 +231,7 @@ class Production:
             self.thread.join(timeout=RELEASE_GRACE + 10)
 
     def changed(self):
+        self.source_states = {}
         self.dirty.set()
 
     def collect_ib(self):
@@ -358,6 +363,11 @@ class Production:
             return "waiting"
         path = private / "radar.json"
         env = dict(self.market_environment(cfg), FINANCE_MARKET_RADAR_FILE=str(path))
+        # Only the supervisor owns the EQUS writer, including on a database-only host.
+        # A default credential file in the radar directory must not start another writer.
+        disabled = private / "no-embedded-equity-writer"
+        check(not os.path.lexists(disabled), "unsafe")
+        env["FINANCE_DATABENTO_FILE"] = str(disabled)
         if "ib" in settings:
             if connection is None or not connection.allowed_account:
                 raise ValueError("missing collection account")
@@ -444,7 +454,9 @@ class Production:
         self.gateway_installed = self.done("install-gateway")
         if self.gateway_installed:
             states["gateway"] = self.gateway_status
-        ib = cfg["ib"] and self.config.ib.exists()
+        equities = market.schedule(self, cfg, private)
+        old_ib = cfg["ib"] and cfg["references_only"] and not market.supported(self.release)
+        ib = cfg["ib"] and self.config.ib.exists() and not old_ib
         theta = cfg["theta"] != "off" and self.config.theta.exists()
         if self.done("install-terminal"):
             states["terminal"] = "unconfigured"
@@ -665,6 +677,13 @@ class Production:
                     states["options"] = result
         for key in self.errors:
             states[key] = "attention"
+        if old_ib:
+            states["ibkr"] = "attention"
+        self.source_states = {
+            "ib": "version" if old_ib else states["ibkr"],
+            "theta": states["theta"],
+            "databento": equities,
+        }
         states["research"] = self.research(cfg, cache, jobs, states)
         return states
 
@@ -679,6 +698,14 @@ class Production:
                 generation[name] = (info.st_ino, info.st_ctime_ns)
             except FileNotFoundError:
                 generation[name] = None
+        today = market.market_day()
+        if self.generation is not None and self.market_day != today and self.cfg.get("eq_live"):
+            self.stop("equities")
+            self.market_day = today
+            try:
+                market.materialize(self.cfg, self.private, self.config.databento, policy.save)
+            except ValueError:
+                (self.private / "equities.json").unlink(missing_ok=True)
         if dirty or self.generation != generation:
             self.backfill.reset()
             self.research_pending = True
@@ -693,7 +720,7 @@ class Production:
             research_only = (
                 self.generation is not None
                 and self.generation["production"] != generation["production"]
-                and all(self.generation[k] == generation[k] for k in ("ibkr", "theta"))
+                and all(self.generation[k] == generation[k] for k in ("ibkr", "theta", "databento"))
                 and {**self.cfg, **policy.RESEARCH} == {**cfg, **policy.RESEARCH}
             )
             if research_only:
@@ -706,6 +733,7 @@ class Production:
                 self.private = policy.materialize(self.config, cfg, with_research=False)
                 self.last_radar = None
                 self.refresh = 0
+            self.market_day = today
             self.generation = generation
             self.cfg = cfg
         cache = policy.cache_directory(self.config, self.cfg)
@@ -780,6 +808,7 @@ class Production:
                 except Exception:
                     self.backfill.reset()
                     self.stop(*self.jobs)
+                    self.source_states = {}
                     self.generation = None
                     print("production configuration or storage unavailable", flush=True)
                     self.shutdown.wait(30)

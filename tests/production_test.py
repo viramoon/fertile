@@ -662,6 +662,7 @@ class Production(unittest.TestCase):
         scripts.mkdir(parents=True)
         for name in (
             "production_jobs",
+            "production_market",
             "production_policy",
             "production_restore",
             "host_config",
