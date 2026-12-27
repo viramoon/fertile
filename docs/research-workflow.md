@@ -4,36 +4,36 @@
 
 ## 研究任务入口
 
-先确认安装的总仓提交和 Finance 锁定版本。以下按本仓锁定的 Finance `45b776a0` 说明。只有获准的发布者能投递，Web 和前端只读研究进度。各入口使用独立目录、授权和执行证据，登记统一准入账本也不会代为投递或开通算力。
+**新课题的正式计算只走 `research.v4` 的 Drive → Colab。** 外部 Agent 按[课题工作流](../AGENTS.md#研究从哪里开始以什么结题)锁定版本。一个课题可以没有计算或包含多次计算，每次用一份计划。续做沿用原锁。用完整计划摘要区分同一课题的各次结果。
+
+**先核对安装的总仓提交和 Finance 指针。** 本仓锁定的 Finance `45b776a0` 尚无获准的生产托管计算程序，v4 新派单在预留和申请前阻断。即使 SDK 提示 `execute_plan` 或路由返回 `route_to_local_node_only`，也应记录阻断，禁止改派本机、常驻节点、旧任务包或手工控制端。
 
 | 来源和入口 | 谁执行、如何授权 | 如何确认结果与释放 |
 | --- | --- | --- |
-| [Drive 任务包](#drive-研究任务) `colab-task.v1` | 发布者提交清单和载荷到专用 `research-in`。生产机在 8091 开启 `drive_colab_enabled` 并核准 `approved_research_data`、各源托管用途和研究账号。协调器按来源补数，按清单的 `colab.hardware` 申请资源 | 在 `research-out` 按清单摘要核对认领、输出和终态回执。确认专属会话释放，另以独立计量结算。回执本身不证明研究结论 |
-| Agent SDK 的 `research.v4` 计划 | `scripts/research.py --workspace … --role controller submit --mode publish --plan-file …` 写入本地工作区。默认 `local_worker` 和显式 `hosted_colab` 都需要另行执行或投递，按计划、数据许可和预算核准 | `published` 表示**已登记到本地队列**。用 `track` 对照 `inbox/drafts/`、`catalog/object_catalog.v1.json` 和 `queue/plans_queue.v1.json`。没有收件箱读回、分片及结果清单时，分别标记投递未确认、未计算、未核验 |
-| [生产机隔离调度器](configuration.md#研究快照和生产机调度器) 的 `research.v4` 托管计划 | 独立开关 `FERTILE_ENABLE_RESEARCH_DISPATCHER`，读取专用 `research-in/plans/`、策略许可及设备上限。当前版本缺少获准程序，保留检查和已有会话回收，新派单在预留和申请前阻断 | 查看 `held_reasons`、`colab_sessions.sqlite` 和 `run/research-dispatcher/dispatcher-status.json`。策略允许的档位不证明实时库存。研究页另读算力快照，缺少该快照时库存未知 |
-| 原有 `research.v2`、`research.v3` 常驻任务 | 只沿用原交换区、工作节点和原任务锁。按[旧任务控制](research-acceptance.md)查询、暂停或取消，原发布侧用 `sync --stops-only` 传播 | 按原请求摘要核对控制修订、远端确认和核验回执。未确认前保留原账本，不转为代码包或重新派发 |
-| Finance 旧版单会话 `research_runner.py` | `daily-ridge-v1` 控制端按计划选择设备，默认 CPU。只有 `run` 同时指定 `--allow-colab` 和 `--colab-account` 才可申请托管资源。真实快照另需 `--grant`，按原尝试次数和时长控制 | 用 `status` 查尝试及待处理记录，用 `verify` 独立复算。按[锁定版手册](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/docs/colab-research.md#旧控制端的-cli-启动和释放)核对释放 |
+| `research.v4` 本地计划 | Agent SDK 的 `controller` 用 `submit --mode publish` 登记。默认 `local_worker` 和显式 `hosted_colab` 均写本地工作区 | `published` 表示**已登记到本地队列**。用 [`track` 核对计划摘要](#增量研究快照统一-agent-cli-与并行算力闭环)。仅有本地登记时，Drive 投递未确认。未尝试的本地计划标为未计算，结果未核验 |
+| `research.v4` 托管计划 | 仅获准发布者可另行投递 `execution_venue=hosted_colab` 的计划。[生产机隔离调度器](configuration.md#研究快照和生产机调度器)由 `FERTILE_ENABLE_RESEARCH_DISPATCHER` 独立控制，默认关闭。核对期限、许可、预算、主机健康、设备上限与租约 | 查单轮摘要的 `held_reasons`，结合 `run/research-dispatcher/dispatcher-status.json` 和 `colab_sessions.sqlite` 核对已有会话回收。策略允许的档位不证明实时库存。研究页缺少算力快照时库存未知 |
+| `colab-task.v1` [旧 Drive 任务包](#drive-研究任务) | 原发布者的清单与载荷沿用专用 `research-in`。8091 的 `drive_colab_enabled` 只控制此协调器。按原账号、`approved_research_data`、逐来源托管许可及预算补数，依 `colab.hardware` 执行获准任务 | 按任务身份和清单原文摘要查 `research-out` 认领、输出和终态回执。按[原授权与控制记录](research-acceptance.md#谁可以做什么)查询、暂停或取消，确认专属会话释放，另以独立计量结算 |
+| 原有 `research.v2`、`research.v3` 常驻任务 | 原节点沿用已有许可、任务锁和交换区接续。按[旧任务控制](research-acceptance.md#一次登记与恢复)查询、暂停或取消，原发布侧用 `sync --stops-only` 传播 | 按原请求摘要核对控制修订、远端确认和核验回执。未确认前保留原账本，不转为代码包或重新派发 |
+| Finance 旧版单会话 `research_runner.py` | 仅核对原授权任务。`daily-ridge-v1` 控制端按计划选择设备，默认 CPU。只有 `run` 同时指定 `--allow-colab` 和 `--colab-account` 才可申请托管资源。真实快照另需 `--grant`，按原尝试次数和时长控制 | 用 `status` 查尝试及待处理记录，用 `verify` 独立复算。按[锁定版手册](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/docs/colab-research.md#旧控制端的-cli-启动和释放)核对释放 |
 
-先从下方的本地 `demo` 验证流程。判断真实运行时，依次核对收件箱读回、唯一认领、实际执行地点与输入、有效观测、独立核验和会话释放。只写元数据、空分片、远端校验成功及主机回退均不能证明远端已计算。遇到阻断，按[准入和回退说明](research-acceptance.md)保留证据并核实余量。
+Web 与前端只读获准的研究进度。各入口隔离账号权限、账本与目录，即使目录同名也不能共用。统一准入登记不会代为投递或转移授权。远端状态缺证据时记为未知。旧入口仍可能运行，按原版本核实[对账与恢复](research-acceptance.md#一次登记与恢复)。新课题不安装或启用旧节点。
 
 ## 先选主机
 
 | 场景 | 入口和完成条件 |
 | --- | --- |
 | 普通生产机 | Ubuntu 24.04 或 Debian 12 x86_64，按[安装手册](../deploy/installation.md)核对签名资产和所选提交。`sudo fertile doctor` 检查 replay、Web、Finance、SQLx 和实际进程。普通安装不生成管理员令牌 |
-| 开发机 | `bash scripts/dev.sh doctor` 后按需执行 `bash scripts/dev.sh setup` 或 `bash scripts/dev.sh setup-finance`。按最后一行加载独立工具链。可选 `bash scripts/dev.sh setup-colab` 与 `bash scripts/dev.sh doctor colab`，不自动登录 |
-| 无交易权限的研究机 | 单独的 Linux 用户、持久根和获准提交，按下例安装。仅需 Finance 研究环境、交易日历与专用 rclone，无需运行 Web、券商或回测引擎。计算身份不能持有管理员令牌、主收件箱或留出 |
+| 开发机 | `bash scripts/dev.sh doctor` 后按需执行 `bash scripts/dev.sh setup` 或 `bash scripts/dev.sh setup-finance`。按最后一行加载独立工具链 |
+| 已有常驻研究机 | 只按原许可维护[旧实例](../deploy/research-service.md)。核对独立用户、持久根、批准的提交和专用 rclone。计算身份不能持有管理员令牌、主收件箱或留出 |
+
+在开发机加载 Finance 环境后，从总仓根目录运行离线示例。
 
 ~~~bash
 umask 077
-export FERTILE_ROOT="$HOME/fertile-research-tools"
-bash scripts/dev.sh setup-research-node
-source "$FERTILE_ROOT/research-node-env.sh"
-bash scripts/dev.sh doctor research-node
 python3 -I -B scripts/research.py demo
 ~~~
 
-`demo` 在临时目录验证发布方退出后的发现、四次接受和 CPU 留出复核，结果应为 `simulation`。需要自动接续时，在自己的私有目录按[共用或专用主机步骤](research-operations.md#只运行研究计算)初始化一次。切勿复制主机 `secrets`。
+`demo` 在临时目录用合成数据验证发布方退出后的发现、四次接受和 CPU 留出复核，结果应为 `simulation`。不需要启动常驻服务或复制主机 `secrets`。此演练不验证 Drive 投递、Colab 实算或真实研究结论。
 
 ~~~mermaid
 sequenceDiagram
@@ -55,7 +55,7 @@ sequenceDiagram
 
 首次安装没有旧实例可回退。已有实例按[升级与回滚](../deploy/installation.md)区分旧版接管、普通维护和手动对账。隔离验收复用 `tests/production-host.sh` 和 `tests/production-guest.sh`，仅在一次性 systemd 主机执行。
 
-两系统的离线全新安装另跑 `tests/production-timer.sh` 和 `tests/production_timer.py`。使用同一制品和独立无特权账户，先以合成信号保护业务，在用户计时器启动后核实未领取、未计费。重启后检查新用户管理器自行恢复原计时器。只解除合成保护，核对一次候选、一次计费、零留出，停用并核实记录仍在。信号和交换区使用本地替身。源码安装另验没有 Python 时的自举。前台启动及多角色接续由 `tests/research_service_acceptance.py` 独立核验。
+旧节点安装的隔离回归在两系统上另跑 `tests/production-timer.sh` 和 `tests/production_timer.py`。使用同一制品和独立无特权账户，先以合成信号保护业务，在用户计时器启动后核实未领取、未计费。重启后检查新用户管理器自行恢复原计时器。只解除合成保护，核对一次候选、一次计费、零留出，停用并核实记录仍在。信号和交换区使用本地替身。源码安装另验没有 Python 时的自举。前台启动及多角色接续由 `tests/research_service_acceptance.py` 独立核验。
 
 ## 采集与历史
 
@@ -79,16 +79,16 @@ sequenceDiagram
 
 ## Drive 研究任务
 
-先核对[协议路由、旧任务控制和准入](research-acceptance.md)。启用统一账本后必须取得本机独立授权。V1 在访问研究池前对照研究账号、三个 Drive 目录及每个请求来源的托管批准。没有额外托管权利的 IBKR 资料留在本人获准的本地环境。未完成的能力单独关闭，合成结果不参与排名。
+本节仅供核对原有 `colab-task.v1` 实例。新课题见[研究任务入口](#研究任务入口)。先核对[协议路由、旧任务控制和准入](research-acceptance.md)。启用统一账本后必须取得本机独立授权。V1 在访问研究池前对照研究账号、三个 Drive 目录及每个请求来源的托管批准。没有额外托管权利的 IBKR 资料留在本人获准的本地环境。未完成的能力单独关闭，合成结果不参与排名。
 
-新的 `colab-task.v1` 代码包只从 Google Drive 的专用 `research-in` 投递。Web 与前端在新流程中只读进度。生产机先[配置目录、授权与负载信号](configuration.md#生产机-drive-研究调度)。未找到 Finance 协调器时显示 `waiting`，不会启动 Colab，原有行情采集、宏观导入和加密归档继续工作。
+在原 Google Drive 的专用 `research-in` 核对代码包。在生产机核对[目录、授权与负载信号](configuration.md#生产机-drive-研究调度)。未找到 Finance 协调器时显示 `waiting`，不会启动 Colab，原有行情采集、宏观导入和加密归档继续工作。
 
 1. 上游发布不可变任务包。清单声明任务身份、所需来源、标的、交易日、频率、Colab 硬件与超时。研究载荷只在专用云端执行。只由一台生产机消费该入口。Finance 在本地持锁并按清单摘要、任务身份核对进度，重启先对账，同名异内容记冲突。
 2. Finance 按 XNYS 交易日核对 `research-data`。已校验的云端分区直接复用。缺云端分区时，先查双副本 History 和本机分钟或期权账本。已有数据只补归档、导出和回读，无需再次请求供应商。行情价格、数量和成交量保留精确十进制，真实稀疏或无成交记录不补零。研究清洗、有效性判定和实验切分由外部研究端负责。
-3. 双端均缺时，按来源登记异步需求。正股和指数走 IBKR，期权历史只走 ThetaData，OPRA 仅预留给引擎复查。宏观资料独立在 Drive 维护。先检查主机新鲜信号，再检查对应来源的可用资源。IBKR 受 100 条行情线的安全余量、节流冷却、前台确认与写入积压约束。ThetaData 独立核对 Terminal、订阅档位和请求限制。高负载时不提权，常规采集仍可运行。
+3. 双端均缺时，依原许可按来源登记异步需求。旧版把正股和指数列在 IBKR 下，不能据此恢复 IBKR 股票采集。期权历史只走 ThetaData，OPRA 仅预留给引擎复查。宏观资料独立在 Drive 维护。先检查主机新鲜信号，再检查对应来源的可用资源。IBKR 受 100 条行情线的安全余量、节流冷却、前台确认与写入积压约束。ThetaData 独立核对 Terminal、订阅档位和请求限制。高负载时不提权，常规采集仍可运行。
 4. 所需分区均在研究盘校验通过后，Finance 先写本地会话锁和 `research-out` 认领，再申请 Colab。仅提交清单与小型研究载荷，行情由研究身份直接读取。回执与产出写入 `research-out`。完成、异常或超时后均须停止会话，重启先核对未回收记录与活动实例，确认归零后才可继续。
 
-下文记录既有模板、收件箱和离线回归流程，用于维护旧记录与复现测试。它们不向新的 Drive 协调器投递任务。旧交换区与新流程的三个文件夹必须分开。
+下文记录既有模板、收件箱和离线回归流程，用于维护旧记录与复现测试。旧交换区与上述三个文件夹及 v4 目录必须分开。
 
 ## 阅读与历史核对
 
@@ -145,6 +145,8 @@ python3 -B tests/research_acceptance.py --release "$CANDIDATE" --browser
 
 ## 双机自动接续
 
+以下仅复核 `research.v2`、`research.v3` 原任务和隔离演练。原发布侧传播暂停或取消后仍须核实远端确认。
+
 ~~~mermaid
 sequenceDiagram
     participant R as 本机收件箱
@@ -162,7 +164,7 @@ sequenceDiagram
     P->>R: 按请求和修订回写，保留失败原因
 ~~~
 
-采用分离评价身份时，独立评价者使用受控投影。正式报告留在核验身份本地，Web 仅取经过验证的进度、结论和报告摘要。核对 `inspect --brief` 的选择、回执和报告摘要。遇到未知应答先复核远端与本地记录，禁止通过新建评价根重置已用额度或揭示历史。角色初始化、启停、冷备和恢复见同一提交的 `deploy/research-service.md`。
+采用分离评价身份时，独立评价者使用受控投影。正式报告留在核验身份本地，Web 仅取经过验证的进度、结论和报告摘要。核对 `inspect --brief` 的选择、回执和报告摘要。遇到未知应答先复核远端与本地记录，禁止通过新建评价根重置已用额度或揭示历史。角色初始化、启停、冷备和恢复见同一提交的[研究服务](../deploy/research-service.md)。
 
 ## 宏观版本和评价
 
@@ -241,9 +243,11 @@ sequenceDiagram
 ## 增量研究快照、统一 Agent CLI 与并行算力闭环
 
 1. 生产机按[独立许可](configuration.md#研究快照和生产机调度器)从本机账本向分开的 Drive 根发布研究快照。以 `first_available_ts_ns` 划分开发和留出数据。未改变的输入不生成新版本，修订生成新清单并保留旧引用。分别核对采集、远端归档、快照水位。关闭账户不影响这些作业。
-2. 本地研究工作区用 `python3 -I -B scripts/research.py --workspace "$WORKSPACE" --role read_only catalog --category bars` 探查，接着用 `coverage`、`resolve`、`sample`、`factors`、`lineage`、`capacity` 查询。通过 `template`、`estimate` 和 `validate` 复核输入、预算和计划到期时间。控制器用 `submit`、`track`、`pause`、`resume`、`cancel`、`execute` 和 `results` 操作本地队列。用 `reuse --upstream` 指定已核验的请求 ID、研究 ID 或摘要，核对生成计划的固定版本引用。本地提交不会自动上传 Drive。
-3. [隔离调度器](configuration.md#研究快照和生产机调度器)先回收本机有归属证据的旧会话，再检查 `research-in/plans/<摘要>.json`。当前生产入口缺少独立认可的托管计算程序，返回 `program_required` 或具体授权状态，新增会话数为零。只在离线替身中检验节点租约、并发、失败清理与故障接管。真实算子、跨机竞争、计量和回收须分别复验。常驻节点自动发现范围见[研究服务](../deploy/research-service.md)。
-4. **合成全链路闭环验收**：在离线无账户环境运行 `python3 -B tests/e2e_closed_loop_acceptance.py`，以可控替身一次性验证阶段 B（快照隔离、篡改拒止、水位回执与旧库迁移回滚）、阶段 C（Agent CLI 检索抽样、24h 节点自检与策略授权撤销、Colab 并行分片、短租约仲裁与孤儿回收）、阶段 D（矩阵因子挖掘、神经网络前向反传、IC 相关性与组合复用）及阶段 E（双通道 Paper/Live 独立配置、多虚拟子账户同向合并与反向延迟、无跟踪号隔离、安全换策略及重启零自动委托）。
+2. 本地研究工作区用 `python3 -I -B scripts/research.py --workspace "$WORKSPACE" --role read_only catalog --category bars` 探查，接着用 `coverage`、`resolve`、`sample`、`factors`、`lineage`、`capacity` 查询。通过 `template`、`estimate` 和 `validate` 复核输入、预算和计划到期时间。
+3. 用 `python3 -I -B scripts/research.py --workspace "$WORKSPACE" --role controller submit --mode publish --plan-file "$PLAN"` 登记后，将返回的完整计划摘要赋给 `DIGEST`。用 `python3 -I -B scripts/research.py --workspace "$WORKSPACE" --role read_only track --plan "$DIGEST"` 对照 `inbox/drafts/`、`catalog/object_catalog.v1.json` 和 `queue/plans_queue.v1.json`。本地 `pause`、`resume`、`cancel` 及 `results` 只反映工作区，另核对主机控制与 Drive 回执。
+4. 获准发布者须从 Drive 读回 `research-in/plans/<计划摘要>.json`，核对规范计划摘要、托管地点、获准的 `research-dev` 输入版本和首次可见时间，隔离留出集。[隔离调度器](configuration.md#研究快照和生产机调度器)先核对并回收归属本机的旧会话，再检查计划。锁定版的生产轮询仅做 `recovery_only` 检查与回收，新增会话为零。检查被跳过的计划与受阻计划。后者报告 `program_required` 或具体授权状态。
+5. 核验已有记录时，按完整摘要查 `research-out` 下的 `leases/`、`shards/` 与 `results/<计划摘要>/research-v4-result.v1.json`。逐项核实唯一认领、实际执行地点与输入、有效观测、独立复算、计量和会话释放。锁定版的 `verified_complete` 可能只覆盖远端元数据、主机计算或合成观测，不能据此确认远端实算。复用已核验结果时用 `reuse --upstream "$DIGEST" --next-task <任务类型>` 核对固定版本引用。Agent 另行决定采信与结题。
+6. **隔离演练**仅验证替身覆盖的行为。在离线无账户环境运行 `python3 -B tests/e2e_closed_loop_acceptance.py`，以可控替身一次性验证阶段 B（快照隔离、篡改拒止、水位回执与旧库迁移回滚）、阶段 C（Agent CLI 检索抽样、24h 节点自检与策略授权撤销、Colab 并行分片、短租约仲裁与孤儿回收）、阶段 D（矩阵因子挖掘、神经网络前向反传、IC 相关性与组合复用）及阶段 E（双通道 Paper/Live 独立配置、多虚拟子账户同向合并与反向延迟、无跟踪号隔离、安全换策略及重启零自动委托）。
 
 ### 隔离副本迁移与回退
 
