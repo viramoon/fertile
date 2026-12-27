@@ -72,6 +72,7 @@ jobs:
           fi
           python3 -B tests/t3c_contract_test.py
           python3 -B tests/research_launcher_test.py
+          python3 -I -B tests/research_index_test.py -v
           python3 -I -B tests/research_service_test.py
           python3 -B tests/component_guard_test.py
           python3 -I -B tests/host_channels_test.py
