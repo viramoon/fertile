@@ -192,6 +192,8 @@ class Production:
         for rkey in ("research_dev", "research_holdout"):
             if previous.get(rkey):
                 check(cfg.get(rkey) == previous[rkey], "drive_folder")
+        if not previous.get("research_dev"):
+            policy.check_snapshot_consumer(self.config, cfg)
         if policy.remote_enabled(cfg) or cfg["research_in"]:
             policy.drive_template(self.config, cfg)
         if policy.research_snapshot_enabled(cfg):
@@ -235,11 +237,10 @@ class Production:
         self.dirty.set()
 
     def collect_ib(self):
-        return (
-            not self.manual
-            and policy.current(self.config, collection_only=True)["ib"]
-            and self.config.ib.exists()
-        )
+        if self.manual or not self.config.ib.exists():
+            return False
+        cfg = policy.current(self.config, collection_only=True)
+        return cfg["ib"] and (not cfg["references_only"] or market.supported(self.release))
 
     def pause_gateway(self):
         write(self.paused, b"paused\n")

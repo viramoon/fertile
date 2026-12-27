@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import production_test as base
 import production_market as market
 import production_policy as policy
-from host_config import Refused, read
+from host_config import Refused, read, write
 
 ROSTER = "EXAMPLE,XNYS,etf,2025-01-01,,1735690000000000000,d1"
 GRANT = dict(
@@ -150,6 +150,47 @@ class Sources(unittest.TestCase):
                         json.loads(read(private / "equities.json"))["live"]["symbols"],
                         ["EXAMPLE"],
                     )
+
+    def test_unsupported_reference_version_cannot_trigger_gateway_login(self):
+        self.accounts()
+        self.policy(ib=True, indexes=["SPX"], references_only=True)
+        self.owner.gateway_installed = True
+        with (
+            patch.object(self.app.gateway, "login") as login,
+            patch("production_market.supported", return_value=False),
+        ):
+            self.assertFalse(self.owner.collect_ib())
+            self.owner.monitor()
+            login.assert_not_called()
+            self.assertEqual(self.owner.gateway_status, "unconfigured")
+        with patch("production_market.supported", return_value=True):
+            self.assertTrue(self.owner.collect_ib())
+
+    def test_snapshot_targets_match_existing_v4_consumer(self):
+        self.remote()
+        write(
+            self.secrets / "research-dispatcher-rclone.conf",
+            b"[research-dev]\nroot_folder_id = synthetic-dev\n"
+            b"[research-in]\nroot_folder_id = synthetic-input\n"
+            b"[research-out]\nroot_folder_id = synthetic-output\n",
+        )
+        before = self.cfg.revision()
+        settings = dict(
+            **GRANT, eq_cross_device=True, research_holdout="synthetic-holdout"
+        )
+        for enabled in (True, False):
+            with self.assertRaisesRegex(Refused, "drive_folder"):
+                self.policy(
+                    **settings,
+                    research_snapshot=enabled,
+                    research_dev="unrelated-bucket",
+                )
+            self.assertEqual(self.cfg.revision(), before)
+        self.policy(**settings, research_snapshot=True, research_dev="synthetic-dev")
+        private = policy.materialize(self.cfg, policy.current(self.cfg))
+        spec = json.loads(read(private / "research-snapshot.json"))
+        self.assertEqual(spec["dev_folder_id"], "synthetic-dev")
+        self.assertEqual(list(spec["sources"]), ["databento"])
 
     def test_locked_version_scope_and_approval(self):
         self.remote()

@@ -339,6 +339,8 @@ def prepare(config, raw_values, *, uploaded=None):
             cfg[key] = folder(cfg[key])
     if uploaded is not None:
         restore.import_history(cfg, uploaded, CHANNELS, REMOTE, product)
+    if cfg["databento"] or old["references_only"]:
+        cfg["references_only"] = True
     if cfg["databento"] and cfg["eq_live"]:
         check(market.live_symbols(market.definitions(cfg["eq_definitions"])), "market_range")
     fresh = remote_enabled(cfg) and not cfg["key"]
@@ -420,9 +422,18 @@ def drive_profile(config, cfg):
     return result
 
 
+def check_snapshot_consumer(config, cfg):
+    """Match the v4 consumer even when its read-only target was saved first."""
+    dispatcher = config.directory / "research-dispatcher-rclone.conf"
+    if cfg.get("research_dev") and os.path.lexists(dispatcher):
+        consumer = _rclone_section_folders(read(dispatcher)).get("research-dev")
+        check(consumer == f"root_folder_id = {cfg['research_dev']}".encode(), "drive_folder")
+
+
 def research_drive_profile(config, cfg):
     """Build plain Drive remotes for dev and holdout snapshots without crypt or history keys."""
     check_research_folders(cfg)
+    check_snapshot_consumer(config, cfg)
     raw = profile(read(config.directory / "setup-rclone.conf").decode(), "setup")
     check(b"scope = drive.readonly" not in raw, "drive_config")
     base_used = {folder_id(raw)}
