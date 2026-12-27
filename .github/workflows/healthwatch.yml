@@ -1,8 +1,7 @@
 name: Healthwatch and observation reports
 on:
-  pull_request:
-  push:
-    branches: [main, ha-runthrough]
+  workflow_call:
+
 permissions:
   contents: read
 jobs:

@@ -1,8 +1,7 @@
 name: 文档检查
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, edited, ready_for_review]
+  workflow_call:
 
 permissions:
   contents: read
@@ -37,7 +36,9 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           TRUSTED_TARGET: ${{ github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
-          python -B scripts/check_docs_pr.py
+          if [[ -n "$HEAD_REF" || "${GITHUB_EVENT_NAME:-}" != push ]]; then
+            python -B scripts/check_docs_pr.py
+          fi
           python - <<'PY'
           import re
           import subprocess
@@ -149,6 +150,11 @@ jobs:
                   assert content.strip(), f"空文档: {name}"
                   if content.startswith("---\n"):
                       yaml.safe_load(content.split("---", 2)[1])
+                  if name.startswith((".agents/skills/", "skills/")) and path.name == "SKILL.md":
+                      parts = re.split(r"^---\r?$", content, maxsplit=2, flags=re.MULTILINE)
+                      assert len(parts) == 3 and not parts[0].strip(), f"Skill 缺少元数据: {name}"
+                      meta = yaml.safe_load(parts[1])
+                      assert meta["name"] == path.parent.name and isinstance(meta["description"], str) and meta["description"].strip(), name
                   for target in re.findall(r"\[[^\]]*\]\(([^)]+)\)", content):
                       target = target.strip().strip("<>")
                       if urlsplit(target).scheme or target.startswith("#"):

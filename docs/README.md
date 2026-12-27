@@ -51,6 +51,7 @@ fertile 以 git submodule 引入 finance、web、frontend；agent 是独立仓�
 - [本地调度与独立评价的决策](adr/ADR-008-research-service.md)
 - [按角色运行研究工具的决策](adr/ADR-007-research-tools.md)
 - [部署与迁移边界](deploy-topology.md)
+- [CI 触发矩阵、检查迁移与测量](ci.md)
 - [唯一发版规则](release.md)
 - [环境与网络约束](adr/ADR-001-cloud-box-network-constraints.md)
 - [唯一服务部署来源](../deploy/README.md)

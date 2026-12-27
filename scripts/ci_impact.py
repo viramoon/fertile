@@ -1,0 +1,192 @@
+"""Plan CI from complete Git trees and validate the direct dependencies of each gate."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check_bumpversion import check, check_changes, git, tree
+
+BASE = {"docs", "data-policy"}
+FULL = {
+    "static",
+    "status",
+    "healthwatch",
+    "recovery",
+    "supervisor",
+    "gateway",
+    "bootstrap",
+    "integration",
+    "production",
+}
+MULTI_JOB = {"bootstrap", "supervisor"}
+INSTALL = {"candidate", "debian", "ubuntu"}
+# Ordinary paths can add only these bounded, offline jobs. Version gates are
+# selected by the verified event below, never by an unmatched path.
+GROUPS = {
+    "status": {
+        "scripts/production_status.py",
+        "tests/e2e_closed_loop_acceptance.py",
+        "tests/host_channels_test.py",
+        "tests/research_launcher_test.py",
+        "tests/research_service_test.py",
+    },
+    "healthwatch": {
+        "scripts/healthwatch",
+        "scripts/healthwatch.py",
+        "scripts/soak_report.py",
+        "scripts/diagnostic_archive.py",
+        "scripts/diagnostic_events.py",
+        "scripts/diagnostics",
+        "scripts/diagnostics.py",
+        "scripts/http_deadline.py",
+        "scripts/observation_drive.py",
+        "scripts/observation_inputs.py",
+        "scripts/observation_store.py",
+        "scripts/observations.py",
+        "tests/healthwatch_test.py",
+        "tests/diagnostics_test.py",
+        "tests/soak_report_test.py",
+        "tests/observation_test.py",
+        "tests/chaos/network_test.py",
+        "tests/http_deadline_test.py",
+    },
+    "gateway": {
+        "scripts/ib-check.sh",
+        "scripts/ibgateway-java",
+        "scripts/ibgateway.sh",
+        "scripts/ibgateway.py",
+        "scripts/install-ibgateway.sh",
+        "tests/ibgateway.py",
+        "tests/ibgateway_java.py",
+    },
+}
+
+
+def impacts(path: str, modes: set[bytes]) -> set[str]:
+    if modes == {b"100644"} and (
+        path in {"README.md", "AGENTS.md", ".github/pull_request_template.md"}
+        or (
+            path.endswith(".md")
+            and path.startswith(
+                (
+                    "docs/",
+                    "ops/",
+                    "deploy/",
+                    "contracts/",
+                    ".github/ISSUE_TEMPLATE/",
+                    ".agents/skills/",
+                    "skills/",
+                )
+            )
+        )
+        or path in {"scripts/README.md", "tests/README.md", "tests/chaos/network.md"}
+    ):
+        return set()
+    selected = {"static"}
+    if path.startswith(
+        ("scripts/host_", "scripts/research", "scripts/production_research", "deploy/setup/")
+    ):
+        selected.add("status")
+    for group, paths in GROUPS.items():
+        if path in paths:
+            selected.add(group)
+    return selected
+
+
+def changed_checks(base: str, tip: str = "HEAD") -> set[str]:
+    """Lightweight checks only, considering both sides of deletes and renames."""
+    if not re.fullmatch(r"[a-f0-9]{40}", base) or base == "0" * 40:
+        raise ValueError("invalid comparison commit")
+    old, new = tree(base), tree(tip)
+    selected: set[str] = set()
+    changed = False
+    for name in old.keys() | new.keys():
+        if old.get(name) != new.get(name):
+            changed = True
+            modes = {entries[name][0] for entries in (old, new) if name in entries}
+            selected.update(impacts(name, modes))
+    return selected if changed else {"static"}
+
+
+def plan(scope: str, event: str, payload: dict, sha: str) -> set[str]:
+    if git("rev-parse", "HEAD").decode().strip() != sha:
+        raise ValueError("checkout does not match the event commit")
+    if event == "workflow_dispatch":
+        return INSTALL.copy() if scope == "release" else FULL.copy()
+    if event == "pull_request":
+        pr = payload["pull_request"]
+        bump = check(pr)
+        if scope != "ci":
+            raise ValueError("production validation requires the final main commit")
+        if payload["action"] in {"edited", "ready_for_review"} and "base" not in payload.get(
+            "changes", {}
+        ):
+            return BASE.copy()
+        if bump:
+            # Run integration & drills once here. Only the final main commit can
+            # produce a promotable candidate and the two source installations.
+            return BASE | (FULL - {"production"})
+        return BASE | changed_checks(pr["base"]["sha"])
+    if event == "push":
+        if payload["after"] != sha or payload["ref"] not in (
+            "refs/heads/main",
+            "refs/heads/ha-runthrough",
+        ):
+            raise ValueError("push does not match checkout or expected branch")
+        before = payload["before"]
+        if not re.fullmatch(r"[a-f0-9]{40}", before) or before == "0" * 40:
+            raise ValueError("invalid push base")
+        bump = check_changes(before)
+        if scope == "release":
+            if payload["ref"] != "refs/heads/main":
+                raise ValueError("production validation requires main")
+            return INSTALL.copy() if bump else set()
+        return BASE | changed_checks(before)
+    raise ValueError("unexpected event")
+
+
+def summarize(scope: str, needs: dict) -> None:
+    jobs = INSTALL if scope == "release" else BASE | FULL
+    if set(needs) != jobs | {"plan"} or needs["plan"]["result"] != "success":
+        raise ValueError("incomplete job graph or classification failed")
+    selected = json.loads(needs["plan"]["outputs"]["checks"])
+    if not isinstance(selected, list) or not set(selected) <= jobs:
+        raise ValueError("invalid check plan")
+    if scope == "release" and selected and set(selected) != INSTALL:
+        raise ValueError("partial production plan")
+    errors = []
+    for job in sorted(jobs):
+        expected = "success" if job in selected else "skipped"
+        result = needs[job]["result"]
+        print(f"{job}: {result} (expected {expected})")
+        if result != expected:
+            errors.append(job)
+        elif job in MULTI_JOB and job in selected:
+            if needs[job].get("outputs", {}).get("checked") != "success":
+                errors.append(job + " (missing child job)")
+    if errors:
+        raise ValueError("unexpected job results: " + ", ".join(errors))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=["plan", "summary"])
+    parser.add_argument("scope", choices=["ci", "release"])
+    args = parser.parse_args()
+    if args.mode == "summary":
+        summarize(args.scope, json.loads(os.environ["NEEDS"]))
+        return
+    payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+    checks = plan(args.scope, os.environ["GITHUB_EVENT_NAME"], payload, os.environ["GITHUB_SHA"])
+    result = json.dumps(sorted(checks))
+    print(f"Selected checks: {result}")
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        print(f"checks={result}", file=output)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,8 +1,7 @@
 name: Data publication policy
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, edited, ready_for_review]
+  workflow_call:
 
 permissions:
   contents: read
@@ -19,6 +18,12 @@ jobs:
       - name: Check PR history and submission text
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
-        run: python3 -B scripts/data-guard.py range "$PR_BASE" HEAD --pr-event "$GITHUB_EVENT_PATH"
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            python3 -B scripts/data-guard.py range "$PUSH_BASE" HEAD
+          else
+            python3 -B scripts/data-guard.py range "$PR_BASE" HEAD --pr-event "$GITHUB_EVENT_PATH"
+          fi
       - name: Exercise publication guards with synthetic inputs
         run: python3 -B tests/data_policy_test.py -v

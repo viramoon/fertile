@@ -148,7 +148,7 @@ class IntegrationReplayPolicy(unittest.TestCase):
         smoke = next(step for step in steps if "tests/e2e-smoke.sh local" in step.get("run", ""))
         self.assertIn('tests/e2e-smoke.sh local --replay-nine --expect-release "$FERTILE_ROOT/current"', smoke["run"])
 
-    def test_t7_requires_manual_opt_in_and_ordinary_integration_still_runs(self):
+    def test_t7_requires_manual_opt_in_and_selected_integration_keeps_smoke(self):
         source = ROOT / ".github/workflows/integration.yml"
         workflow = yaml.load(source.read_text(), Loader=yaml.BaseLoader)
         self.assertIn("pull_request", workflow["on"])
@@ -157,7 +157,9 @@ class IntegrationReplayPolicy(unittest.TestCase):
         self.assertEqual((option["type"], option["default"]), ("boolean", "false"))
 
         job = workflow["jobs"]["integration"]
-        self.assertNotIn("if", job)
+        self.assertEqual(job["needs"], "plan")
+        self.assertEqual(job["if"], "contains(fromJSON(needs.plan.outputs.checks), 'integration')")
+        self.assertIn("integration", workflow["jobs"]["summary"]["needs"])
         steps = job["steps"]
         t7, = [step for step in steps if "tests/t7_backtest_acceptance_test.py" in step.get("run", "")]
         self.assertEqual(t7["if"], "${{ github.event_name == 'workflow_dispatch' && inputs.run_t7 == true }}")

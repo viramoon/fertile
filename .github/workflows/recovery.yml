@@ -1,8 +1,7 @@
 name: Backup and health checks
 on:
-  pull_request:
-  push:
-    branches: [ha-runthrough, main]
+  workflow_call:
+
 permissions:
   contents: read
 jobs:
