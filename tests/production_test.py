@@ -824,6 +824,27 @@ def main(argv):
             self.assertEqual(self.services()["research"], "running")
             self.assertFalse(any(c.args[0].startswith("macro-") for c in job.call_args_list))
 
+    def test_macro_status_includes_each_source_once_and_keeps_the_highest_priority(self):
+        jobs = private_dir(self.root / "macro-jobs")
+        labor = private_dir(jobs / "labor")
+        prices = private_dir(jobs / "prices")
+        write(labor / "health.json", b'{"status":"limited"}')
+        with (
+            patch("production_service.production_macro.schedule", return_value=("labor", "prices")),
+            patch.object(self.owner, "job", return_value="running") as job,
+        ):
+            self.owner.tick()
+            self.assertEqual(self.services()["macro"], "attention")
+            sources = [c.args[0] for c in job.call_args_list if c.args[0].startswith("macro-")]
+            self.assertCountEqual(sources, ["macro-labor", "macro-prices", "macro-report"])
+            write(prices / "pending", b"1")
+            self.owner.tick()
+            self.assertEqual(self.services()["macro"], "retrying")
+            write(prices / "health.json", b'{"status":"limited"}')
+            write(labor / "health.json", b'{"status":"failed"}')
+            self.owner.tick()
+            self.assertEqual(self.services()["macro"], "retrying")
+
     def test_macro_schedule_launches_isolated_source_and_reports_persisted_failure(self):
         cfg = {
             "schema": "macro-schedule.v1",

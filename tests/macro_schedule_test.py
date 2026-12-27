@@ -193,6 +193,23 @@ class Schedule(unittest.TestCase):
         self.assertFalse((folder / "pending").exists())
         self.assertFalse((folder / "quota.json").exists())
 
+    def test_interrupted_source_without_a_fresh_health_receipt_is_retrying(self):
+        from production_macro import health
+
+        self.run.side_effect = [SystemExit("interrupted"), {"status": "empty"}]
+        with self.assertRaises(SystemExit):
+            self.tick()
+        self.assertEqual(health(self.root, "prices", "starting"), "retrying")
+        write(self.root / "macro-jobs/prices/health.json", b'{"status":"published"}')
+        self.assertEqual(self.tick(), "waiting")
+        self.assertEqual(health(self.root, "prices", "running"), "retrying")
+        self.policy["until"] = "2025-04-03"
+        self.assertEqual(self.tick(), "expired")
+        self.assertEqual(health(self.root, "prices", "running"), "attention")
+        self.policy["until"] = "2027-01-01"
+        self.assertEqual(self.tick(now=today("2025-04-04T12:14:00Z")), "empty")
+        self.assertEqual(health(self.root, "prices", "running"), "running")
+
     def test_failed_source_is_not_healthy_while_its_process_waits(self):
         from production_macro import health
 
@@ -228,6 +245,18 @@ class Schedule(unittest.TestCase):
                 self.tick()
         self.assertEqual(self.tick(now=today("2025-04-04T12:14:00Z")), "failed")
         self.assertTrue((self.root / "macro-jobs/prices/pending").exists())
+
+    def test_changed_grant_must_still_use_a_boolean_enable_flag(self):
+        def replace_grant(path, data):
+            write(path, data)
+            if path.name == "pending":
+                self.policy["enabled"] = 1
+                self.save()
+
+        with patch("production_macro.write", side_effect=replace_grant):
+            self.assertEqual(self.tick(), "failed")
+        self.assertEqual(schedule(self.root), ())
+        self.run.assert_not_called()
 
     def test_revocation_during_attempt_registration_prevents_both_commands(self):
         def revoke(path, data):

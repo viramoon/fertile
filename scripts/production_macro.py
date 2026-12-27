@@ -67,17 +67,19 @@ def health(root, name, process):
     """A polling worker can exit cleanly while its source is cooling down."""
     if name in {"web", "report"} or process in {"retrying", "disabled"}:
         return process
+    folder = root / "macro-jobs" / name
     try:
-        receipt = read(root / "macro-jobs" / name / "health.json")
-        status = decode(receipt)["status"]
+        # The collector can stop before the first receipt or leave an old success.
+        pending = (folder / "pending").exists()
+        status = decode(read(folder / "health.json"))["status"]
     except FileNotFoundError:
-        return process
+        status = None
     except (OSError, KeyError, ValueError):
         return "attention"
-    if status in ("failed", "pending"):
-        return "retrying"
     if status in ("expired", "limited"):
         return "attention"
+    if pending or status in ("failed", "pending"):
+        return "retrying"
     return process
 
 
@@ -421,7 +423,9 @@ def dispatch(root, release, name, *, now, run=_invoke, session=None):
 
         def invoke(command, environment):
             # A slow calendar lookup or an fsync may span a grant change.
-            check(_settings(root)["sources"].get(name) == rule and read(config) == raw, "license")
+            current = _settings(root)["sources"].get(name)
+            # JSON booleans and numbers must remain distinct (True == 1 in Python).
+            check(encode(current) == encode(rule) and read(config) == raw, "license")
             return run(command, environment)
 
         def remember(slot, after):
