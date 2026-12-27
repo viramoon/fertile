@@ -474,6 +474,7 @@ JOBS = Path("finance-state/backtests/jobs.sqlite3")
 QUEUES = (JOBS, Path("replay") / JOBS)
 INBOX = Path("research/research-v2")
 COORDINATOR = Path("research/drive-colab")
+ADMISSION = Path("research-dispatcher/admission-v1")
 REQUESTS = INBOX / "requests.sqlite"
 JOURNALS = ("-wal", "-shm", "-journal")
 SQL_FILES = {
@@ -640,15 +641,16 @@ def research_directory(data, relative):
     return info
 
 
-def coordinator_identity(data):
-    info = research_directory(data, COORDINATOR)
+def coordinator_identity(data, relative=COORDINATOR):
+    info = research_directory(data, relative)
     return (info.st_dev, info.st_ino) if info else None
 
 
 def coordinator_version(data):
     # A claim, session or release receipt must never be rewound by an
     # automatic rollback. Compare the whole stopped tree including journals.
-    return snapshot_index(data, (COORDINATOR,)) if coordinator_identity(data) else None
+    parts = tuple(p for p in (COORDINATOR, ADMISSION) if coordinator_identity(data, p))
+    return snapshot_index(data, parts) if parts else None
 
 
 def inbox_identity(data):
@@ -791,7 +793,12 @@ def guard_data(data, *, backup=False):
         databases = [queue_identity(data / path) for path in QUEUES]
         identity = inbox_identity(data)
         coordinator = coordinator_identity(data)
-        for relative, expected in ((INBOX, identity), (COORDINATOR, coordinator)):
+        admission = coordinator_identity(data, ADMISSION)
+        for relative, expected in (
+            (INBOX, identity),
+            (COORDINATOR, coordinator),
+            (ADMISSION, admission),
+        ):
             if not expected:
                 continue
             fd = os.open(data / relative, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -821,7 +828,8 @@ def guard_data(data, *, backup=False):
             )
             require(inbox_identity(at) == identity, "research inbox changed, reconcile manually")
             require(
-                coordinator_identity(at) == coordinator,
+                coordinator_identity(at) == coordinator
+                and coordinator_identity(at, ADMISSION) == admission,
                 "Drive coordinator changed, reconcile manually",
             )
 

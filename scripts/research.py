@@ -140,6 +140,7 @@ agent sdk (--workspace DIR): catalog | coverage | resolve | sample | factors | l
 migration rehearsal: rehearse-migration --source-root DIR [--dry-run | --stage-isolated DIR | --verify | --switch-pointer | --rollback]
 Opt-in role service: python3 -I -B scripts/research_service.py --help
 Historical plans are read-only. Submit new tasks via the authorized Drive inbox. Pass --help after a peer operation for its options.
+Existing v2/v3 local owners can request a pause or cancellation using research_control.py and sync --stops-only.
 """
 
 

@@ -149,7 +149,7 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 | 配置 | 约束 |
 | --- | --- |
 | `drive_colab_enabled` | 布尔值，默认关闭。主机页只回显这个研究开关。旧配置在内存中补默认值，读取不改写已批准的采集、许可、归档身份和密钥 |
-| `approved_research_data` | 启用时必须明确批准所选历史源的明文存放与托管执行，至少勾选 `archive_ib` 或 `archive_theta`。仅有宏观归档不够。停用时撤回此授权 |
+| `approved_research_data` | 启用时必须明确批准所选历史源的明文存放与托管执行，至少勾选 `archive_ib` 或 `archive_theta`。仅有宏观归档不够。登记统一账本后，V1 每份清单还须[绑定研究账号、目录与各来源的托管批准](research-acceptance.md)。账户订阅或开关本身不能授予共享盘使用权。停用时撤回此授权 |
 | `research_in`、`research_data`、`research_out` | Drive 文件夹 ID 或分享链接，在本机提取 ID。分别供投递、明文 Parquet 数据池和认领、回执、产出使用。三个 ID 互斥，也与 setup、paper-strategies、primary、backup 互斥。绑定后留空沿用，停用仍保留绑定 |
 | `colab_account_sha256` | 专用研究账号邮箱的 64 位小写十六进制 SHA-256。只在本机与专用 CLI 核对身份 |
 | `colab_env` | `tools/colab` 下的单层目录名，首位字母或数字，后续仅字母、数字、点、短横线或下划线，总长不超过 96。不得填写命令或绝对路径 |
@@ -299,6 +299,8 @@ scanner:
 - 使用当日可见的实际期权根与到期日查看 ThetaData 日更 OI。做市商对侧张数仅从成交与有效前置 NBBO 估计，不能识别交易者或推导真实净持仓。保留期、口径和盘后限制见 finance 的说明。授权中止后关闭来源，按许可处置对应本地记录。
 
 ## 研究快照和生产机调度器
+
+当前 `research.v4` 生产入口只核对计划与回收已有受管会话。新付费分配保持关闭。V1 代码包走独立协调器。在同一安装使用两种协议前按[研究任务准入与回退](research-acceptance.md)停机登记。
 
 主机 `:8091` 配置研究快照时，指定与配置、历史双副本、策略、收发队列完全独立的 `dev` 和 `holdout` 根。另行核对 Drive ACL 和目录树，保证根之间没有父子继承或快捷方式串联。每个源须有 `cross_device` 许可才可导出，托管计算还须有 `hosted_colab`。旧配置默认关闭这些开关。快照作业首次运行将开发截止点（默认当时前 30 天）写到私有的 `secrets/production/research-cutoff.json`。备份时保留该文件及发布水位，重启不能滚动开放历史留出集。不可将一次性导入数据套用 IBKR 许可。发现混合源未释放的行情行时会拒绝发布。
 

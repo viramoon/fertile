@@ -7,6 +7,7 @@ read-only dev research snapshots, a dedicated 0700 dispatcher state root, and to
 """
 
 import argparse
+from collections import Counter
 from configparser import ConfigParser, Error as ConfigError
 from decimal import Decimal
 from importlib import import_module
@@ -438,8 +439,13 @@ def build_runtime(
         max_concurrent_sessions=max_sessions,
         cu_budget_limit=cu_budget,
     )
+    recovery_cli = colab_cli
+    if colab_cli_override is None:
+        from research_routing import OwnedSessions
+
+        recovery_cli = OwnedSessions(colab_cli, session_ledger, reap_mod.ACTIVE_SESSION_STATES)
     reaper = reap_mod.OrphanSessionReaper(
-        cli=colab_cli,
+        cli=recovery_cli,
         ledger=session_ledger,
         status_json_path=status_json_path,
         low_cu_threshold=str(cfg.get("low_cu_threshold", "5.0")),
@@ -487,8 +493,12 @@ def build_runtime(
     return dispatcher, reaper, session_ledger
 
 
-def _poll_plans(dispatcher: Any, *, now_ts: int | None) -> tuple[list[Any], int]:
-    """Only hosted plans may start paid sessions. A bad inbox item cannot starve the rest."""
+def _poll_plans(
+    dispatcher: Any, *, root: Path, now_ts: int | None, offline: bool
+) -> tuple[list[Any], int]:
+    """The pinned hosted dispatcher is only usable with an injected offline fixture."""
+    from research_routing import hold_plan
+
     v4 = import_module("fertile_finance.core.study_v4")
     grants = import_module("fertile_finance.runtime.research.policy_grant")
     outcomes = []
@@ -505,7 +515,10 @@ def _poll_plans(dispatcher: Any, *, now_ts: int | None) -> tuple[list[Any], int]
             if plan.execution_venue != "hosted_colab" or plan.expires_at <= now:
                 skipped += 1
                 continue
-            outcomes.append(dispatcher.dispatch_plan(plan, now_ts=now))
+            if offline:
+                outcomes.append(dispatcher.dispatch_plan(plan, now_ts=now))
+            else:
+                outcomes.append(hold_plan(root, plan, now=now))
         except (ValueError, grants.PolicyGrantError):
             # Never log a private path, identifier, or the plan body.
             skipped += 1
@@ -540,9 +553,15 @@ def run_once(
             assume_controller_crashed=assume_controller_crashed,
             research_out_transport=dispatcher.research_out,
         )
-        outcomes, skipped = _poll_plans(dispatcher, now_ts=now_ts)
+        offline = colab_cli_override is not None and loaded["local_mode"]
+        outcomes, skipped = _poll_plans(
+            dispatcher, root=loaded["root"], now_ts=now_ts, offline=offline
+        )
         return {
-            "dispatched_plans": len(outcomes),
+            "dispatched_plans": len(outcomes) if offline else 0,
+            "held_plans": 0 if offline else len(outcomes),
+            "held_reasons": {} if offline else dict(Counter(o.status for o in outcomes)),
+            "scope": "validation_only" if offline else "recovery_only",
             "skipped_plans": skipped,
             "outcomes": [
                 {
@@ -627,7 +646,12 @@ def main(argv: list[str] | None = None) -> int:
         summary = run_once(config_path)
         print(
             json.dumps(
-                {"dispatched": summary["dispatched_plans"], "reaped": summary["reaped_orphans"]}
+                {
+                    "dispatched": summary["dispatched_plans"],
+                    "reaped": summary["reaped_orphans"],
+                    "scope": summary["scope"],
+                    "held_reasons": summary["held_reasons"],
+                }
             )
         )
         return 0

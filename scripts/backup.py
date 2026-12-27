@@ -56,6 +56,7 @@ PRIVATE_RUNTIME_DIRS = {
     "private-diagnostics",
     "market-radar",
     "private-strategies",
+    "admission-v1",
 }
 
 

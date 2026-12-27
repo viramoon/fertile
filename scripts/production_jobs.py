@@ -76,6 +76,14 @@ def drive_colab(root):
     os.environ.update(env)
     private = private_dir(config.directory / "production")
     control = private_dir(root / "data/research")
+    # Existing single-protocol installations keep their entry point. Once enrolled
+    # either witness requires admission, even if the other tree is lost.
+    if os.path.lexists(root / "data/research-dispatcher/admission-v1") or os.path.lexists(
+        control / "drive-colab/admission-v1.id"
+    ):
+        from research_routing import run_drive
+
+        return run_drive(root, import_module(COORDINATOR), private, cfg)
     args = [
         "--root",
         control,
