@@ -258,6 +258,11 @@ class Config:
         for path in [
             *self.paths.values(),
             *(self.directory / name for name in CHANNEL_SECRETS.values()),
+            self.directory / "research-dispatcher.json",
+            self.directory / "research-dispatcher-rclone.conf",
+            self.directory / "research-dispatcher-policy.json",
+            self.root / "data/research-dispatcher/paused",
+            self.root / "data/research-dispatcher/console-enabled",
             self.directory / "setup-rclone.conf",
             self.directory / "paper-strategies.conf",
             self.root / "config/runtime.env",

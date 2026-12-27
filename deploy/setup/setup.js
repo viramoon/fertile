@@ -67,6 +67,7 @@ function lock() {
   polling?.abort();
   clearTimeout(expiry);
   session=""; state=null;
+  globalThis.renderResearch?.(null);
   delete $("collectForm").dataset.revision;
   for (const form of document.forms) form.reset();
   $("snapshots").replaceChildren(new Option("请先连接配置盘",""));
@@ -149,6 +150,7 @@ $("collectForm").onsubmit=event=>{
   });
 };
 function render(s) {
+  globalThis.renderResearch?.(s.researchV4);
   renderCollection(s);
   state=s;
   renderChannels(s);
