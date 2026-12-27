@@ -25,7 +25,7 @@
 
 fertile 以 git submodule 引入 finance、web、frontend；agent 是独立仓库，不是 submodule。常驻进程包括 finance-api、collector、回测 worker 和 web；frontend 构建产物由 web 托管，不单独起服务。
 
-- **发布**由 fertile 统一管理。子仓先通过 PR 合入主线，总仓锁定完整提交、核对契约、双模式 Wheel 和集成结果，在获准的版本 PR 内更新 `VERSION` 和脚本生成的 `RELEASES.md`。标签与正式发布须另外批准，仅总仓打标签。部署和回滚按总仓标签还原各组件。详见 [fertile 发版规则](release.md)。
+- **发布**由 fertile 统一管理。普通 PR 保持正式锁，候选组合在独立检出中验证。子仓先通过 PR 合入主线，只有获准的 `bumpversion` PR 才更新总仓指针、配套契约和 Wheel 锁，核对集成结果后在同一个 PR 中递增 `VERSION` 并生成 `RELEASES.md`。标签与正式发布须另外批准，仅总仓打标签。部署和回滚按总仓标签还原各组件。详见 [fertile 发版规则](release.md)。
 - **部署**：服务部署以 [fertile deploy/](https://github.com/viramoon/fertile/tree/main/deploy) 为唯一准绳。agent 的 deploy-map.yaml 只管 skill / prompt / 工作流分发，涉及服务只引用 fertile。
 - **契约**：finance、web 的 OpenAPI 从代码导出（Rust 侧用 utoipa），快照存放于 [fertile contracts/](https://github.com/viramoon/fertile/tree/main/contracts)，CI 比对差异；不手写契约，不手改生成客户端。web ↔ finance 走 HTTP，frontend 只调用 web。实际导出和再生检查使用 scripts/contract-diff.sh。
 - **配置**：部署环境使用 `config/base.yaml` + `config/cloudbox.yaml` 或 `config/stable.yaml`，profile 与运行模式是两个独立维度。finance 的运行模式为 Backtest / Sandbox / Live。IBKR 只读账户模式默认 paper，live 需要显式配置专用用户名和账户白名单。[账户配置](configuration.md#ibkr-账户模式)

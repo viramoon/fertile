@@ -27,6 +27,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check bumpversion scope against the PR merge parents
+        if: github.event_name == 'pull_request'
+        run: python3 -I -B scripts/check_bumpversion.py --event "$GITHUB_EVENT_PATH"
+      - name: Test component lock policy in isolated repositories
+        run: python3 -I -B tests/bumpversion_test.py -v
       - name: Verify public component commits and initialize recursive submodules
         env:
           GH_TOKEN: ${{ github.token }}
