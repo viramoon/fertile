@@ -113,6 +113,11 @@ def main():
     if b"host-setup" in declared:
         for name in (
             "host_setup.py",
+            *(
+                ["host_holder.py"]
+                if b"holder_service" in (root / "fertile/scripts/host_setup.py").read_bytes()
+                else []
+            ),
             "host_drive.py",
             "host_config.py",
             "host_strategy.py",

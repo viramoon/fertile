@@ -49,6 +49,7 @@ jobs:
           export PATH="$RUNNER_TEMP/rclone-v1.76.0-linux-amd64:$PATH"
           cd "$GITHUB_WORKSPACE"
           python -I -B tests/host_setup_test.py -v
+          python -I -B tests/holder_service_test.py -v
           python -I -B tests/macro_schedule_test.py -v
           python -I -B tests/production_test.py -v
           python -I -B tests/node_install_test.py -v
