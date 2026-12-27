@@ -35,9 +35,10 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
           HEAD_REF: ${{ github.head_ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          TRUSTED_TARGET: ${{ github.event.pull_request.base.ref == github.event.repository.default_branch && github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
+          python -B scripts/check_docs_pr.py
           python - <<'PY'
-          import os
           import re
           import subprocess
           from pathlib import Path
@@ -74,7 +75,9 @@ jobs:
               "ops/health-checks.md",
               "ops/monitoring.md",
               "ops/ruler-runbook.md",
-              "scripts/README.md"
+              "scripts/README.md",
+              "scripts/check_docs_pr.py",
+              "tests/docs_pr_test.py"
           ]
           for name in required:
               path = root / name
@@ -155,34 +158,11 @@ jobs:
                           destination = (path.parent / relative).resolve()
                           assert destination.is_relative_to(root.resolve()), f"链接越界: {name}: {target}"
                           assert destination.exists(), f"链接不存在: {name}: {target}"
-              if os.environ.get("HEAD_REF") == "issue-1-init":
-                  allowed = {"VERSION", ".gitmodules"}
-                  assert path.suffix in {".md", ".yaml", ".yml"} or name in allowed, f"初始化范围外文件: {name}"
 
-          body = os.environ.get("PR_BODY", "")
-          if os.environ.get("HEAD_REF") == "issue-44-web-w17-gitlink":
-              assert re.search(r"^Refs[ \t]+#44[ \t]*$", body, re.IGNORECASE | re.MULTILINE), "W17 PR 描述缺少 Refs #44"
-              assert not re.search(r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s*:?\s*(?:viramoon/fertile)?#\d+\b",
-                                   body, re.IGNORECASE), "W17 PR 只引用 issue"
-              base = os.environ.get("BASE_SHA", "")
-              assert re.fullmatch(r"[0-9a-f]{40}", base), "W17 PR 缺少基准提交"
-              parent = subprocess.check_output(["git", "rev-parse", "HEAD^1"], text=True).strip()
-              assert parent == base, "W17 PR 基准与检出提交不符"
-              diff = subprocess.check_output([
-                  "git", "diff-tree", "--no-commit-id", "--raw", "--no-abbrev", "--no-renames",
-                  "--ignore-submodules=none", "-r", "-z", base, "HEAD", "--",
-              ], text=True).split("\0")[:-1]
-              changes = dict(zip(diff[1::2], diff[::2], strict=True))
-              old = "87283ffa99ad36d1d57bdd44867741bc23eab247"
-              new = "9bab40608606489b3ef2ffaaab05e496d2fc3f3d"
-              assert changes.pop("web", None) == f":160000 160000 {old} {new} M", "W17 PR 的 web gitlink 不符"
-              assert changes.keys() <= {".github/workflows/docs-check.yml", "tests/t3a_contract_test.py",
-                                         "contracts/README.md"}, "W17 PR 变更超出允许路径"
-          else:
-              assert re.search(r"\bCloses\s+#\d+\b", body, re.IGNORECASE), "PR 描述缺少 Closes #<号>"
-          assert "测试结果" in body, "PR 描述缺少测试结果"
           print(f"通过：{len(required)} 个必需文件，文档非空、相对链接、YAML、制品上传入口、初始化范围与 PR 描述")
           PY
+      - name: 回归文档初始化与 PR 范围
+        run: python -B tests/docs_pr_test.py -v
       - name: 复测数据制品与步骤日志
         run: python -B tests/data_policy_workflows_test.py -v
       - name: 检查迁移回退文档与命令
