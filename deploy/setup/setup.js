@@ -459,8 +459,6 @@ $("stopFence").onsubmit=e=>{
   e.preventDefault();
   run(async()=>{
     text("fenceReport","");
-  text("channelBindings","");
-  $("channelTarget").replaceChildren();
     const args=Object.fromEntries(new FormData($("stopFence")));
     const {fence}=await request("stop-new-orders",args);
     text("fenceReport","本次停单范围内，未结委托 "+fence.openOrders+" 笔，剩余持仓 "+fence.openPositions+" 项。");
