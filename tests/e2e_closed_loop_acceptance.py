@@ -240,6 +240,70 @@ class ClosedLoopEndToEndAcceptance(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name).resolve()
 
+    def test_dispatcher_evidence_is_fresh_and_sanitized(self) -> None:
+        reap = import_module("fertile_finance.runtime.research.colab_reaper")
+        run = self.base / "run/production"
+        path = run.parent / "research-dispatcher/dispatcher-status.json"
+        observed = 1_800_000_000
+
+        def summary(age=0):
+            with patch("production_status.time.time", return_value=observed + age):
+                detail, errors = observe(self.base, self.base, 32, run_dir=run)
+            self.assertEqual(errors, set())
+            return detail.get("research_dispatcher")
+
+        self.assertIsNone(summary())
+        stamp = reap.format_rfc3339_utc(observed)
+        for state, expected in (
+            ("healthy", "running"),
+            ("paused_health_guard", "waiting"),
+            ("degraded_low_cu", "attention"),
+            ("idle", "running"),
+        ):
+            with self.subTest(state=state):
+                active = int(state == "healthy")
+                reap.write_dispatcher_status_json(
+                    path,
+                    status=state,
+                    active_colab_sessions=active,
+                    max_colab_sessions=3,
+                    last_orphan_reap_at=stamp,
+                    reaped_orphans=2,
+                    online_research_nodes=[{"node_id": "fixture", "gpu_tier": "T4"}],
+                    low_cu_alert=state == "degraded_low_cu",
+                )
+                self.assertEqual(
+                    summary(300),
+                    {
+                        "status": expected,
+                        "active_colab_sessions": active,
+                        "max_colab_sessions": 3,
+                        "last_orphan_reap_at": stamp,
+                        "reaped_orphans": 2,
+                        "online_research_nodes": 1,
+                    },
+                )
+                self.assertIsNone(summary(301))
+                self.assertIsNone(summary(-1))
+        raw = decode(read(path))
+        for invalid in (
+            {"active_colab_sessions": 4},
+            {"max_colab_sessions": True},
+            {"last_orphan_reap_at": None},
+            {"last_orphan_reap_at": "unknown"},
+            {"schema": "unknown"},
+        ):
+            with self.subTest(invalid=invalid):
+                path.write_text(json.dumps({**raw, **invalid}))
+                self.assertIsNone(summary())
+        # Legacy summaries represent the online count directly.
+        raw.pop("schema")
+        path.write_text(
+            json.dumps({**raw, "status": "running", "online_research_nodes": 2})
+        )
+        self.assertEqual(summary()["online_research_nodes"], 2)
+        self.assertIsNone(summary(3600))
+
     def test_phase_c_node_policy_selfcheck_and_revoke(self) -> None:
         import research_cycle
         import research_service_config as rsc
@@ -646,12 +710,13 @@ else:
 
         # 4. Verify three-layer watermarks, filtered causes/symbols, and research_dispatcher status.
         reap_mod = import_module("fertile_finance.runtime.research.colab_reaper")
+        reap_at = reap_mod.format_rfc3339_utc(int(time.time()))
         reap_mod.write_dispatcher_status_json(
             root / "run/research-dispatcher/dispatcher-status.json",
             status="idle",
             active_colab_sessions=0,
             max_colab_sessions=3,
-            last_orphan_reap_at="2026-12-26T12:00:00Z",
+            last_orphan_reap_at=reap_at,
             reaped_orphans=2,
             online_research_nodes=[{"node_id": "node-1", "gpu_tier": "L4"}],
             remaining_daily_cu="28.5",
@@ -675,7 +740,7 @@ else:
             detail["research_dispatcher"],
             {
                 "active_colab_sessions": 0,
-                "last_orphan_reap_at": "2026-12-26T12:00:00Z",
+                "last_orphan_reap_at": reap_at,
                 "max_colab_sessions": 3,
                 "online_research_nodes": 1,
                 "reaped_orphans": 2,

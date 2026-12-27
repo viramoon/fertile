@@ -15,17 +15,21 @@ from host_config import check, decode, read
 MIB = 1024**2
 MIN_EPOCH_S = 946_684_800
 MAX_EXACT = (1 << 53) - 1
+DISPATCHER_MAX_AGE_S = 300
 FORBIDDEN_CAUSES = frozenset({"password", "api_key", "api_token", "access_token", "client_secret"})
 DISPATCHER_STATE_MAP = {
     "unconfigured": "unconfigured",
     "waiting": "waiting",
     "paused": "waiting",
+    "paused_health_guard": "waiting",
     "starting": "starting",
     "running": "running",
     "idle": "running",
+    "healthy": "running",
     "recovering": "recovering",
     "attention": "attention",
     "degraded": "attention",
+    "degraded_low_cu": "attention",
     "error": "attention",
     "retrying": "retrying",
     "disabled": "disabled",
@@ -258,6 +262,8 @@ def read_research_dispatcher_status(
         raw = decode(read(status_file))
     except Exception:
         return None
+    if raw.get("schema", "research-dispatcher-status.v1") != "research-dispatcher-status.v1":
+        return None
     mapped_state = DISPATCHER_STATE_MAP.get(str(raw.get("status", "")))
     if mapped_state is None:
         return None
@@ -287,8 +293,16 @@ def read_research_dispatcher_status(
     }
     reap_at = _parse_valid_rfc3339(raw.get("last_orphan_reap_at"), current_s)
     if reap_at is not None:
+        # The reaper stamps every pass. Regenerating the host summary does not
+        # make an old dispatcher observation current.
+        age = current_s - datetime.fromisoformat(reap_at).timestamp()
+        if not 0 <= age <= DISPATCHER_MAX_AGE_S:
+            return None
         summary["last_orphan_reap_at"] = reap_at
-    elif raw.get("last_orphan_reap_at") is not None:
+    elif raw.get("last_orphan_reap_at") is not None or mapped_state not in (
+        "disabled",
+        "unconfigured",
+    ):
         return None
     return summary
 
