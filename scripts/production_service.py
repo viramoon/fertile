@@ -152,7 +152,7 @@ class Production:
         if self.manual:
             return {"manual": True}
         try:
-            result: dict = policy.summary(self.config)
+            result = policy.summary(self.config)
             if not self.config.production.exists():
                 for key, value in self.existing_licenses():
                     result[key] = value

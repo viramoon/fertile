@@ -290,7 +290,7 @@ def current(config, *, collection_only=False) -> dict:
     return cfg
 
 
-def summary(config):
+def summary(config) -> dict:
     cfg = current(config)
     # Never return folder identifiers, storage paths, or key material.
     return dict(
