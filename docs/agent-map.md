@@ -60,4 +60,4 @@
 
 ## 怎样判断改完了
 
-先按[任务清单](research-operations.md#改动和交接清单)检查实际版本。`.github/workflows/docs-check.yml`、`data-policy.yml`、`python-static.yml` 分别覆盖文档、上传范围和脚本。`bootstrap-box.yml`、`supervisor.yml`、`healthwatch.yml`、`ibgateway.yml`、`recovery.yml` 验证环境、进程、巡检、网关和备份。`integration.yml` 运行契约、服务、前端及研究验收。`release-validation.yml` 另走双模式与真实系统启动。`release.yml` 在获得独立授权后才处理签名和发布。CI 使用合成输入，不申请真实账户、私有 Drive、外部日历费用或交易权限。
+先按[任务清单](research-operations.md#改动和交接清单)检查实际版本。`.github/workflows/docs-check.yml`、`data-policy.yml`、`python-static.yml` 分别覆盖文档、上传范围和脚本。`bootstrap-box.yml`、`supervisor.yml`、`healthwatch.yml`、`ibgateway.yml`、`recovery.yml` 验证环境、进程、巡检、网关和备份。`integration.yml` 负责[按改动范围调度与汇总](ci.md)，需要跨仓时运行契约、服务、前端及研究验收。`release-validation.yml` 另走双模式与真实系统启动。`release.yml` 在获得独立授权后才处理签名和发布。CI 使用合成输入，不申请真实账户、私有 Drive、外部日历费用或交易权限。

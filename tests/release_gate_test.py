@@ -278,6 +278,31 @@ class Approval(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "historical"):
                 approval.authorize(ROOT, "314", "1", "publish v1.0.0 " + SHA)
 
+    def test_production_evidence_requires_one_complete_attempt(self):
+        run = {"id": 314, "run_attempt": 2, "head_sha": SHA}
+        jobs = [
+            dict(name=name, run_id=314, run_attempt=2, head_sha=SHA, conclusion="success")
+            for name in ("plan", "candidate", "source-install (debian)", "source-install (ubuntu)", "Production checks")
+        ]
+
+        def validate(entries):
+            approval.approved_jobs(run, {"jobs": entries, "total_count": len(entries)})
+
+        validate(jobs)
+        for index in (1, 2, 3):
+            with self.assertRaises(ValueError):
+                validate(jobs[:index] + jobs[index+1:])
+        for changes in (
+            {"run_attempt": 1}, {"run_id": 315}, {"head_sha": "b" * 40},
+            {"conclusion": "cancelled"}, {"conclusion": "skipped"}, {"conclusion": "failure"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                validate([*jobs[:3], jobs[3] | changes, jobs[-1]])
+        with self.assertRaises(ValueError):
+            validate([*jobs, jobs[1]])
+        with self.assertRaises(ValueError):
+            approval.approved_jobs(run, {"jobs": jobs, "total_count": len(jobs)+1})
+
     def test_only_successful_main_runs_for_each_project(self):
         for module, repo, workflow in (
             (approval, REPOSITORY, "release-validation"),
@@ -303,6 +328,11 @@ class Approval(unittest.TestCase):
                 "conclusion": "success",
             }
             check(run)
+            if module is approval:
+                with self.assertRaises(ValueError):
+                    check(run | {"event": "schedule"})
+                with self.assertRaises(ValueError):
+                    check(run | {"path": ".github/workflows/integration.yml"})
             for changes in [
                 {"head_sha": "f" * 40},
                 {"event": "pull_request"},
@@ -846,27 +876,28 @@ class Workflow(unittest.TestCase):
         workflows = ROOT / ".github/workflows"
         validation = yaml.safe_load((workflows / "release-validation.yml").read_text())
         self.assertEqual(validation[True]["push"]["branches"], ["main"])
-        paths = validation[True]["pull_request"]["paths"]
-        self.assertEqual(validation[True]["push"]["paths"], paths)
-        self.assertTrue(
-            {
-                "finance",
-                "frontend",
-                "web",
-                "VERSION",
-                "scripts/**",
-                "deploy/**",
-                ".github/workflows/**",
-                "install.sh",
-                "RELEASES.md",
-            }
-            <= set(paths)
-        )
+        self.assertNotIn("paths", validation[True]["push"])
+        self.assertEqual(set(validation[True]), {"workflow_call", "push", "workflow_dispatch"})
+        ci = yaml.safe_load((workflows / "integration.yml").read_text())
+        self.assertNotIn("paths", ci[True]["pull_request"])
+        call = ci["jobs"]["production"]
+        self.assertEqual(call["uses"], "./.github/workflows/release-validation.yml")
+        self.assertEqual(call["if"], "contains(fromJSON(needs.plan.outputs.checks), 'production')")
+        self.assertEqual(validation["jobs"]["summary"]["if"], "always()")
+        self.assertEqual(validation["jobs"]["summary"]["needs"], ["plan", "candidate", "debian", "ubuntu"])
+        for name in ("candidate", "debian", "ubuntu"):
+            job = validation["jobs"][name]
+            self.assertEqual(job["needs"], "plan")
+            self.assertEqual(job["if"], f"contains(fromJSON(needs.plan.outputs.checks), '{name}')")
+            if name != "candidate":
+                self.assertEqual(job["name"], f"source-install ({name})")
+                self.assertEqual(job["env"]["HOST"], name)
+                self.assertIn('tests/production-host.sh "$HOST" source', job["steps"][-1]["run"])
         self.assertEqual(
             validation["permissions"], {"actions": "read", "contents": "read"}
         )
         for job in validation["jobs"].values():
-            self.assertNotIn("if", job)
+            self.assertFalse(job.get("continue-on-error"))
             for step in job["steps"]:
                 self.assertFalse(step.get("continue-on-error"))
                 self.assertNotIn("if", step)
