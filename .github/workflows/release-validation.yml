@@ -4,6 +4,7 @@ on:
   workflow_call:
   push:
     branches: [main]
+    paths: [VERSION, RELEASES.md]
 
 permissions:
   contents: read

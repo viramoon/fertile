@@ -1,42 +1,44 @@
-# 按实际改动选择 CI
+# 日常 CI 与版本验收
 
-总仓 PR 的入口为 [Cross-repository integration](../.github/workflows/integration.yml)。先看 `plan` 打印的检查清单和 `Fertile checks` 汇总。每个 PR 单独执行文档、相对链接、Skill 元数据、关联 issue、制品范围和数据防护。分类器读取完整 Git 树，核对合并提交与事件的两个父提交。删除取旧路径，新增取新路径，改名同时取两端，混合改动合并各项检查。比较包括文件模式和 gitlink，无需获取子仓就能[核对正式锁](../scripts/check_bumpversion.py)。
+[Cross-repository integration](../.github/workflows/integration.yml) 的 `plan` 打印该提交应执行的作业，`Fertile checks` 按清单汇总。先确认最新提交与目标分支，再查必检是否成功。普通 PR、普通主线推送及新增文件都不会自动触发三组件构建、整机演练或双系统安装。没有定时全量任务。
 
-只有明确获准准备版本，才可以从同仓 `issue-<正整数>-bumpversion` 向 main 发起版本 PR。须在同一个 PR 递增 VERSION 并生成 RELEASES.md，保留历史和精确组件来源。允许原指针不变。Web 迁移终点和 Finance 的 Nautilus 版本字段须和对应指针联动。业务实现单独提交。分支名、CI 结果都不授予打标签、发布或部署权限。普通 PR 保持三个 gitlink、两份正式 OpenAPI、双模式 Wheel 锁和两个发版记录原样。新版子仓只在独立检出联测，在 PR 中记录完整 SHA、依赖、结果及启用条件。
+## 总仓触发范围
 
-## 总仓作业去向
-
-| 范围 | 触发的检查 |
+| 事件 | 实际检查 |
 | --- | --- |
-| L0 普通非可执行说明、AGENTS.md、仅有 Markdown 的 Skill | 基础检查及汇总。保留文档中的工作流、回退和升级手册回归。修改标题、正文或转为可评审时使用独立的 `PR metadata` 汇总。变更目标分支须按新基准重算。 |
-| L1 状态脚本或闭环测试 | `static` 跑 Ruff、Pyright 和门禁回归。`status` 只取锁定的 Finance 源码，跑调度器、账本与缺口状态测试和合成闭环。巡检与观察改动另选 `healthwatch`，含账户、通知、故障与 Paper 替身。 |
-| L2 契约导出、来源检查、数据库及跨仓测试 | `integration` 核对公开提交、递归锁和契约来源，构建三个组件、重生成两套客户端，跑 Colab、研究节点、T3、F12、Paper、队列、WAL、迁移、回放和服务恢复。保留原有缓存校验和清理。涉及集成或生产的 `static` 同时跑交付、主机与节点回归。 |
-| L3 开发环境、进程、网关和恢复 | `bootstrap` 保留开发诊断、Ubuntu 安装与 Debian 依赖检查。`supervisor` 保留失败切换、重启和原生 systemd 演练。`gateway` 保留离线 IB 校验。备份与诊断选 `recovery`，运行 PostgreSQL、Parquet、SQLite、加密远端及 WAL 恢复。网关、升级和备份路径加生产验收。 |
-| L3 安装器、权限、交易风控、工作流、分类器和未映射输入 | 全量专项、集成及生产验收。特殊文件类型、空差异、无前序树的推送同样从严。事件不符、分类异常、结果缺失均阻断通过。 |
-| L4 获准的版本 PR，含补丁 | 全量检查，精确来源及记录复核。调用[生产验收](../.github/workflows/release-validation.yml)，执行双模式 Wheel 校验、完整构建、T7、业务与浏览器验收、双系统安装、迁移、故障与回滚。 |
-| L5 正式合入 | main 推送按 before 与 after 的净变化复验。独立的生产工作流对最终 SHA 判定范围。版本合入必跑候选和两项全新源码安装。 |
+| PR 打开、重新打开、提交更新、修改目标分支 | 校验事件父提交和正式锁，运行文档、链接、Skill 元数据、PR 说明、制品范围及数据防护。非纯说明改动加静态检查、单测和相关专项。 |
+| 仅编辑标题、正文或转为可评审 | 仍核对事件、锁和基础项，结果显示为 `PR metadata`，不能替代代码检查。 |
+| 普通 `main` 或 `ha-runthrough` 推送 | 比较推送前后的完整 Git 树，核对正式锁、文档和数据防护，按同一轻量规则选择代码检查。 |
+| 获准的 `issue-<正整数>-bumpversion` PR | 通过版本范围核验后，运行基础项、所有专项、开发环境安装、系统守护、备份恢复、三组件集成、契约及客户端重生成。 |
+| 版本合入 `main` | 运行日常检查。另由[生产发布验收](../.github/workflows/release-validation.yml)复核版本差异并在最终提交上执行候选和 Ubuntu、Debian 两次全新源码安装。无需再跑一次 PR 的跨仓集成。 |
+| 手动复验 | 显式运行集成可同时运行全部专项、跨仓集成及生产演练。`run_t7` 额外启用集成环境中的 T7。生产验收始终含完整 T7。也可单独手动运行生产验收。 |
 
-普通 main 推送的两个入口只由独立生产工作流调度整机验收。无关的生产作业按计划跳过，不能用于发布。手动运行集成可做全量复验，`run_t7` 额外启用集成环境中的 T7。生产验收始终含完整 T7。原有手动专项入口保留。`ha-runthrough` 保留集成与专项演练。
+日常代码检查包含 Ruff、Pyright、契约快照、分类器、锁校验、发布门禁、研究、主机配置和进程管理的离线测试。涉及主机、研究或调度状态时，`status` 只取锁定的 Finance 源码，运行状态、合成闭环和通道测试。巡检与网关改动分别增加 `healthwatch`、`gateway` 离线检查。新增工作流、新脚本、混合改动和未映射文件至少执行代码检查。改名同时检查新旧路径，删除取旧路径，文件模式也参与比较。缺少基准、分类错误或正式锁越界时阻断通过。
 
-每天 UTC 02:37 检查 main。同一提交已有成功的夜间回归就不再启动重任务，失败可重跑。PR、夜间和手动集成的制品均不能用于正式提升。需要重新收集发布证据时，在最终 main 提交上整体重跑独立生产验收。遵循[发版手册](release.md)，按同一运行及尝试核验所有作业、候选包和摘要，另行核准发布。
+## 版本准备
 
-## 分仓与合并检查
+普通 PR 保持 Finance、Web、Frontend 三个 gitlink、两份正式 OpenAPI、双模式 Wheel 锁、VERSION 和 RELEASES.md 原样。新版子仓在独立检出中联测，记录候选完整 SHA、依赖、结果和启用条件。只有获得版本准备授权后，才可以从同仓版本分支向 main 提交版本 PR。按[正式锁校验](../scripts/check_bumpversion.py)递增 VERSION 并生成 RELEASES.md，保留既有历史，允许组件指针不变。Web 迁移终点和 Finance 的 Nautilus 字段须与对应指针联动。业务改动单独提交。
 
-| 仓库 | 文档以外的选择 | 对应汇总或必查项 |
+准备版本时先在各子仓运行完整验证，核对实际运行的 `head_sha` 与拟锁定版本。对尚未包含新工作流的历史提交，按该提交已有的完整验收记录核实。普通提交的快速检查不能替代完整验证。
+
+| 仓库 | 日常核对 | 版本准备时的手动入口 |
 | --- | --- | --- |
-| Fertile | 见上表和[分类器](../scripts/ci_impact.py) | `Fertile checks`。生产运行另看 `Production checks` |
-| Finance | 独立 Python 单测、Rust API 及读流、源码与风控演练、构建输入的双模式 Wheel 和审计 | `Finance CI summary`，正式 Wheel 仍由独立工作流提供 |
-| Web | 离线工具单测、服务与 PostgreSQL、按上游来源再生成客户端 | `Web CI` |
-| Frontend | 静态与单测、核对 Web 来源和构建、界面及权限相关的浏览器回归 | `check` 和文档检查 |
-| Agent | 沿用文档、Skill 元数据、历史及数据防护单测 | 文档检查和数据入仓防护 |
+| Finance | `Finance CI summary` | [完整验证](https://github.com/viramoon/finance/actions/workflows/full.yml)和[独立双模式 Wheel](https://github.com/viramoon/finance/actions/workflows/nautilus-wheel.yml)，复用时核对精确来源与制品摘要 |
+| Web | `Web CI` | [服务、数据库和客户端](https://github.com/viramoon/web/actions/workflows/service.yml) |
+| Frontend | `check` 和文档检查 | [完整构建和浏览器](https://github.com/viramoon/frontend/actions/workflows/frontend.yml) |
+| Agent | 文档、Skill 元数据、历史和数据防护单测 | 没有独立重型验收 |
 
-新提交只取消同仓同工作流同 PR 的旧代码运行。手动重跑和非 PR 运行按运行号隔离。汇总无条件执行，逐项比对预期结果。必跑项失败、被取消、被跳过或缺失均阻断。只有计划外作业预期为 skipped。操作系统安装分两个独立作业，保留原有作业名称，防止汇总掩盖任一安装缺失。
+发布前按[发版手册](release.md)核对独立生产验收的 `Production checks`、`candidate` 和两项 `source-install`。所有证据必须来自最终 main 提交、同一运行及同一次尝试。只有独立生产工作流的 main 推送或 main 手动完整验收可作为证据。缺项时整体重跑。PR 结果和集成演练制品不能用于正式提升。打标签、签名、发布与部署分别核准。
 
-迁移必检前先用文档与代码 PR 核对上下文。复用工作流可能给原作业名加前缀。若原名已设必检，先保留同名的兼容汇总，待管理员验证新汇总同时覆盖成功和失败场景后再切换。不要把仅按需运行的子作业或只在编辑时出现的汇总设为所有提交必检。回滚经新 PR 恢复原触发器、配套测试及文档，保留正式锁检查、数据防护和同次验收要求，复核上下文后再移除新汇总。各仓可以独立回退，无需推进子模块或改版本。
+## 必检和回退
 
-## 回放和测量
+汇总逐项核对计划，计划内的作业失败、被取消、被跳过或缺失均阻断通过。只有明确排除的作业应为 skipped。两项安装各自保留名称，环境与守护复用工作流还检查末步输出。新提交只取消同仓、同工作流、同 PR 的过期代码运行。手动重跑与非 PR 运行按运行编号隔离。
 
-在有 PyYAML 的 Python 3.12 环境执行。最后一行依次回放状态修复和补丁发版，输出可选作业。基础检查由 PR 事件另外加入。
+迁移分支保护前，用文档与代码 PR 核对上下文和失败场景。复用工作流可能给作业名加前缀，先确认旧必检有兼容汇总，再切换到稳定汇总。按需运行的任务和元数据汇总不适合作为所有提交必检。回退通过独立 PR 恢复触发器、测试与文档，保留锁校验、数据保护和生产证据要求。
+
+## 验证和测量
+
+在有 PyYAML 的 Python 3.12 环境执行。路由测试在临时 Git 仓库回放普通提交、删除、改名、分支来源、版本 PR、最终主线、部分版本变更和手动复验。
 
 ```bash
 python3 -I -B tests/ci_impact_test.py
@@ -44,7 +46,6 @@ python3 -I -B tests/bumpversion_test.py
 python3 -B tests/data_policy_workflows_test.py
 python3 -I -B tests/release_gate_test.py
 actionlint .github/workflows/*.yml
-PYTHONPATH=scripts python3 -B -c 'import ci_impact as c, subprocess as s; print([sorted(c.changed_checks(s.check_output(["git","rev-parse",rev+"^"],text=True).strip(),rev)) for rev in ("2ef414d","591c387")])'
 ```
 
-按仓库、层级及事件分别统计。按运行号和尝试去重，取 Actions 运行元数据及 `attempts/<尝试号>/jobs` 的所有分页。一次 PR 样本从同一提交首个触发时间到最后一个必需检查结束。排队取首个作业开始减触发时间，执行窗口取结束减首次开始。记录成功样本数、排队及执行用时、端到端中位数和 P95。累计执行分钟为各实际运行作业耗时之和，包含并行时间。取消尝试单列次数和消耗，跳过不计。按缓存类型从恢复步骤或 `NATIVE_WHEEL_CACHE_HIT` 统计命中与查询次数，缺少日志时标记未知。只用同类实际样本比较，单次路径回放不能证明提速。
+日常检查目标为 5 到 10 分钟。按仓库与事件分别记录首个作业等待时间、首次执行到最后一项必检结束的时间、累计 runner 分钟、取消次数和端到端中位数及 P95。按运行编号和尝试去重，跳过的作业不计执行时间。路径回放只能说明任务选择，实际耗时以远端记录为准。

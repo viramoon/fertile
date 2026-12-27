@@ -2,10 +2,6 @@ name: Python script checks
 
 on:
   workflow_call:
-    inputs:
-      delivery:
-        type: boolean
-        required: true
 
 permissions:
   contents: read
@@ -34,19 +30,16 @@ jobs:
         run: |
           python -I -B tests/ci_impact_test.py -v
           python -I -B tests/bumpversion_test.py -v
-          python -B tests/data_policy_workflows_test.py -v
+          python -B tests/t3a_contract_test.py -v
       - name: Verify release preview pagination and failure handling offline
-        if: inputs.delivery
         run: python -B tests/release_preview_test.py -v
       - name: Verify delivery, provenance and publication barriers offline
-        if: inputs.delivery
         run: |
           python -I -B tests/release_delivery_test.py -v
           python -I -B tests/research_admission_test.py -v
           python -I -B tests/research_validation_test.py -v
           python -I -B tests/release_gate_test.py -v
       - name: 验证主机配置、离线恢复与委托隔离
-        if: inputs.delivery
         run: |
           node --check deploy/setup/setup.js
           node --check tests/host-setup-browser.mjs

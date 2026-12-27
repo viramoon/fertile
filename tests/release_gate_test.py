@@ -870,13 +870,13 @@ class Workflow(unittest.TestCase):
             self.assertEqual([item["name"] for item in inputs], [full["name"]])
             self.assertEqual(inputs[0]["run-id"], "${{ inputs.validation_run }}")
 
-    def test_every_sensitive_input_requires_validation_and_only_dispatch_can_publish(
+    def test_version_push_requires_validation_and_only_dispatch_can_publish(
         self,
     ):
         workflows = ROOT / ".github/workflows"
         validation = yaml.safe_load((workflows / "release-validation.yml").read_text())
         self.assertEqual(validation[True]["push"]["branches"], ["main"])
-        self.assertNotIn("paths", validation[True]["push"])
+        self.assertEqual(validation[True]["push"]["paths"], ["VERSION", "RELEASES.md"])
         self.assertEqual(set(validation[True]), {"workflow_call", "push", "workflow_dispatch"})
         ci = yaml.safe_load((workflows / "integration.yml").read_text())
         self.assertNotIn("paths", ci[True]["pull_request"])
