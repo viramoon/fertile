@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import shutil
+import sqlite3
 import socket
 import sys
 import tempfile
@@ -16,15 +17,16 @@ import time
 
 from e2e_smoke import SmokeError, require
 from published_queue_readback import ephemeral_port
-from research_evidence import exercise_library
+from research_evidence import exercise_library, reject_writes
+from historical_studies import HistoricalStudies
 from t3b_integration import child, gateway, local_env, postgres, verify_release
 
 ROOT = Path(__file__).resolve().parents[1]
 PLANS = "/api/v1/research/plans"
 BROWSER_STAGES = frozenset(
     b"""launch login article history-link history-filter history-row
-        prediction-link prediction-filter prediction-row open-study native-form
-        preview edit-after-preview revoke renew json-import register report
+        prediction-link prediction-filter prediction-row open-study history
+        revoke renew report cancelled
         return-table return-article logout control""".split()
 )
 
@@ -63,7 +65,7 @@ def permission_channel(change):
 def browser_step(work, http, token, *, change_permission=None, **payload):
     browser = shutil.which("google-chrome") or shutil.which("chromium")
     require(browser is not None, "install the frontend test browser for --browser")
-    phase = "readback" if "report" in payload else "registration"
+    phase = "readback" if "report" in payload else "history"
     case = "daily"
     if "card" in payload:
         case = "projection" if payload["card"].get("study_ready") else "simulation"
@@ -149,7 +151,7 @@ def verify_search(study):
 
 @contextmanager
 def read_only_catalog(registry):
-    """Pre-provision only the private inbox for the browser scenario."""
+    """Serve a historical fixture beneath a non-writable registry root."""
     inbox = registry / "research-v2"
     inbox.mkdir(mode=0o700)
     registry.chmod(0o500)
@@ -160,7 +162,7 @@ def read_only_catalog(registry):
             and registry.stat().st_mode & 0o777 == 0o500
             and inbox.stat().st_mode & 0o777 == 0o700
             and (inbox / "requests.sqlite").is_file(),
-            "study writes escaped the private inbox or changed permissions",
+            "historical fixture escaped the private inbox or changed permissions",
         )
     finally:
         registry.chmod(0o700)
@@ -249,20 +251,42 @@ def exercise(release, work, *, browser=False):
         gateway(release, work, database, "http://" + address) as (http, token),
     ):
         http.read(PLANS, expected=401)
+        headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+
+        def request():
+            return http.read(PLANS, headers=headers)
+
+        require(request() == {"items": []}, "the isolated inbox must start empty")
+        document = study("example")
         if browser:
-            # Use a new fixture for this scenario. The regular gateway limits
-            # and the same package serve both the CLI and browser exercises.
-            document = study("example")
             inbox = registry / "research-v2"
             inbox.chmod(0o750)
             try:
-                rejected("register", document, b"study_unavailable")
+                rejected("list", document, b"study_unavailable")
                 require(not list(inbox.iterdir()), "unsafe inbox received a write")
             finally:
                 inbox.chmod(0o700)
-            preview = study("preview", registry, doc=document)
-            digest = preview["digest"]
-            browser_step(work, http, token, document=document, digest=digest)
+        history = HistoricalStudies(release, registry)
+        preview = HistoricalStudies.inspect(release, registry, document)
+        digest = preview["digest"]
+        require(
+            sha256(preview["canonical"].encode()).hexdigest() == digest,
+            "incorrect plan digest",
+        )
+        history.verify_closed(document, digest)
+        for op in ("preview", "register", "control"):
+            rejected(op, document, b"Research operation unavailable")
+        reject_writes(http, token, document)
+        require(request() == {"items": []}, "a write created a plan")
+        registered = history.seed(document)
+        require(
+            registered["plan"] == preview and request() == study("list", registry),
+            "CLI and gateway disagree about the historical plan",
+        )
+        if browser:
+            for revision, op in enumerate(("pause", "resume")):
+                history.append(dict(digest=digest, expected_revision=revision, action=op))
+            browser_step(work, http, token, digest=digest)
             row = study("list", registry)["items"][0]
             require(
                 row["plan"] == preview
@@ -272,14 +296,8 @@ def exercise(release, work, *, browser=False):
             )
             sync()
             require(peer("first") == {"accepted": 1}, "browser plan not discovered")
-            require(
-                peer("second", 8).get("accepted") == 3,
-                "new peer did not finish browser plan",
-            )
-            require(
-                sync("--verify")["studies"][digest] == "complete",
-                "report failed verification",
-            )
+            require(peer("second", 8).get("accepted") == 3, "new peer did not finish browser plan")
+            require(sync("--verify")["studies"][digest] == "complete", "report failed verification")
             result = study("list", registry)["items"][0]["progress"]
             report = result["report"]
             raw = (publisher / f"report-{report}.json").read_bytes()
@@ -288,71 +306,40 @@ def exercise(release, work, *, browser=False):
                 "browser evidence does not match the report",
             )
             browser_step(work, http, token, report=report)
-            require(
-                sync()["studies"][digest] == "cancelled",
-                "browser cancellation not applied",
-            )
-            print(
-                "PASS isolated browser: CLI import, confirmation, peers, report and cancel"
-            )
+            history.append(dict(digest=digest, expected_revision=2, action="cancel"))
+            require(sync()["studies"][digest] == "cancelled", "historical cancellation not applied")
+            browser_step(work, http, token, cancelled=True)
+            print("PASS isolated browser: read-only audit, peers, report and terminal cancellation")
             return
 
-        def request(suffix="", body=None, status=200):
-            headers = {
-                "Authorization": "Bearer " + token,
-                "Content-Type": "application/json",
-            }
-            return http.read(
-                PLANS + suffix,
-                data=None if body is None else encode(body),
-                headers=headers,
-                expected=status,
-            )
-
-        require(request() == {"items": []}, "the isolated inbox must start empty")
-        document = study("example")
-        preview = study("preview", registry, doc=document)
-        require(
-            request("/preview", document) == preview,
-            "different browser and CLI compilation",
-        )
-        digest = preview["digest"]
-        require(
-            sha256(preview["canonical"].encode()).hexdigest() == digest,
-            "incorrect plan digest",
-        )
-        require(request() == {"items": []}, "preview registered a version")
-        # Use the local compiler for two negative cases. Keep the HTTP exercise
-        # within the gateway's normal write allowance, with no test override.
         duplicate = document["content"][:-1] + ',"seed":42}'
-        rejected("preview", {"content": duplicate}, b"invalid_study")
-        registered = request(body=document)
-        require(
-            registered == study("register", registry, doc=document),
-            "lost receipt did not reconcile",
-        )
+        reject_writes(http, token, {"content": duplicate})
         changed = json.loads(document["content"])
         changed["seed"] += 1
-        request(body={"content": encode(changed).decode()}, status=409)
-        require(
-            request()["items"] == [registered],
-            "same-version conflict overwrote or duplicated the plan",
-        )
+        reject_writes(http, token, {"content": encode(changed).decode()})
+        try:
+            history.seed({"content": encode(changed).decode()})
+        except sqlite3.IntegrityError:
+            pass
+        else:
+            raise SmokeError("duplicate historical version was accepted")
+        require(request()["items"] == [registered], "same-version conflict changed the plan")
 
-        def control(action, revision, value=0, expected=200):
-            change = dict(
-                digest=digest, expected_revision=revision, action=action, value=value
-            )
-            result = request("/control", change, expected)
-            if expected == 200:
-                require(
-                    result == study("control", registry, doc=change),
-                    "control replay was not idempotent",
-                )
-                require(
-                    result["revision"] == revision + 1, "unexpected control revision"
-                )
-            return result
+        def control(action, revision, value=0, *, conflict=False):
+            change = dict(digest=digest, expected_revision=revision, action=action, value=value)
+            before = request()
+            http.read(PLANS + "/control", data=encode(change), headers=headers, expected=404)
+            require(request() == before, "obsolete control route mutated history")
+            if conflict:
+                try:
+                    history.append(change, invalid=True)
+                except sqlite3.IntegrityError:
+                    require(revision < before["items"][0]["revision"], "unexpected journal conflict")
+                require(request() == before, "invalid audit suffix changed the plan")
+                return
+            result = history.append(change)
+            require(request() == study("list", registry) == {"items": [result]}, "journal mismatch")
+            require(result["revision"] == revision + 1, "unexpected control revision")
 
         sync()
         # The publisher is not running while a new node discovers the work.
@@ -363,20 +350,11 @@ def exercise(release, work, *, browser=False):
         progress = request()["items"][0]["progress"]
         require(len(progress["accepted"]) == 1, "partial progress was not visible")
         control("pause", 0)
-        control("resume", 0, expected=409)
+        control("resume", 0, conflict=True)
         require(sync()["studies"][digest] == "paused", "stop was not delivered")
         require(peer("second") == {"idle": 1}, "paused work was claimed")
         control("priority", 1, 4)
-        rejected(
-            "control",
-            dict(
-                digest=digest,
-                expected_revision=2,
-                action="lower_budget",
-                value=preview["max_attempts"],
-            ),
-            b"study_conflict",
-        )
+        control("lower_budget", 2, preview["max_attempts"], conflict=True)
         control("lower_budget", 2, preview["max_attempts"] - 1)
         control("resume", 3)
         sync()
@@ -430,7 +408,7 @@ def exercise(release, work, *, browser=False):
             "new reader could not trace the report",
         )
         control("cancel", 4)
-        control("resume", 5, expected=409)
+        control("resume", 5, conflict=True)
         require(
             sync()["studies"][digest] == "cancelled" and peer("second") == {"idle": 1},
             "cancel was not terminal",
@@ -560,10 +538,10 @@ def main():
             browser_step=browser_step if args.browser else None,
         )
     if args.browser:
-        # Keep the exact JSON import and exercise the native card editor against
-        # an independent empty registry. No duplicate registration can mask a bug.
+        # Change derivative permission while reading in the browser. Confirm
+        # that neither permission state offers a way to write a plan.
         with tempfile.TemporaryDirectory(
-            prefix="research-form.", dir="/var/tmp"
+            prefix="research-permission.", dir="/var/tmp"
         ) as directory:
             exercise_library(
                 release,

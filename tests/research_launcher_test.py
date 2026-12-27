@@ -104,13 +104,14 @@ class Launcher(unittest.TestCase):
             self.assertEqual(package.checked_source(name), (sources / name).read_bytes())
 
     def test_registry_is_local_and_explicit(self):
+        root = str(self.release.parent / "inbox")
+        args, env = self.packaged("list", root)
+        self.assertEqual(args, [str(self.release / "bin/finance-api"), "research", "list", root])
+        self.assertNotIn(self.config, env)
+        for op in ("preview", "register", "control"):
+            with self.assertRaises(ValueError):
+                self.packaged(op, root)
         for op in ("list", "preview", "register", "control"):
-            root = str(self.release.parent / "inbox")
-            args, env = self.packaged(op, root)
-            self.assertEqual(
-                args, [str(self.release / "bin/finance-api"), "research", op, root]
-            )
-            self.assertNotIn(self.config, env)
             with self.assertRaises(ValueError):
                 research.command([op, root])
             with self.assertRaises(ValueError):
@@ -497,7 +498,7 @@ class BrowserDiagnostics(unittest.TestCase):
                 )
             case = "native" if native else "projection"
             self.assertEqual(
-                str(error.exception), f"isolated {case} browser registration failed at {stage}"
+                str(error.exception), f"isolated {case} browser history failed at {stage}"
             )
             self.assertEqual(launch.call_args.kwargs["stderr"], subprocess.DEVNULL)
             self.assertEqual(launch.call_args.kwargs["timeout"], 150)

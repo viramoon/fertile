@@ -2,7 +2,7 @@
 
 ## 先判断能做什么
 
-一次登记后连续接续见[双机研究服务](../deploy/research-service.md)。角色各自授权，调度默认关闭，旧引擎缺少分阶段或仅复核能力时阻断启用。[ADR-008](adr/ADR-008-research-service.md)说明独立评价、回写与恢复的边界。
+已登记历史请求的连续接续见[双机研究服务](../deploy/research-service.md)。角色各自授权，调度默认关闭，旧引擎缺少分阶段或仅复核能力时阻断启用。[ADR-008](adr/ADR-008-research-service.md)说明独立评价、回写与恢复的边界。
 
 [研究工具](../scripts/research.py)一次只执行一个已知操作，结束后退出。工作节点从交换区发现不可变请求，在本机决定是否领取。已有异步回测、单机控制端、策略版本及历史审批继续使用原来的入口。研究工作不具备交易权限，计划中没有命令、包地址、凭据、设备登记或本机资源授权。
 
@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 本地或临时研究节点 | `example`、`demo`、`worker`、`measure`、`qualify`、`weekly` | 总仓锁定的 Finance 源码和相应研究环境。真实计算另需独立许可、受保护策略、当前观测与分权交换配置 |
 | 报告读取 | `inspect --brief`、`inspect` | 只读授权与本地私有缓存。先看摘要，再按需重建状态 |
-| 管理员或获准的 Agent | Web 研究计划或 `preview`、`register`、`list`、`control` | 浏览器经管理员会话访问 Web。命令行需要显式选取可信构建和私有收件箱 |
+| 管理员或获准的 Agent | Web 只读研究任务或 `list` | 浏览器经管理员会话访问 Web。命令行需要显式选取可信构建和私有收件箱 |
 | 发布与汇总 | `sync`、`sync --observe-only`、`sync --verify` | 显式选取构建及收件箱。只读核对、发布、独立复算各自授予所需权限 |
 | 合成基线对照 | `benchmark`、`benchmark --details` | 只使用随 Finance 固定的合成场景、候选集合和种子 |
 | 离线诊断 | `paper drill`、`paper compare`、`coverage drill`、`coverage check`、`coverage match` | 只接触获准副本。演练仅用合成输入。归档回放和证据匹配需要同版编译器，回放另需独立策略镜像 |
@@ -31,27 +31,7 @@ python3 -B tests/research_launcher_test.py
 
 同预算对照使用网格、随机、Sobol 和贝叶斯搜索。先比较候选评价次数，再分别看验证差距、换状态后的差距、无结果比例、边界命中和并列情况。穷举参照和迁移评价另计。平坦面上的并列、状态变化后的排名逆转都能推翻仅凭最佳值作出的选择。运行 `benchmark --details` 可回查每次候选和观测。验收重新计算明细摘要，再单独运行简版复核。相同评价次数不代表实际耗时相同。额外的滚动验证与统计诊断按 [Finance 研究说明](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/research-search.md#时点成本与多重比较)分开计量。
 
-要保留每一步的证据，选用一个同版候选构建和本地临时目录。下例里的变量代表测试环境中的目录。演练不要与已有研究或服务同根。生成一次示例并复用原文，重新生成会改变到期时间。
-
-```bash
-umask 077
-case_dir=$(mktemp -d)
-mkdir "$case_dir/inbox"
-run_research_example() {
-  python3 -I -B scripts/research.py --release "$CANDIDATE" "$@"
-}
-run_research_example example > "$case_dir/request"
-run_research_example preview "$case_dir/inbox" < "$case_dir/request"
-run_research_example register "$case_dir/inbox" < "$case_dir/request"
-run_research_example sync --registry "$case_dir/inbox" --fixture "$case_dir/exchange" --root "$case_dir/publisher"
-run_research_example worker --root "$case_dir/one" --fixture "$case_dir/exchange"
-run_research_example worker --root "$case_dir/two" --fixture "$case_dir/exchange" --steps 8
-run_research_example sync --registry "$case_dir/inbox" --fixture "$case_dir/exchange" --root "$case_dir/publisher" --verify
-run_research_example inspect --brief --root "$case_dir/reader" --fixture "$case_dir/exchange"
-run_research_example list "$case_dir/inbox"
-```
-
-核对预览、登记、回读的摘要一致，完成的合成报告标为 `simulation`。两个计算端启动时发布进程已经退出。一次尝试只处理有权领取的实验。看不到获准工作时允许空闲。真正的跨机器传输、实际硬件和数据授权另验。
+同版制品的[合成演练](research-workflow.md#同版合成演练)使用独立临时历史库。日线和事件报告保留精确文本，合成结论标为 `simulation`。真实设备、传输和数据授权须另验。
 
 ## 打包组件和浏览器
 
@@ -63,9 +43,9 @@ bash scripts/contract-diff.sh --check
 python3 -B tests/research_acceptance.py --release "$CANDIDATE" --browser
 ```
 
-[接口演练](../tests/research_acceptance.py)核对匿名拒绝、原文预览、重复键、同版异文、回执丢失、预算收紧、过期修订、暂停、续跑及终态取消。读回的报告摘要须与私有原件相符。取消不能擦掉历史证据。没有资源样本时周报保持未知。[浏览器演练](../tests/research_browser.mjs)从本地工具导入同一文档，核对页面摘要、登记和控制流水。随后更换会话，从窄屏页面核对日线合成报告并取消计划。事件研究另验[原表核查、报告回链和退出](research-workflow.md#阅读预览和确认)。
+[接口演练](../tests/research_acceptance.py)核对匿名拒绝、旧命令和写路由下线、异文冲突、回执丢失、预算收紧、过期修订、暂停、续跑及终态取消。报告摘要须与私有原件相符，取消不能擦掉证据，资源样本缺失时周报保持未知。[浏览器演练](../tests/research_browser.mjs)验证只读任务页面、规范摘要、历史控制、窄屏合成报告和取消状态。事件研究另验[原表核查、报告回链和退出](research-workflow.md#阅读与历史核对)。
 
-每个演练使用独立临时状态，保持同源校验。Web 的 `stable` 配置默认允许管理员每分钟共用 10 次写入。用未改配置的独立实例连续预览未授权的卡片，前 10 次应为 403，第 11 次为 429，收件箱仍为空。只有[原表投影演练](../tests/research_projection.py)在临时配置副本中使用每秒 96 次的测试限额，以逐项核对卡片、时点、成本和授权的拒绝原因。该设置不写入制品或生产配置。
+每次演练使用独立临时状态。Web 的 `stable` 配置默认允许管理员每分钟共用 10 次写入。用独立实例向无副作用的策略校验端点提交不完整的合成声明，前 10 次应为 422，第 11 次为 429，收件箱仍为空。研究计划的写路由在撤权前后都不可用。
 
 [缺日历演练](../tests/research_calendar.py)使用空虚拟环境，按共用和专用主机两种方式初始化研究计算。缺少 `exchange_calendars` 时，`doctor` 必须在调用传输工具前返回 `calendar_unavailable`，服务保持禁用且不计费。恢复时按[最小安装](research-workflow.md#先选主机)重新核对锁定环境和 XNYS 日历，不要关闭市场时段保护。
 
@@ -76,7 +56,7 @@ python3 -B tests/research_acceptance.py --release "$CANDIDATE" --browser
 ## 只在批准环境启用实际输入
 
 - 默认传输为独立配置的 Drive。未配置就停止。使用本地 `--drive-config` 或角色环境中的 `FINANCE_RESEARCH_DRIVE_CONFIG`。无传输许可时只运行演练。显式 `--fixture` 仅用于本地合成交换，不能同时带入真实传输、授权、数据源、加速证明或私有摘要。
-- Web 通过 Finance API 登记。命令行登记和同步使用与 API 相同的受保护研究根。按[部署目录说明](../deploy/README.md#核心服务的目录与启动边界)核对绝对路径、挂载和属主。研究根只读时须提前提供仅属主可写的 `research-v2` 本地子目录。收件箱参数指向父目录，不能再追加子目录名。先在只读模式比对计划摘要及修订，防止把另一个空收件箱当作停机。该根与节点的私有 `--root` 作用不同。不要向计算端授权收件箱。
+- 新增研究任务只走获准的 [Drive 入口](research-workflow.md#drive-研究任务)。Web 通过 Finance API 读取列表。命令行读回和历史同步使用与 API 相同的受保护研究根。按[部署目录说明](../deploy/README.md#核心服务的目录与启动边界)核对绝对路径、挂载和属主。研究根只读时须提前提供仅属主可写的 `research-v2` 本地子目录。收件箱参数指向父目录，不能再追加子目录名。先在只读模式比对计划摘要及修订，防止把另一个空收件箱当作停机。该根与节点的私有 `--root` 作用不同。不要向计算端授权收件箱。
 - 传输工具默认在系统标准目录中查找。使用独立安装时，在 `--release`（如有）之后、`worker`、`sync` 或 `inspect` 之前指定 `--rclone "$REVIEWED_RCLONE"`，值为本地核验过的 rclone 可执行文件的绝对路径。使用项目 [Colab 安装](dev-environment.md) 时先运行 `doctor colab`，激活对应环境后核对 `command -v rclone` 指向受信版本。启动器不会继承当前 shell 的完整搜索路径。显式指定后只搜索该工具目录，不能与合成交换选项混用。
 - 发布者核对请求、版本和输入许可，先写依赖再写不可变清单。计算端读取输入并写入结果区。独立留出由批准的唯一持久揭示账本和单独评价权限保护。按 [Finance 分权规定](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/distributed-research.md#drive-交换授权与恢复)核对用途。审批、凭据、锁和待传原件都留在本地。单独批准归档不能推导出跨设备权利。
 - 每个角色使用独立账户权限和目录，研究进程不得挂载交易控制、原始交易库、密钥、备份或服务写目录。启动工具仅转交专用配置和必要的环境变量。它无法代替文件系统和账户隔离。仓库、真实资产和暂存区保持分离。
@@ -99,8 +79,8 @@ python3 -I -B scripts/research.py --release "$CANDIDATE" --mirror "$RESEARCH_MIR
 
 | 观测 | 优先动作 | 恢复或验收条件 |
 | --- | --- | --- |
-| 预览成功但登记不可用 | 核对挂载、实际研究根、收件箱属主与目录权限 | 保持根只读，确认私有子目录具备所需权限后回读原版本，再决定是否重试 |
-| 页面已登记但无进度 | 核对摘要、发布权限、同步修订和最后成功时间 | 必须读回同修订的投影，不能把列表回执当成执行成功 |
+| 历史任务列表不可用 | 核对挂载、实际研究根、收件箱属主与目录权限 | 保持根只读，确认私有子目录具备所需权限后回读原版本，再决定是否重试 |
+| 历史任务无进度 | 核对摘要、发布权限、同步修订和最后成功时间 | 必须读回同修订的投影，不能把列表回执当成执行成功 |
 | 控制超时或应答丢失 | 查摘要与原修订的下一条动作 | 匹配才确认，未确认不盲重发。取消不可逆 |
 | 断网、重启或全部离线 | 保存本地账本、待传、检查点与原件。停止新跨节点领取 | 恢复传输后读回并对账。旧尝试不能覆盖新结果，冲突隔离 |
 | 重复计算或额度不足 | 按实验身份去重统计，逐次记录实际资源与失败 | 降低上限不退还已消耗额度。普通文件同步无法证明严格排他，有此要求就阻塞 |

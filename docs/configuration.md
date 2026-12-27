@@ -138,6 +138,31 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 
 停止抓取时从 `config/runtime.env` 移除三项，按本节步骤重新加载 Web。无缓存时显示 `disconnected`，启用但尚无结果时为 `empty`。已有结果在关闭、刷新失败、超额或距上次获取满 12 小时时显示 `stale`。保留原有预算和缓存记录，核对供应商授权后再决定是否恢复。`app.market_calendar_external` 是滚动候选缓存。研究使用前需另核实来源、许可和历史可见时间。CI 只使用替身和未启用状态。
 
+## 生产机 Drive 研究调度
+
+在生产机[本机设置](../ops/host-setup.md#配置-drive-研究任务)保存。以下字段仅用于生产机私有 `secrets/production.json`，不得写入 `runtime.env`、安装参数、旧研究节点或浏览器存储。这三个目录不得与历史双副本、开发与留出快照、研究交换区或隔离调度器的目录重合。缺少 Finance 协调入口的旧发布保持等待。
+
+| 配置 | 约束 |
+| --- | --- |
+| `drive_colab_enabled` | 布尔值，默认关闭。主机页只回显这个研究开关。旧配置在内存中补默认值，读取不改写已批准的采集、许可、归档身份和密钥 |
+| `approved_research_data` | 启用时必须明确批准所选历史源的明文存放与托管执行，至少勾选 `archive_ib` 或 `archive_theta`。仅有宏观归档不够。停用时撤回此授权 |
+| `research_in`、`research_data`、`research_out` | Drive 文件夹 ID 或分享链接，在本机提取 ID。分别供投递、明文 Parquet 数据池和认领、回执、产出使用。三个 ID 互斥，也与 setup、paper-strategies、primary、backup 互斥。绑定后留空沿用，停用仍保留绑定 |
+| `colab_account_sha256` | 专用研究账号邮箱的 64 位小写十六进制 SHA-256。只在本机与专用 CLI 核对身份 |
+| `colab_env` | `tools/colab` 下的单层目录名，首位字母或数字，后续仅字母、数字、点、短横线或下划线，总长不超过 96。不得填写命令或绝对路径 |
+
+主机以原配置盘的授权生成单独的 `secrets/production/research.conf`，权限 0600，仅有 `research-in`、`research-data`、`research-out` 三个普通 Drive 连接。加密的 `history` 和 `history-backup` 及其密码仍只在独立的历史归档配置。设置不同的根 ID 不能代替 Drive 访问控制，须核对父目录和继承权限。上述连接文件、密钥和生产凭据都留在生产机，Colab 仅用专用研究身份按授权读写研究区。
+
+只有启用时才在雷达和 `finance-options` 进程设置 `FINANCE_BACKFILL_HEALTH`。路径是 `run/production/backfill.json`，目录 0700，文件 0600，独立于 Web 的 `status.json`。信号格式 `production-backfill.v1` 以 Unix 整秒记录 `observed` 和 `valid_until`。两次 CPU 读数形成一个区间，通常每 10 秒采一次，30 秒失效。过期、采样异常或时钟未同步时不能提权。
+
+| 量 | 口径 |
+| --- | --- |
+| `cpu_bps`、`load_bps` | CPU 忙碌比例和按可用 CPU 数归一的一分钟负载，单位为整数基点。后者可以超过 10000 |
+| `memory`、`swap`、`disk`、`cache_disk` | 可用内存、已用 Swap、行情数据盘和缓存盘的可用字节数 |
+| `io_ms`、`clock_error` | 两个目录中较慢的同步写入毫秒数、内核报告的时钟误差整秒上界 |
+| `ibkr_ready`、`theta_ready` | 分别核对同源双副本授权、Gateway 与雷达、Terminal 与期权采集状态。一个来源不可用时另一来源仍可独立就绪 |
+
+Finance 仅在 CPU 忙碌度不超过 7500 基点、归一负载不超过 8500 基点、可用内存至少 1 GiB、已用 Swap 不超过 512 MiB、两盘各剩至少 2 GiB、同步写入不超过 50 毫秒且时钟误差不超过 1 秒时考虑提权。还要对应来源就绪并有实际请求余量。ThetaData 的历史请求独立走 Terminal HTTP，无需等待 IBKR 或 Pro 实时流。生产机不会代替 Finance 判断行情是否完整。详见[Drive 研究任务](research-workflow.md#drive-研究任务)和[异常处理](research-operations.md#故障处理)。
+
 ## 研究与战绩
 
 研究管理员从「量化研究」打开 `/research-library`。Web 通过 `GET /api/v1/research/library` 读取本机快照，按资料截止日和生成时刻展示策略研究、预测核对与原始表格。文件与策略作业数据根互相独立。缺少文件只影响资料库读取。

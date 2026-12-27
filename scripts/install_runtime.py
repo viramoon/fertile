@@ -473,6 +473,7 @@ def quiescent():
 JOBS = Path("finance-state/backtests/jobs.sqlite3")
 QUEUES = (JOBS, Path("replay") / JOBS)
 INBOX = Path("research/research-v2")
+COORDINATOR = Path("research/drive-colab")
 REQUESTS = INBOX / "requests.sqlite"
 JOURNALS = ("-wal", "-shm", "-journal")
 SQL_FILES = {
@@ -622,9 +623,10 @@ def snapshot(name):
     return ROOT / "backups" / ("upgrade-" + name)
 
 
-def inbox_identity(data):
-    directory = data / INBOX
-    require(directory.resolve() == directory, "unsafe research inbox")
+def research_directory(data, relative):
+    directory = data / relative
+    unsafe = "unsafe research inbox" if relative == INBOX else "unsafe Drive coordinator"
+    require(directory.resolve() == directory, unsafe)
     if not os.path.lexists(directory):
         return None
     info = directory.lstat()
@@ -633,8 +635,27 @@ def inbox_identity(data):
         and info.st_uid == os.getuid()
         and not info.st_mode & 0o077
         and info.st_dev == data.stat().st_dev,
-        "unsafe research inbox",
+        unsafe,
     )
+    return info
+
+
+def coordinator_identity(data):
+    info = research_directory(data, COORDINATOR)
+    return (info.st_dev, info.st_ino) if info else None
+
+
+def coordinator_version(data):
+    # A claim, session or release receipt must never be rewound by an
+    # automatic rollback. Compare the whole stopped tree including journals.
+    return snapshot_index(data, (COORDINATOR,)) if coordinator_identity(data) else None
+
+
+def inbox_identity(data):
+    directory = data / INBOX
+    info = research_directory(data, INBOX)
+    if not info:
+        return None
     database = None
     files = list(directory.iterdir())
     for path in files:
@@ -769,11 +790,14 @@ def guard_data(data, *, backup=False):
         directory = data.stat() if data.exists() else None
         databases = [queue_identity(data / path) for path in QUEUES]
         identity = inbox_identity(data)
-        if identity:
-            fd = os.open(data / INBOX, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        coordinator = coordinator_identity(data)
+        for relative, expected in ((INBOX, identity), (COORDINATOR, coordinator)):
+            if not expected:
+                continue
+            fd = os.open(data / relative, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             guards.callback(os.close, fd)
             info = os.fstat(fd)
-            require((info.st_dev, info.st_ino) == identity[:2], "research inbox replaced")
+            require((info.st_dev, info.st_ino) == expected[:2], "research directory replaced")
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
@@ -796,6 +820,10 @@ def guard_data(data, *, backup=False):
                 "backtest queue replaced, reconcile manually",
             )
             require(inbox_identity(at) == identity, "research inbox changed, reconcile manually")
+            require(
+                coordinator_identity(at) == coordinator,
+                "Drive coordinator changed, reconcile manually",
+            )
 
         verify()
         yield verify
@@ -1039,11 +1067,16 @@ def restore(name, expected):
         check_current = guards.enter_context(guard_data(current))
         require(snapshot_index(path, ("data",)) == expected, "backup changed, refusing rollback")
         inbox = archived_inbox(archive)
+        coordinator = coordinator_version(archive)
 
         def verify_history(data):
             require(not (data / "postgres/postmaster.pid").exists(), "PostgreSQL must be stopped")
             unchanged_jobs(data, archive)
             require(archived_inbox(data) == inbox, "research inbox changed, reconcile manually")
+            require(
+                coordinator_version(data) == coordinator,
+                "Drive coordinator changed, reconcile manually",
+            )
 
         moved = kept.exists()
         check_old = check_kept if moved else check_current

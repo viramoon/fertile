@@ -189,4 +189,8 @@ class Drive:
         blob = self.get(name)
         values = unseal(name, blob, password)
         self.config.validate(values)
+        if values.get("production", {}).get("drive_colab_enabled"):
+            # A snapshot transfers bindings, never authority to run code or spend
+            # a research account's quota. The new host must opt in explicitly.
+            values["production"].update(drive_colab_enabled=False, approved_research_data=False)
         return values, hashlib.sha256(blob).hexdigest()

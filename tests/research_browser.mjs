@@ -9,7 +9,7 @@ const { chromium } = createRequire(
 )("playwright");
 const input = JSON.parse(readFileSync(0, "utf8"));
 assert.match(input.origin, /^http:\/\/127\.0\.0\.1:\d+$/);
-const plans = "/api/v1/research/plans";
+const library = "/api/v1/research/library";
 const session = "/api/v1/admin/session";
 const logout = "DELETE " + session;
 const native = Number.isInteger(input.permissionFd);
@@ -44,7 +44,7 @@ async function checkCard(page, writes, button, click) {
     await current.getByText("公式、切分与核准映射").click();
     await text(current, card.card_digest);
     await text(current, card.as_of_ns);
-    assert.equal(await action("预填真实研究计划").count(), projected ? 1 : 0);
+    assert.equal(await action(/预填|登记此版本/).count(), 0);
   };
   const row = async (title, number, ...values) => {
     // Both tables have a row filter. While React commits navigation, the
@@ -90,82 +90,28 @@ async function checkCard(page, writes, button, click) {
       await action(/原表 · 合成区间逐期核对 · A9:F38@8/).click();
       await predictions();
     }
-    await study(projected ? "预填真实研究计划" : "预填合成模拟");
-    const preview = page.getByRole("region", { name: "已校验的预览" });
-    const consent = page.getByRole("checkbox", { name: /本人已核对/ });
-    const expected = [session];
     if (native) {
+      // The derivative grant can change while the reader remains on the
+      // page. Re-read the same card and assert both states stay read-only.
       assert(projected);
-      const spec = JSON.parse(input.document.content);
-      const field = (name) => page.locator("[name=" + name + "]");
-      const form = async () => {
-        stage("native-form");
-        for (const key of [
-          "cost_bps",
-          "version",
-          "research_id",
-          "train",
-          "validation",
-        ]) {
-          assert.equal(await field(key).inputValue(), String(spec[key]));
-          assert(await field(key).evaluate((el) => el.readOnly));
-        }
-        await text(page, spec.card_digest);
-        await field("snapshot").fill(spec.snapshot);
-        await field("expires_at").fill(
-          new Date(spec.expires_at * 1000).toISOString().slice(0, 16),
+      for (const allow of [false, true]) {
+        stage(allow ? "renew" : "revoke");
+        permission(allow ? "+" : "-");
+        const response = page.waitForResponse(
+          (r) => new URL(r.url()).pathname === library && r.status() === 200,
         );
-        await field("lookbacks").fill(spec.lookbacks.join(","));
-        await field("trials").fill(String(spec.trials));
-      };
-      const confirmPreview = async () => {
-        stage("preview");
-        await click("校验并预览");
-        await text(preview, input.digest);
-        expected.push(plans + "/preview");
-        assert.deepEqual(writes, expected);
-        assert(!(await consent.isChecked()));
-        assert(await button("确认登记此版本").isDisabled());
-        await consent.check();
-      };
-      await form();
-      await confirmPreview();
-      stage("edit-after-preview");
-      await field("priority").fill(String((spec.priority + 1) % 10));
-      await preview.waitFor({ state: "detached" });
-      await field("priority").fill(String(spec.priority));
-      await confirmPreview();
-      stage("revoke");
-      permission("-");
-      await click("确认登记此版本");
-      await preview.waitFor({ state: "detached" });
-      assert.deepEqual(writes, expected);
-      stage("renew");
-      permission("+");
-      await page.goto(input.origin + "/research-library?view=opinion");
-      await study("预填真实研究计划");
-      await form();
-    } else {
-      stage("json-import");
-      await click("导入 JSON");
-      await page.getByLabel("计划原文").fill(input.document.content);
+        await click("重新读取");
+        const refreshed = await (await response).json();
+        assert.equal(refreshed.cards[0].study_ready, allow);
+        await text(current, card.hypothesis);
+        assert.equal(await action(/预填|登记此版本/).count(), 0);
+        assert.deepEqual(writes, [session]);
+      }
     }
-    assert.deepEqual(writes, expected);
-    stage("preview");
-    await click("校验并预览");
-    await text(
-      page.getByRole("region", { name: "已校验的预览" }),
-      input.digest,
-    );
-    assert(!(await consent.isChecked()));
-    assert(await button("确认登记此版本").isDisabled());
-    expected.push(plans + "/preview");
-    assert.deepEqual(writes, expected);
-    stage("register");
-    await consent.check();
-    await click("确认登记此版本");
-    await page.getByText(/已按摘要回读/).waitFor();
-    assert.deepEqual(writes, [...expected, plans]);
+    await linked();
+    await text(page, "此研究卡尚无同版计划或报告。");
+    assert.equal(await page.getByLabel("计划编辑").count(), 0);
+    assert.deepEqual(writes, [session]);
   } else {
     await linked();
     stage("report");
@@ -219,17 +165,7 @@ async function checkCard(page, writes, button, click) {
     await page.evaluate(() => sessionStorage.length + localStorage.length),
     0,
   );
-  assert.deepEqual(
-    writes,
-    input.report
-      ? [session, logout]
-      : [
-          session,
-          ...Array(native ? 3 : 1).fill(plans + "/preview"),
-          plans,
-          logout,
-        ],
-  );
+  assert.deepEqual(writes, [session, logout]);
 }
 
 stage("launch");
@@ -250,7 +186,6 @@ const context = await browser.newContext({
 
 try {
   const writes = [];
-  let lastPreview;
   let failed = false;
   await context.routeWebSocket("**/*", (socket) => socket.close());
   await context.route("**/*", (route) => {
@@ -266,27 +201,7 @@ try {
         writes.push(logout);
         return route.continue();
       }
-      if (
-        request.method() === "POST" &&
-        [session, plans, plans + "/preview", plans + "/control"].includes(
-          url.pathname,
-        )
-      ) {
-        if (input.card && url.pathname !== session) {
-          const content = request.postDataJSON()?.content;
-          if (native) {
-            // The form serializes the same typed request in UI field order.
-            assert.deepEqual(
-              JSON.parse(content),
-              JSON.parse(input.document.content),
-            );
-            if (url.pathname === plans + "/preview") lastPreview = content;
-            else assert.equal(content, lastPreview);
-          } else if (content !== input.document?.content) {
-            failed = true;
-            return route.abort();
-          }
-        }
+      if (request.method() === "POST" && url.pathname === session) {
         writes.push(url.pathname);
         return route.continue();
       }
@@ -321,42 +236,29 @@ try {
         .locator(".studies")
         .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
     );
-    stage("control");
-    await click("取消计划");
-    await click("确认取消");
+  } else if (input.cancelled) {
+    stage("cancelled");
     await page.getByText(/此版本已取消/).waitFor();
-    assert.equal(await button("恢复计划").count(), 0);
-    assert.deepEqual(writes, [session, plans + "/control"]);
+    await page.getByText("控制历史 · 3", { exact: true }).click();
+    await page.getByText("修订 3 · 取消", { exact: true }).waitFor();
   } else {
-    stage("json-import");
-    await click("创建合成示例");
-    await click("导入 JSON");
-    await page.getByLabel("选择 JSON 文件").setInputFiles({
-      name: "synthetic.json",
-      mimeType: "application/json",
-      buffer: Buffer.from(JSON.stringify(input.document)),
-    });
-    await page.getByLabel("计划原文").waitFor();
-    stage("preview");
-    await click("校验并预览");
+    stage("history");
+    await page.getByText("版本证据与规范内容", { exact: true }).click();
     await page.getByText(input.digest, { exact: true }).waitFor();
-    stage("register");
-    await click("确认登记此版本");
-    await page.getByText(/已按摘要回读/).waitFor();
-    stage("control");
-    await click("暂停计划");
-    await click("确认暂停");
-    await page.getByText(/已回读控制记录/).waitFor();
-    await click("恢复计划");
-    await click("确认恢复");
-    await button("暂停计划").waitFor();
-    assert.deepEqual(writes, [
-      session,
-      plans + "/preview",
-      plans,
-      plans + "/control",
-      plans + "/control",
-    ]);
+    await page.getByText("控制历史 · 2", { exact: true }).click();
+    await page.getByText("修订 1 · 暂停", { exact: true }).waitFor();
+    await page.getByText("修订 2 · 恢复", { exact: true }).waitFor();
+  }
+  if (!input.card) {
+    await page.getByText(/研究任务统一通过 Google Drive 下发/).waitFor();
+    assert.equal(await page.getByLabel("计划编辑").count(), 0);
+    assert.equal(
+      await page.getByRole("button", {
+        name: /创建合成示例|导入 JSON|校验并预览|登记此版本|暂停计划|恢复计划|取消计划/,
+      }).count(),
+      0,
+    );
+    assert.deepEqual(writes, [session]);
   }
   assert.equal(failed, false);
 } finally {

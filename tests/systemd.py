@@ -224,8 +224,12 @@ class Render(unittest.TestCase):
             binary.mkdir(parents=True)
             for name in ("finance-hyperliquid", "finance-market-wal", "web-notifier"):
                 (binary / name).touch()
+            setup = binary.parent / "fertile/scripts/host_setup.py"
+            setup.parent.mkdir(parents=True)
+            setup.touch()
             rendered = units.render(root, commit, "trader", "trading")
             units.validate_units(rendered)
+            self.assertIn("TimeoutStopSec=120s", rendered["fertile-host-setup.service"])
             projector = rendered["fertile-finance-projector.service"]
             self.assertIn("After=fertile-finance-collector.service\n", projector)
             self.assertIn(f'{root}/data/finance-state/market-wal"', projector)

@@ -666,6 +666,58 @@ time.sleep(120)
         with self.assertRaisesRegex(Refused, "drive_folder"):
             self.invoke("drive", profile=DRIVE)
 
+    def test_snapshot_restore_requires_fresh_research_authorization(self):
+        import production_policy as policy
+
+        (self.root / "cache").mkdir()
+        initialize(self.private, "production", Terminal())
+        self.console()
+        write(self.app.drive.path, profile(DRIVE, "setup"))
+        cfg = dict(
+            policy.DEFAULT,
+            key="d" * 64,
+            password="z" * 45,
+            theta="standard",
+            archive_theta=True,
+            primary="synthetic-main",
+            backup="synthetic-backup",
+            drive_colab_enabled=True,
+            approved_research_data=True,
+            research_in="synthetic-tasks",
+            research_data="synthetic-data",
+            research_out="synthetic-output",
+            colab_account_sha256="b" * 64,
+            colab_env="cli-synthetic",
+        )
+        name = "fertile-v1-20000101T010000Z-" + "c" * 24 + ".bin"
+        blob = seal(name, {"production": cfg}, PASSWORD)
+        with (
+            patch.object(self.app.drive, "listing", return_value=[name]),
+            patch.object(self.app.drive, "get", return_value=blob),
+            patch("production_service.subprocess.Popen") as spawn,
+        ):
+            preview = self.invoke("preview", name=name, password=PASSWORD)["preview"]
+            restored = self.invoke(
+                "restore", name=name, password=PASSWORD, ticket=preview["ticket"]
+            )
+            spawn.assert_not_called()
+        self.assertTrue(preview["production"])
+        self.assertFalse(restored["status"]["production"]["drive_colab_enabled"])
+        self.assertEqual(
+            policy.current(self.app.config),
+            dict(cfg, drive_colab_enabled=False, approved_research_data=False),
+        )
+        for field in (
+            "key",
+            "password",
+            "research_in",
+            "research_data",
+            "research_out",
+            "colab_account_sha256",
+            "colab_env",
+        ):
+            self.assertNotIn(cfg[field], json.dumps([preview, restored]))
+
     def test_manual_strategy_profile_and_pull_require_exclusive_read_only_mode(self):
         path = self.private / "paper-strategies.conf"
         for sync in (None, "0", "1", ""):

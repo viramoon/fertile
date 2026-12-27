@@ -230,38 +230,49 @@ def prepare_projection(role, ex, key):
         proof = None
         if directive.state != "active" or not directive.limit:
             proof = verified_replay(ex, m, path, directive)
-        else:
-            args = [role.release / "bin/finance-api", "research", "register", registry]
-            entry = json.loads(
-                subprocess.check_output(
-                    args,
-                    input=encode({"content": body}),
-                    env={"LANG": "C.UTF-8", "PATH": os.defpath},
-                    stderr=subprocess.DEVNULL,
-                    timeout=15,
-                )
-            )
-            check(
-                entry["plan"]["digest"] == key and entry["plan"]["canonical"] == body,
-                "registry_mismatch",
-            )
+        check(digest(body.encode()) == key, "registry_mismatch")
+        # This is an evaluator-owned mirror of a verified publication. It
+        # cannot accept an arbitrary document or grant a publication.
+        directory = research("storage").Local(registry / "research-v2", create=proof is None)
+        database = directory.root / "requests.sqlite"
         changes = [(c.revision, c.action, c.value, c.created) for c in directive.changes]
         # Re-issuing historical controls via the API would replace their timestamps.
         # Append only the verified missing suffix to this evaluator-owned projection.
         with (
-            closing(
-                research("ledger").protected_db(
-                    registry / "research-v2/requests.sqlite", existing=True
-                )
-            ) as db,
+            closing(research("ledger").protected_db(database, existing=proof is not None)) as db,
             db,
         ):
+            if proof is None:
+                # The schema is part of the verified release. Never create an
+                # inbox on a stopped replica or replace an existing binding.
+                schema = role.release / "finance/sql/research-requests.sql"
+                db.executescript(schema.read_text(encoding="utf-8"))
             db.execute("BEGIN IMMEDIATE")
-            check(
-                db.execute("SELECT canonical FROM requests WHERE digest=?", (key,)).fetchone()
-                == (body,),
-                "registry_mismatch",
-            )
+            identity = (request.research_id, request.version, body)
+            existing = db.execute(
+                "SELECT research_id,version,canonical FROM requests WHERE digest=?", (key,)
+            ).fetchone()
+            if existing is None:
+                check(proof is None, "registry_mismatch")
+                now = int(time.time())
+                check(now < request.expires_at, "publication_missing")
+                check(
+                    db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] < 64,
+                    "registry_mismatch",
+                )
+                check(
+                    db.execute(
+                        "SELECT 1 FROM requests WHERE research_id=? AND version=?", identity[:2]
+                    ).fetchone()
+                    is None,
+                    "projection_conflict",
+                )
+                db.execute(
+                    "INSERT INTO requests(digest,research_id,version,canonical,created) VALUES(?,?,?,?,?)",
+                    (key, *identity, now),
+                )
+            else:
+                check(existing == identity, "registry_mismatch")
             prior = db.execute(
                 "SELECT revision,action,value,created FROM controls WHERE digest=? ORDER BY revision",
                 (key,),
@@ -279,8 +290,8 @@ def prepare_projection(role, ex, key):
                         and summary["status"] == "complete",
                         "projection_conflict",
                     )
-                check(role.approve(key, role.transport()) == (path, approval), "grant_binding")
-                check(ex.directive(request) == directive, "control_changed")
+            check(role.approve(key, role.transport()) == (path, approval), "grant_binding")
+            check(ex.directive(request) == directive, "control_changed")
             db.executemany(
                 "INSERT INTO controls(digest,revision,action,value,created) VALUES(?,?,?,?,?)",
                 [(key, *row) for row in changes[len(prior) :]],

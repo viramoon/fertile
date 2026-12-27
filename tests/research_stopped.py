@@ -61,7 +61,10 @@ def exercise(release, base):
     remote = base / "exchange"
     document = run("example", "--template", "intraday-direction-v1")
     spec = json.loads(document["content"])
-    key = run("register", inbox, body=document)["plan"]["digest"]
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from historical_studies import HistoricalStudies
+    history = HistoricalStudies(release, inbox)
+    key = history.seed(document)["plan"]["digest"]
     options = ["--fixture", remote, "--request", key]
     role = SimpleNamespace(
         replica=True,
@@ -86,10 +89,8 @@ def exercise(release, base):
         )
 
     def control(revision, action):
-        run(
-            "control",
-            inbox,
-            body={
+        history.append(
+            {
                 "digest": key,
                 "expected_revision": revision - 1,
                 "action": action,

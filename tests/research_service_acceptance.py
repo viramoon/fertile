@@ -134,18 +134,10 @@ def exercise(release, base, entry, *, paused_backup=False):
     }
     shared = {"worker-one", "worker-expiry"}
 
-    def registry(op, body=None):
-        return json.loads(
-            subprocess.check_output(
-                [release / "bin/finance-api", "research", op, inbox.root],
-                input=encode(body) if body else b"",
-                cwd=base,
-                env=env,
-                timeout=15,
-            )
-        )
-
-    first = registry("register", {"content": encode(asdict(spec)).decode()})
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from historical_studies import HistoricalStudies
+    history = HistoricalStudies(release, inbox.root)
+    first = history.seed({"content": encode(asdict(spec)).decode()})
     require(first["plan"]["digest"] == spec.key, "registry identity")
 
     def service(role, op, *options, expected=0):
@@ -300,7 +292,7 @@ def exercise(release, base, entry, *, paused_backup=False):
         require(result.get("status") == "stopped", f"stop failed {role} {public_codes(result)}")
 
     def progress():
-        return registry("list")["items"][0].get("progress", {})
+        return history.read()["items"][0].get("progress", {})
 
     def wait(role, check, seconds, why):
         def condition():
@@ -372,9 +364,8 @@ def exercise(release, base, entry, *, paused_backup=False):
             "early evaluator",
         )
         if paused_backup:
-            registry(
-                "control",
-                {"digest": spec.key, "expected_revision": 0, "action": "pause", "value": 0},
+            history.append(
+                {"digest": spec.key, "expected_revision": 0, "action": "pause", "value": 0}
             )
             wait(
                 "publisher",
@@ -640,9 +631,8 @@ def exercise(release, base, entry, *, paused_backup=False):
             # Removal of ordinary approvals and a stale health source must not delay a stop.
             (base / "publisher/grants" / (spec.key + ".json")).unlink()
             (base / "publisher/signals.json").unlink()
-            registry(
-                "control",
-                {"digest": spec.key, "expected_revision": 0, "action": "cancel", "value": 0},
+            history.append(
+                {"digest": spec.key, "expected_revision": 0, "action": "cancel", "value": 0}
             )
             wait(
                 "publisher",

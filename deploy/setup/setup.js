@@ -9,7 +9,9 @@ const errors = {
   changed: "本机配置、快照或策略已变化，请刷新后重新核对。",
   gateway: "请先停止原网关，核对端口、账户采集和未结订单。",
   drive_config: "需专用 Drive 配置，含 root_folder_id、token 和刷新令牌。",
-  drive_folder: "配置盘、历史主目录、副本、策略库、研究 dev/holdout 及研究交换目录须分别使用不同的专用 Drive 文件夹。",
+  drive_folder: "配置盘、历史主目录、副本、策略库、研究 dev/holdout、研究交换目录及 Drive 任务的三个目录须分别使用不同的专用 Drive 文件夹。",
+  research_grant: "研究调度需要明确授权明文保存和托管执行，至少一个行情源须获准双副本归档。",
+  colab: "请填写专用研究账号的 64 位小写 SHA-256 摘要，以及隔离 CLI 环境的目录名。",
   production: "请检查生产机组件及采集设置。",
   archive_exists: "历史目录已有内容。请恢复原加密快照或导入旧版历史配置，勿为已有数据创建新密钥。",
   storage: "请核对缓存预算及挂载点。挂载点须位于 /mnt、/media 或 /srv，且服务用户可写。",
@@ -113,6 +115,13 @@ function renderCollection(s) {
   $("historySaved").hidden=!cfg.remote;
   $("researchFolders").hidden=!!cfg.research_folders;
   $("researchSaved").hidden=!cfg.research_folders;
+  const enabled=form.elements.namedItem("drive_colab_enabled");
+  enabled.onchange=()=>{
+    const settings=$("researchSettings");
+    settings.disabled=settings.hidden=!enabled.checked;
+    if(!enabled.checked) form.elements.namedItem("approved_research_data").checked=false;
+  };
+  enabled.onchange();
 }
 $("collectForm").onsubmit=event=>{
   event.preventDefault();
@@ -121,7 +130,9 @@ $("collectForm").onsubmit=event=>{
     const value=Object.fromEntries(data);
     for(const key of ["ib","vx","archive_ib","archive_theta","news_text","research_snapshot",
       "ib_cross_device","ib_hosted_colab","theta_cross_device","theta_hosted_colab",
-      "macro_cross_device","macro_hosted_colab"]) value[key]=data.has(key);
+      "macro_cross_device","macro_hosted_colab","drive_colab_enabled","approved_research_data"]) value[key]=data.has(key);
+    for(const key of ["research_in","research_data","research_out","colab_account_sha256","colab_env"]) value[key]=(value[key] || "").trim();
+    if(value.drive_colab_enabled && !(value.archive_ib||value.archive_theta)) throw new Error("research_grant");
     value.budget_gib=Number(value.budget_gib);
     value.indexes=data.getAll("indexes");
     value.cache=value.location==="mount"?value.cache.trim():value.location;

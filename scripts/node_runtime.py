@@ -70,7 +70,15 @@ def selected(rel):
     if package == "runtime":
         return rel.stem in ENGINES
     if package == "runtime/research":
-        return not rel.stem.startswith("paper_")
+        # Only the production coordinator may prepare a hosted task or own
+        # its Drive claims. The existing offline worker has its own ledger.
+        return not rel.stem.startswith("paper_") and rel.stem not in {
+            "drive_colab",
+            "hosted_task",
+            "task_ledger",
+            "task_package",
+            "task_storage",
+        }
     return package in {"core", "domain"}
 
 

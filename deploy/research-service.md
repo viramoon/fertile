@@ -2,6 +2,8 @@
 
 ## 受管研究机
 
+离线研究机只接收工作节点所需的程序。源码安装和候选包安装均排除生产机专用的 Drive 协调器、任务打包、认领账本、任务存储及托管加载器。已有工作节点的授权、任务账本和结果回传保持独立。
+
 每台无券商凭据的独立研究机使用[已验证的安装器](installation.md)执行 `sudo ./install.sh research`。安装后 `fertile-research.service` 自动启动，等待配置。使用 `sudo fertile setup`，按提示输入从受信设备导出的研究专用 rclone 配置和本机任务授权目录的绝对路径。回车可保留已导入的一项。也可非交互导入。
 
 ~~~bash
@@ -189,7 +191,7 @@ systemctl --user enable --now fertile-research-signals.service
 
 ## 一次性批准、连接和启停
 
-1. 从 Web 预览或同版 `scripts/research.py --release "$CANDIDATE" preview` 核对摘要。每个角色从审批方私下取得对应的 `study-grant.v2`，原子安装到 `$ROLE_HOME/grants/<请求摘要>.json`。上限 64 份。文件的 `request`、`snapshot`、`cohort`、`input`、`output` 必须与批准的计划、分区范围和两端目录一致。`expires_at` 必须覆盖请求有效期。`purposes` 恰为角色表中的用途，`sole_evaluator` 只给唯一评价者。`derive_non_display`、`retain_outputs`、`cross_device` 为真，`redistribute` 为假。OAuth 不授予任何研究许可。
+1. 从 Web 的历史列表或同版 `scripts/research.py --release "$CANDIDATE" list "$REGISTRY"` 核对既有请求摘要。每个角色从审批方私下取得对应的 `study-grant.v2`，原子安装到 `$ROLE_HOME/grants/<请求摘要>.json`。上限 64 份。文件的 `request`、`snapshot`、`cohort`、`input`、`output` 必须与批准的计划、分区范围和两端目录一致。`expires_at` 必须覆盖请求有效期。`purposes` 恰为角色表中的用途，`sole_evaluator` 只给唯一评价者。`derive_non_display`、`retain_outputs`、`cross_device` 为真，`redistribute` 为假。OAuth 不授予任何研究许可。
 2. 分别批准两处独立的专用 Drive 根，核对服务端 ACL 与目录身份，仅给表内权限。配置使用恰好两个 `type=drive` 的 remote，名为 `research-in` 和 `research-out`，不同 `root_folder_id`。只读端使用独立的 `drive.readonly` 授权，可写端使用符合目录访问需要的 `drive.file` 或 `drive`。不得复用拥有额外范围的身份。配置文字不能缩减既有令牌在服务端的权限。只在本机交互完成 OAuth，先授权再放置凭据，不接受计划传来的命令。`--mode research` 仅使用 `$ROLE_HOME/rclone.conf` 或显式 `--drive-config`，忽略环境里其他角色的配置。使用 `--role` 初始化时仍允许指定 `FINANCE_RESEARCH_DRIVE_CONFIG`，显式参数优先。
 3. 在各身份下连接、核对并启用。下面的 `rclone config` 只在需要创建专用配置时运行。不要向自动化日志输出配置。
 
@@ -220,7 +222,7 @@ python3 -I -B "$SERVICE" uninstall --home "$ROLE_HOME"
 
 ## 接续、复核和诊断
 
-获准后在 Web 或同版 CLI 确认并登记一次。无需反复运行 `sync` 或 `worker`。发布者先执行 `sync --stops-only`，不等待评价投影或摘要锁。即使普通审批或数据源已移除，仍向正确交换区传播能连续核对的暂停、取消及降额。再轮转有效请求，发布获批的开发输入和清单、汇总进度及近七天周报。普通节点只执行 `worker --phase candidate --steps 1 --request`。每次执行由 Finance 记录支出和发件箱，上传后按 ID 回读。中断、租约过期或回执丢失后由下一轮对账。重复尝试计费，按实验身份去重，异文或重算分歧须人工复核。
+本节适用于已登记的历史任务。Web 和同版 CLI 只读核对历史。新任务走独立的 [Drive 入口](../docs/research-workflow.md#drive-研究任务)。评价者只在私有镜像中按现有授权复现已发布、摘要一致且有效的声明和控制前缀，不向主收件箱写入。无需反复运行 `sync` 或 `worker`。发布者先执行 `sync --stops-only`，不等待评价投影或摘要锁。即使普通审批或数据源已移除，仍向正确交换区传播能连续核对的暂停、取消及降额。再轮转有效请求，发布获批的开发输入和清单、汇总进度及近七天周报。普通节点只执行 `worker --phase candidate --steps 1 --request`。每次执行由 Finance 记录支出和发件箱，上传后按 ID 回读。中断、租约过期或回执丢失后由下一轮对账。重复尝试计费，按实验身份去重，异文或重算分歧须人工复核。
 
 若同一请求未送达的控制里既有降额或停止，又有恢复或调整优先级，停止扫描不能代发需要审批的指令，也不能跳过中间修订。其他请求独立的停止仍可送达。仅当发布者未指定 `--request` 的全局扫描退出码为 1，且回执恰为 `{"stops":"requires_publication","pending":N}` 时，才将这类请求留给普通轮转。`N` 是待授权发布的请求数，必须是正整数且不超过登记数。每个请求仍需通过原有审批、监控和重试检查。不得为清除待办而放宽权限或另起手工发布。
 

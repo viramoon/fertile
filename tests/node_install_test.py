@@ -152,6 +152,15 @@ class ResearchInstall(unittest.TestCase):
         worker.prepare(second)
         self.assertEqual(worker.worker().identity(), pin)
 
+    def test_worker_excludes_production_drive_coordinator_and_payload(self):
+        package = PurePosixPath("release/finance/python/fertile_finance/runtime/research")
+        for module in ("drive_colab", "hosted_task", "task_ledger", "task_package", "task_storage"):
+            with self.subTest(module=module):
+                self.assertFalse(runtime.selected(package / (module + ".py")))
+        for module in ("distributed", "node", "worker", "ledger", "storage"):
+            with self.subTest(module=module):
+                self.assertTrue(runtime.selected(package / (module + ".py")))
+
     def test_no_production_launchers_or_database(self):
         for bad in (
             "release/bin/web",
