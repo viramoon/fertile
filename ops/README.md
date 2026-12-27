@@ -10,6 +10,7 @@ Maas · Ruler 在总仓库固定提交下操作。本地压测盒子默认使用
 - [监控与告警](monitoring.md)说明状态迁移、备份年龄、公网与采样记录。
 - [分钟历史与空洞图](minute-coverage.md)说明无种子初始化、按根补录与盘中分钟采集。
 - [只读账户和诊断](accounts-diagnostics.md)说明账户接入、观察模式、巡检与独立加密日志归档。
+- [生产运行摘要与故障定位](observations.md)说明可选的分时观测、独立授权、同步回执与合成链路。
 - [备份与恢复](backup.md)给出本机快照与私人 Drive 加密备份的范围、轮转和隔离恢复步骤。
 - [环境引导](../deploy/bootstrap.md)说明持久化工具链与系统依赖重建。
 - [Gateway](../docs/ibkr-gateway.md)说明 paper 和 live 登录、只读 API 与人工处理条件。

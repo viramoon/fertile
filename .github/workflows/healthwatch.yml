@@ -19,6 +19,7 @@ jobs:
       - run: python -m pip install --disable-pip-version-check -r deploy/supervisor-requirements.txt
       - run: python tests/healthwatch_test.py -v
       - run: python tests/diagnostics_test.py -v Events
+      - run: python -I -B tests/observation_test.py -v
       - run: python tests/account_services_test.py -v
       - run: python tests/option_history_test.py -v
       - run: python tests/http_deadline_test.py -v
