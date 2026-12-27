@@ -38,7 +38,7 @@ fertile 以 git submodule 引入 finance、web、frontend；agent 是独立仓�
 - [分布式研究、Paper 回放与周报验收](distributed-research.md)
 - [双机自动研究的部署、授权与恢复](../deploy/research-service.md)
 - [研究任务认领、回退与四仓验收](research-acceptance.md)
-- [研究协议和预算决策](adr/ADR-010-research-admission.md)
+- [研究协议和预算决策](adr/ADR-0160-research-admission.md)
 - [生产机 Drive 任务与分源历史调度](adr/ADR-009-production-drive.md)
 - [本地调度与独立评价的决策](adr/ADR-008-research-service.md)
 - [按角色运行研究工具的决策](adr/ADR-007-research-tools.md)

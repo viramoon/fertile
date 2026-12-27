@@ -1,6 +1,6 @@
 # 研究任务认领、回退与四仓验收
 
-总仓 #160。与 [研究流程](research-workflow.md)、[数据字典](research-operations.md)、[配置](configuration.md#研究快照和生产机调度器)、[决策记录](adr/ADR-010-research-admission.md)配套。范围是一套 Linux 安装、一个本机所有者、各自隔离的收发目录。下例全用合成数据，禁止提交账本、原件、密钥或账户信息。
+总仓 #160。与 [研究流程](research-workflow.md)、[数据字典](research-operations.md)、[配置](configuration.md#研究快照和生产机调度器)、[决策记录](adr/ADR-0160-research-admission.md)配套。范围是一套 Linux 安装、一个本机所有者、各自隔离的收发目录。下例全用合成数据，禁止提交账本、原件、密钥或账户信息。
 
 ## 谁可以做什么
 
