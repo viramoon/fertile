@@ -95,23 +95,34 @@ class T3aContractTests(unittest.TestCase):
 
             original = git("rev-parse", "HEAD")
 
-            def synthetic_merge(prior, target, *, mode="160000", extra="contracts/README.md"):
+            # Recreate the prior, independently reviewed W17 scope in the synthetic base only.
+            approval = ".github/gitlink-approval.json"
+            plan = {
+                "branch": "issue-44-web-w17-gitlink", "label": "W17", "issue": 44, "module": "web",
+                "old": old, "new": new,
+                "paths": [".github/workflows/docs-check.yml", "tests/t3a_contract_test.py", "contracts/README.md"],
+            }
+
+            def synthetic_merge(prior, target, *, mode="160000", extra="contracts/README.md", reviewed=True):
                 git("reset", "--hard", original)
                 git("update-index", "--cacheinfo", f"160000,{prior},web")
+                (checkout / approval).write_text(json.dumps(plan), encoding="utf-8")
+                if reviewed:
+                    git("add", "--", approval)
                 base = git("commit-tree", git("write-tree"), "-p", original, "-m", "Synthetic base")
                 git("update-index", "--cacheinfo", f"{mode},{target},web")
                 path = checkout / extra
                 path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-                git("add", "--", extra)
+                git("add", "--", extra, approval)
                 tree = git("write-tree")
                 tip = git("commit-tree", tree, "-p", base, "-m", "Synthetic change")
                 merge = git("commit-tree", tree, "-p", base, "-p", tip, "-m", "Synthetic merge")
                 git("reset", "--hard", merge)
                 return base
 
-            def check(base, description, expected_error=None):
+            def check(base, description, expected_error=None, *, trusted="true", branch=plan["branch"]):
                 env = {**os.environ, "PATH": f"{directory}:{os.environ['PATH']}",
-                       "HEAD_REF": "issue-44-web-w17-gitlink", "BASE_SHA": base, "PR_BODY": description}
+                       "HEAD_REF": branch, "BASE_SHA": base, "PR_BODY": description, "TRUSTED_TARGET": trusted}
                 result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=checkout,
                                         env=env, capture_output=True, text=True, timeout=15)
                 self.assertEqual(result.returncode, int(expected_error is not None), result.stderr)
@@ -125,6 +136,15 @@ class T3aContractTests(unittest.TestCase):
             check(base, "Refs #44", "PR 描述缺少测试结果")
             check(original, body, "W17 PR 基准与检出提交不符")
             check(base[:7], body, "W17 PR 缺少基准提交")
+            for closer in ("Closes #44", "fix: #44", "ReSoLvEd owner/repo#44",
+                           "Fixes https://github.com/viramoon/fertile/issues/44"):
+                check(base, f"{body}\n{closer}", "W17 PR 只引用 issue")
+            check(base, body, "PR 描述缺少 Closes", trusted="false")
+            check(base, body, "PR 描述缺少 Closes", branch="issue-44-other-gitlink")
+            check(synthetic_merge(old, new, reviewed=False), body, "PR 描述缺少 Closes")
+            check(synthetic_merge(old, new, extra=approval), body, "W17 PR 变更超出允许路径")
+            check(synthetic_merge(old, "1" * 40), body, "W17 PR 的 web gitlink 不符")
+            check(synthetic_merge("2" * 40, new), body, "W17 PR 的 web gitlink 不符")
             check(synthetic_merge(new, old), body, "W17 PR 的 web gitlink 不符")
             blob = git("rev-parse", "HEAD:README.md")
             check(synthetic_merge(old, blob, mode="100644"), body, "W17 PR 的 web gitlink 不符")

@@ -152,6 +152,24 @@ class ResearchInstall(unittest.TestCase):
         worker.prepare(second)
         self.assertEqual(worker.worker().identity(), pin)
 
+    def test_stage_includes_archive_converter_without_download_or_retired_reader(self):
+        modules = (
+            "macro_dataset", "macro_archive", "watermark_io", "research_drive_snapshot",
+            "download_yahoo_daily", "yahoo_daily", "official_sources", "fred_collector",
+            "historical_pull", "paid_history", "databento_history",
+        )
+        expected = {"macro_dataset", "macro_archive", "watermark_io", "research_drive_snapshot"}
+        layer = Path("finance/python/fertile_finance/data_layer")
+        checkout = self.root / "source"
+        stage = self.root / "stage"
+        (checkout / layer).mkdir(parents=True)
+        for name in modules:
+            path = layer / f"{name}.py"
+            (checkout / path).write_text("# synthetic")
+            self.assertEqual(runtime.selected(Path("release") / path), name in expected, name)
+        runtime.source_files(stage, checkout)
+        self.assertEqual({p.stem for p in (stage / "release" / layer).iterdir()}, expected)
+
     def test_worker_excludes_production_drive_coordinator_and_payload(self):
         package = PurePosixPath("release/finance/python/fertile_finance/runtime/research")
         for module in ("drive_colab", "hosted_task", "task_ledger", "task_package", "task_storage"):
