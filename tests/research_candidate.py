@@ -53,6 +53,9 @@ class Candidate(unittest.TestCase):
             "finance/python/fertile_finance/data_layer/option_history/nbbo.py",
             "finance/python/fertile_finance/data_layer/download_yahoo_daily.py",
             "finance/python/fertile_finance/data_layer/historical_pull.py",
+            "finance/python/fertile_finance/data_layer/fred_collector.py",
+            "finance/python/fertile_finance/data_layer/official_sources.py",
+            "finance/python/fertile_finance/data_layer/databento_history.py",
             "finance/python/fertile_finance/runtime/research/drive_colab.py",
             "fertile/scripts/research_admission.py",
             "fertile/scripts/research_control.py",
@@ -83,6 +86,10 @@ for name in (
     module = import_module("fertile_finance." + name)
     if not Path(module.__file__).is_relative_to(lib):
         raise ImportError("import outside approved staging directory")
+# Exercise lazy macro projection as well as importing the containing module.
+snapshot = import_module("fertile_finance.data_layer.research_drive_snapshot")
+if snapshot.extract_macro_archive_records([]) != []:
+    raise ValueError("unexpected macro projection")
 """,
                 str(stage / "release/finance/python"),
             ],

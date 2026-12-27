@@ -24,7 +24,7 @@ DATA = set(
     # History.study verifies the signed index and uses the shared SQLite schemas.
     "ingest_archive ingest_continuity ingest_index ingest_snapshots "
     "macro_archive macro_partitions macro_seed portfolio_inputs research_catalog "
-    "option_slice research_validity "
+    "macro_dataset option_slice research_validity "
     "research_drive_snapshot research_snapshot watermark_io "
     "replay_session session_calendar source_plan".split()
 )

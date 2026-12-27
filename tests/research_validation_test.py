@@ -27,6 +27,7 @@ class Validation(unittest.TestCase):
         for allowed in (
             "collector_store",
             "watermark_io",
+            "macro_dataset",
             "option_slice",
             "research_validity",
         ):
@@ -37,6 +38,10 @@ class Validation(unittest.TestCase):
             "option_history/restore",
             "option_history/nbbo",
             "market_projector",
+            "fred_collector",
+            "official_sources",
+            "databento_history",
+            "paid_history",
             "history_ibkr",
             "download_yahoo_daily",
         ):
