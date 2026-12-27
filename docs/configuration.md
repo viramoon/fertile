@@ -127,16 +127,20 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 | `WEB_OPENAI_CALENDAR_KEY_FILE` | 外部日历专用密钥文件的绝对路径。使用运行账户可读的私有 0600 文件，密钥正文不可放入 `runtime.env`。 |
 | `WEB_OPENAI_CALENDAR_MODEL` | 经明确批准的模型名，非空且 UTF-8 编码不超过 100 字节。 |
 | `WEB_OPENAI_CALENDAR_RESERVE_MICROUSD` | 每次外部请求预留的微美元整数，范围 1 至 100000000。按批准的模型和请求上限保守估算。 |
+| `WEB_OPENAI_RATE_CARD` | 经核准的单行 JSON 费率，绑定模型、截止时间、输入上限、每百万输入和输出 token 的微美元单价，以及单次检索微美元。未知或过期即暂停收费。 |
+| `WEB_OPENAI_OTHER_RESERVED_MICROUSD` | 该项目其他用途的月预留，微美元整数，默认 0。仅能限制走同一账本的请求。 |
 
 `runtime.env` 只放 origin、期限和路径等非机密值。启用凭据录入后，在 PostgreSQL 备份之外单独保管配套 JWE 密文和接收方私钥。权限、密钥轮换和备份说明见 [web 运行手册](https://github.com/viramoon/web/blob/08c371c80fe62b7feacfbd463baa2e815d9eb181/RUNBOOK.md#集成配置及凭据)。
 
 ### 外部日历
 
-计划[回退到 v1.0.0](../deploy/installation.md)时，先私下保存新版配置，停用日历和研究资料库，移除三个日历键和 `WEB_RESEARCH_LIBRARY_FILE`。旧版连空值也不能识别。不同迁移终点需先对账并准备隔离副本，详见[本地回放的隔离数据库回退](../deploy/installation.md#本地回放的隔离数据库回退)。通过目标版本的回退预检后再停服切换。
+计划[回退到 v1.0.0](../deploy/installation.md)时，先私下保存新版配置，停用日历和研究资料库，移除所有日历与费率键和 `WEB_RESEARCH_LIBRARY_FILE`。旧版连空值也不能识别。不同迁移终点需先对账并准备隔离副本，详见[本地回放的隔离数据库回退](../deploy/installation.md#本地回放的隔离数据库回退)。通过目标版本的回退预检后再停服切换。
 
-默认省略以上三项。仅在已获付费授权后同时配置三项并重启 Web。两种守护均只传给 Web 服务。通知、数据库迁移和研究节点不接收这些设置。不要在共享数据库环境文件中设置。管理员通过 `GET /api/v1/market/calendar/external` 查看缓存状态。常规抓取相隔至少四小时，先在 PostgreSQL 的 `app.market_calendar_budget` 按 UTC 月预留，累计上限 100000000 微美元。失败仍占用预留额度。额度不足时暂停至下月，并在响应中标记 `budget_exhausted`。本机预留不代替供应商费用限制。
+默认省略所有日历设置。仅在已获付费授权后同时配置密钥文件路径、模型、单次预留和有效费率并重启 Web。其他用途月预留可选。两种守护均只传给 Web 服务。通知、数据库迁移和研究节点不接收这些设置。不要在共享数据库环境文件中设置。管理员通过 `GET /api/v1/market/calendar/external` 查看缓存状态。常规抓取相隔至少四小时，先在 PostgreSQL 的 `app.market_calendar_budget` 按 UTC 月预留，累计上限 100000000 微美元。失败仍占用预留额度。额度不足时暂停至下月，并在响应中标记 `budget_exhausted`。本机预留不代替供应商费用限制。
 
-停止抓取时从 `config/runtime.env` 移除三项，按本节步骤重新加载 Web。无缓存时显示 `disconnected`，启用但尚无结果时为 `empty`。已有结果在关闭、刷新失败、超额或距上次获取满 12 小时时显示 `stale`。保留原有预算和缓存记录，核对供应商授权后再决定是否恢复。`app.market_calendar_external` 是滚动候选缓存。研究使用前需另核实来源、许可和历史可见时间。CI 只使用替身和未启用状态。
+停止抓取时从 `config/runtime.env` 移除所有日历与费率键，按本节步骤重新加载 Web。无缓存时显示 `disconnected`，启用但尚无结果时为 `empty`。已有结果在关闭、刷新失败、超额或距上次获取满 12 小时时显示 `stale`。保留原有预算和缓存记录，核对供应商授权后再决定是否恢复。`app.market_calendar_external` 是滚动候选缓存。研究使用前需另核实来源、许可和历史可见时间。CI 只使用替身和未启用状态。
+
+单独启用[公告证据与官方采集](../ops/macro-schedule.md)时，事件命令与常规日历共用同一数据库和额度。
 
 ## 生产机 Drive 研究调度
 

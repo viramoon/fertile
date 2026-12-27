@@ -79,7 +79,8 @@ components:
     research_library: {private_file_env: WEB_RESEARCH_LIBRARY_FILE, default_enabled: false}
     external_calendar:
       default_enabled: false
-      required_env: [WEB_OPENAI_CALENDAR_KEY_FILE, WEB_OPENAI_CALENDAR_MODEL, WEB_OPENAI_CALENDAR_RESERVE_MICROUSD]
+      required_env: [WEB_OPENAI_CALENDAR_KEY_FILE, WEB_OPENAI_CALENDAR_MODEL, WEB_OPENAI_CALENDAR_RESERVE_MICROUSD, WEB_OPENAI_RATE_CARD]
+      optional_env: [WEB_OPENAI_OTHER_RESERVED_MICROUSD]
     processes:
       # FERTILE_ENABLE_WEB_NOTIFIER=0 时守护器不启动该进程，复验见 Ruler 手册的「v1 T3c 第 3 批运行时核对」。
       web-notifier: {command: current/bin/web-notifier, enable_env: FERTILE_ENABLE_WEB_NOTIFIER, default_enabled: false}

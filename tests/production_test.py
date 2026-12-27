@@ -791,6 +791,39 @@ def main(argv):
         self.assertEqual(services["drive"], "unconfigured")
         self.assertEqual(self.app.status()["production"]["theta"], "off")
 
+    def test_macro_feeds_share_neither_drive_environment_nor_research_status(self):
+        self.remote()
+        self.cli()
+        self.update(
+            **RESEARCH,
+            research_snapshot=True,
+            research_dev="synthetic-dev",
+            research_holdout="synthetic-holdout",
+            ib_cross_device=True,
+        )
+        with (
+            patch("production_service.production_macro.schedule", return_value=("prices", "web")) as schedule,
+            patch("production_service.has_coordinator", return_value=True),
+            patch.object(self.owner.backfill, "sample"),
+            patch.object(self.owner, "job", return_value="running") as job,
+        ):
+            self.owner.tick()
+            calls = {call.args[0]: call for call in job.call_args_list}
+            for name in ("macro", "drive-colab", "research-snapshot"):
+                self.assertEqual(calls[name].args[1][-1], name)
+            for name in ("prices", "web", "report"):
+                call = calls["macro-" + name]
+                self.assertEqual(call.args[1][-2:], ["macro-feed", name])
+                self.assertEqual(call.args[2], 3600 if name == "report" else 30)
+                self.assertEqual(set(call.kwargs["env"]), {"HOME", "PATH", "FERTILE_ROOT"})
+            self.assertEqual(self.services()["research"], "running")
+            schedule.side_effect = ValueError("unavailable")
+            job.reset_mock()
+            self.owner.tick()
+            self.assertEqual(self.services()["macro"], "attention")
+            self.assertEqual(self.services()["research"], "running")
+            self.assertFalse(any(c.args[0].startswith("macro-") for c in job.call_args_list))
+
     def test_permissions_and_disk_budget_cannot_be_inferred_or_supplied_as_paths(self):
         for values in (
             dict(archive_ib=True),
