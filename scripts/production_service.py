@@ -501,7 +501,12 @@ class Production:
                     "HOME": str(self.root),
                 },
             )
-            if states["macro"] == "disabled" or result == "retrying":
+            result = production_macro.health(self.root, name, result)
+            if (
+                states["macro"] == "disabled"
+                or result == "retrying"
+                or (result == "attention" and states["macro"] != "retrying")
+            ):
                 states["macro"] = result
 
         # Recovery may take the radar directory's exclusive lock. Only cold

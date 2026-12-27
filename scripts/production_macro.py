@@ -2,6 +2,7 @@
 
 from calendar import timegm
 from datetime import date, datetime, timedelta, UTC
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic
@@ -11,7 +12,7 @@ import sys
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from host_config import check, decode, exclusive, private_dir, read, write
+from host_config import check, decode, exclusive, private_dir, read, sync, write
 from production_policy import encode, TOKEN
 
 NY = ZoneInfo("America/New_York")
@@ -60,6 +61,24 @@ def schedule(root):
     if cfg["web"] is True:
         names.append("web")
     return tuple(sorted(names))
+
+
+def health(root, name, process):
+    """A polling worker can exit cleanly while its source is cooling down."""
+    if name in {"web", "report"} or process in {"retrying", "disabled"}:
+        return process
+    try:
+        receipt = read(root / "macro-jobs" / name / "health.json")
+        status = decode(receipt)["status"]
+    except FileNotFoundError:
+        return process
+    except (OSError, KeyError, ValueError):
+        return "attention"
+    if status in ("failed", "pending"):
+        return "retrying"
+    if status in ("expired", "limited"):
+        return "attention"
+    return process
 
 
 def due(event, now, session):
@@ -160,7 +179,20 @@ def _request(event, window):
 
 
 def _execute(
-    folder, now, run, args, env, *, retry=300, limit=24, interval=None, web=False, quota=None
+    folder,
+    now,
+    run,
+    args,
+    env,
+    *,
+    retry=300,
+    limit=24,
+    interval=None,
+    web=False,
+    quota=None,
+    before_collect=None,
+    resuming=False,
+    known_batch=False,
 ):
     """Write intent before spawning. A crash consumes an attempt, never an ex-ante success."""
     path = folder / "status.json"
@@ -187,6 +219,9 @@ def _execute(
         complete=False,
     )
     write(path, encode(state))
+    if before_collect is not None:
+        # Never start Finance before the host can recover a lost acknowledgement.
+        before_collect(stamp + retry)
     try:
         started = monotonic()
         result = run(args, env)
@@ -194,6 +229,13 @@ def _execute(
         if web:
             check(status in TERMINAL | {"busy", "failed"})
             ok = status in TERMINAL
+        elif resuming:
+            check(
+                status
+                in ("published", "current", "restored", "resumed", "unchanged", "empty", "pending")
+            )
+            check(status != "empty" or not known_batch, "missing_batch")
+            ok = status != "pending"
         else:
             check(
                 status
@@ -364,7 +406,8 @@ def dispatch(root, release, name, *, now, run=_invoke, session=None):
         settings = private / f"feed-{name}.json"
         base = release / "finance/scripts"
         common = ["--config", config, "--series", name]
-        grant = decode(read(config))["series"][name]
+        raw = read(config)
+        grant = decode(raw)["series"][name]
         check(grant["license"] == rule["license"], "license")
         mode = rule["mode"]
         if mode == "official":
@@ -373,19 +416,54 @@ def dispatch(root, release, name, *, now, run=_invoke, session=None):
             args = [base / "finance-macro", *common, "collect-fred", "--settings", settings]
         else:
             raise ValueError("unsupported")
-        if (folder / "pending").exists():
+        pending = folder / "pending"
+        binding = sha256(encode([name, mode, sha256(raw).hexdigest()])).hexdigest()
+
+        def invoke(command, environment):
+            # A slow calendar lookup or an fsync may span a grant change.
+            check(_settings(root)["sources"].get(name) == rule and read(config) == raw, "license")
+            return run(command, environment)
+
+        def remember(slot, after):
+            # Null means the stage was acknowledged. A timestamp means the command
+            # might still be running, or its result was lost. Respect its backoff.
+            write(pending, encode({"binding": binding, "slot": slot, "retry_at": after}))
+
+        if pending.exists():
+            marker = read(pending)
+            known_batch = True
+            if marker == b"1":  # Original stage-only receipt, before host intent tracking.
+                check(mode == "official")
+            else:
+                recovery = decode(marker)
+                check(
+                    set(recovery) == {"binding", "retry_at", "slot"}
+                    and recovery["binding"] == binding
+                )
+                after = recovery["retry_at"]
+                slot = recovery["slot"]
+                check(isinstance(slot, str) and re.fullmatch("daily|[0-9a-f]{64}", slot))
+                if after is not None:
+                    check(type(after) is int and after > 0)
+                    if timegm(now.utctimetuple()) < after:
+                        return "waiting"
+                    prior = decode(read(folder / slot / "status.json"))
+                    known_batch = prior["status"] in ("staged", "pending")
             result = _execute(
                 private_dir(folder / "publish"),
                 now,
-                run,
+                invoke,
                 [base / "finance-macro", *common, "resume"],
                 env,
                 retry=rule["retry"],
                 limit=rule["max_daily"],
                 interval=0,
+                resuming=True,
+                known_batch=known_batch,
             )
             if result in ("published", "unchanged", "resumed", "restored", "empty", "current"):
-                (folder / "pending").unlink()
+                pending.unlink()
+                sync(folder)
             if result != "waiting":
                 write(folder / "health.json", encode({"status": result, "checked": _utc(now)}))
             return result
@@ -406,18 +484,22 @@ def dispatch(root, release, name, *, now, run=_invoke, session=None):
             status = _execute(
                 target,
                 now,
-                run,
+                invoke,
                 args,
                 env,
                 retry=rule["retry"],
                 limit=rule["max_daily"],
                 interval=rule["interval"] if key == "daily" else None,
                 quota=folder / "quota.json",
+                before_collect=partial(remember, key) if mode == "official" else None,
             )
             if status == "waiting" and key != "daily":
                 continue
             if status in ("staged", "pending"):
-                write(folder / "pending", b"1")
+                remember(key, None)
+            elif mode == "official" and status not in ("waiting", "limited", "failed"):
+                pending.unlink()
+                sync(folder)
             if status != "waiting":
                 receipt = target / "status.json"
                 state = decode(read(receipt)) if receipt.exists() else {}

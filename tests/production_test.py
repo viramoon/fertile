@@ -824,6 +824,35 @@ def main(argv):
             self.assertEqual(self.services()["research"], "running")
             self.assertFalse(any(c.args[0].startswith("macro-") for c in job.call_args_list))
 
+    def test_macro_schedule_launches_isolated_source_and_reports_persisted_failure(self):
+        cfg = {
+            "schema": "macro-schedule.v1",
+            "web": False,
+            "sources": {"labor": {"enabled": True}},
+            "events": [],
+        }
+        write(self.secrets / "macro-schedule.json", json.dumps(cfg).encode())
+        folder = private_dir(private_dir(self.root / "macro-jobs") / "labor")
+        write(folder / "health.json", b'{"status":"failed"}')
+        with patch("production_service.subprocess.Popen") as spawn:
+            self.owner.tick()
+            jobs = {str(c.args[0][-1]): c for c in spawn.call_args_list}
+            self.assertIn("report", jobs)
+            command = jobs["labor"]
+            self.assertEqual(command.args[0][1:3], ["-I", "-B"])
+            self.assertEqual(Path(command.args[0][-3]), self.owner.scripts / "production_jobs.py")
+            self.assertEqual(command.args[0][-2:], ["macro-feed", "labor"])
+            self.assertTrue(command.kwargs["start_new_session"])
+            self.assertEqual(
+                command.kwargs["env"],
+                {"PATH": "/usr/bin:/bin", "HOME": str(self.root), "FERTILE_ROOT": str(self.root)},
+            )
+        status = json.loads(read(self.owner.run / "status.json"))
+        services = {s["component"]: s["state"] for s in status["services"]}
+        self.assertEqual(services["macro"], "retrying")
+        self.assertEqual(services["archive"], "retrying")
+        self.assertNotIn("labor", str(status))
+
     def test_permissions_and_disk_budget_cannot_be_inferred_or_supplied_as_paths(self):
         for values in (
             dict(archive_ib=True),
