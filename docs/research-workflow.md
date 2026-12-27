@@ -65,6 +65,8 @@ sequenceDiagram
 
 ## Drive 研究任务
 
+先核对[协议路由、旧任务控制和准入](research-acceptance.md)。启用统一账本后必须取得本机独立授权。未完成的能力单独关闭，合成结果不参与排名。
+
 新任务只从 Google Drive 的 `research-in` 投递。Web 与前端在新流程中只读进度。生产机先[配置目录、授权与负载信号](configuration.md#生产机-drive-研究调度)。未找到 Finance 协调器时显示 `waiting`，不会启动 Colab，原有行情采集、宏观导入和加密归档继续工作。
 
 1. 上游发布不可变任务包。清单声明任务身份、所需来源、标的、交易日、频率、Colab 硬件与超时。研究载荷只在专用云端执行。只由一台生产机消费该入口。Finance 在本地持锁并按清单摘要、任务身份核对进度，重启先对账，同名异内容记冲突。
@@ -226,7 +228,7 @@ sequenceDiagram
 
 1. 生产机按[独立许可](configuration.md#研究快照和生产机调度器)从本机账本向分开的 Drive 根发布研究快照。以 `first_available_ts_ns` 划分开发和留出数据。未改变的输入不生成新版本，修订生成新清单并保留旧引用。分别核对采集、远端归档、快照水位。关闭账户不影响这些作业。
 2. 本地研究工作区用 `python3 -I -B scripts/research.py --workspace "$WORKSPACE" --role read_only catalog --category bars` 探查，接着用 `coverage`、`resolve`、`sample`、`factors`、`lineage`、`capacity` 查询。通过 `template`、`estimate` 和 `validate` 复核输入、预算和计划到期时间。控制器用 `submit`、`track`、`pause`、`resume`、`cancel`、`execute` 和 `results` 操作本地队列。用 `reuse --upstream` 指定已核验的请求 ID、研究 ID 或摘要，核对生成计划的固定版本引用。本地提交不会自动上传 Drive。
-3. [隔离调度器](configuration.md#研究快照和生产机调度器)轮询 `research-in/plans/<摘要>.json`，核对托管许可、预算、健康状态和 `research-out` 短租约。已被认领的分片只在租约过期后接管。验收使用本地目录、预置的 24h 节点租约和 Colab 替身；并发分配、失败清理与孤儿回收均在离线环境检查。锁定的 Finance 默认分片核验使用主机计算，真实远端 GPU 算子、跨机竞争、配额和计费回收须分别复验。禁止托管的计划不得派到 Colab。常驻节点自动发现范围见[研究服务](../deploy/research-service.md)。
+3. [隔离调度器](configuration.md#研究快照和生产机调度器)先回收本机有归属证据的旧会话，再检查 `research-in/plans/<摘要>.json`。当前生产入口缺少独立认可的托管计算程序，返回 `program_required` 或具体授权状态，新增会话数为零。只在离线替身中检验节点租约、并发、失败清理与故障接管。真实算子、跨机竞争、计量和回收须分别复验。常驻节点自动发现范围见[研究服务](../deploy/research-service.md)。
 4. **合成全链路闭环验收**：在离线无账户环境运行 `python3 -B tests/e2e_closed_loop_acceptance.py`，以可控替身一次性验证阶段 B（快照隔离、篡改拒止、水位回执与旧库迁移回滚）、阶段 C（Agent CLI 检索抽样、24h 节点自检与策略授权撤销、Colab 并行分片、短租约仲裁与孤儿回收）、阶段 D（矩阵因子挖掘、神经网络前向反传、IC 相关性与组合复用）及阶段 E（双通道 Paper/Live 独立配置、多虚拟子账户同向合并与反向延迟、无跟踪号隔离、安全换策略及重启零自动委托）。
 
 ### 隔离副本迁移与回退

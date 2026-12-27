@@ -33,6 +33,8 @@ jobs:
       - name: Verify delivery, provenance and publication barriers offline
         run: |
           python -I -B tests/release_delivery_test.py -v
+          python -I -B tests/research_admission_test.py -v
+          python -I -B tests/research_validation_test.py -v
           python -I -B tests/release_gate_test.py -v
       - name: 验证主机配置、离线恢复与委托隔离
         run: |

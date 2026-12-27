@@ -300,6 +300,8 @@ scanner:
 
 ## 研究快照和生产机调度器
 
+当前 `research.v4` 生产入口只核对计划与回收已有受管会话。新付费分配保持关闭。V1 代码包走独立协调器。在同一安装使用两种协议前按[研究任务准入与回退](research-acceptance.md)停机登记。
+
 主机 `:8091` 配置研究快照时，指定与配置、历史双副本、策略、收发队列完全独立的 `dev` 和 `holdout` 根。另行核对 Drive ACL 和目录树，保证根之间没有父子继承或快捷方式串联。每个源须有 `cross_device` 许可才可导出，托管计算还须有 `hosted_colab`。旧配置默认关闭这些开关。快照作业首次运行将开发截止点（默认当时前 30 天）写到私有的 `secrets/production/research-cutoff.json`。备份时保留该文件及发布水位，重启不能滚动开放历史留出集。不可将一次性导入数据套用 IBKR 许可。发现混合源未释放的行情行时会拒绝发布。
 
 `FERTILE_ENABLE_RESEARCH_DISPATCHER` 默认关闭。只允许在支持专用 systemd 挂载隔离的生产机启用。按以下顺序准备，所有路径相对 `FERTILE_ROOT`。

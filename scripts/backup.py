@@ -52,6 +52,7 @@ IB_GATEWAY_STATE_DIRS = ("data/ibgateway", "data/ibgateway-live")
 RESEARCH_CONTROLS = {"research-v2", "drive-colab"}
 PRIVATE_RUNTIME_DIRS = {
     *RESEARCH_CONTROLS,
+    "admission-v1",
     "private-accounts",
     "private-diagnostics",
     "market-radar",
