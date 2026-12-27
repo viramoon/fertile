@@ -18,14 +18,15 @@ TOOLS = ROOT / "tools/research"
 SCRIPTS = {"node_worker.py", "release_identity.py"}
 CONTROLLER = {"research_admission", "research_control", "research_routing"}
 DATA = set(
+    "option_slice research_validity "
     "collector_store drive_library_migration event_projection historical_catalog "
     "historical_records historical_factors history_archive history_partitions history_storage "
     "ingest_minutes ingest_universe "
     # History.study verifies the signed index and uses the shared SQLite schemas.
     "ingest_archive ingest_continuity ingest_index ingest_snapshots "
+    "macro_dataset watermark_io "
     "macro_archive macro_partitions macro_seed portfolio_inputs research_catalog "
-    "macro_dataset option_slice research_validity "
-    "research_drive_snapshot research_snapshot watermark_io "
+    "research_drive_snapshot research_snapshot "
     "replay_session session_calendar source_plan".split()
 )
 ENGINES = set(
