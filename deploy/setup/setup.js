@@ -21,6 +21,7 @@ const errors = {
   drive: "云盘读写或回读校验失败，请核对 rclone 授权、目录和网络。",
   snapshot: "恢复口令不匹配、快照损坏或缺少可备份的配置。",
   unsafe: "私有文件权限或路径不安全，请核对所有者和权限。",
+  target:"请核对通道、实体别名、预检、风险限额、停单状态与已分配的计划版本，重新执行只读检查。",
   account: "请核对唯一账号和账户类型。Paper 使用 DU 加数字，Live 使用 U 加数字。",
   duplicate_channel_login: "Paper 与 Live 必须使用不同的 IBKR 用户名。",
   stop_new_orders: "全局停单中。请先核查待处理委托、持仓及停单记录。",
@@ -75,6 +76,8 @@ function lock() {
   $("logout").hidden=$("console").hidden=true;
   updateFenceFields();
   text("fenceReport","");
+  text("channelBindings","");
+  $("channelTarget").replaceChildren();
   panel("connections");
   $("auth").elements.namedItem("key").focus();
 }
@@ -385,6 +388,19 @@ function renderChannels(s) {
   text("channelNotice",cfg.simulated?"回放环境仅演练本机许可与停单，不连接券商，不授权真实交易。":
     "请先停止单账户网关。双通道使用独立只读行情连接，委托网关须单独配置。");
   text("channelTitle",selected.toUpperCase()+" · "+(cfg.simulated?"回放演练":"本机许可"));
+  const target=$("channelTarget"), entities=cfg.entities || [];
+  const current=cfg.targetAccountId || target.value;
+  target.replaceChildren(new Option("仅检查通道，不授予账户执行许可",""),...entities.map(e=>new Option(e.id,e.id)));
+  target.value=entities.some(e=>e.id===current)?current:"";
+  target.disabled=cfg.armed;
+  const chosen=entities.find(e=>e.id===target.value);
+  text("channelBindings",chosen ? [
+    chosen.id+" · 实体执行开关"+(chosen.enabled?"已开":"已关"),
+    ...chosen.children.map(c=>c.id+" · "+(c.plan || "未分配")+" "+(c.version || "")+
+      " · 资金 "+c.capital+" · 风控 "+(c.risk || "未设置")+" · "+(c.mode || "未知")+
+      " · 子账户开关"+(c.enabled?"已开":"已关")),
+    cfg.targetAccountId===chosen.id?"本机已绑定；请在账户管理核对执行回执。":"尚无对应许可。"
+  ].join("；"):"选择实体并确认对应的券商账号。通道许可本身不代表可执行。");
   const stopped=["external","stopped"].includes(gateway);
   const retry=["needs_attention","waiting_for_2fa"].includes(gateway);
   text("channelLogin",retry?"确认后重试":"登录只读网关");
@@ -394,6 +410,7 @@ function renderChannels(s) {
   $("channelProbe").disabled=!cfg.configured || cfg.armed || (!cfg.simulated && gateway!=="ready");
   $("channelArm").disabled=!cfg.probed || cfg.armed;
 }
+$("channelTarget").onchange=()=>renderChannels(state);
 $("channel").onchange=()=>{
   $("channelProfile").reset();
   $("channelGrant").reset();
@@ -417,7 +434,7 @@ click("channelLogout",async()=>{
 });
 click("channelProbe",async()=>{
   const channel=$("channel").value;
-  await request("probe-channel",{channel});
+  await request("probe-channel",{channel,target:$("channelTarget").value});
   return state.channels[channel].simulated?"已核对演练配置，未连接券商":"只读检查已通过";
 });
 submit("channelGrant",async data=>{
@@ -442,6 +459,8 @@ $("stopFence").onsubmit=e=>{
   e.preventDefault();
   run(async()=>{
     text("fenceReport","");
+  text("channelBindings","");
+  $("channelTarget").replaceChildren();
     const args=Object.fromEntries(new FormData($("stopFence")));
     const {fence}=await request("stop-new-orders",args);
     text("fenceReport","本次停单范围内，未结委托 "+fence.openOrders+" 笔，剩余持仓 "+fence.openPositions+" 项。");
