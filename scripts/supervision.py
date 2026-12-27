@@ -599,6 +599,21 @@ def local_environment(service):
             raise ValueError("private accounts configuration changed. Rebuild the service plan")
         env["FINANCE_ACCOUNTS_FILE"] = account_file
         env["FINANCE_ACCOUNTS_FILE_VERSION"] = ":".join(map(str, service["accounts_version"]))
+    # Resolve the holder endpoint independently of legacy market reader flags.
+    # Re-evaluate on every start, including restarts of a rendered launcher.
+    env.pop("WEB_HOST_SETUP_DIR", None)
+    if "WEB_STATIC_ROOT" in service["env"]:
+        marker = ROOT / "secrets/production.enabled"
+        if os.path.lexists(marker):
+            if (
+                check_secret(marker)
+                or marker.resolve() != marker
+                or marker.stat().st_nlink != 1
+                or marker.stat().st_size != len(b"production-v1\n")
+                or marker.read_bytes() != b"production-v1\n"
+            ):
+                raise ValueError("invalid production marker for host management")
+            env["WEB_HOST_SETUP_DIR"] = str(ROOT / "run/production")
     if service.get("pinned") and "WEB_STATIC_ROOT" in env:
         env["WEB_AUTO_MIGRATE"] = "false"
     # The temporary listener overlaps the incumbent. Only the final process

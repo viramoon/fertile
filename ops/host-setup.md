@@ -8,6 +8,8 @@
 
 ### 通过同站 HTTPS 操作
 
+启动器逐次核验私有生产标记 `secrets/production.enabled`，仅对该机 Web 设置 `WEB_HOST_SETUP_DIR` 指向 `run/production`。同站管理独立于行情雷达和旧期权采集开关。共享环境文件不能指定该目录。旧服务未报告同站管理能力时仅保留本机维护链接。
+
 配套 Web 与前端均已集成时，在生产机的 `config/runtime.env` 设置规范化的 `WEB_PUBLIC_ORIGIN=https://你的域名`，由受控 HTTPS 入口转发到 Web。重启服务，在同一网址登录，打开「接口设置 → 管理生产机」。页面位于 `/manage/production/`，每次请求都检查 Web 会话。退出撤销会话，更新 Token 后旧会话失效。连接行情、登录、恢复备份都不会授予实盘交易权限。
 
 | 入口 | 主机上的操作与核对 |
