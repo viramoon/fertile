@@ -9,6 +9,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -30,8 +31,63 @@ REQUIRED = {
 
 
 class Candidate(unittest.TestCase):
+    finance: Path
+
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def test_isolated_node_reads_evidence_without_the_production_controller(self):
+        # Use the same selection code as source installation, but with no release
+        # directory, symlink change, network, production ledger or credentials.
+        import node_runtime as runtime
+
+        checkout = self.home / "checkout"
+        checkout.mkdir()
+        (checkout / "finance").symlink_to(self.finance, target_is_directory=True)
+        (checkout / "scripts").symlink_to(REPO / "scripts", target_is_directory=True)
+        stage = self.home / "node"
+        runtime.source_files(stage, checkout)
+        for relative in (
+            "finance/python/fertile_finance/data_layer/option_history/terminal.py",
+            "finance/python/fertile_finance/data_layer/option_history/collect.py",
+            "finance/python/fertile_finance/data_layer/option_history/nbbo.py",
+            "finance/python/fertile_finance/data_layer/download_yahoo_daily.py",
+            "finance/python/fertile_finance/data_layer/historical_pull.py",
+            "finance/python/fertile_finance/runtime/research/drive_colab.py",
+            "fertile/scripts/research_admission.py",
+            "fertile/scripts/research_control.py",
+            "fertile/scripts/research_routing.py",
+        ):
+            self.assertFalse((stage / "release" / relative).exists(), relative)
+        # Import from a fresh isolated interpreter. Loaded candidate modules in
+        # this parent must not conceal missing dependencies in a reduced node.
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                """
+from importlib import import_module
+from pathlib import Path
+import sys
+lib = Path(sys.argv[1])
+sys.path.insert(0, str(lib))
+for name in (
+    "domain.research_coverage", "domain.option_replay",
+    "data_layer.research_validity", "data_layer.research_drive_snapshot",
+    "runtime.strategy_backtest", "runtime.portfolio_backtest",
+    "runtime.research.agent_sdk", "runtime.research.worker",
+    "runtime.research.shard_compute",
+):
+    module = import_module("fertile_finance." + name)
+    if not Path(module.__file__).is_relative_to(lib):
+        raise ImportError("import outside approved staging directory")
+""",
+                str(stage / "release/finance/python"),
+            ],
+            check=True,
+        )
 
     def test_decision_is_invariant_before_the_single_source_revision(self):
         import test_sdk_decision_clock as clock
@@ -255,6 +311,7 @@ def main():
             json.dumps({"scope": "synthetic", "unavailable": missing, "ranking": False})
         )
         return 2
+    Candidate.finance = finance
     sys.path[:0] = [str(finance / "python"), str(finance / "tests")]
     result = unittest.TextTestRunner(verbosity=2).run(
         unittest.defaultTestLoader.loadTestsFromTestCase(Candidate)

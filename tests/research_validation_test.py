@@ -15,12 +15,37 @@ from unittest.mock import patch
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO / "scripts"), str(REPO / "tests")]
 
+import node_runtime as node  # noqa: E402
 import release_delivery_test as deployment  # noqa: E402
 import research_admission as admission  # noqa: E402
 import research_validation as check  # noqa: E402
 
 
 class Validation(unittest.TestCase):
+    def test_offline_node_keeps_checkpoint_helpers_without_launchers(self):
+        layer = Path("release/finance/python/fertile_finance/data_layer")
+        for allowed in (
+            "collector_store",
+            "watermark_io",
+            "option_slice",
+            "research_validity",
+        ):
+            self.assertTrue(node.selected(layer / f"{allowed}.py"), allowed)
+        for blocked in (
+            "option_history/terminal",
+            "option_history/collect",
+            "option_history/restore",
+            "option_history/nbbo",
+            "market_projector",
+            "history_ibkr",
+            "download_yahoo_daily",
+        ):
+            self.assertFalse(node.selected(layer / f"{blocked}.py"), blocked)
+        for name in ("research_control", "research_admission", "research_routing"):
+            self.assertFalse(
+                node.selected(Path(f"release/fertile/scripts/{name}.py")), name
+            )
+
     def test_single_source_audit_is_distinct_from_missing_and_disagreement(self):
         basis = check.Basis(
             "XNYS/2026-06-09/RTH",

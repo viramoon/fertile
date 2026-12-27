@@ -59,7 +59,7 @@ V1 执行前仍要求本机独占及原研究账户空闲。V4 清道夫保留�
 
 ## 数据语义与来源边界
 
-研究节点安装包可带依赖自检、离线切片和清洗回执读取代码。生产机准入库、管理命令、协调器路由与按需访问供应商的采集器不随节点分发。安装包允许的模块仍以已锁定提交中真实存在的文件为准。
+研究节点安装包可带依赖自检、离线切片和清洗回执读取代码。生产机准入库、管理命令、协调器路由与按需访问供应商的采集器不随节点分发。旧版和新版 `collector_store` 读取依赖不同。保留拆出的本地 `watermark_io` 文件操作，禁止连带引入投影服务或行情终端。安装包允许的模块仍以已锁定提交中真实存在的文件为准。
 
 单来源即可核对无前视。从原始输入到因子、选择、训练、缓存与重放，固定会话日历、决策时间和时钟。公开可见性与实际接收时间分开。改变迟到的输入，不得改变其可见前的因子值或选中项。不能从事后历史下载推断当时的网络延迟。
 
@@ -69,6 +69,8 @@ V1 执行前仍要求本机独占及原研究账户空闲。V4 清道夫保留�
 | 当前 ETF [IBKR 历史柱](https://www.interactivebrokers.com/docs/tws-api/doc/md/historical-bars) | `TRADES` 按拆分调整，`ADJUSTED_LAST` 还调整分红。还原当时行权价距离需另有可审计的原始价或时点调整因子。历史成交量会过滤部分组合腿、大宗和衍生交易。逐次核对股与手、交易时段和提取日期。[历史限制](https://www.interactivebrokers.com/docs/tws-api/doc/md/market-data-limitations)列出 30 秒及以下历史柱通常不能回溯超过六个月，也不提供已到期期权的历史数据。分钟柱内的路径、排队和到达时可成交量不可由 OHLC 推出 |
 | 候选 ETF [ThetaData 股票历史](https://thetadata.net/docs/operations/stock_history_ohlc.html) | 独立核对 Stocks 订阅、标的、历史、条件与许可。[Stocks Pro 覆盖](https://thetadata.net/docs/Articles/Getting-Started/Subscriptions.html)中 UTP 可追溯至 2012-06-01，仅 CTA 的标的如 SPY 从 2020-01-01 起。历史接口须固定 `nqb`（默认 Nasdaq Basic）或 `utp_cta`（合并市场），股票流式数据来自 Nasdaq Basic。两者成交量不能直接拼接。区间起始标签须转换成收盘可用时间。期权订阅本身不证明股票权限，不能默认替换 IBKR |
 | 候选期货 [Databento CME Globex](https://databento.com/docs/datasets/glbx-mdp3) | 区分逐笔委托 MBO、聚合最优档 MBP-1、按成交配对的 TBBO 和采样 BBO。CME [历史回补](https://databento.com/blog/CME-history-extended-to-2010)在 2017-05-21 前最高为 MBP-10，带接收时间质量限制。VX 属于 [CFE XCBF.PITCH](https://databento.com/blog/introducing-cboe-futures-exchange-cfe)。[CME 方案](https://databento.com/blog/introducing-new-cme-pricing-plans)仍允许按用量购买历史。Standard 的具体交易所、模式和包含历史需逐项按订阅复核。缺口先区分本地副本、已包含历史与另行计费区间。数据集最早日期不能代替授权范围。回测用到期合约及当时乘数、最小变动和交易时段，连续合约仅在换月规则已冻结的分析中使用 |
+
+[期权 OI](https://thetadata.net/docs/operations/option_history_open_interest.html) 通常在次日约 06:30 ET 公布，表示上一交易日收盘情况。无消息不能补成零，研究使用每条记录实际可见时间。[历史二叉树 Greeks](https://thetadata.net/docs/operations/option_history_binomial_greeks_first_order.html) 可提供合约自身中价、另一方向、插值或外推等不同来源的 IV。按[定价说明](https://thetadata.net/docs/Articles/Data-And-Requests/Option-Greeks.html)固定求解器版本、行权方式、利率与分红口径及底层时间。有缺口时不自动换模型或替代条目。IV 和 OI 都不能充当成交报价。
 
 先匹配交易日及交易时段、精确合约、复权版本、数量单位、采样、时钟定义和 UTC 纳秒。`crosscheck` 只对齐后精确比较，保留 `match`、`disagree`、`incomparable`、`no_cross_source`、`primary_missing` 和 `reference_missing`。第二来源只用于核对，不能改写主来源或补成零值。供应商提供查询能力不等同于允许明文归档、跨机、转交 Colab 或再分发。
 
@@ -89,7 +91,7 @@ python -I -B tests/e2e_closed_loop_acceptance.py
 
 精简研究节点没有部署目录和策略二进制，命令改用 `"$B/runtime/venv/bin/python" -I -B "$B/scripts/research_validation.py" --task read --release-id "$EXPECTED_RELEASE_ID"`，也可选 `matrix`。离线制品取独立批准的发布 ID。源码安装在验收时另行保存并批准节点清单的 `release_identity.fingerprint`，不得从待查主机反向取值作为批准。自检重算清单摘要、解释器与已安装依赖树，核对构建目标、Python ABI 和原生包证据。缺批准或证据不符返回 `unverified`。精简节点的策略入口始终关闭。
 
-[候选验收](../tests/research_candidate.py)只接受审阅过的本地 Finance 源码和该版本的合成夹具。运行 `python -I -B tests/research_candidate.py --finance "$CANDIDATE"`。若未传路径则使用 gitlink 检出的 Finance。缺少任何依赖时逐项报告 `unavailable` 并退出 2，不自行下载或切换分支。当前锁定的 Finance `d998a2e4` 早于下列修复，候选通过后仍需独立更新指针。
+[候选验收](../tests/research_candidate.py)只接受审阅过的本地 Finance 源码和该版本的合成夹具。运行 `python -I -B tests/research_candidate.py --finance "$CANDIDATE"`。若未传路径则使用 gitlink 检出的 Finance。缺少任何依赖时逐项报告 `unavailable` 并退出 2，不自行下载或切换分支。当前锁定的 Finance `d998a2e4` 早于下列修复，候选通过后仍需独立更新指针。脚本同时在临时目录按实际研究节点清单筛选源码，用全新隔离解释器复核策略、组合、离线覆盖及报价等读取路径。缺少任何必需模块或夹带采集、协调入口均验收失败。该步骤需要获准的本地依赖，也不代表批准运行策略。
 
 1. Finance #270 更改同一批迟到价格，比较同一决策点的全部因子面板。#271、#272 从采集器表结构读合约身份、时钟、双边量及报价来源。成交配对行保持不可执行。
 2. Finance #273、#245、#274 演练独立报价、质量回执、复读、撤权和隔离发布。24 张卖出订单按到达时可见 18 张买量模拟，剩余 6 张继续占用风险。按实收时钟没有合格报价时成交为零。
