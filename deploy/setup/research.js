@@ -9,7 +9,9 @@
     missing_or_stale: "未收到有效的调度心跳，检查系统服务与 Colab 身份",
     health_or_budget: "请核对生产健康度、剩余预算和回收记录",
     program_required: "当前构建或计划尚未绑定获准程序，不能实算",
-    grant_required: "缺少独立计算许可",
+    grant_required: "缺少有效的独立计算许可",
+    license_required: "请核对输入和云端计算授权",
+    verification_failed: "核验未通过，请核对计划、计算证明和回收结果",
     reconcile: "请核对在途任务、结果读回和计量",
     meter_pending: "已有释放凭据，仍需核实独立计量",
     release_unknown: "远端资源释放或计量尚未核实",
@@ -33,7 +35,9 @@
     const stages = [value.saved ? "已保存" : "未保存", value.enabled ? "请求启用" : "未启用",
       value.effective ? "已应用" : "待确认", value.accepting ? "接收计划" : "未确认接单"];
     text("v4State", stages.join(" · ") + "。活动会话 " + (value.active ?? "未知")
-      + "，待结算 " + (value.unsettled ?? "未知") + "。最近对账 " + (value.at ?? "未知"));
+      + "，待结算 " + (value.unsettled ?? "未知")
+      + "。本轮核验通过 " + (value.verified ?? "未知") + "，阻断 " + (value.blocked ?? "未知")
+      + "。最近对账 " + (value.at ?? "未知"));
     text("v4Reason", value.reasons.map(key => descriptions[key]).filter(Boolean).join("。"));
   };
   submit("v4Form", async data => {

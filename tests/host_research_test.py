@@ -51,7 +51,7 @@ class ConsoleTest(unittest.TestCase):
             patch.object(console, "start_service", return_value=True)
         )
 
-    def heartbeat(self, age=0, active=0):
+    def heartbeat(self, age=0, active=0, outcomes=()):
         m = self.manager
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age))
         path = m.run / "dispatcher-status.json"
@@ -67,7 +67,27 @@ class ConsoleTest(unittest.TestCase):
                 )
             ).encode(),
         )
-        acknowledge(dict(status_json_path=path, cfg=m.profile()), True)
+        acknowledge(dict(status_json_path=path, cfg=m.profile()), True, outcomes)
+
+    def test_only_fresh_aggregate_decisions_are_visible(self):
+        m = self.manager
+        m.save(payload())
+        m.apply("research-enable", {})
+        outcomes = [
+            Mock(status="computation_verified"),
+            Mock(status="hosted_license_required"),
+            Mock(status="sensitive-provider-response"),
+            Mock(status="settled"),
+        ]
+        self.heartbeat(outcomes=outcomes)
+        state = m.status()
+        self.assertEqual((state["verified"], state["blocked"]), (1, 2))
+        self.assertIn("license_required", state["reasons"])
+        self.assertIn("verification_failed", state["reasons"])
+        self.assertNotIn("sensitive-provider", (m.run / "console-status.json").read_text())
+        self.heartbeat(age=301, outcomes=outcomes)
+        self.assertIsNone(m.status()["verified"])
+        self.assertNotIn("license_required", m.status()["reasons"])
 
     def test_authentication_and_no_reflection(self):
         class Terminal(io.StringIO):

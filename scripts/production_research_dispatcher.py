@@ -515,9 +515,33 @@ def accepting(root, revision=None):
         return False
 
 
-def acknowledge(loaded, allowed):
+PLAN_BLOCKS = {
+    "program_required": ("program_required", "program_mismatch", "program_withdrawn"),
+    "grant_required": ("approval_required", "not_enabled", "revoked", "cancelled", "expired"),
+    "license_required": ("hosted_license_required", "hosted_input_required"),
+    "health_or_budget": ("paused_production_health_guard", "budget_exhausted"),
+    "reconcile": ("started", "leased", "release_unconfirmed"),
+    "paused": ("paused",),
+    "verification_failed": (),
+}
+
+
+def acknowledge(loaded, allowed, outcomes=()):
     from host_config import write
 
+    # Only fixed categories may leave the isolated dispatcher. Unknown status
+    # strings can contain provider diagnostics and private plan identifiers.
+    counts = Counter()
+    verified = 0
+    for outcome in outcomes:
+        if outcome.status == "computation_verified":
+            verified += 1
+        elif outcome.status not in ("released", "settled"):
+            reason = next(
+                (key for key, states in PLAN_BLOCKS.items() if outcome.status in states),
+                "verification_failed",
+            )
+            counts[reason] += 1
     receipt = loaded["status_json_path"]
     current = json.loads(_private_regular_file(receipt))
     write(
@@ -526,6 +550,8 @@ def acknowledge(loaded, allowed):
             dict(
                 revision=loaded["cfg"]["console_revision"],
                 accepting=allowed,
+                verified=verified,
+                blocked=counts,
                 at=current["last_orphan_reap_at"],
             )
         ).encode(),
@@ -570,7 +596,7 @@ def _poll_plans(
             # Never log a private path, identifier, or the plan body.
             skipped += 1
     if revision:
-        acknowledge(profile, accepting(root, revision))
+        acknowledge(profile, accepting(root, revision), outcomes)
     return outcomes, skipped
 
 

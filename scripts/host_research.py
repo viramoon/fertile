@@ -15,7 +15,11 @@ from host_config import check, decode, fields, private_dir, read, write, sync, R
 from host_drive import profile
 from production_policy import _rclone_section_folders
 from production_status import read_research_dispatcher_status
-from production_research_dispatcher import validate_rclone_remotes, DispatcherIsolationError
+from production_research_dispatcher import (
+    PLAN_BLOCKS,
+    DispatcherIsolationError,
+    validate_rclone_remotes,
+)
 from research_admission import cu
 from runtime_root import read_settings
 
@@ -198,6 +202,19 @@ class Manager:
                 reasons.append("reconcile")
             if pending["meter_pending"]:
                 reasons.append("meter_pending")
+            verified = blocked = None
+            if effective and "blocked" in applied:
+                verified = applied["verified"]
+                counts = applied["blocked"]
+                check(type(verified) is int and 0 <= verified <= 1_000_000, "unreadable")
+                check(isinstance(counts, dict), "unreadable")
+                blocked = 0
+                for key, count in counts.items():
+                    check(key in PLAN_BLOCKS, "unreadable")
+                    check(type(count) is int and 0 < count <= 1_000_000, "unreadable")
+                    blocked += count
+                    if key not in reasons:
+                        reasons.append(key)
             if saved and (not remote or None in pending.values()):
                 reasons.append("release_unknown")
             return dict(
@@ -205,13 +222,15 @@ class Manager:
                 enabled=desired,
                 effective=effective,
                 accepting=actual,
+                verified=verified,
+                blocked=blocked,
                 status=remote["status"] if remote else "unknown",
                 at=remote.get("last_orphan_reap_at") if remote else None,
                 active=remote["active_colab_sessions"] if remote else None,
                 **pending,
                 reasons=reasons,
             )
-        except (ValueError, TypeError, OSError, sqlite3.Error, AttributeError):
+        except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, AttributeError):
             return dict(reasons=["unreadable"], status="unknown")
 
     def disable(self):
