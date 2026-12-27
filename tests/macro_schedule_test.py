@@ -77,6 +77,201 @@ class Schedule(unittest.TestCase):
             session=lambda day: day.weekday() < 5,
         )
 
+    def test_interruption_after_staging_recovers_despite_source_limit_and_weekly_interval(
+        self,
+    ):
+        self.policy.update(max_daily=1, interval=604800)
+        self.run.side_effect = [{"status": "staged"}, {"status": "published"}]
+        folder = self.root / "macro-jobs/prices"
+
+        def interrupt(path, data):
+            if path.name == "pending" and self.run.call_count == 1:
+                raise SystemExit("lost power after staging")
+            write(path, data)
+
+        with patch("production_macro.write", side_effect=interrupt):
+            with self.assertRaises(SystemExit):
+                self.tick()
+        self.assertEqual(
+            json.loads(read(folder / "daily/status.json"))["status"], "staged"
+        )
+        self.assertTrue((folder / "pending").exists())
+        self.assertEqual(self.tick(now=today("2025-04-04T12:09:30Z")), "waiting")
+        self.assertEqual(self.tick(now=today("2025-04-04T12:14:00Z")), "published")
+        self.assertEqual(self.run.call_args.args[0][-1], "resume")
+        self.assertEqual(json.loads(read(folder / "quota.json"))["attempts"], 1)
+        self.assertEqual(self.tick(now=today("2025-04-04T12:15:00Z")), "waiting")
+        self.assertFalse((folder / "pending").exists())
+        self.assertEqual(self.run.call_count, 2)
+
+    def test_missing_durable_intent_does_not_start_collector(self):
+        def no_space(path, data):
+            if path.name == "pending":
+                raise OSError("no space")
+            write(path, data)
+
+        with patch("production_macro.write", side_effect=no_space):
+            with self.assertRaises(OSError):
+                self.tick()
+        self.run.assert_not_called()
+
+    def test_interrupted_invocation_reconciles_then_retries_if_nothing_was_staged(self):
+        urgent = today("2025-04-04T12:31:00Z")
+        self.run.side_effect = [
+            SystemExit("killed"),
+            {"status": "empty"},
+            {"status": "unchanged"},
+        ]
+        with self.assertRaises(SystemExit):
+            self.tick(now=urgent)
+        self.policy["enabled"] = False
+        self.assertEqual(self.tick(now=today("2025-04-04T12:36:00Z")), "disabled")
+        self.policy["enabled"] = True
+        self.policy["until"] = "2025-04-03"
+        self.assertEqual(self.tick(now=today("2025-04-04T12:37:00Z")), "expired")
+        self.assertEqual(self.run.call_count, 1)
+        self.policy["until"] = "2027-01-01"
+        self.assertEqual(self.tick(now=today("2025-04-04T12:38:00Z")), "empty")
+        self.assertEqual(self.run.call_args.args[0][-1], "resume")
+        self.assertEqual(self.tick(now=today("2025-04-04T12:39:00Z")), "unchanged")
+        self.assertIn("--stage-only", self.run.call_args.args[0])
+        self.assertFalse((self.root / "macro-jobs/prices/pending").exists())
+
+    def test_publishing_rechecks_archive_binding_and_retains_unconfirmed_batch(self):
+        self.run.side_effect = [
+            {"status": "staged"},
+            {"status": "empty"},
+            {"status": "current"},
+        ]
+        self.assertEqual(self.tick(), "staged")
+        marker = self.root / "macro-jobs/prices/pending"
+        old = read(marker)
+        self.policy["mode"] = "fred"
+        with self.assertRaises(ValueError):
+            self.tick()
+        self.policy["mode"] = "official"
+        self.policy["license"] = "other"
+        with self.assertRaises(ValueError):
+            self.tick()
+        self.policy["license"] = "local"
+        self.save()
+        config = self.private / "macro-prices.json"
+        write(config, b'{"series":{"prices":{"license":"local","source":"new"}}}')
+        with self.assertRaises(ValueError):
+            dispatch(self.root, self.release, "prices", now=self.now, run=self.run)
+        self.assertEqual(self.run.call_count, 1)
+        self.assertEqual(read(marker), old)
+        self.assertEqual(self.tick(), "failed")
+        self.assertEqual(read(marker), old)
+        self.assertEqual(self.tick(), "waiting")
+        self.assertEqual(self.tick(now=today("2025-04-04T12:14:00Z")), "current")
+        self.assertFalse(marker.exists())
+
+    def test_publish_ack_interruption_keeps_pending_and_rechecks_idempotently(self):
+        self.run.side_effect = [
+            {"status": "staged"},
+            SystemExit("interrupted"),
+            {"status": "current"},
+        ]
+        self.assertEqual(self.tick(), "staged")
+        with self.assertRaises(SystemExit):
+            self.tick()
+        self.assertEqual(self.tick(), "waiting")
+        self.assertEqual(self.tick(now=today("2025-04-04T12:14:01Z")), "current")
+        self.assertEqual(
+            [x.args[0][-1] for x in self.run.call_args_list],
+            ["--stage-only", "resume", "resume"],
+        )
+        self.assertFalse((self.root / "macro-jobs/prices/pending").exists())
+
+    def test_legacy_marker_requires_resume_and_no_extra_collection(self):
+        self.save()
+        folder = private_dir(private_dir(self.root / "macro-jobs") / "prices")
+        write(folder / "pending", b"1")
+        self.assertEqual(self.tick(), "published")
+        self.assertEqual(self.run.call_args.args[0][-1], "resume")
+        self.assertFalse((folder / "pending").exists())
+        self.assertFalse((folder / "quota.json").exists())
+
+    def test_interrupted_source_without_a_fresh_health_receipt_is_retrying(self):
+        from production_macro import health
+
+        self.run.side_effect = [SystemExit("interrupted"), {"status": "empty"}]
+        with self.assertRaises(SystemExit):
+            self.tick()
+        self.assertEqual(health(self.root, "prices", "starting"), "retrying")
+        write(self.root / "macro-jobs/prices/health.json", b'{"status":"published"}')
+        self.assertEqual(self.tick(), "waiting")
+        self.assertEqual(health(self.root, "prices", "running"), "retrying")
+        self.policy["until"] = "2025-04-03"
+        self.assertEqual(self.tick(), "expired")
+        self.assertEqual(health(self.root, "prices", "running"), "attention")
+        self.policy["until"] = "2027-01-01"
+        self.assertEqual(self.tick(now=today("2025-04-04T12:14:00Z")), "empty")
+        self.assertEqual(health(self.root, "prices", "running"), "running")
+
+    def test_failed_source_is_not_healthy_while_its_process_waits(self):
+        from production_macro import health
+
+        self.run.side_effect = [
+            TimeoutError(),
+            {"status": "empty"},
+            {"status": "unchanged"},
+        ]
+        self.assertEqual(self.tick(), "failed")
+        self.assertEqual(health(self.root, "prices", "running"), "retrying")
+        self.assertEqual(self.tick(), "waiting")
+        self.assertEqual(health(self.root, "prices", "starting"), "retrying")
+        self.assertEqual(self.tick(now=today("2025-04-04T12:14:00Z")), "empty")
+        self.assertEqual(self.tick(now=today("2025-04-04T12:14:30Z")), "unchanged")
+        self.assertEqual(health(self.root, "prices", "running"), "running")
+        self.policy["until"] = "2025-04-03"
+        self.assertEqual(self.tick(), "expired")
+        self.assertEqual(health(self.root, "prices", "running"), "attention")
+        self.assertEqual(health(self.root, "prices", "retrying"), "retrying")
+
+    def test_completed_stage_receipt_cannot_be_downgraded_after_marker_write_interruption(
+        self,
+    ):
+        self.run.side_effect = [{"status": "staged"}, {"status": "empty"}]
+
+        def interrupt(path, data):
+            if path.name == "pending" and self.run.call_count == 1:
+                raise SystemExit()
+            write(path, data)
+
+        with patch("production_macro.write", side_effect=interrupt):
+            with self.assertRaises(SystemExit):
+                self.tick()
+        self.assertEqual(self.tick(now=today("2025-04-04T12:14:00Z")), "failed")
+        self.assertTrue((self.root / "macro-jobs/prices/pending").exists())
+
+    def test_changed_grant_must_still_use_a_boolean_enable_flag(self):
+        def replace_grant(path, data):
+            write(path, data)
+            if path.name == "pending":
+                self.policy["enabled"] = 1
+                self.save()
+
+        with patch("production_macro.write", side_effect=replace_grant):
+            self.assertEqual(self.tick(), "failed")
+        self.assertEqual(schedule(self.root), ())
+        self.run.assert_not_called()
+
+    def test_revocation_during_attempt_registration_prevents_both_commands(self):
+        def revoke(path, data):
+            write(path, data)
+            if path.name == "pending" or path.parent.name == "publish":
+                self.policy["enabled"] = False
+                self.save()
+
+        with patch("production_macro.write", side_effect=revoke):
+            self.assertEqual(self.tick(), "failed")
+            self.policy["enabled"] = True
+            self.assertEqual(self.tick(now=today("2025-04-04T12:14:00Z")), "failed")
+        self.run.assert_not_called()
+        self.assertTrue((self.root / "macro-jobs/prices/pending").exists())
+
     def test_web_does_not_inherit_public_calendar_rights(self):
         self.cfg["web"] = True
         self.event["evidence"]["until"] = "2025-04-03"
