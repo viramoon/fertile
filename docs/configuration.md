@@ -149,7 +149,7 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 | 配置 | 约束 |
 | --- | --- |
 | `drive_colab_enabled` | 布尔值，默认关闭。主机页只回显这个研究开关。旧配置在内存中补默认值，读取不改写已批准的采集、许可、归档身份和密钥 |
-| `approved_research_data` | 启用时必须明确批准所选历史源的明文存放与托管执行，至少勾选 `archive_ib` 或 `archive_theta`。仅有宏观归档不够。停用时撤回此授权 |
+| `approved_research_data` | 启用时必须明确批准所选历史源的明文存放与托管执行，至少勾选 `archive_ib` 或 `archive_theta`。仅有宏观归档不够。登记统一账本后，V1 每份清单还须[绑定研究账号、目录与各来源的托管批准](research-acceptance.md)。账户订阅或开关本身不能授予共享盘使用权。停用时撤回此授权 |
 | `research_in`、`research_data`、`research_out` | Drive 文件夹 ID 或分享链接，在本机提取 ID。分别供投递、明文 Parquet 数据池和认领、回执、产出使用。三个 ID 互斥，也与 setup、paper-strategies、primary、backup 互斥。绑定后留空沿用，停用仍保留绑定 |
 | `colab_account_sha256` | 专用研究账号邮箱的 64 位小写十六进制 SHA-256。只在本机与专用 CLI 核对身份 |
 | `colab_env` | `tools/colab` 下的单层目录名，首位字母或数字，后续仅字母、数字、点、短横线或下划线，总长不超过 96。不得填写命令或绝对路径 |

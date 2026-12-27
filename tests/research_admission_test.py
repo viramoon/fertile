@@ -23,6 +23,10 @@ def request(n=1, protocol=a.V4):
     return a.Request(protocol, a.name_hash(f"example-{n}"), f"{n:064x}")
 
 
+DRIVE = a.HostedTarget("f" * 64, frozenset({"ibkr"}))
+REVIEWED = dict(route_sha256=DRIVE.route_sha256, ibkr="d" * 64)
+
+
 class Admission(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -71,18 +75,75 @@ class Admission(unittest.TestCase):
             replace(self.req, name=request(2).name),
         ):
             with self.assertRaisesRegex(a.Refused, "identity_conflict"):
-                self.owner.publish(req, "2", 100, now=2)
+                self.owner.publish(
+                    req,
+                    "2",
+                    100,
+                    now=2,
+                    hosted_use=REVIEWED if req.protocol == a.V1 else None,
+                )
         with self.assertRaisesRegex(a.Refused, "identity_conflict"):
             self.owner.publish(self.req, "2", 101, now=2)
         for act in ("cancel", "revoke"):
             req = request(3 if act == "cancel" else 4, a.V1)
-            self.owner.publish(req, "1", 50, now=3)
+            self.owner.publish(req, "1", 50, now=3, hosted_use=REVIEWED)
             self.owner.control(req, act, now=3)
             self.owner.control(req, act, now=3)
             with self.assertRaisesRegex(a.Refused, "terminal_control"):
                 self.owner.control(req, "resume", now=3)
             with self.assertRaisesRegex(a.Refused, "not_enabled"):
                 self.owner.claim(req, "drive", "v1", now=3, ttl=1)
+
+    def test_owner_binds_each_provider_and_route_to_the_private_approval(self):
+        def apply(**fields):
+            return research_control.apply(self.home, json.dumps(fields).encode(), now=4)
+
+        req = request(5, a.V1)
+        route = a.hosted_route(
+            "a" * 64, "synthetic-in", "synthetic-data", "synthetic-out"
+        )
+        assert req.name == a.name_hash("example-5")
+        meta = dict(protocol=a.V1, id="example-5", sha256=req.digest)
+        public = dict(**meta, action="publish", limit="1", expires=90)
+        with self.assertRaises(a.Refused):
+            apply(**public)
+        for wrong in (
+            None,
+            True,
+            {},
+            {"route_sha256": route},
+            {"ibkr": "d" * 64},
+            dict(route_sha256=route, ibkr=True),
+            dict(route_sha256=route, ibkr="0" * 64),
+            dict(route_sha256=route, ibkr=req.digest),
+            dict(route_sha256=route, unknown="d" * 64),
+            dict(route_sha256="invalid", thetadata="d" * 64),
+        ):
+            with self.subTest(wrong=wrong), self.assertRaises(a.Refused):
+                apply(**public, hosted_use=wrong)
+        use = dict(route_sha256=route, ibkr="d" * 64, thetadata="e" * 64)
+        self.assertEqual(apply(**public, hosted_use=use)["state"], "unclaimed")
+        result = apply(**public, hosted_use=dict(reversed(list(use.items()))))
+        self.assertEqual(apply(**meta, action="status"), result)
+        for private in use.values():
+            self.assertNotIn(private, json.dumps(result))
+        for changed in (dict(use, ibkr="c" * 64), dict(use, route_sha256="c" * 64)):
+            with self.assertRaisesRegex(a.Refused, "identity_conflict"):
+                apply(**public, hosted_use=changed)
+        target = a.HostedTarget(route, frozenset({"ibkr", "thetadata"}))
+        for mismatch in (
+            None,
+            replace(target, route_sha256="b" * 64),
+            replace(target, sources=frozenset({"thetadata"})),
+        ):
+            with self.assertRaises(a.Refused):
+                self.owner.claim(req, "drive", "worker", now=4, ttl=20, target=mismatch)
+        self.assertEqual(self.owner.balance(now=4).held_micro_cu, 0)
+        lease = self.owner.claim(req, "drive", "worker", now=4, ttl=20, target=target)
+        self.assertEqual(lease.generation, 1)
+        self.assertEqual(apply(**meta, action="revoke")["state"], "withdrawn")
+        with self.assertRaisesRegex(a.Refused, "unexpected_hosted_use"):
+            self.owner.publish(request(7), "1", 50, now=4, hosted_use=use)
 
     def test_workers_race_and_failed_prestart_lease_can_be_reassigned(self):
         both = threading.Barrier(2)
@@ -117,7 +178,7 @@ class Admission(unittest.TestCase):
 
     def test_two_protocols_compete_for_funds_release_and_meter_are_independent(self):
         other = request(2, a.V1)
-        self.owner.publish(other, "1.000001", 50, now=2)
+        self.owner.publish(other, "1.000001", 50, now=2, hosted_use=REVIEWED)
         for req, role in ((self.req, "drive"), (other, "node")):
             with self.assertRaisesRegex(a.Refused, "wrong_role"):
                 self.owner.claim(req, role, "w", now=2, ttl=1)
@@ -131,12 +192,12 @@ class Admission(unittest.TestCase):
         with self.assertRaisesRegex(a.Refused, "release_conflict"):
             self.owner.released(self.req, 1, "b" * 64, now=6)
         with self.assertRaisesRegex(a.Refused, "budget_exhausted"):
-            self.owner.claim(other, "drive", "1", now=7, ttl=2)
+            self.owner.claim(other, "drive", "1", now=7, ttl=2, target=DRIVE)
         self.assertTrue(self.owner.settle(self.req, 1, now=8, **evidence))
         self.assertFalse(self.owner.settle(self.req, 1, now=8, **evidence))
         with self.assertRaisesRegex(a.Refused, "meter_conflict"):
             self.owner.settle(self.req, 1, now=8, **dict(evidence, charged="1"))
-        new = self.owner.claim(other, "drive", "1", now=8, ttl=1)
+        new = self.owner.claim(other, "drive", "1", now=8, ttl=1, target=DRIVE)
         self.owner.start(new, now=8)
         with self.assertRaisesRegex(a.Refused, "release_reused"):
             self.owner.released(other, 1, "a" * 64, now=9)

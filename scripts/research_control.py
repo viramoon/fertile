@@ -13,7 +13,16 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from research_admission import Refused, Request, enroll, installation, name_hash, require, verified
+from research_admission import (
+    V1,
+    Refused,
+    Request,
+    enroll,
+    installation,
+    name_hash,
+    require,
+    verified,
+)
 
 
 def legacy_stop(
@@ -98,7 +107,9 @@ def apply(root: Path, raw: bytes, *, now: int) -> dict:
     expected = {
         "initialize": {"limit"},
         "balance": set(),
-        "publish": {"limit", "expires"},
+        "publish": {"limit", "expires", "hosted_use"}
+        if fields.get("protocol") == V1
+        else {"limit", "expires"},
         "status": set(),
         "pause": set(),
         "resume": set(),

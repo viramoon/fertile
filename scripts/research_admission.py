@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import fcntl
+import json
 import secrets
 import os
 from pathlib import Path
@@ -25,7 +26,8 @@ CREATE TABLE account(
 CREATE TABLE approvals(
     name TEXT PRIMARY KEY, digest TEXT NOT NULL UNIQUE, protocol TEXT NOT NULL,
     ceiling INTEGER NOT NULL, expires INTEGER NOT NULL, control TEXT NOT NULL,
-    generation INTEGER NOT NULL DEFAULT 0
+    generation INTEGER NOT NULL DEFAULT 0,
+    hosted_route TEXT, ibkr TEXT, thetadata TEXT
 ) WITHOUT ROWID;
 CREATE TABLE attempts(
     digest TEXT NOT NULL REFERENCES approvals(digest), generation INTEGER NOT NULL,
@@ -85,6 +87,60 @@ class Request:
         require(self.protocol in PROTOCOLS, "unknown_protocol")
         verified(self.name)
         verified(self.digest)
+
+
+HOSTED_SOURCES = ("ibkr", "thetadata")
+
+
+def hosted_route(account_sha256: str, inbox_id: str, data_id: str, outbox_id: str) -> str:
+    """Bind the account and all three reviewed destinations without storing their IDs."""
+    roots = (inbox_id, data_id, outbox_id)
+    for folder in roots:
+        require(
+            isinstance(folder, str) and re.fullmatch(r"[A-Za-z0-9_-]+", folder), "invalid_route"
+        )
+    raw = json.dumps([verified(account_sha256), *roots], separators=(",", ":"))
+    return sha256(raw.encode("ascii")).hexdigest()
+
+
+@dataclass(frozen=True)
+class HostedTarget:
+    """Effective V1 account and sources, derived by the controller, never the payload."""
+
+    route_sha256: str
+    sources: frozenset[str]
+
+    def check(self, row: sqlite3.Row):
+        # Older draft ledgers and missing proofs must not open the data pool.
+        require(
+            row["protocol"] == V1
+            and "hosted_route" in row.keys()
+            and row["hosted_route"] == verified(self.route_sha256),
+            "hosted_use_mismatch",
+        )
+        granted = frozenset(source for source in HOSTED_SOURCES if row[source] is not None)
+        require(granted and granted == self.sources, "hosted_use_mismatch")
+        for source in granted:
+            verified(row[source])
+
+
+def _hosted_binding(request: Request, hosted_use: dict[str, str] | None):
+    """Owner attests to pre-reviewed use, including the complete visible pool and expiry."""
+    if request.protocol != V1:
+        require(hosted_use is None, "unexpected_hosted_use")
+        return (None, None, None)
+    if not isinstance(hosted_use, dict):
+        raise Refused("hosted_evidence_required")
+    providers = hosted_use.keys() - {"route_sha256"}
+    require(
+        "route_sha256" in hosted_use and providers and providers <= set(HOSTED_SOURCES),
+        "hosted_evidence_required",
+    )
+    route = verified(hosted_use["route_sha256"])
+    for name in providers:
+        proof = verified(hosted_use[name])
+        require(proof not in (request.digest, route, "0" * 64), "hosted_evidence_required")
+    return route, hosted_use.get("ibkr"), hosted_use.get("thetadata")
 
 
 @dataclass(frozen=True)
@@ -245,21 +301,37 @@ class Authority:
         with self._transaction(now) as db:
             return _balance(db)
 
-    def publish(self, request: Request, limit: str, expires: int, *, now: int):
+    def publish(
+        self,
+        request: Request,
+        limit: str,
+        expires: int,
+        *,
+        now: int,
+        hosted_use: dict[str, str] | None = None,
+    ):
         """Administrator action, independent of either worker and submitted code."""
         units = cu(limit)
         require(units > 0 and _time(expires) > now, "invalid_approval")
-        binding = (request.name, request.digest, request.protocol, units, expires)
+        binding = (
+            request.name,
+            request.digest,
+            request.protocol,
+            units,
+            expires,
+            *_hosted_binding(request, hosted_use),
+        )
         with self._transaction(now) as db:
             existing = db.execute(
-                """SELECT name,digest,protocol,ceiling,expires FROM approvals
+                """SELECT name,digest,protocol,ceiling,expires,hosted_route,ibkr,thetadata
+                FROM approvals
                 WHERE name=? OR digest=?""",
                 binding[:2],
             ).fetchone()
             if existing is not None:
                 require(tuple(existing) == binding, "identity_conflict")
                 return False
-            db.execute("INSERT INTO approvals VALUES (?,?,?,?,?,'enabled',0)", binding)
+            db.execute("INSERT INTO approvals VALUES (?,?,?,?,?,'enabled',0,?,?,?)", binding)
             return True
 
     @staticmethod
@@ -272,9 +344,17 @@ class Authority:
         )
         return row
 
-    def status(self, request: Request, *, now: int) -> Status:
+    def status(
+        self,
+        request: Request,
+        *,
+        now: int,
+        target: HostedTarget | None = None,
+    ) -> Status:
         with self._transaction(now) as db:
             row = self._get(db, request)
+            if target is not None:
+                target.check(row)
             a = db.execute(
                 "SELECT state FROM attempts WHERE digest=? AND generation=?",
                 (request.digest, row["generation"]),
@@ -311,7 +391,16 @@ class Authority:
                     (request.digest,),
                 )
 
-    def claim(self, request: Request, role: str, worker: str, *, now: int, ttl: int) -> Lease:
+    def claim(
+        self,
+        request: Request,
+        role: str,
+        worker: str,
+        *,
+        now: int,
+        ttl: int,
+        target: HostedTarget | None = None,
+    ) -> Lease:
         require(role in PROTOCOLS[request.protocol], "wrong_role")
         require(type(ttl) is int and 1 <= ttl <= 3600, "bad_lease")
         name_hash(worker)
@@ -319,6 +408,12 @@ class Authority:
         with self._transaction(now) as db:
             row = self._get(db, request)
             require(row["expires"] > now and row["control"] == "enabled", "not_enabled")
+            if request.protocol == V1:
+                if target is None:
+                    raise Refused("hosted_evidence_required")
+                target.check(row)
+            else:
+                require(target is None, "unexpected_hosted_use")
             prior = db.execute(
                 "SELECT state FROM attempts WHERE digest=? AND generation=?",
                 (request.digest, row["generation"]),

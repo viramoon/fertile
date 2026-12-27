@@ -65,7 +65,7 @@ sequenceDiagram
 
 ## Drive 研究任务
 
-先核对[协议路由、旧任务控制和准入](research-acceptance.md)。启用统一账本后必须取得本机独立授权。未完成的能力单独关闭，合成结果不参与排名。
+先核对[协议路由、旧任务控制和准入](research-acceptance.md)。启用统一账本后必须取得本机独立授权。V1 在访问研究池前对照研究账号、三个 Drive 目录及每个请求来源的托管批准。没有额外托管权利的 IBKR 资料留在本人获准的本地环境。未完成的能力单独关闭，合成结果不参与排名。
 
 新任务只从 Google Drive 的 `research-in` 投递。Web 与前端在新流程中只读进度。生产机先[配置目录、授权与负载信号](configuration.md#生产机-drive-研究调度)。未找到 Finance 协调器时显示 `waiting`，不会启动 Colab，原有行情采集、宏观导入和加密归档继续工作。
 

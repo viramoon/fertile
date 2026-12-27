@@ -185,8 +185,20 @@ class Routing(unittest.TestCase):
         self.task = f.submit()
         self.req = routing.bundle(self.task)
 
-    def publish(self):
-        self.owner.publish(self.req, "1", self.task.expires, now=api.clock())
+    def publish(self, **grants):
+        route = a.hosted_route(
+            api.digest(("fixture" + "@" + "research.invalid").encode()),
+            self.f.inbox.folder_id,
+            self.f.data.folder_id,
+            self.f.outbox.folder_id,
+        )
+        self.owner.publish(
+            self.req,
+            "1",
+            self.task.expires,
+            now=api.clock(),
+            hosted_use=dict(route_sha256=route, **(grants or {"ibkr": "d" * 64})),
+        )
 
     def status(self):
         return self.owner.status(self.req, now=api.clock())["state"]
@@ -207,6 +219,100 @@ class Routing(unittest.TestCase):
             f.health,
             threading.Event(),
         )
+
+    def blocked_without_pool_access(self, controller):
+        try:
+            self.f.sample()
+            controller.poll()
+        finally:
+            controller.close()
+        status = self.f.tasks.status(self.task.sha)
+        self.assertEqual((status["state"], status["reason"]), ("BLOCKED", "permission"))
+        self.assertEqual(self.f.data.reads, [])
+        self.assertEqual(self.f.data.items, {})
+        self.assertFalse((self.f.root / "calls").exists())
+        self.assertEqual(self.owner.balance(now=api.clock()).held_micro_cu, 0)
+        self.assertEqual(self.status(), "unclaimed")
+
+    def test_account_change_stops_before_pool_synchronization(self):
+        self.publish()
+        controller = self.controller()
+        controller.machine.account = "b" * 64
+        self.blocked_without_pool_access(controller)
+
+    def test_changed_drive_folder_cannot_inherit_an_approval(self):
+        self.publish()
+        self.f.data.folder_id = "synthetic_replacement"
+        self.blocked_without_pool_access(self.controller())
+
+    def test_partial_symbols_cannot_waive_the_second_provider(self):
+        self.f.inbox.items.clear()
+        self.task = self.f.submit(option_roots=["SYN"], allow_partial_symbols=True)
+        self.req = routing.bundle(self.task)
+        self.assertTrue(self.task.options and self.task.symbols)
+        self.publish()
+        self.blocked_without_pool_access(self.controller())
+
+    def test_theta_only_target_uses_the_licensed_option_path_without_an_ibkr_grant(
+        self,
+    ):
+        self.f.inbox.items.clear()
+        self.task = self.f.submit(asset_type="option")
+        self.req = routing.bundle(self.task)
+        self.publish(thetadata="e" * 64)
+        controller = self.controller()
+        try:
+            self.f.sample(theta_ready=False)
+            controller.poll()
+        finally:
+            controller.close()
+        self.assertTrue(self.f.data.reads)
+        self.assertTrue(
+            all(k.startswith("thetadata.options.") for k in self.f.data.reads)
+        )
+        self.assertEqual(self.f.tasks.status(self.task.sha)["reason"], "resources")
+        self.assertFalse((self.f.root / "calls").exists())
+
+    def test_reviewed_pair_checks_both_sources_and_does_not_run_on_missing_quotes(self):
+        self.f.inbox.items.clear()
+        self.task = self.f.submit(option_roots=["SYN"])
+        self.req = routing.bundle(self.task)
+        self.publish(ibkr="d" * 64, thetadata="e" * 64)
+        controller = self.controller()
+        try:
+            self.f.sample(theta_ready=False)
+            controller.poll()
+        finally:
+            controller.close()
+        self.assertEqual(
+            {name.split(".")[0] for name in self.f.data.reads}, {"ibkr", "thetadata"}
+        )
+        self.assertEqual(self.f.tasks.status(self.task.sha)["verified"], 1)
+        self.assertEqual(self.status(), "unclaimed")
+        self.assertFalse((self.f.root / "calls").exists())
+
+    def test_revoke_after_metadata_prevents_the_object_body_upload(self):
+        self.publish()
+        controller = self.controller()
+        original = self.f.data.store_file
+
+        def revoke(name, body):
+            saved = original(name, body)
+            self.owner.control(self.req, "revoke", now=api.clock())
+            return saved
+
+        self.f.data.store_file = revoke
+        try:
+            self.f.sample()
+            controller.poll()
+            controller.poll()
+        finally:
+            controller.close()
+        self.assertEqual(len(self.f.data.items), 1)
+        self.assertTrue(next(iter(self.f.data.items)).endswith(".json"))
+        self.assertEqual(self.f.tasks.status(self.task.sha)["state"], "CANCELLED")
+        self.assertEqual(self.owner.balance(now=api.clock()).held_micro_cu, 0)
+        self.assertFalse((self.f.root / "calls").exists())
 
     def test_published_once_only_consume_after_resume_and_verify_release(self):
         f = self.f

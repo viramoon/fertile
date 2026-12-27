@@ -11,10 +11,12 @@ from typing import Any
 from research_admission import (
     Authority,
     DIRECTORY,
+    HostedTarget,
     Request,
     Refused,
     V1,
     V4,
+    hosted_route,
     installation,
     name_hash,
     require,
@@ -127,10 +129,57 @@ def admitted_controller(
 ):
     """Preserve Finance's journal, recovery, remote claim, input checks and cancellation."""
 
+    def target(task):
+        # The pinned colab-task.v1 maps underlying symbols to IBKR and option roots to Theta.
+        # A partial-symbol request may not drop a provider to get past the review.
+        sources = set()
+        if task.symbols:
+            sources.add("ibkr")
+        if task.options:
+            sources.add("thetadata")
+        route = hosted_route(
+            machine.account, inbox.folder_id, pool.remote.folder_id, outbox.folder_id
+        )
+        return HostedTarget(route, frozenset(sources))
+
+    def admission(task):
+        try:
+            row = authority.status(bundle(task), now=api.clock(), target=target(task))
+            return "expired" if row["expired"] else row["control"]
+        except Refused as exc:
+            return "permission" if str(exc) == "hosted_use_mismatch" else "unavailable"
+        except (OSError, sqlite3.Error):
+            return "unavailable"
+
+    class ReviewedData:
+        """Finance's owner thread alone accesses the pool. Recheck even between pointer and body."""
+
+        task: Any = None
+
+        def check(self):
+            if (
+                self.task is None
+                or api.clock() >= self.task.expires
+                or admission(self.task) != "enabled"
+            ):
+                raise RuntimeError("admission_pending")
+
+        def fetch_file(self, name, limit):
+            self.check()
+            return pool.remote.fetch_file(name, limit)
+
+        def store_file(self, name, data):
+            self.check()
+            return pool.remote.store_file(name, data)
+
+    data = ReviewedData()
+
     class AdmissionLedger(api.Ledger):
         def claim(self, task, name, body, now):
             try:
-                lease = authority.claim(bundle(task), "drive", name, now=now, ttl=60)
+                lease = authority.claim(
+                    bundle(task), "drive", name, now=now, ttl=60, target=target(task)
+                )
                 authority.start(lease, now=api.clock())
             except Refused as exc:
                 # A second consumer, paused grant or exhausted balance is a wait, not
@@ -158,27 +207,33 @@ def admitted_controller(
                     return
 
     class AdmissionController(api.Controller):
-        def _admission(self, task):
-            try:
-                row = authority.status(bundle(task), now=api.clock())
-                return "expired" if row["expired"] else row["control"]
-            except (Refused, OSError, sqlite3.Error):
-                return "unavailable"
-
         def _cancelled(self, task):
             # Also consulted by the live-machine reaper while Drive is unavailable.
-            return self._admission(task) != "enabled" or super()._cancelled(task)
+            return admission(task) != "enabled" or super()._cancelled(task)
 
         def advance(self, task, row):
-            current = self._admission(task)
+            current = admission(task)
+            if current == "permission":
+                self.ledger.finish(task, "BLOCKED", "permission", api.clock())
+                return
             if current in ("paused", "unavailable") and api.clock() < task.expires:
                 if super()._cancelled(task):
                     self.ledger.finish(task, "CANCELLED", "cancelled", api.clock())
                 return
-            super().advance(task, row)
+            data.task = task
+            try:
+                super().advance(task, row)
+            finally:
+                data.task = None
 
     return AdmissionController(
-        AdmissionLedger(journal.db), pool, inbox, outbox, machine, health, stop
+        AdmissionLedger(journal.db),
+        api.Pool(data, pool.sources),
+        inbox,
+        outbox,
+        machine,
+        health,
+        stop,
     )
 
 

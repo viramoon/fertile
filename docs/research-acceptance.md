@@ -6,7 +6,7 @@
 
 | 对象 | 发布与运行 | 查询、暂停、取消和恢复 |
 | --- | --- | --- |
-| `colab-task.v1` | 获准发布者将不可变清单与代码包写入专用 Drive 收件箱。登记后由本机管理者批准清单原文字节的 SHA-256。只有生产机 Drive 协调器可认领。Finance 仍负责来源许可、健康度、完整性、载荷隔离、远端认领和释放 | Web 只读。管理者可查询、暂停未启动工作、恢复、取消或撤权。发布者仍可投递 `cancel-<manifest_sha256>.json`。运行中收到暂停会要求停止，已消耗的尝试不能因恢复而重跑 |
+| `colab-task.v1` | 获准发布者将不可变清单与代码包写入专用 Drive 收件箱。登记后由本机管理者批准清单原文字节的 SHA-256、账户与目录及逐来源托管依据。只有生产机 Drive 协调器可认领。Finance 仍负责来源许可、健康度、完整性、载荷隔离、远端认领和释放 | Web 只读。管理者可查询、暂停未启动工作、恢复、取消或撤权。发布者仍可投递 `cancel-<manifest_sha256>.json`。运行中收到暂停会要求停止，已消耗的尝试不能因恢复而重跑 |
 | `research.v4` | 受管计划无权自授预算、上传任意程序或切换为代码包。控制器以规范计划摘要核对，受管运行器和节点在同一所有者处竞争同一个代次。当前 gitlink 没有独立获准的生产计算程序。托管入口只核对、报告阻断并回收，不分配新会话 | 本地工作区使用已有 `research.py --workspace … --role controller track/pause/resume/cancel --plan …`。登记后的主机准入另行控制。工作区状态不等于 Drive 状态。离线替身的 `validation_only` 仅验证协议 |
 | `research.v2`、`research.v3` 历史计划 | 历史收件箱保留，不建立新任务，也不转成 V1。旧 POST 入口已移除，旧客户端遇到拒绝后停止重试 | 在原注册库按摘要查询。所有者只可追加暂停和取消。用原发布侧 `sync --stops-only` 传播并复核，未确认时仍按未知处理 |
 | 外部研究端 | 只读获准的固定版本快照。清洗、统计推断、策略评价和晋级保持独立授权 | 只读角色不需要委托、券商或生产令牌。计算端不能修改准入库、自证计量或重开已撤权的任务 |
@@ -19,7 +19,7 @@ flowchart TD
     A --> C[受管计划 V4]
     B --> D[总仓主机准入与预算]
     C --> D
-    D -->|V1 获准| E[Finance 输入核验与本机日志]
+    D -->|V1 核准账号、目录和来源| E[Finance 输入核验与本机日志]
     D -->|V4 缺少可信程序| F[阻断并保留回收]
     E --> G[远端认领与隔离执行]
     G --> H[核对会话释放]
@@ -47,7 +47,7 @@ python3 -I -B scripts/research_control.py --root "$FERTILE_ROOT" < "$PRIVATE_CON
 
 | 输入或存储 | 含义 |
 | --- | --- |
-| `action=publish` | 必填 `protocol`、`id`、`sha256`、`limit`、`expires`。V1 取 task_id 与清单摘要，V4 取 request_id 与计划 key。上限是十进制文本，最多六位小数。截止为 UTC 秒整数。不得从任务体复制自授的上限。重复发布必须完全相同 |
+| `action=publish` | 必填 `protocol`、`id`、`sha256`、`limit`、`expires`。V1 另填 `hosted_use`，取 task_id 与清单摘要。V4 取 request_id 与计划 key，禁止传入 V1 托管证明。上限是十进制文本，最多六位小数。截止为 UTC 秒整数。不得从任务体复制自授的上限。重复发布必须完全相同 |
 | `status / pause / resume / cancel / revoke` | 当前两协议必填同一组 `protocol`、`id`、`sha256`。返回授权、代次、到期和运行状态。取消、撤权不可逆。已发布的报告需另行核对当前授权 |
 | 历史 `status / pause / cancel` | 只填 `protocol` 和原请求 `sha256`，写操作另传 `expected_revision`。只在 `data/research/research-v2/requests.sqlite` 已有请求上追加受限控制。相同重试幂等，过期版本拒绝。即使投影损坏也能减权。返回 `remote_confirmation=unknown`，必须由原发布者同步并核实 |
 | `released` | 另传 `generation`、`receipt_sha`。V1 由本机在 Finance 确认释放并落终态后记录。崩溃间隙仅由管理者查清远端和原始日志后补证，不接受任务自己断言的成功 |
@@ -56,6 +56,20 @@ python3 -I -B scripts/research_control.py --root "$FERTILE_ROOT" < "$PRIVATE_CON
 | `data/research/drive-colab/admission-v1.id` | 与数据库中的安装标记必须一致。升级维护锁同时保护两处。任何新认领、释放、计量或日志变化都会阻止自动回退覆盖状态 |
 
 V1 执行前仍要求本机独占及原研究账户空闲。V4 清道夫保留全部服务端计数，只允许停止本机同账户、可定位且未预先存在的活跃记录。两个协议都可能使用 `research-` 前缀。身份不明时保留机器并告警处理。建议分开研究身份。断电后先回收，再核对终态、费用和待发回执。启动后失去确认时禁止靠超时重发。回退时先停写者、核对旧版能理解的状态和两处私有冷备，存在差异先人工对账，保持付费入口关闭。通用备份不能作为准入库的恢复源。普通本地和异地研究快照都不携带安装标记。覆盖恢复还须独立检查整个目标目录，拒绝替换准入库或安装标记的上级目录。
+
+### 核对 V1 托管用途
+
+登记后的 V1 需要本机管理者在批准前核对每个来源的权利、精确数据范围、留存期限、研究账号实际可读的整个数据池和收发目录。检查账户所有者、用途、托管执行、跨设备、明文存放与结果交付。不要把一个任务获准使用的分区同未经许可的数据放在该账号可读的同一个空间。原有的历史归档许可、`approved_research_data` 和运行预算仍单独核对。旧单协议安装没有此附加检查，未核定许可时应保持外发关闭。
+
+在控制命令的 `hosted_use` 对象中填写下列字段。只在主机私有目录内保留获批准据和对应关系。外部清单与任务代码不能写入这些字段。
+
+| 字段 | 依据 |
+| --- | --- |
+| `route_sha256` | 按顺序取 `colab_account_sha256`、`research_in`、`research_data` 和 `research_out` 的已核对值。后三项取真实根目录 ID。用 [hosted_route](../scripts/research_admission.py) 计算这四个字符串组成的紧凑 JSON 数组的 SHA-256。更换任一项都要重新核准 |
+| `ibkr` | 仅当任务要求当前 V1 的标的行情时填写。值是覆盖该用途、任务、账号、全部可访问资料与有效期的独立获准记录的 SHA-256。普通个人 API 权限不能作为共享盘批准 |
+| `thetadata` | 仅当任务要求当前 V1 的期权行情时填写。按同样规则独立核对，不从期权权限推定股票、指数或外发权限。混合任务两项都必填 |
+
+管理者核对原件并保证 `expires` 不晚于任一相关许可的截止时间。摘要只能绑定已经核对的证据，程序不能据此判断合同真伪。不能把任务清单自身的摘要当授权。撤权后立即执行 `revoke`，核对远端会话和已写对象，按条款另行处置已传数据。核验在进入任务、每次数据池文件读写和认领时进行。已启动的网络请求可能完成，撤权无法追溯撤回。发布者即便允许部分标的，也不能在缺少另一来源授权时跳过核验。路线或来源不符会留下 `BLOCKED / permission`，不会创建新的托管尝试。未登记任务仍可取消，原运行证据可查，已启动任务的回收与计量不能因权限到期而丢失。
 
 ## 数据语义与来源边界
 
@@ -73,6 +87,13 @@ V1 执行前仍要求本机独占及原研究账户空闲。V4 清道夫保留�
 [期权 OI](https://thetadata.net/docs/operations/option_history_open_interest.html) 通常在次日约 06:30 ET 公布，表示上一交易日收盘情况。无消息不能补成零，研究使用每条记录实际可见时间。[历史二叉树 Greeks](https://thetadata.net/docs/operations/option_history_binomial_greeks_first_order.html) 可提供合约自身中价、另一方向、插值或外推等不同来源的 IV。按[定价说明](https://thetadata.net/docs/Articles/Data-And-Requests/Option-Greeks.html)固定求解器版本、行权方式、利率与分红口径及底层时间。有缺口时不自动换模型或替代条目。IV 和 OI 都不能充当成交报价。
 
 先匹配交易日及交易时段、精确合约、复权版本、数量单位、采样、时钟定义和 UTC 纳秒。`crosscheck` 只对齐后精确比较，保留 `match`、`disagree`、`incomparable`、`no_cross_source`、`primary_missing` 和 `reference_missing`。第二来源只用于核对，不能改写主来源或补成零值。供应商提供查询能力不等同于允许明文归档、跨机、转交 Colab 或再分发。
+
+### 将订阅能力和本次用途分别核准
+
+- [IBKR 的 API 常见问题](https://www.interactivebrokers.com/docs/market-data/faq)第 1 至 9 项说明，历史柱与实时数据适用同一使用限制。按有效协议为本人 IBKR 经纪账户交易相关分析在本地保存。禁止把数据放入共享盘或第三方可访问的系统，对创建或分发衍生作品、模型和输出也有限制。受支持的 AI 连接有指定条件，不能推及任意外部 Agent。核对实际签署的 GFIS 协议和 API 补充条款。未取得覆盖托管用途的额外权利时，真实 ETF 数据保留在获准本地环境，外部只用合成数。[平台内行情权限](https://www.interactivebrokers.com/docs/market-data/tws-data-vs-api-data)也不能替代 API 权限。
+- [ThetaData 个人条款](https://www.thetadata.net/terms-and-conditions)第 1、2 节限制用途、归档、复制、自动提取和衍生使用。[官方 FAQ](https://www.thetadata.net/faq)介绍 Pro 的平面文件下载。逐产品、交易所和具体用途核验合同，特别是跨机、授权研究端、云环境和退订后留存。[Terminal 的单 IP／连接限制](https://thetadata.net/docs/Articles/Getting-Started/Terminology.html)与请求并发数也要分开核对。
+- [平面文件说明](https://thetadata.net/docs/Flat-Files/Getting-Started.html)和[期权报价字段](https://thetadata.net/docs/operations/option_flat_file_quote.html)说明当前单独报价文件按分钟去重，`interval_ms_of_day` 是采样边界，`quote_ms_of_day` 是报价自身时刻。没有更新的分钟可能无行。配对文件只跟随成交。两者都不能在价格不动、买量变化时还原 250 毫秒的送达状态。需要有权读取的独立逐笔报价和连续性证明。无法证明时保留缺口。
+- [Databento 实时许可表](https://databento.com/docs/portal/live-data)按场所、个人、商业、显示、非显示及分发区分。CME 的个人 Standard 条目有两台设备限制，CFE 另列。方案名称不能证明特定历史区间已包含或允许远端计算。[历史估价](https://databento.com/docs/api-historical/metadata/metadata-get-cost)会考虑套餐优惠，仍需按账户、合约、schema、时段和总额核准。
 
 ## 验收顺序
 
