@@ -1,6 +1,6 @@
 # 部署与校验命令
 
-[统一安装器](../install.sh)按 `production` 或 `research` 选择角色。[生产机](production_service.py)接入[配置与策略控制](../ops/host-setup.md)，由 Finance 保管持久进度。[研究机](admin_research.py)用[离线运行时](node_runtime.py)启动原有研究服务。用 `python -I -B tests/production_test.py` 和 `python -I -B tests/node_install_test.py` 验证角色隔离、恢复和升级。运行 `python -I -B tests/host_setup_test.py -v` 验证认证、恢复与子进程，需安装静态检查依赖与 rclone。两种 SDK 离线检查和 systemd 演练分别在 `tests/release-business.sh` 与 `tests/production-guest.sh` 中执行。
+[统一安装器](../install.sh)按 `production` 或 `research` 选择角色。[生产机](production_service.py)接入[配置与策略控制](../ops/host-setup.md)，由 Finance 保管持久进度。[旧研究机](admin_research.py)用[离线运行时](node_runtime.py)启动原有研究服务。用 `python -I -B tests/production_test.py` 和 `python -I -B tests/node_install_test.py` 验证角色隔离、恢复和升级。运行 `python -I -B tests/host_setup_test.py -v` 验证认证、恢复与子进程，需安装静态检查依赖与 rclone。两种 SDK 离线检查和 systemd 演练分别在 `tests/release-business.sh` 与 `tests/production-guest.sh` 中执行。
 
 ## 生产部署
 
@@ -29,11 +29,11 @@
 | scripts/dev.sh doctor [all\|finance\|frontend\|colab] | 离线诊断开发依赖、检出版本、权限和可用资源。可选的 Colab 环境单独检查。缺失项返回非零。 |
 | scripts/dev.sh setup、setup-finance、setup-frontend | 按需初始化子模块和安装[全栈、回测研究或前端依赖](../docs/dev-environment.md#安装开发依赖)。安装后按输出提示加载开发环境。 |
 | scripts/dev.sh setup-colab | 单独准备 [Colab 研究控制端](../docs/dev-environment.md#colab-研究控制端)，生成 `colab-env.sh`。不登录 Google 或申请运行时。 |
-| scripts/dev.sh setup-research-node | 仅安装交易日历、研究计算环境与 rclone。通过 `doctor research-node` 离线诊断。 |
+| scripts/dev.sh setup-research-node | 仅供识别旧节点依赖，安装交易日历、研究计算环境与 rclone。通过 `doctor research-node` 离线诊断。 |
 | [scripts/research_signal_export.py](research_signal_export.py) | 在获准的巡检身份下[导出开发机准入信号](../deploy/research-service.md#在共用开发机接入现有巡检)，只提供组可读的最小观测，拒绝交易负载、过期或未授权的来源。 |
 | [scripts/observations.py](observations.py) | [生产运行摘要](../ops/observations.md)的本机采样、故障定位、独立同步与回执。 |
-| [scripts/research_service.py](research_service.py) | [默认关闭的研究模式](../deploy/research-service.md)。只做计算时用 `init --mode research`，专门获准的进程可用 `--role`。按目录启停、诊断、核对状态与冷恢复。使用 [tests/research_service_acceptance.py](../tests/research_service_acceptance.py) 验收已集成的同版构建。 |
-| [scripts/research.py](research.py) | 研究节点、报告读取、收件箱与离线证据工具。单次运行即退出，按[操作说明](../docs/distributed-research.md)选择角色。 |
+| [scripts/research_service.py](research_service.py) | [旧实例的研究模式](../deploy/research-service.md)。按原 `--mode research` 或 `--role` 核对已有目录，不重复初始化。按目录启停、诊断、核对状态与冷恢复。使用 [tests/research_service_acceptance.py](../tests/research_service_acceptance.py) 验收已集成的同版构建。 |
+| [scripts/research.py](research.py) | 先查[研究任务入口](../docs/research-workflow.md#研究任务入口)。支持本地登记、报告读取和隔离演练。原有节点按[历史任务说明](../docs/distributed-research.md)核对角色。 |
 | [tests/research_acceptance.py](../tests/research_acceptance.py) | 使用当前锁定的构建产物，核对 Web、独立节点、命令行和合成报告。可加 `--browser` 验收同源页面。 |
 | scripts/dev.sh build | 在开发实例执行 `scripts/fertile build`，支持 `--ref` 和 `--stage-only`。 |
 | scripts/bootstrap-box.sh | 按 deploy/toolchain.env 安装持久工具和 PostgreSQL。重新执行可恢复系统包。`--system-packages` 输出当前发行版的 apt 包名。`--frontend` 只安装 Node.js 和 pnpm，生成独立的 `frontend-env.sh`。 |
