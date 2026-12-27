@@ -663,6 +663,7 @@ class Production(unittest.TestCase):
         for name in (
             "production_jobs",
             "production_policy",
+            "production_references",
             "production_restore",
             "host_config",
             "host_drive",

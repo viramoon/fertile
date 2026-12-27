@@ -1,5 +1,21 @@
 # 分钟历史、重点标的与缺口定位
 
+## 三源版本的 IBKR 参考清单
+
+持有者在「采集与存储」勾选参考项，填写真实到期日及行情线额度。保存到主机私有生产配置，受管进程生成雷达清单；原授权不自动扩订。请在管理页核对预检、用量、最近七日周报，再在雷达核对实际订阅。周报按纽约日期查询本地分钟账本，仅列已选择的标的。未授权、确认无成交、待处理、缺口和完整分别列出。缺少账本记录显示暂无证据；不推断实时许可，不用零填充。可取消勾选并重新保存，已有历史仍按原授权保留。
+
+| 非专业 L1 订阅计划 | 参考清单 |
+| --- | --- |
+| US Securities Snapshot and Futures Value Bundle | SPX、VIX、RUT、INDU，以及 TICK-NYSE、TRIN-NYSE、AD-NYSE、VOL-NYSE。XSP、VVIX 逐项核实。CME 的 ES、NQ、RTY、SOFR、6E，CBOT 的 YM、ZN、ZB，COMEX 的 GC，NYMEX 的 CL |
+| CFE Enhanced | VX、VXM |
+| Nasdaq Global Index Data Service | NDX、TICK-NASD、TRIN-NASD、AD-NASD、VOL-NASD |
+
+仅在获准后按实际合约选择，不申请股票快照、深度或 OPRA。宽度指标保留原始统计含义。期货按 `ROOT-YYYYMMDD` 填写，手工批准下一份合约，不自动换月。历史起点为到期日前 275 天与 2007-01-03 的较晚者。可选的自动 VX 合约与手工清单去重，纽约到期日及以后只进历史参考；历史表最多 100 项。实时预算为总额（最多 100）扣除预留（默认 5）。生成 VX 后再次校验，额度不足停止 IBKR 参考订阅，减少清单后重存。生产版本必须含 [Finance 三源支持](https://github.com/viramoon/finance/pull/299)，旧锁定版不启用扩展清单。详见[合约定义](https://github.com/viramoon/finance/blob/c27266e/crates/finance-ib/src/market/reference.rs)。
+
+## 旧版本的独立账本操作
+
+以下 IBKR 股票路径仅供早期版本复核。三源版本新增股票采集只走 Databento。
+
 可以从空账本启动，无需购买或导入 Databento。底层从 IBKR 读取常规时段的 1 分钟数据，期权从 ThetaData 请求独立的 1 分钟成交柱。先验证少量高流动性标的和连续数日，再看按日完成量决定扩展范围。服务默认关闭。以下示例只用于已获得行情、名录、展示、本地记录与非展示计算权限的私有环境。
 
 ## 历史能到哪一天

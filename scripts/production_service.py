@@ -10,13 +10,14 @@ import subprocess
 import threading
 import time
 
-from host_config import check, decode, private_dir, read, write
+from host_config import Refused, check, decode, private_dir, read, write
 from host_drive import folder_id
 from ibkr_config import load_ibkr
 from production_backfill import Backfill, LIFETIME
 from production_jobs import colab_environment, has_coordinator
 import production_policy as policy
 import production_macro
+import production_references as references
 from production_status import observe, query
 
 RETRY = 60
@@ -151,13 +152,40 @@ class Production:
         if self.manual:
             return {"manual": True}
         try:
-            result = policy.summary(self.config)
+            result: dict = policy.summary(self.config)
             if not self.config.production.exists():
                 for key, value in self.existing_licenses():
                     result[key] = value
+            if result["ib"]:
+                try:
+                    generated = self.run / "vx.json"
+                    contracts = (
+                        decode(read(generated)) if result["vx"] and generated.exists() else {}
+                    )
+                    core, history = references.plan(result, contracts)
+                    result["ib_usage"] = len(core)
+                    result["ib_report"] = references.report(
+                        self.ledger / "minutes-v1.sqlite", list(history), references.market_day()
+                    )
+                    if not self.supports_references(result):
+                        result["ib_problem"] = "ib_version"
+                    elif result["vx"] and not contracts:
+                        result["ib_problem"] = "ib_pending"
+                except Refused as error:
+                    result["ib_problem"] = str(error)
             return result
         except Exception:
             return {"invalid": True}
+
+    def supports_references(self, cfg):
+        # The three-source package introduced this adapter together with the
+        # expanded IB contract vocabulary. Never hand new names to a prior owner.
+        return (
+            not references.requires_new_owner(cfg)
+            or (
+                self.release / "finance/python/fertile_finance/data_layer/databento_l1.py"
+            ).is_file()
+        )
 
     def existing_licenses(self):
         for file, sql, key in (
@@ -622,6 +650,15 @@ class Production:
             elif self.jobs["vx"].failed:
                 states["universe"] = "attention"
         theta_ready = theta and restored["theta"]
+        ib_blocked = False
+        if ib_ready:
+            try:
+                check(self.supports_references(cfg), "ib_version")
+                check(not cfg["vx"] or contracts, "ib_pending")
+                references.plan(cfg, contracts)
+            except Refused:
+                ib_ready = False
+                ib_blocked = True
         settings = policy.radar(cfg, ib_ready, theta_ready, contracts)
         states["radar"] = self.radar({} if cold else settings, private, cfg, connection)
         if not ib and not theta:
@@ -633,6 +670,8 @@ class Production:
             if not restored["ib"]
             else (states["radar"] if ib_ready and states["gateway"] == "running" else "waiting")
         )
+        if ib_blocked:
+            states["ibkr"] = "attention"
         states["theta"] = (
             "unconfigured"
             if not theta

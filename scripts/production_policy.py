@@ -12,7 +12,9 @@ from host_config import check, decode, fields, private_dir, read, write
 from host_drive import folder_id, profile
 import production_restore as restore
 
-INDEXES = ("SPX", "XSP", "VIX", "VVIX", "RUT", "NDX")
+import production_references as references
+
+INDEXES = references.INDEXES
 START = {"value": "2020-01-01", "standard": "2016-01-01", "pro": "2012-06-01"}
 TOKEN = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 FOLDER = re.compile(r"[A-Za-z0-9_-]{10,160}")
@@ -60,7 +62,8 @@ RESEARCH_SNAPSHOT_DEFAULTS = dict(
     macro_cross_device=False,
     macro_hosted_colab=False,
 )
-DEFAULT = dict(LEGACY_DEFAULT, **RESEARCH_SNAPSHOT_DEFAULTS, **RESEARCH)
+OPTIONAL = dict(RESEARCH_SNAPSHOT_DEFAULTS, **references.DEFAULTS)
+DEFAULT = dict(LEGACY_DEFAULT, **OPTIONAL, **RESEARCH)
 CHANNELS = {
     "ib": {"ib-bars": "bars.1m", "ib-index": "ingest.rows"},
     "theta": {
@@ -91,7 +94,7 @@ def research_snapshot_enabled(cfg):
 
 
 def _with_optional_defaults(values, *, allow_internal) -> dict:
-    merged = dict(RESEARCH_SNAPSHOT_DEFAULTS, **upgrade(values))
+    merged = dict(OPTIONAL, **upgrade(values))
     expected = set(DEFAULT)
     if allow_internal:
         expected |= {"key", "password"}
@@ -215,11 +218,12 @@ def validate(raw_cfg):
     check(TOKEN.fullmatch(cfg["ib_license"]) and TOKEN.fullmatch(cfg["theta_license"]), "license")
     check(cfg["theta"] == "off" or cfg["theta"] in START, "license")
     names = cfg["indexes"]
-    check(all(symbol in INDEXES for symbol in names) and len(set(names)) == len(names), "license")
+    references.plan(cfg, {})
     check(
         cfg["ib"]
         or not (
             names
+            or cfg["ib_futures"]
             or cfg["vx"]
             or cfg["archive_ib"]
             or cfg["ib_cross_device"]
@@ -307,7 +311,7 @@ def prepare(config, raw_values, *, uploaded=None):
     old = current(config)
     values = _with_optional_defaults(raw_values, allow_internal=False)
     # Older consoles omit the entire snapshot section on unrelated edits.
-    for field in RESEARCH_SNAPSHOT_DEFAULTS:
+    for field in OPTIONAL:
         if field not in raw_values:
             values[field] = old[field]
     cfg: dict = dict(values, key=old["key"], password=old["password"])
@@ -613,10 +617,8 @@ def radar(cfg, ib, theta, contracts):
 
     settings = {}
     if ib and cfg["ib"]:
-        refs = {k: "2007-01-03" for k in cfg["indexes"]}
-        if cfg["vx"]:
-            refs.update(contracts)
-        settings["core"] = list(refs)
+        settings["core"], refs = references.plan(cfg, contracts)
+        settings["budget"] = dict(lines=cfg["ib_lines"], reserve=cfg["ib_reserve"])
         settings["ib"] = dict(
             client_id=96,
             access=access("ib"),
