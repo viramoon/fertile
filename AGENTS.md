@@ -1,6 +1,6 @@
 # 编码 agent 工作规范
 
-开始工作先读本文件、关联 issue 的最新方案和评论，再按[四仓模块地图](docs/agent-map.md)、[研究流程](docs/research-workflow.md)和[数据字典与排错](docs/research-operations.md)定位调用者、权限及验证命令。issue #1 的「方案 v2」与下文的初始化范围仅适用于当时的初始化任务。
+开始工作先读本文件、关联 issue 的最新方案和评论，再按[四仓模块地图](docs/agent-map.md)、[研究流程](docs/research-workflow.md)和[数据字典与排错](docs/research-operations.md)定位调用者、权限及验证命令。
 
 跨仓改动按当前 gitlink 核对 [Finance](https://github.com/viramoon/finance/blob/main/docs/agent-map.md)、[Web](https://github.com/viramoon/web/blob/main/docs/agent-map.md) 和[前端](https://github.com/viramoon/frontend/blob/main/docs/agent-map.md)的模块说明。数学工具先查 [Finance 数学索引](https://github.com/viramoon/finance/blob/main/docs/math-index.md)。
 
@@ -21,9 +21,7 @@
 - finance、web 的价格、数量、金额等交易相关数值必须用精确类型（定点 / Decimal / 项目领域类型），不用浮点；跨接口传输也必须保留精度。
 - 本仓库专属 Codex skill 放在 `.agents/skills/<名字>/SKILL.md`，元数据必含 `name` 和 `description`；通用 skill 在 [agent](https://github.com/viramoon/agent/tree/main/skills) 维护，不在各仓库复制。
 
-## 历史初始化范围与日常校验
-
-issue #1 只写中文文档和仓库组织结构，允许最小文档检查 CI；不写 Rust / Python / TypeScript / JavaScript 实现，不添加 Cargo.toml、package.json、pyproject 等构建配置。未来目录只放 README 说明，未定项写 `TBD` 并说明要填什么，不能把设计占位当成已运行的能力。
+## 日常校验
 
 提交前检查必需文件、非空内容、相对链接、YAML 格式、文档一致性和 `git diff --check`；PR 上的文档检查必须通过。详细知识放置规则见 [docs/README.md](docs/README.md)。
 
@@ -36,6 +34,6 @@ issue #1 只写中文文档和仓库组织结构，允许最小文档检查 CI�
 ## 总仓库专属规则
 
 - 更新 submodule 指针只能通过 PR；目标 commit 必须已推送且位于子模块 main 的历史中。先推子模块，再推总仓库。
-- 不许手改 RELEASES.md 的发版条目或 contracts/ 下的 OpenAPI 快照；只能通过发版脚本或代码导出流程更新。初始化只创建 RELEASES.md 的说明，不伪造条目或快照。
+- 不许手改 RELEASES.md 的发版条目或 contracts/ 下的 OpenAPI 快照；只能通过发版脚本或代码导出流程更新。不得伪造条目或快照。
 - 只有 fertile 对外带版本号。先更新指针、核对双模式 Wheel 和集成结果，再提交 VERSION 和脚本生成的 RELEASES.md。准备版本、打标签、发布和生产部署分别核准。发布 PR 的 CI 通过并合入后，只对获准的合入提交打 vX.Y.Z。子仓由 gitlink 锁定。Maas · Ruler 按 fertile tag 部署和回滚。详见[发版规则](docs/release.md)。
 - 服务部署以本仓库 deploy/ 为唯一准绳；不创建 deploy/versions.yaml。子模块检查、契约比对和发版脚本的用法见 [脚本说明](scripts/README.md)。
