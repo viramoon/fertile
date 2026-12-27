@@ -288,6 +288,7 @@ jobs:
           source "$FERTILE_ROOT/env.sh"
           export CARGO_NET_OFFLINE=true
           "$FERTILE_ROOT/current/runtime/venv/bin/python" -I -B tests/research_routing_test.py -v
+          "$FERTILE_ROOT/current/runtime/venv/bin/python" -I -B tests/research_managed_test.py -v
           python3 -B tests/research_acceptance.py --release "$FERTILE_ROOT/current" --browser
           (cd frontend && pnpm exec vitest run src/testing/study-plans.test.tsx)
       - name: Exercise T3c budget, silences, subscription demand and resumable option flow

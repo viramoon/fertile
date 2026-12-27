@@ -156,6 +156,7 @@ class Status(TypedDict):
     expired: bool
     state: str
     ceiling_micro_cu: int
+    release_sha: str | None
 
 
 @dataclass(frozen=True)
@@ -356,7 +357,7 @@ class Authority:
             if target is not None:
                 target.check(row)
             a = db.execute(
-                "SELECT state FROM attempts WHERE digest=? AND generation=?",
+                "SELECT state,release_sha FROM attempts WHERE digest=? AND generation=?",
                 (request.digest, row["generation"]),
             ).fetchone()
             return Status(
@@ -365,6 +366,7 @@ class Authority:
                 expired=row["expires"] <= now,
                 state=a[0] if a else "unclaimed",
                 ceiling_micro_cu=row["ceiling"],
+                release_sha=a[1] if a else None,
             )
 
     def control(
