@@ -31,6 +31,25 @@ class Admission(unittest.TestCase):
         self.req = request()
         self.owner.publish(self.req, "2", 100, now=2)
 
+    def test_backup_cannot_publish_or_replace_the_ledger_or_its_witness(self):
+        import backup
+
+        witness = self.home / a.WITNESS
+        self.assertEqual(self.owner.witness, witness)
+        files = (self.owner.path, witness)
+        before = [file.read_bytes() for file in files]
+        for file in files:
+            with self.assertRaises(ValueError):
+                backup.check_backup_path(file)
+            with self.assertRaises(ValueError):
+                backup.check_restore_tree(file.parent.parent)
+        research = self.home / "data/research"
+        for remote in (False, True):
+            self.assertEqual(
+                list(backup.payload_files(research, "research", remote=remote)), []
+            )
+        self.assertEqual([file.read_bytes() for file in files], before)
+
     def test_research_role_cannot_administer_production_admission(self):
         import node_runtime
 
