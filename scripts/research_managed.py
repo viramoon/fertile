@@ -225,9 +225,22 @@ def route(dispatcher, root, plan, now):
             return HeldPlan(
                 plan.key, outcome.status, colab_sessions_allocated=outcome.colab_sessions_allocated
             )
-        cli.authorize()
+        # An operator can pause while a shard is still running. Proving its release
+        # remains necessary, even when its result can no longer be accepted.
         proof = evidence(runtime, plan, outcome)
         release(cli, runtime, proof)
+        check()
+        current = int(time.time())
+        state = owner.status(cli.request, now=current)
+        require(
+            current < plan.expires_at
+            and state["control"] == "enabled"
+            and not state["expired"]
+            and cli.lease is not None
+            and state["generation"] == cli.lease.generation
+            and state["state"] in ("released", "settled"),
+            "not_enabled",
+        )
         return outcome
     except Refused as exc:
         return HeldPlan(plan.key, str(exc))

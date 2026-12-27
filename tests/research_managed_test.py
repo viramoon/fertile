@@ -148,6 +148,20 @@ class Managed(unittest.TestCase):
         self.cli.stop_session.assert_called_once()
         self.assertEqual(self.status()["state"], "started")
 
+    def test_revoke_in_flight_keeps_readback_without_promoting_result(self):
+        self.cli.exec_script.side_effect = lambda *_: self.owner.control(
+            self.request, "revoke", now=int(time.time())
+        )
+        self.assertEqual(self.dispatch().status, "not_enabled")
+        self.runtime.research_out.get_bytes.assert_called_once()
+        self.cli.checked_sessions.assert_called_once()
+        self.assertEqual(self.status()["state"], "released")
+        self.assertEqual(
+            self.owner.balance(now=int(time.time())).held_micro_cu, 2_000_000
+        )
+        self.assertEqual(self.dispatch().status, "revoked")
+        self.cli.create_session.assert_called_once()
+
     def test_mismatched_report_does_not_release(self):
         self.runtime.research_out.get_bytes.return_value = b"{}"
         self.assertEqual(self.dispatch().status, "report_changed")
