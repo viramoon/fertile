@@ -136,6 +136,43 @@ class IndexTests(unittest.TestCase):
                 update(self.root, record=dict(self.study, revision=rev, tasks=[]))
         self.assertEqual(self.resume(), before)
 
+    def test_compatible_receipts_do_not_confuse_simulation_and_release(self):
+        row = receipt(A, "0", "one")
+        measured = dict(
+            row,
+            compute_type="column_sum",
+            program_sha256=B.key,
+            input_sha256=A.key,
+            engine="remote_cpu",
+            simulated=False,
+            computation_verified=True,
+        )
+        detached = dict(measured, release_confirmed=None, computation_verified=False)
+        running = dict(
+            row, status="running", output_sha256=None, release_confirmed=False
+        )
+        other = dict(receipt(B, "0", "two"), compute_type="validation", simulated=True)
+        records = [measured, detached, running, other]
+        result = update(self.root, ident=ID, receipts=records)
+        evidence = result["plans"][A.key]["shards"][row["task_id"]][row["attempt_id"]]
+        self.assertTrue(evidence["computation_verified"])
+        self.assertEqual(evidence["program_sha256"], B.key)
+        self.assertEqual(result, update(self.root, ident=ID, receipts=records[::-1]))
+        self.assertFalse(
+            result["plans"][B.key]["shards"][other["task_id"]][other["attempt_id"]][
+                "computation_verified"
+            ]
+        )
+        for bad in (
+            dict(measured, simulated=True),
+            dict(detached, engine="remote_gpu"),
+            dict(other, computation_verified=True),
+            dict(measured, release_confirmed=False),
+        ):
+            with self.assertRaises(ValueError):
+                update(self.root, ident=ID, receipts=[bad])
+        self.assertEqual(result, self.resume())
+
     def test_only_private_directory(self):
         self.root.chmod(0o755)
         with self.assertRaises(ValueError):

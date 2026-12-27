@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS links(id TEXT, rev INTEGER, plan TEXT, PRIMARY KEY(id
 CREATE TABLE IF NOT EXISTS facts(plan TEXT, event TEXT, value TEXT, PRIMARY KEY(plan,event,value));
 CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, plan TEXT, shard TEXT, kind TEXT,
     stamp TEXT, status TEXT, released INTEGER, output TEXT);
+CREATE TABLE IF NOT EXISTS proofs(id TEXT PRIMARY KEY, purpose TEXT, simulated INTEGER,
+    program TEXT, inputs TEXT, engine TEXT, confirmed INTEGER);
 """
 
 
@@ -61,10 +63,49 @@ def link(db, record):
     return ident
 
 
+def evidence(db, attempt, row):
+    """Preserve the purpose of the measurement, not just session completion."""
+    purpose = row["compute_type"]
+    simulated = row.get("simulated")
+    confirmed = row.get("computation_verified", False)
+    engine = row.get("engine")
+    require(type(confirmed) is bool and (simulated is None or type(simulated) is bool), "bad_proof")
+    require(engine in (None, "remote_cpu", "remote_gpu"), "bad_engine")
+    program = row.get("program_sha256") if purpose == "column_sum" else None
+    inputs = row.get("input_sha256")
+    for key in (program, inputs):
+        if key is not None:
+            verified(key)
+    if confirmed:
+        require(
+            purpose == "column_sum"
+            and simulated is False
+            and engine
+            and program
+            and inputs
+            and row.get("output_sha256")
+            and row.get("release_confirmed") is True
+            and row["status"] == "succeeded",
+            "incomplete_proof",
+        )
+    new = [None if purpose == "matrix_shard" else purpose, simulated, program, inputs, engine]
+    old = db.execute(
+        "SELECT purpose,simulated,program,inputs,engine,confirmed FROM proofs WHERE id=?",
+        (attempt,),
+    ).fetchone()
+    if old:
+        for idx, current in enumerate(new):
+            require(old[idx] is None or current is None or old[idx] == current, "proof_conflict")
+            if current is None:
+                new[idx] = old[idx]
+        confirmed = confirmed or bool(old[-1])
+    db.execute("INSERT OR REPLACE INTO proofs VALUES(?,?,?,?,?,?,?)", (attempt, *new, confirmed))
+
+
 def observe(db, row):
     require(
         row["schema"] == "research-execution.v1"
-        and row["compute_type"] == "matrix_shard"
+        and row["compute_type"] in ("matrix_shard", "legacy", "validation", "column_sum")
         and row["node"] == "colab_dispatcher",
         "unsupported_receipt",
     )
@@ -80,6 +121,7 @@ def observe(db, row):
     require(released is None or type(released) is bool, "bad_release")
     if output is not None:
         verified(output)
+    evidence(db, attempt, row)
     prior = db.execute("SELECT * FROM attempts WHERE id=?", (attempt,)).fetchone()
     if prior:
         require(tuple(prior[1:4]) == (plan, shard, kind), "attempt_collision")
@@ -88,7 +130,7 @@ def observe(db, row):
         output = artifact or output
         if previous in FINAL and status in FINAL:
             require(previous == status, "terminal_conflict")
-        if previous in FINAL or (before > stamp and status not in FINAL):
+        if previous in FINAL or (status not in FINAL and (before, previous) > (stamp, status)):
             status = previous
         stamp = max(before, stamp)
         # A shard receipt can predate or follow the same session's release receipt.
@@ -112,15 +154,36 @@ def snapshot(db, ident):
             "SELECT event,value FROM facts WHERE plan=? ORDER BY event,value", (plan,)
         ):
             info["evidence"].setdefault(event, []).append(value)
-        for attempt, shard, kind, status, released, output in db.execute(
-            "SELECT id,shard,kind,status,released,output FROM attempts WHERE plan=? ORDER BY shard,id",
+        for row in db.execute(
+            """SELECT id,shard,kind,status,released,output,purpose,simulated,program,inputs,engine,confirmed
+            FROM attempts LEFT JOIN proofs USING(id) WHERE plan=? ORDER BY shard,id""",
             (plan,),
         ):
+            (
+                attempt,
+                shard,
+                kind,
+                status,
+                released,
+                output,
+                purpose,
+                simulated,
+                program,
+                inputs,
+                engine,
+                confirmed,
+            ) = row
             info["shards"].setdefault(shard, {})[attempt] = dict(
                 kind=kind,
                 status=status,
                 release_confirmed=None if released is None else bool(released),
                 output_sha256=output,
+                compute_type=purpose or "matrix_shard",
+                simulated=None if simulated is None else bool(simulated),
+                program_sha256=program,
+                input_sha256=inputs,
+                engine=engine,
+                computation_verified=bool(confirmed),
             )
     shards = [group for plan in plans.values() for group in plan["shards"].values()]
     return dict(
