@@ -277,6 +277,10 @@ class Production:
         gateway = self.app.gateway
         try:
             desired = self.collect_ib() and not self.paused.exists()
+            if desired:
+                desired = self.supports_references(
+                    policy.current(self.config, collection_only=True)
+                )
             if not desired:
                 if gateway.collection and gateway.processes and not self.app.strategy.children:
                     gateway.stop()
@@ -619,7 +623,7 @@ class Production:
 
         states["universe"] = "unconfigured"
         minutes = self.ledger / "minutes-v1.sqlite"
-        if ib and restored["ib"]:
+        if ib and restored["ib"] and self.supports_references(cfg):
             if not minutes.exists() and (
                 "universe" not in self.jobs or self.jobs["universe"].next <= time.monotonic()
             ):

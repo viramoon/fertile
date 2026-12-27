@@ -18,8 +18,29 @@ class ReferenceTest(unittest.TestCase):
     def cfg(self, **settings):
         return {**policy.DEFAULT, "key": "", "password": "", "ib": True, **settings}
 
+    def test_old_host_cannot_start_an_unsupported_reference_gateway(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from production_test import Production
+
+        fixture = Production()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        fixture.accounts()
+        fixture.policy(ib=True, indexes=["INDU"])
+        fixture.owner.gateway_installed = True
+        with (
+            patch.object(fixture.owner, "supports_references", return_value=False),
+            patch.object(fixture.app.gateway, "login") as login,
+        ):
+            fixture.owner.monitor()
+            login.assert_not_called()
+            self.assertEqual(fixture.owner.gateway_status, "unconfigured")
+
     def test_all_venues_and_expiry_boundary(self):
-        symbols = [f"{root}-20300315" for root in "VX VXM ES NQ RTY SOFR 6E YM ZN ZB GC CL".split()]
+        symbols = [
+            f"{root}-20300315"
+            for root in "VX VXM ES NQ RTY SOFR 6E YM ZN ZB GC CL".split()
+        ]
         cfg = self.cfg(indexes=list(refs.REFERENCES), vx=True, ib_futures=symbols)
         auto = {
             "VX-20300315": "2029-09-01",
@@ -38,7 +59,11 @@ class ReferenceTest(unittest.TestCase):
 
     def test_capacity_counts_unique_live_only_and_rechecks_generated_dates(self):
         cfg = self.cfg(
-            indexes=["INDU"], ib_lines=3, ib_reserve=1, ib_futures=["ES-20300315"], vx=True
+            indexes=["INDU"],
+            ib_lines=3,
+            ib_reserve=1,
+            ib_futures=["ES-20300315"],
+            vx=True,
         )
         with patch.object(refs, "market_day", return_value=date(2030, 1, 17)):
             policy.validate(cfg)
@@ -50,7 +75,14 @@ class ReferenceTest(unittest.TestCase):
                 policy.validate({**cfg, "ib_lines": 2})
 
     def test_reject_unapproved_and_bad_dates_and_accept_legacy(self):
-        for raw in ["MES-20301215", "6J-20290117", "ES-20290229", "CL", "VX-20300101Z", 1]:
+        for raw in [
+            "MES-20301215",
+            "6J-20290117",
+            "ES-20290229",
+            "CL",
+            "VX-20300101Z",
+            1,
+        ]:
             with self.subTest(raw=raw), self.assertRaisesRegex(Refused, "ib_contract"):
                 policy.validate(self.cfg(ib_futures=[raw]))
         for values in (
