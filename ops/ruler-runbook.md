@@ -188,13 +188,13 @@ IBKR 使用 paper 只读行情。九标的回放与现网实例使用独立数�
 
 ### 1. 确认部署版本并建立独立目录
 
-在专门的 Bash 会话中逐段执行，每条命令成功后再继续。以下示例使用已部署且 manifest 锁定目标 finance 提交的制品。若校验失败，停止并请 Ruler 提供对应制品。源码构建方式见 finance 原手册。两个隔离根都要存在、互不包含，路径各级使用实体目录。[finance 隔离入口](https://github.com/viramoon/finance/blob/b21f24150dae968a147b57eefbe4ffde0f3b4809/RUNBOOK.md#隔离验收官方历史作业) [finance 作业说明](https://github.com/viramoon/finance/blob/b21f24150dae968a147b57eefbe4ffde0f3b4809/docs/backtest-jobs.md#隔离运行官方历史作业)
+在独立会话中执行，先从已批准的发布记录取得 Finance 完整提交并设置 `APPROVED_FINANCE_COMMIT`。以下新版准入参数要求 [Finance #254](https://github.com/viramoon/finance/issues/254) 已进入所选制品。当前 gitlink 保持不变，旧版不得按新流程投产。
 
 ```bash
 umask 077
 FERTILE_ROOT=${FERTILE_ROOT:-${FERTILE_BOX_HOME:-/home/box}/fertile}
 release=$(readlink -f -- "$FERTILE_ROOT/current") || exit
-grep -F '"finance": "b21f24150dae968a147b57eefbe4ffde0f3b4809"' "$release/manifest.json" || exit
+grep -F '"finance": "'"${APPROVED_FINANCE_COMMIT:?}"'"' "$release/manifest.json" || exit
 cd "$release/finance" || exit
 export FINANCE_PYTHON="$release/runtime/venv/bin/python"
 export PYTHONPATH=python PYTHONDONTWRITEBYTECODE=1
@@ -205,65 +205,13 @@ export FINANCE_HISTORY_ARCHIVE="$acceptance_root/archive"
 mkdir -p -- "$FINANCE_ISOLATED_DATA" "$FERTILE_RESEARCH_ROOT" "$FINANCE_HISTORY_ARCHIVE" || exit
 ```
 
-### 2. 下载并记录公开历史数据
+### 2. 确认授权
 
-确认来源允许下载、使用和本地归档。Yahoo 使用 finance 的 `download_yahoo_daily`，默认提供明确的 User-Agent。遇到 429、408、5xx 或连接失败时，按退避策略在 query1 和 query2 间切换并遵守 `Retry-After` 的等待预算。失败时保留脱敏错误，按供应商要求稍后重试。下面的 IBM 日期仅供演示，旧 SPY 的下载参数见下一节。记录获取日期、来源、实际首尾、条数和缺口。Ken French（含 FF5 下载示例）、FRED 及公开历史 catalog 导入命令见原手册。[finance 手工归档步骤](https://github.com/viramoon/finance/blob/b21f24150dae968a147b57eefbe4ffde0f3b4809/RUNBOOK.md#手工保存公开历史数据)
+选取本机已有的获权原始日线，记录提供方、产品、来源 SHA、首尾交易日、实际场所、许可和覆盖。不要以交易所收盘代填实际收录时间。
 
-```bash
-"$FINANCE_PYTHON" -m fertile_finance.download_yahoo_daily \
-  --symbol IBM --start 2024-01-01 --end 2024-12-31 \
-  --output "$FINANCE_HISTORY_ARCHIVE/yahoo-IBM.json"
-```
+### 3. 隔离旧归档
 
-如需保留公开历史 Parquet，先为原手册的归档导入块设置 `export FERTILE_DATA_ROOT="$acceptance_root/history-data"`，并将 `FINANCE_YAHOO_AS_OF` 设为 Yahoo 存档实际观测截止日。公开历史版本写入该数据根的 `catalog/historical`。采集 catalog 备份会拒绝其中的 `current` 符号链接。确认归档停写后，单独备份原始文件、`current` 和它指向的版本目录。
-
-### 3. 单独备份并迁移旧 SPY
-
-本机 `scripts/backup.sh` 的行情与队列备份范围为活动 `FERTILE_DATA_ROOT`（`data-paper`）。旧 SPY 固定 21:00 UTC 日线在非活动 `$FERTILE_ROOT/data/catalog/data/bar/SPY.XNAS-1-DAY-LAST-EXTERNAL`，对应 equity 在同一 catalog 的 `data/equity/SPY.XNAS`，两者均不在日常快照内。确认旧 catalog 已无写入方后，先将日线和 equity 复制到独立持久目录，再对副本迁移。原件保留并保持只读。[单独备份说明](backup.md#非活动旧-spy-catalog-的单独备份)
-
-```bash
-legacy_catalog="$FERTILE_ROOT/data/catalog"
-legacy_backup_parent="$HOME/fertile-legacy-spy-backups"
-legacy_backup=$(
-  mkdir -p -- "$legacy_backup_parent" &&
-  copy_dir=$(mktemp -d "$legacy_backup_parent/spy-21utc.XXXXXXXX") &&
-  mkdir -p -- "$copy_dir/catalog/data/bar" "$copy_dir/catalog/data/equity" &&
-  cp -a -- "$legacy_catalog/data/bar/SPY.XNAS-1-DAY-LAST-EXTERNAL" "$copy_dir/catalog/data/bar/" &&
-  cp -a -- "$legacy_catalog/data/equity/SPY.XNAS" "$copy_dir/catalog/data/equity/" &&
-  printf '%s\n' "$copy_dir"
-) && printf '%s\n' "$legacy_backup/catalog"
-```
-
-在 `$legacy_backup` 记录来源目录和提供方、标的 `SPY.XNAS`、实际首尾和条数、原消费方、固定 21:00 UTC 时间口径、OHLCV 和复权口径。下载覆盖旧交易日的 SPY 源 OHLCV、调整收盘价和公司行为。输入核实后的旧归档首尾，以及新 Yahoo 存档的实际观测截止日。finance 迁移示例默认使用 ARCA Bar 类型，本机按示例指引通过 `--help` 选用 `--bar-type SPY.XNAS-1-DAY-LAST-EXTERNAL`。[finance SPY 迁移说明](https://github.com/viramoon/finance/blob/b21f24150dae968a147b57eefbe4ffde0f3b4809/catalog/README.md#既有-spy-固定-2100-utc-数据)
-
-```bash
-read -r -p '旧 SPY 首日 (YYYY-MM-DD): ' spy_first_session
-read -r -p '旧 SPY 末日 (YYYY-MM-DD): ' spy_last_session
-"$FINANCE_PYTHON" -m fertile_finance.download_yahoo_daily \
-  --symbol SPY --start "$spy_first_session" --end "$spy_last_session" \
-  --output "$FINANCE_HISTORY_ARCHIVE/yahoo-SPY.json"
-read -r -p 'Yahoo SPY 实际观测截止日 (YYYY-MM-DD): ' spy_as_of
-spy_target="$acceptance_root/spy-data"
-"$FINANCE_PYTHON" -B -m fertile_finance.migrate_spy \
-  --source-catalog "${legacy_backup:?}/catalog" \
-  --bar-type SPY.XNAS-1-DAY-LAST-EXTERNAL \
-  --target-data-root "$spy_target" \
-  --yahoo-json "$FINANCE_HISTORY_ARCHIVE/yahoo-SPY.json" --adjustment-as-of "$spy_as_of" \
-  --dry-run > "$acceptance_root/spy-dry-run.json"
-```
-
-核对 dry-run 的新旧首尾、条数、缺口、全日市冬令时 21:00 UTC、夏令时 20:00 UTC 及半日市实际收盘时间，并核对源价精度、复权因子及公司行为。确认后，用同一组参数去掉 `--dry-run`。
-
-```bash
-"$FINANCE_PYTHON" -B -m fertile_finance.migrate_spy \
-  --source-catalog "${legacy_backup:?}/catalog" \
-  --bar-type SPY.XNAS-1-DAY-LAST-EXTERNAL \
-  --target-data-root "$spy_target" \
-  --yahoo-json "$FINANCE_HISTORY_ARCHIVE/yahoo-SPY.json" --adjustment-as-of "$spy_as_of" \
-  > "$acceptance_root/spy-migration.json"
-```
-
-核对重导报告及目标 `$spy_target/catalog/historical/yahoo/SPY.ARCA`。如需保留新归档，将完整版本转存到独立的持久研究位置，保留旧副本和两个报告。官方作业输入按第 5 步审核，SPY 迁移后的 `SPY.ARCA` 归档供单独研究读取。
+按[旧备份说明](backup.md#已停用来源的历史备份)保存旧证据。固定 UTC 收盘的旧数据需要逐会话核对夏令时和半日市。不能通过更改场所、改标签或覆盖原路径让旧数据通过准入。
 
 ### 4. 可选重拉 FRED 对齐旧 SPY
 
@@ -303,26 +251,17 @@ PY
 
 ### 5. 转换并审核导入研究快照
 
-使用经许可的 NYSE 上市 USD 股票或 ETF 日线，确保 XNYS 会话连续、成交量为整股，并排除现金分红复权。下例使用经审核的无拆股原始 OHLCV，从 Yahoo 源 quote 生成 CSV 和血缘。转换器接受与最近美分的绝对差不超过 `0.00002 USD` 的 OHLC 报价，将其归一到美分，并以 `normalized_price_count` 记录数值改变的 OHLC 字段数。超出容差时转换会退出。导入前核对来源、价格口径、公司行为、实际首尾、条数、缺口、`adjustment_as_of` 和 CSV SHA-256。若输入已在 `HistoricalCatalog`，按 finance 文档使用 `--historical-data-root` / `--series-id`。[finance 日线准备和导入](https://github.com/viramoon/finance/blob/b21f24150dae968a147b57eefbe4ffde0f3b4809/docs/historical-backtest.md#准备数据)
+仅使用审核过的 XNYS 上市美元股票或 ETF 原价和整股成交量。核实整个样本未受后续拆股或分红复权影响，且有证据证明每日收盘时可用。以下示例假定已核实标的为 IBM.XNYS，原始文件已复制至隔离目录。
 
 ```bash
-"$FINANCE_PYTHON" -m fertile_finance.convert_research_csv \
-  --yahoo-json "$FINANCE_HISTORY_ARCHIVE/yahoo-IBM.json" --adjustment-as-of 2024-12-31 \
-  --start 2024-01-02 --end 2024-12-31 --output "$FINANCE_HISTORY_ARCHIVE/ibm.csv" \
-  > "$FINANCE_HISTORY_ARCHIVE/ibm.lineage.json"
-cat "$FINANCE_HISTORY_ARCHIVE/ibm.lineage.json"
+"$FINANCE_PYTHON" -m fertile_finance.convert_research_csv "$FINANCE_HISTORY_ARCHIVE/original.csv" \
+  --instrument IBM.XNYS --source "${REVIEWED_SOURCE:?}" --asset-type stock --raw-split-free-reviewed \
+  --output "$FINANCE_HISTORY_ARCHIVE/ibm.csv" > "$FINANCE_HISTORY_ARCHIVE/ibm.lineage.json"
 sha256sum "$FINANCE_HISTORY_ARCHIVE/ibm.csv"
-```
-
-日期按已核实的源文件取值。审查通过后，把快照导入第 1 步的 `$FERTILE_RESEARCH_ROOT`。
-
-```bash
 "$FINANCE_PYTHON" -m fertile_finance.research_catalog "$FINANCE_HISTORY_ARCHIVE/ibm.csv" \
-  --instrument IBM.XNYS --asset-type stock --kind historical \
-  --source "Yahoo Finance chart IBM" --raw-split-free-reviewed
+  --instrument IBM.XNYS --asset-type stock --kind historical --source "$REVIEWED_SOURCE" \
+  --license-id "${REVIEWED_LICENSE:?}" --available-at-close-reviewed --raw-split-free-reviewed
 ```
-
-跨拆股时，先用供应商资料、公司行为记录和拆股日前后的独立样本审核，确认 Yahoo 已将 OHLCV 统一到同一拆股后股份口径，并核对从请求起点到存档截止日的事件。使用同一 `adjustment_as_of` 的行情，转换时传入 `--yahoo-split-normalized-evidence` 记录审核依据。转换器保留最后一个相关拆股日前的源报价精度，自该日起应用美分容差。核对 CSV 和血缘后，以 `--yahoo-split-normalized-lineage` 导入。此选项与上例的 `--raw-split-free-reviewed` 互斥，证据不足时将验收记为未验证。经审核的无拆股供应商原始 CSV 也可用于上例的原始入口，`--source` 填实际来源。禁止合成或补造数据、擅自舍入或改价。已发布的标的目录不可覆盖，重试导入用新的独立研究根。[finance 跨拆股审核和命令](https://github.com/viramoon/finance/blob/b21f24150dae968a147b57eefbe4ffde0f3b4809/docs/historical-backtest.md#跨拆股的-ibm-长历史)
 
 ### 6. 隔离验收官方四窗口历史作业
 
@@ -343,7 +282,7 @@ sha256sum "$FINANCE_HISTORY_ARCHIVE/ibm.csv"
 
 ### 7. 留存证据并清理
 
-记录 UTC 时间、release manifest、数据与研究根、端口、来源和数据覆盖、作业 ID、四窗口检查结果及成交审计。保留终态 JSON、stderr、CSV 血缘和 `$FERTILE_RESEARCH_ROOT/IBM.XNYS/dataset.json`。若使用供应商 CSV，保存对应审核记录。若进行了 SPY 迁移或 FRED 归档，一并保留报告与归档记录。需要留存队列时，在运行器退出后从独立数据根复制队列目录。以下示例把由 Yahoo 转换输入且成功的 IBM 作业证据留在临时目录之外。
+记录 UTC 时间、release manifest、数据与研究根、端口、来源和数据覆盖、作业 ID、四窗口检查结果及成交审计。保留终态 JSON、stderr、CSV 血缘和 `$FERTILE_RESEARCH_ROOT/IBM.XNYS/dataset.json`。若使用供应商 CSV，保存对应审核记录。若进行了 FRED 归档，一并保留报告与归档记录。需要留存队列时，在运行器退出后从独立数据根复制队列目录。以下示例把使用审核 CSV 的 IBM 作业证据留在临时目录之外。
 
 ```bash
 evidence=$(mktemp -d "$HOME/fertile-historical-evidence.XXXXXXXX")
@@ -354,7 +293,7 @@ sha256sum "$FINANCE_HISTORY_ARCHIVE/ibm.csv" > "$evidence/ibm.sha256"
 printf '%s\n' "$evidence"
 ```
 
-确认运行器已退出、专用端口已释放、证据和需要保留的归档均已转存，再删除第 1 步创建的临时根。只使用本次 `mktemp` 返回的路径。单独备份的旧 SPY 保留在持久备份目录。
+确认运行器已退出、专用端口已释放、证据和需要保留的归档均已转存，再删除第 1 步创建的临时根。只使用本次 `mktemp` 返回的路径。旧原件继续隔离保存。
 
 ```bash
 if [[ ${acceptance_root:-} =~ ^/tmp/fertile-historical\.[A-Za-z0-9]{8}$ && ! -L "$acceptance_root" ]]; then
@@ -623,5 +562,7 @@ python3 scripts/soak_report.py \
 采样不足或存在缺口时生成器会写明覆盖区间并返回非零。核对真实服务可用率、断线及恢复时间、行情最大陈旧时间和跳过的探针；外部原因与 2FA 人工步骤附入同一条验收记录。隔离 ReplaySource 或协议替身的报告应使用其实际环境标签。
 
 ## 子账户审计迁移与研究调度升级核对
+
+包含 `20261226010000` 的版本在审计迁移后新增 `app.macro_evidence`。升级和恢复前先暂停日历拉取与宏观取证，保存未决尝试、私有候选及 `app.market_calendar_budget` 当月累计预留。与下述审计迁移一样，回退须隔离恢复。对账时计入备份后新增的预留，确认当月累计不低于停机前，再按授权恢复付费请求。
 
 升级至包含 Web 迁移 `20261226000000`（`app.subaccount_execution_audit` 追加式审计表与防篡改触发器）的版本时，按[受监管启停与手动排空](#受监管启停与手动排空)先保存迁移前快照，在业务进程停止状态下单独执行 `web migrate` 并核对 SQLx 台账，通过后再按[重启与外部入口](#重启与外部入口)或 systemd 启动整栈。`FERTILE_ENABLE_RESEARCH_DISPATCHER` 默认 `0`，升级不会自动开启 Colab 调度或任何 Paper／Live 委托通道。若升级后确需回退至无该迁移的旧版本，必须按[从升级前快照回滚并切回新版](#从升级前快照回滚并切回新版)将迁移前备份恢复到新建的 `data-paper-rollback-<sha>` 和 `web_rollback_<sha>`，再在这对目标上运行旧发布；旧代码不得连接已应用新迁移或被新版写过的数据库。

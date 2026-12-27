@@ -286,13 +286,26 @@ AUDIT_MIGRATION = (
     "20261226000000",
     "6d4bb7358e086de519c0a189689abcdaf9b88b0651d3103dfaf22317dace58f79a1871c7540a8fa6104119ffe044f5d0",
 )
+MACRO_MIGRATION = (
+    "20261226010000",
+    "6473ddc8d78124a511a1bc7e5f83bcd4c091e2708d746dc9416b686ea1e0ec7f9434905603ad557755cf6e991b3f6012",
+)
+
+
+def replay_additions(rows):
+    """Keep the original audit-only path and pin every subsequent SQLx checksum."""
+    for suffix in ((AUDIT_MIGRATION, MACRO_MIGRATION), (AUDIT_MIGRATION,)):
+        if len(rows) > len(suffix) and tuple(rows[-len(suffix) :]) == suffix:
+            return suffix
+    return ()
 
 
 def reviewed_snapshot(active, target, applied):
     """Only an explicitly reconciled replay upgrade can use a separate old cluster."""
     blocked = "incompatible migration head, restore an isolated snapshot and reconcile"
-    require(target == LEGACY and len(applied) > 1 and applied[-1] == AUDIT_MIGRATION, blocked)
-    validate_schema(target, applied[:-1])
+    additions = replay_additions(applied)
+    require(target == LEGACY and bool(additions), blocked)
+    validate_schema(target, applied[: -len(additions)])
     history = json.loads(HISTORY.read_bytes())
     require(history, blocked)
     prior = history[-1]
@@ -322,9 +335,11 @@ def reviewed_snapshot(active, target, applied):
         and json.loads(approval.read_bytes()) == expected,
         blocked,
     )
-    require(host.helper("web-data", "audit", capture=True) == prior["web_data"], blocked)
+    layout = "macro" if MACRO_MIGRATION in additions else "audit"
+    require(host.helper("web-data", layout, capture=True) == prior["web_data"], blocked)
     host.helper("verify-archive", prior["id"], prior["backup"])
-    return expected
+    # Derive the stopped-snapshot checks from the validated ledger, never the approval.
+    return expected if layout == "audit" else {**expected, "layout": layout}
 
 
 def check_upgrade(previous, target, rollback):
@@ -341,7 +356,7 @@ def check_upgrade(previous, target, rollback):
     )
     applied = ledger()
     validate_schema(previous, applied)
-    if rollback and target == LEGACY and applied and applied[-1] == AUDIT_MIGRATION:
+    if rollback and target == LEGACY and replay_additions(applied):
         return reviewed_snapshot(previous, target, applied)
     return validate_schema(target, applied, allow_new=not rollback)
 
@@ -449,6 +464,7 @@ def activate(change):
             change["id"],
             change["backup"],
             prior["web_data"],
+            prior.get("layout", "audit"),
         )
     host.helper("switch", target)
     install_units(target)
@@ -509,7 +525,7 @@ def apply(target, *, rollback=False):
                 # The dry run is not an authorization. Revalidate under both
                 # operation locks after stopping the application writers.
                 require(check_upgrade(previous, target, rollback) == migration, "restore changed")
-            elif previous == LEGACY and migration and schema(target)[1][-1] == AUDIT_MIGRATION:
+            elif previous == LEGACY and migration and replay_additions(schema(target)[1]):
                 change["web_data"] = host.helper("web-data", "legacy", capture=True)
                 require(DIGEST.fullmatch(change["web_data"]), "invalid Web data fingerprint")
             record(change, "stopping")

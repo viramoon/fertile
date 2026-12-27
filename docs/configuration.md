@@ -190,7 +190,7 @@ publisher=("$bundle/runtime/venv/bin/python" -I -B "$bundle/web/scripts/research
 
 本机 `runtime.env` 未设置 `FERTILE_RESEARCH_ROOT` 时，live API 与 worker 都读取 `$FERTILE_ROOT/data/research`。把验收日线导入该目录会立即让现网作业看到新快照。验收时仅为导入命令和 finance 隔离运行器指定专用研究根，使用独立绝对路径，避开 live 默认研究根及其子目录。
 
-隔离运行器的数据根与研究根须为互不包含的实体绝对目录，专用队列写入验收数据根下的 `finance-state/backtests/jobs.sqlite3`，API 使用空闲的本机环回端口，避开 8081、8090、8082。手工归档 Yahoo、Ken French 和 FRED 时，为归档命令另行指定独立绝对路径 `FERTILE_DATA_ROOT`，公开历史版本写入该路径的 `catalog/historical`。执行步骤见 [隔离验收官方四窗口历史作业](../ops/ruler-runbook.md#6-隔离验收官方四窗口历史作业)。
+隔离运行器的数据根与研究根须为互不包含的实体绝对目录，专用队列写入验收数据根下的 `finance-state/backtests/jobs.sqlite3`，API 使用空闲的本机环回端口，避开 8081、8090、8082。手工归档 Ken French 和 FRED 时，为归档命令另行指定独立绝对路径 `FERTILE_DATA_ROOT`，公开历史版本写入该路径的 `catalog/historical`。执行步骤见 [隔离验收官方四窗口历史作业](../ops/ruler-runbook.md#6-隔离验收官方四窗口历史作业)。
 
 ## 凭据与轮换
 
