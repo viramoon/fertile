@@ -197,24 +197,97 @@ def checked_version():
     return version
 
 
-def check_record():
-    """Check release PRs offline without giving the job cross-repository API credentials."""
-    version = checked_version()
-    notes = Path("RELEASES.md").read_text(encoding="utf-8")
+def verify_entry(notes, version, ref):
     if not notes.startswith(f"{HEADER}## v{version}\n"):
         raise ValueError("missing release entry for VERSION")
     entry = notes[len(HEADER) :].split("\n## ", 1)[0]
-    expected = [f"### {name} · `{gitlink('HEAD', name)}`" for name in COMPONENTS]
+    pins = {name: gitlink(ref, name) for name in COMPONENTS}
+    if not all(pins.values()):
+        raise ValueError("release entry has missing gitlinks")
+    expected = [f"### {name} · `{sha}`" for name, sha in pins.items()]
     if re.findall(r"^### .*", entry, re.M) != expected:
         raise ValueError("release entry does not match committed gitlinks")
 
 
-def previous_notes(baseline):
+def check_record():
+    """Check release PRs offline without giving the job cross-repository API credentials."""
+    verify_entry(Path("RELEASES.md").read_text(encoding="utf-8"), checked_version(), "HEAD")
+
+
+def confirm_preparation(commit, version):
+    """Only accept a verified main merge. A missing local tag alone proves nothing."""
+    repo = github(
+        """
+        query($repo: String!, $tag: String!, $oid: GitObjectID!) {
+          repository(owner: "viramoon", name: $repo) {
+            nameWithOwner
+            tag: ref(qualifiedName: $tag) { name }
+            object(oid: $oid) {
+              ... on Commit {
+                associatedPullRequests(first: 100) {
+                  nodes { state baseRefName baseRepository { nameWithOwner } mergeCommit { oid } }
+                }
+              }
+            }
+          }
+        }
+        """,
+        {"repo": "fertile", "tag": f"refs/tags/v{version}", "oid": commit},
+    )
+    if repo.get("nameWithOwner") != "viramoon/fertile" or repo.get("tag", {}) is not None:
+        raise ValueError("fetch previous release tags before replacing RELEASES.md")
+    try:
+        prs = repo["object"]["associatedPullRequests"]["nodes"]
+    except (KeyError, TypeError):
+        raise ValueError("missing GitHub preparation evidence") from None
+    if not isinstance(prs, list) or not any(
+        isinstance(pr, dict)
+        and pr.get("state") == "MERGED"
+        and pr.get("baseRefName") == "main"
+        and pr.get("baseRepository") == {"nameWithOwner": "viramoon/fertile"}
+        and pr.get("mergeCommit") == {"oid": commit}
+        for pr in prs
+    ):
+        raise ValueError("missing GitHub preparation merge into main")
+
+
+def previous_notes(baseline, version):
     if baseline is None:
         return ""
-    previous = run("git", "show", f"refs/tags/{baseline}:RELEASES.md")
+    ref = f"refs/tags/{baseline}"
+    previous = run("git", "show", f"{ref}:RELEASES.md")
     if not previous.startswith(f"{HEADER}## {baseline}\n"):
         raise ValueError("previous tag does not contain its generated release notes")
+
+    # An earlier preparation may have been merged without ever being tagged.
+    # Keep comparing the component range against the real tag. Preserve each
+    # intervening record only when it prepended exactly one matching entry.
+    commits = run(
+        "git",
+        "log",
+        "--first-parent",
+        "--reverse",
+        "--format=%H",
+        f"{ref}..HEAD",
+        "--",
+        "RELEASES.md",
+    )
+    last = tuple(map(int, baseline[1:].split(".")))
+    limit = tuple(map(int, version.split(".")))
+    for commit in commits.splitlines():
+        prepared = run("git", "show", f"{commit}:VERSION")
+        if prepared == version:
+            continue
+        if not re.fullmatch(VERSION, prepared):
+            raise ValueError("invalid prepared version")
+        number = tuple(map(int, prepared.split(".")))
+        record = run("git", "show", f"{commit}:RELEASES.md")
+        verify_entry(record, prepared, commit)
+        _, separator, earlier = record.removeprefix(HEADER).partition("\n## ")
+        if not last < number < limit or not separator or HEADER + "## " + earlier != previous:
+            raise ValueError("prepared release history must preserve all previous entries")
+        confirm_preparation(commit, prepared)
+        previous, last = record, number
     return previous.removeprefix(HEADER) + "\n"
 
 
@@ -298,7 +371,7 @@ def render(*, record=False):
     entry = "\n".join(lines)
     if not record:
         return entry
-    history = previous_notes(baseline)
+    history = previous_notes(baseline, version)
     return HEADER + entry + ("\n" + history if history else "")
 
 

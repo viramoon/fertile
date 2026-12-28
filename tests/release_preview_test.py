@@ -437,6 +437,105 @@ class ReleaseNotesTests(unittest.TestCase):
             preview.release_notes(write=True)
         self.assertEqual(self.notes.read_text(), good)
 
+    def preparation(self):
+        preview.release_notes(write=True)
+        self.commit("Tagged release")
+        self.git("tag", "v1.0.0")
+        self.version.write_text("1.0.1\n")
+        self.commit("Advance version")
+        preview.release_notes(write=True)
+        self.commit("Prepare release without a tag")
+        return self.git("rev-parse", "HEAD")
+
+    def confirmed(self, commit):
+        return {
+            "nameWithOwner": "viramoon/fertile",
+            "tag": None,
+            "object": {
+                "associatedPullRequests": {
+                    "nodes": [
+                        {
+                            "state": "MERGED",
+                            "baseRefName": "main",
+                            "baseRepository": {"nameWithOwner": "viramoon/fertile"},
+                            "mergeCommit": {"oid": commit},
+                        }
+                    ]
+                }
+            },
+        }
+
+    def test_preparation_keeps_tagged_comparison_and_survives_final_tag(self):
+        prepared = self.preparation()
+        old = self.notes.read_bytes().removeprefix(preview.HEADER.encode())
+        self.version.write_text("1.0.2\n")
+        self.commit("Advance version again")
+        with patch.object(preview, "github", return_value=self.confirmed(prepared)) as upstream:
+            preview.release_notes(write=True)
+            self.assertEqual(
+                upstream.call_args.args[1],
+                {"repo": "fertile", "tag": "refs/tags/v1.0.1", "oid": prepared},
+            )
+            generated = self.notes.read_bytes()
+            self.assertTrue(generated.endswith(old))
+            self.assertIn("比较基线 v1.0.0", generated.decode().split("\n## v1.0.1", 1)[0])
+            self.assertEqual(generated.count(b"\n## v1.0.1\n"), 1)
+            self.commit("Generated record")
+            self.git("tag", "v1.0.2")
+            preview.release_notes(write=False)
+            preview.check_record()
+
+    def test_missing_tags_and_unverified_merges_cannot_be_treated_as_prepared(self):
+        prepared = self.preparation()
+        self.version.write_text("1.0.2\n")
+        self.commit("Advance version again")
+        old = self.notes.read_bytes()
+        for case in ("tag", "missing", "different", "branch", "closed", "other_repo", "partial"):
+            reply = self.confirmed(prepared)
+            pr = reply["object"]["associatedPullRequests"]["nodes"][0]
+            if case == "tag":
+                reply["tag"] = {"name": "v1.0.1"}
+            elif case == "missing":
+                del reply["tag"]
+            elif case == "different":
+                pr["mergeCommit"] = {"oid": OTHER}
+            elif case == "branch":
+                pr["baseRefName"] = "other"
+            elif case == "closed":
+                pr["state"] = "CLOSED"
+            elif case == "other_repo":
+                pr["baseRepository"] = {"nameWithOwner": "another/fertile"}
+            else:
+                reply["object"] = None
+            with self.subTest(case=case), patch.object(preview, "github", return_value=reply):
+                with self.assertRaisesRegex(ValueError, "fetch previous|missing GitHub preparation"):
+                    preview.release_notes(write=True)
+                self.assertEqual(self.notes.read_bytes(), old)
+
+    def test_untagged_entry_cannot_rewrite_the_tagged_history(self):
+        self.preparation()
+        self.notes.write_text(self.notes.read_text().replace("## v1.0.0", "## v0.9.0"))
+        self.git("commit", "-qam", "Amended history", "--amend")
+        self.version.write_text("1.0.2\n")
+        self.commit("Advance version again")
+        old = self.notes.read_bytes()
+        with patch.object(preview, "github") as remote:
+            with self.assertRaisesRegex(ValueError, "preserve all previous entries"):
+                preview.release_notes(write=True)
+            remote.assert_not_called()
+        self.assertEqual(self.notes.read_bytes(), old)
+
+    def test_unmatched_gitlink_on_preparation_is_not_accepted(self):
+        self.preparation()
+        self.notes.write_text(self.notes.read_text().replace(self.git("rev-parse", "HEAD:web"), OTHER, 1))
+        self.git("commit", "-qam", "Inconsistent component", "--amend")
+        self.version.write_text("1.0.2\n")
+        self.commit("Advance version again")
+        old = self.notes.read_bytes()
+        with self.assertRaisesRegex(ValueError, "gitlinks"):
+            preview.release_notes(write=True)
+        self.assertEqual(self.notes.read_bytes(), old)
+
     def test_pre_release_and_non_canonical_versions_are_rejected(self):
         for version in ("0.0.0", "1.02.3", "1.0.1\n", "v1.2.3", "1.0.1-beta"):
             with self.subTest(version=version):
