@@ -12,7 +12,7 @@ from zipfile import ZipFile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import candidate_flow as flow
 import release_approval as approval
-from release_control import REPOSITORY, archive_name
+from release_control import REPOSITORY, archive_name, checksums
 from release_identity import COMMIT, DIGEST, digest, require
 from release_observe import verify_observation
 
@@ -181,11 +181,15 @@ def inspect(folder, record, obs):
 
 
 def draft(folder, observation):
+    sums = checksums(folder / "SHA256SUMS")
+    for name in ("manifest.json", "RELEASE-NOTES.md"):
+        require(digest(folder / name) == sums[name], "review copy checksum mismatch")
     metadata = json.loads((folder / "manifest.json").read_bytes())
     record = approval.intent(metadata, digest(folder / "SHA256SUMS")) | {"attempt": 1}
     require(
         record["commit"] == os.environ["GITHUB_SHA"]
-        and record["validation_run"] == os.environ["GITHUB_RUN_ID"],
+        and record["validation_run"] == os.environ["GITHUB_RUN_ID"]
+        and metadata["release"]["build_source"]["github_run_attempt"] == "1",
         "different build",
     )
     _, obs, pr = context(record, preparing=True)

@@ -17,7 +17,6 @@ on:
         default: false
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: ${{ github.repository }}-${{ github.workflow }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}-${{ (github.event.action == 'edited' && !github.event.changes.base || github.event.action == 'ready_for_review') && 'metadata' || 'code' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == 1 }}
