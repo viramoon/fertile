@@ -377,6 +377,10 @@ jobs:
           export CARGO_NET_OFFLINE=true
           "$FERTILE_ROOT/current/runtime/venv/bin/python" -I -B tests/research_routing_test.py -v
           "$FERTILE_ROOT/current/runtime/venv/bin/python" -I -B tests/research_managed_test.py -v
+          "$FERTILE_ROOT/current/runtime/venv/bin/python" -I -B tests/research_neural_test.py -v
+          if [[ -f finance/python/fertile_finance/runtime/unified/__main__.py ]]; then
+            "$FERTILE_ROOT/current/runtime/venv/bin/python" -I -B tests/research_unified.py --release "$FERTILE_ROOT/current"
+          fi
           # Pre-migration pins do not implement the decision-time and EQUS interfaces.
           if [[ -f finance/python/fertile_finance/runtime/research/decision_panel.py ]]; then
             "$FERTILE_ROOT/current/runtime/venv/bin/python" -I -B tests/research_candidate.py

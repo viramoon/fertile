@@ -85,6 +85,15 @@ class FinanceReleaseArtifacts(unittest.TestCase):
             result = invoke(target, "catalog")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, "catalog\n")
+            unified = "fertile_finance.runtime.unified"
+            self.assertEqual(invoke(unified, "datasets").returncode, 69)
+            self.assertEqual(invoke(unified + ".neural").returncode, 64)
+            package = module.parent / "unified"
+            package.mkdir()
+            (package / "__main__.py").write_text(module.read_text())
+            result = invoke(unified, "datasets")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "datasets\n")
 
 
     def test_strategy_service_requires_executables_and_modules_in_its_release(self):

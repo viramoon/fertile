@@ -2,9 +2,37 @@
 
 从[四仓地图](agent-map.md)选入口，按[数据字典](research-operations.md)核对数据版本、使用目的和故障类型。先跑合成例子，再为每条实际输入核对展示、派生、跨机、留出和保存授权。研究结论不会更改历史卡、审批状态或交易权限。
 
+## 开发研究和交接
+
+先确认版本。Agent 仓独立锁定工作流，按[任务加载](https://github.com/viramoon/agent/blob/main/deploy/task-loading.md)选 `research` 角色。含[研究指引](https://github.com/viramoon/agent/blob/a3318ae379aef754c5e01c26acb4810428854f65/workflows/research-ideas.md)的已合入版本为 `a3318ae379aef754c5e01c26acb4810428854f65`。老课题保留原锁。Finance 提供[数据、试验和模型工具](https://github.com/viramoon/finance/blob/457efe53f5559695543e63a677c8475a5d5708b2/docs/unified-research.md)。旧安装没有对应包时，启动脚本会拒绝操作，不能借用另一个工作区的模块。
+
+| 要做的事 | 由谁负责 | 检查点 |
+| --- | --- | --- |
+| 找到能证伪的问题 | Agent 查相关文档和已有轮次，网页只提供思路 | 声明预期、反例、数据域和试验预算 |
+| 读取内部数据 | 操作者提供限定到 `research/development/` 的开发镜像，Agent 用 `ws.datasets()`、`ws.source` 和 `ws.audit` | 主次源清洗、实际收录、授权、交易日历和版本。扫描量、区间行数、可评分数分别核对 |
+| 计算与复盘 | 用 `ws.test(idea)` 组合指标、策略和评估，只补必要的中间函数 | 读五组、收益曲线、风险、入场次数、分段与同日配对。每轮用 `review` 填发现、反例、框架和数据反馈及下一步 |
+| 考察模型 | `ws.plan_neural`、`ws.test_neural` 负责训练和基准。`ws.replay_neural` 复用冻结参数。`ws.forecast` 可作中间变量 | 对照相同信号日与结算日。单独判断误差、交易和成本，空仓须指出。模型可用于打分、调仓、否决或特征，不向浏览器发送权重 |
+| 交接研究证据 | 用[逐轮交接](https://github.com/viramoon/agent/blob/main/docs/strategy-drive.md#逐轮交接)向主机提供审核后的摘要 | 研究端保留私有派生路径。主机独立核对版本、许可和父轮次。管理员可在策略实验室查阅证据和反馈 |
+| 复跑策略 | 操作者经审核投影结构化目录并绑定数据，Web 管理员在同一范围加载参数、修改并重新回测 | 禁止直接执行研究函数。已审核的版本、程序和范围才可复跑。确认信号、绑定交易和启动执行各自授权 |
+
+在本机用当前安装的固定解释器运行。`FERTILE_LAB_ROOT` 指向当前身份独占的绝对运行目录。研究者不能改写生产的选择、模型、审批文件或执行授权。
+
+```sh
+LAB="$FERTILE_ROOT/current/fertile/scripts/strategy-lab-python"
+"$LAB" -I -B -m fertile_finance.runtime.unified --root "$FERTILE_LAB_ROOT" datasets
+"$LAB" -I -B -m fertile_finance.runtime.unified --root "$FERTILE_LAB_ROOT" recoverable
+"$LAB" -I -B -m fertile_finance.runtime.unified --root "$FERTILE_LAB_ROOT" study "$STUDY_ID"
+```
+
+`receive-round`、`bind` 和 `extend` 都要求逐次传入 `--approved-sha256`。接收研究结论不会安装策略或启用交易。旧版目录和本机面板仍可读，新绑定从批准的数据域重建计算。只允许向后追加相同前缀和价格口径的行情。重绑后需要重新选择参数。原始价格、完整中间序列和权重不会逐份复制进目录 JSON。
+
+小规模开发优先在本机执行。超过资源预算时先评估缩小范围，再确认跨机与托管许可。需要实际托管时走下一节。授权本机代跑用[模拟流程](hosted-neural.md)，与托管回执明确分开。不要用模拟结果申请真实交易。
+
+联测用 `"$FERTILE_ROOT/current/runtime/venv/bin/python" -I -B tests/research_unified.py --release "$FERTILE_ROOT/current"`。当前检出和已安装的 Finance 版本须匹配，使用临时合成数据。检查发布版的导入、一次试算、按摘要重试、管理员读回与默认禁用信号。
+
 ## 研究任务入口
 
-**新课题的正式计算只走 `research.v4` 的 Drive → Colab。** 外部 Agent 按[课题工作流](../AGENTS.md#研究从哪里开始以什么结题)锁定版本。一个课题可以没有计算或包含多次计算，每次用一份计划。续做沿用原锁。用完整计划摘要区分同一课题的各次结果。
+**大规模托管计算只走 `research.v4` 的 Drive → Colab。** 外部 Agent 按[课题工作流](../AGENTS.md#研究从哪里开始以什么结题)锁定版本。一个课题可以没有计算或包含多次计算，每次用一份计划。续做沿用原锁。用完整计划摘要区分同一课题的各次结果。
 
 **先核对安装的总仓提交和 Finance 指针。** 旧版 Finance `45b776a0` 尚无获准的生产托管计算程序，v4 新派单在预留和申请前阻断。即使 SDK 提示 `execute_plan` 或路由返回 `route_to_local_node_only`，也应记录阻断，禁止改派本机、常驻节点、旧任务包或手工控制端。
 
