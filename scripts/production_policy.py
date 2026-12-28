@@ -63,7 +63,15 @@ RESEARCH_SNAPSHOT_DEFAULTS = dict(
     macro_cross_device=False,
     macro_hosted_colab=False,
 )
-OPTIONAL = dict(RESEARCH_SNAPSHOT_DEFAULTS, **references.DEFAULTS)
+DATA_FOLDERS = ("data_only_in", "data_only_out")
+DATA_ONLY = dict(
+    data_only_enabled=False,
+    data_only_in="",
+    data_only_out="",
+    data_only_new_history=False,
+    data_only_feedback=False,
+)
+OPTIONAL = dict(RESEARCH_SNAPSHOT_DEFAULTS, **references.DEFAULTS, **DATA_ONLY)
 DEFAULT = dict(LEGACY_DEFAULT, **OPTIONAL, **RESEARCH)
 CHANNELS = {
     "ib": {"ib-bars": "bars.1m", "ib-index": "ingest.rows"},
@@ -140,6 +148,33 @@ def check_research_folders(cfg):
         and cfg["research_holdout"] not in reserved,
         "drive_folder",
     )
+
+
+def data_exchange(cfg):
+    return bool(cfg.get("data_only_enabled") or cfg.get("data_only_feedback"))
+
+
+def check_data_exchange(cfg):
+    if any(cfg[k] for k in DATA_ONLY):
+        check(all(FOLDER.fullmatch(cfg[k]) for k in DATA_FOLDERS), "drive_folder")
+        reserved = {
+            cfg[k]
+            for k in ("primary", "backup", "research_dev", "research_holdout", *RESEARCH_FOLDERS)
+        }
+        check(len({cfg[k] for k in DATA_FOLDERS} - reserved) == 2, "drive_folder")
+    if data_exchange(cfg):
+        check(cfg["key"] and cfg["research_snapshot"], "data_only_grant")
+    check(not cfg["data_only_new_history"] or cfg["data_only_enabled"], "data_only_grant")
+    if cfg["data_only_enabled"]:
+        check(
+            cfg["databento"]
+            and cfg["eq_cross_device"]
+            and cfg["eq_archive"]
+            and cfg["eq_start"]
+            and cfg["eq_unmetered"]
+            and (cfg["eq_summary"] or cfg["eq_daily"]),
+            "data_only_market",
+        )
 
 
 def _rclone_section_folders(raw: bytes) -> dict[str, bytes]:
@@ -279,6 +314,7 @@ def validate(raw_cfg):
     if research_snapshot_enabled(cfg) or cfg["research_dev"] or cfg["research_holdout"]:
         check_research_folders(cfg)
     check_research(cfg)
+    check_data_exchange(cfg)
     if not any(cfg[k] for k in RESEARCH):
         # A host that never opted in can still roll back to the closed legacy format.
         return encode({k: v for k, v in cfg.items() if k not in RESEARCH})
@@ -292,6 +328,7 @@ def current(config, *, collection_only=False) -> dict:
     check(type(cfg) is dict, "production")
     if collection_only:
         cfg.update(RESEARCH)
+        cfg.update(DATA_ONLY)
     cfg = _with_optional_defaults(cfg, allow_internal=True)
     validate(cfg)
     return cfg
@@ -305,11 +342,13 @@ def summary(config) -> dict:
             k: cfg[k]
             for k in DEFAULT
             if k not in RESEARCH
-            and k not in ("primary", "backup", "cache", "research_dev", "research_holdout")
+            and k
+            not in ("primary", "backup", "cache", "research_dev", "research_holdout", *DATA_FOLDERS)
         },
         drive_colab_enabled=cfg["drive_colab_enabled"],
         remote=bool(cfg["key"]),
         external=bool(cfg["cache"]),
+        data_only_folders=all(cfg[k] for k in DATA_FOLDERS),
         research_folders=bool(cfg["research_dev"] and cfg["research_holdout"]),
     )
 
@@ -331,7 +370,7 @@ def prepare(config, raw_values, *, uploaded=None):
             check(cfg[name + "_license"] == old[name + "_license"], "license")
     if cfg["cache"] == "keep":
         cfg["cache"] = old["cache"]
-    for key in ("primary", "backup", "research_dev", "research_holdout"):
+    for key in ("primary", "backup", "research_dev", "research_holdout", *DATA_FOLDERS):
         cfg[key] = folder(cfg[key]) if cfg[key] else old[key]
         # Switching an existing archive or research vault in place would strand or mix partitions.
         check(not old[key] or old[key] == cfg[key], "drive_folder")
@@ -391,7 +430,7 @@ def drive_template(config, cfg):
     if remote_enabled(cfg):
         check(b"scope = drive.readonly" not in raw, "drive_config")
     used = {folder_id(raw)} | _other_configured_folders(config)
-    for key in ("research_dev", "research_holdout"):
+    for key in ("research_dev", "research_holdout", *DATA_FOLDERS):
         if cfg.get(key):
             used.add(f"root_folder_id = {cfg[key]}".encode())
     for key in ("primary", "backup", *RESEARCH_FOLDERS):
@@ -455,6 +494,13 @@ def research_drive_profile(config, cfg):
         check(target not in blocked, "drive_folder")
         holdout_used.add(target)
         result += drive_remote(raw, remote_name, cfg[key])
+    if data_exchange(cfg):
+        check_data_exchange(cfg)
+        for key, name in zip(DATA_FOLDERS, ("market-in", "market-out"), strict=True):
+            target = f"root_folder_id = {cfg[key]}".encode()
+            check(target not in holdout_used, "drive_folder")
+            holdout_used.add(target)
+            result += drive_remote(raw, name, cfg[key])
     return result
 
 
@@ -476,6 +522,7 @@ def materialize(config, raw_cfg, *, with_research=True):
     """Only the local owner writes these inputs, after stopping previous writers."""
     cfg = _with_optional_defaults(raw_cfg, allow_internal=True)
     if not with_research:
+        # data_only runs under the snapshot writer, independently of the Colab controller.
         cfg.update(RESEARCH)
     validate(cfg)
     cache = cache_directory(config, cfg)
@@ -632,6 +679,19 @@ def materialize(config, raw_cfg, *, with_research=True):
                     holdout_folder_id=cfg["research_holdout"],
                     state_dir=str(cache / "research-snapshot"),
                     sources=sources,
+                    **(
+                        {
+                            "data_only": dict(
+                                enabled=cfg["data_only_enabled"],
+                                feedback=cfg["data_only_feedback"],
+                                new_history=cfg["data_only_new_history"],
+                                inbox=cfg["data_only_in"],
+                                outbox=cfg["data_only_out"],
+                            )
+                        }
+                        if data_exchange(cfg)
+                        else {}
+                    ),
                 )
             ),
         )

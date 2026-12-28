@@ -317,6 +317,12 @@ def research_snapshot(root: Path) -> None:
         check(license_policy.is_active(now_ns) and license_policy.derive_allowed, "license")
         return license_policy
 
+    if "data_only" in spec:
+        # One snapshot writer serializes index updates and holdout assignment.
+        from production_data_only import tick
+
+        tick(root, spec, publisher, cutoff, license_for)
+
     def publish(product, kind, object_id, rows, *, stamp=None, binding=None, **options):
         if not rows:
             return

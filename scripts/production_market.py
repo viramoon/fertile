@@ -453,7 +453,7 @@ def publish_minutes(private, ledger, state, policy, now, binding, publish):
     after = decode(read(cursor))["after"] if cursor.exists() else ["", "", ""]
     with closing(_connect_readonly(path)) as db:
         batch = db.execute(
-            """SELECT feed, day, symbol, venue, asset, archive FROM received
+            """SELECT feed, day, symbol, venue, asset, archive, bound_ns FROM received
                WHERE (feed,day,symbol) > (?,?,?) AND archive IS NOT NULL AND expected=actual
                ORDER BY feed,day,symbol LIMIT 64""",
             after,
@@ -462,12 +462,23 @@ def publish_minutes(private, ledger, state, policy, now, binding, publish):
         write(cursor, b'{"after":["","",""]}')
         return
     count = 0
-    for identity, session, symbol, venue, asset, marker in batch:
+    journal = private / "data-only-journal"
+    owner = reserved = None
+    if os.path.lexists(journal):
+        owner = import_module("fertile_finance.runtime.research.storage").Local(
+            journal, create=False
+        )
+        reserved = import_module("fertile_finance.runtime.research.market_quality").reserved
+    for identity, session, symbol, venue, asset, marker, received in batch:
         after = [identity, session, symbol]
         if identity not in feeds or not any(
             r[:3] == [symbol, venue, asset] and r[3] <= session and (not r[4] or session <= r[4])
             for r in scope
         ):
+            continue
+        if reserved is not None and reserved(owner, identity, session, symbol, received):
+            # A preassigned development partition must never enter ordinary holdout,
+            # including after the operator turns data_only off.
             continue
         stamp = publication_stamp(state, marker)
         if stamp.exists() and decode(read(stamp)).get("binding") == binding:

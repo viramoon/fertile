@@ -134,6 +134,10 @@ def main():
             for name in ("production_service.py", "production_policy.py", "production_market.py"):
                 if not (scripts / name).is_file():
                     raise ValueError(f"missing host console component: {name}")
+            if b"production_data_only" in (scripts / "production_service.py").read_bytes():
+                for name in ("production_jobs.py", "production_data_only.py"):
+                    if not (scripts / name).is_file():
+                        raise ValueError(f"missing host console component: {name}")
             if b"production_references" in (scripts / "production_service.py").read_bytes():
                 if not (scripts / "production_references.py").is_file():
                     raise ValueError("missing host console component: production_references.py")

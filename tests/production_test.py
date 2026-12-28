@@ -360,6 +360,158 @@ class Production(unittest.TestCase):
         self.assertFalse(path.exists())
         self.assertEqual(read(private / "history.conf").count(b"type = crypt"), 2)
 
+    def setup_exchange(self):
+        self.remote()
+        return dict(
+            research_snapshot=True,
+            research_dev="synthetic-dev",
+            research_holdout="synthetic-holdout",
+            data_only_enabled=True,
+            data_only_new_history=True,
+            data_only_feedback=True,
+            data_only_in="synthetic-market-in",
+            data_only_out="synthetic-market-out",
+            databento=True,
+            eq_archive=True,
+            eq_unmetered=True,
+            eq_start="2024-01-01",
+            eq_summary=True,
+            eq_cross_device=True,
+            eq_definitions="EXAMPLE,XNYS,etf,2024-01-01,,1710000000000000000,d1",
+        )
+
+    def test_pure_data_grants_isolated_from_compute_history_and_execution(self):
+        setup = self.setup_exchange()
+        before = read(self.cfg.production)
+        for bad in (
+            dict(research_snapshot=False),
+            dict(eq_cross_device=False),
+            dict(eq_unmetered=False),
+            dict(data_only_in=setup["research_dev"]),
+            dict(data_only_out=setup["research_holdout"]),
+            dict(data_only_out=setup["data_only_in"]),
+            dict(data_only_in="history-only"),
+            dict(data_only_out="second-folder"),
+            dict(data_only_out="test-folder-only"),
+            dict(data_only_enabled=False),
+        ):
+            with self.subTest(fields=bad), self.assertRaises(Refused):
+                self.update(**{**setup, **bad})
+            self.assertEqual(read(self.cfg.production), before)
+        self.update(**setup)
+        cfg = policy.current(self.cfg)
+        self.assertFalse(cfg["drive_colab_enabled"])
+        summary = self.owner.summary()
+        self.assertTrue(summary["data_only_folders"])
+        self.assertNotIn("synthetic-market", json.dumps(summary))
+        private = policy.materialize(self.cfg, cfg, with_research=False)
+        spec = json.loads(read(private / "research-snapshot.json"))
+        self.assertEqual(
+            spec["data_only"],
+            dict(
+                enabled=True,
+                new_history=True,
+                feedback=True,
+                inbox="synthetic-market-in",
+                outbox="synthetic-market-out",
+            ),
+        )
+        self.assertFalse(spec["sources"]["databento"]["hosted_colab"])
+        profile = read(private / "research-snapshot.conf")
+        self.assertEqual(profile.count(b"type = drive"), 4)
+        self.assertNotIn(b"type = crypt", profile)
+        self.assertNotIn(b"synthetic-market", read(private / "history.conf"))
+        self.assertFalse((private / "research.conf").exists())
+        self.update(
+            data_only_enabled=False,
+            data_only_new_history=False,
+            data_only_feedback=False,
+        )
+        private = policy.materialize(self.cfg, policy.current(self.cfg))
+        self.assertNotIn(
+            "data_only", json.loads(read(private / "research-snapshot.json"))
+        )
+        self.assertNotIn(b"[market-", read(private / "research-snapshot.conf"))
+
+    def test_exchange_restore_keeps_bindings_but_revokes_each_opt_in(self):
+        setup = self.setup_exchange()
+        self.update(**setup)
+        name = "fertile-v1-20000101T010000Z-" + "c" * 24 + ".bin"
+        password = "synthetic restore only"
+        blob = seal(name, self.cfg.export(), password)
+        with (
+            patch.object(self.app.drive, "listing", return_value=[name]),
+            patch.object(self.app.drive, "get", return_value=blob),
+        ):
+            values, _ = self.app.drive.preview(name, password)
+        restored = values["production"]
+        for key in policy.DATA_FOLDERS:
+            self.assertEqual(restored[key], setup[key])
+        for key in ("data_only_enabled", "data_only_new_history", "data_only_feedback"):
+            self.assertFalse(restored[key])
+        self.assertTrue(policy.current(self.cfg)["data_only_enabled"])
+        policy.validate(restored)
+
+    def test_feedback_alone_does_not_request_market_data_or_compute(self):
+        self.remote()
+        self.update(
+            research_snapshot=True,
+            research_dev="synthetic-dev",
+            research_holdout="synthetic-holdout",
+            data_only_feedback=True,
+            data_only_in="synthetic-market-in",
+            data_only_out="synthetic-market-out",
+        )
+        cfg = policy.current(self.cfg)
+        self.assertFalse(cfg["databento"] or cfg["drive_colab_enabled"])
+        private = policy.materialize(self.cfg, cfg)
+        flags = json.loads(read(private / "research-snapshot.json"))["data_only"]
+        self.assertTrue(flags["feedback"])
+        self.assertFalse(flags["enabled"] or flags["new_history"])
+        self.assertFalse((private / "research.conf").exists())
+
+    def test_request_collection_samples_load_with_hosted_execution_disabled(self):
+        self.update(**self.setup_exchange())
+        owner = self.owner
+        child = Mock()
+        child.poll.return_value = None
+        with (
+            patch("production_service.subprocess.Popen", return_value=child),
+            patch("production_service.signal_group"),
+            patch("production_service.listening", return_value=False),
+            patch("production_service.has_coordinator", side_effect=AssertionError()),
+            patch.object(owner.backfill, "sample") as sample,
+        ):
+            try:
+                owner.tick()
+                sample.assert_called_once()
+                self.assertIn("research-snapshot", owner.jobs)
+                self.assertNotIn("drive-colab", owner.jobs)
+                self.assertEqual(self.services()["research"], "disabled")
+            finally:
+                owner.close()
+
+    def test_exchange_summary_rejects_old_or_unscreened_data_and_can_run_without_sdk(
+        self,
+    ):
+        import production_data_only as market
+
+        run = private_dir(self.root / "run/production")
+        with patch.object(market, "process", side_effect=ImportError("missing")):
+            stats = market.tick(self.root, {}, None, 0, None)
+        self.assertEqual(market.summary(run)["state"], "version")
+        for row in (
+            dict(stats, checked_at=10),
+            dict(stats, raw="hidden"),
+            dict(stats, blocked=-1),
+        ):
+            write(run / "data-only-status.json", policy.encode(row))
+            self.assertEqual(market.summary(run), dict(state="waiting"))
+        with patch.object(market, "process", side_effect=OSError("hidden")):
+            market.tick(self.root, {}, None, 0, None)
+        self.assertEqual(market.summary(run)["state"], "unavailable")
+        self.assertNotIn(b"hidden", read(run / "data-only-status.json"))
+
     def test_drive_colab_and_snapshot_grants_keep_separate_folders_and_profiles(self):
         self.remote()
         snapshot = dict(

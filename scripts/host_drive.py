@@ -193,4 +193,8 @@ class Drive:
             # A snapshot transfers bindings, never authority to run code or spend
             # a research account's quota. The new host must opt in explicitly.
             values["production"].update(drive_colab_enabled=False, approved_research_data=False)
+        production = values.get("production", {})
+        for key in ("data_only_enabled", "data_only_feedback", "data_only_new_history"):
+            if key in production:
+                production[key] = False
         return values, hashlib.sha256(blob).hexdigest()

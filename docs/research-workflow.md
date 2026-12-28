@@ -33,6 +33,26 @@ LAB="$FERTILE_ROOT/current/fertile/scripts/strategy-lab-python"
 
 联测用 `"$FERTILE_ROOT/current/runtime/venv/bin/python" -I -B tests/research_unified.py --release "$FERTILE_ROOT/current"`。当前检出和已安装的 Finance 版本须匹配，使用临时合成数据。检查发布版的导入、一次试算、按摘要重试、管理员读回与默认禁用信号。
 
+## 按需补采与恢复
+
+研究端在[已授权的独立通道](configuration.md#独立行情请求与反馈)内使用配套 [Agent 启动工具](https://github.com/viramoon/agent/blob/main/workflows/research-ideas.md#缺数自动投递与恢复)。锁定本轮工作流和 Finance 版本后，用完整标的、连续交易日期范围和 `1d` 或 `1m` 声明需求。普通只读清单检查不会下发计划。
+
+```sh
+start_research() {
+  PYTHONPATH="$FINANCE_SRC/python" python3 -B "$AGENT_SRC/scripts/research_start.py" \
+    --lock "$RESEARCH_LOCK" --root "$FERTILE_LAB_ROOT" "$@"
+}
+start_research --study "$STUDY" --instrument "$INSTRUMENT" --frequency 1m \
+  --start "$START" --end "$END"
+start_research --pending
+start_research --resume "$TICKET" --wait-seconds 120
+```
+
+- 请求前先核对已清洗的开发区。同一工作区和通道的相同需求共享原编号。仅缺数时投递 `data_only`，不携带行情、研究代码、计算授权或下单指令。研究端记录返回的 `ticket` 为 `TICKET`。默认期限一天，优先级 1，不能因等待而重复投递。
+- `waiting` 时先做独立课题、检验设计或反例核查。活跃会话可并发运行 `research_demand.continue_study`，复验通过后才执行本机回调。进程退出后按原锁和原工作区用 `--pending` 刷新，按原编号续做。过期或明确受阻须说明影响，核对原因后才考虑 `--renew`。
+- `ready` 时按返回的 `source` 核对版本、许可、清洗摘要、逐交易日覆盖和时钟。分钟线或未赶上当时决策的日线仅可按 `observations_only` 做描述性核查。分钟线的下一开盘计数不适用。不要从网页、旧归档或留出区自行补数。越权、版本冲突和异常数据须停用并立即反馈。
+- 阻断时和每轮结束时按[反馈交接](https://github.com/viramoon/agent/blob/main/workflows/research-journal.md#反馈交接)区分框架与数据。保留观察、影响、复现方法、临时办法和下一步。结题说明结论与反例。待核查不能算通过，已续做不能证明问题已修复。默认只写本机，允许交接后仅传摘要。
+
 ## 研究任务入口
 
 **大规模托管计算只走 `research.v4` 的 Drive → Colab。** 外部 Agent 按[课题工作流](../AGENTS.md#研究从哪里开始以什么结题)锁定版本。一个课题可以没有计算或包含多次计算，每次用一份计划。续做沿用原锁。用完整计划摘要区分同一课题的各次结果。
@@ -43,6 +63,7 @@ LAB="$FERTILE_ROOT/current/fertile/scripts/strategy-lab-python"
 
 | 来源和入口 | 谁执行、如何授权 | 如何确认结果与释放 |
 | --- | --- | --- |
+| `data_only` 纯数据 | 研究端声明需求，生产机快照作业复用原采集器 | 按[原编号复验](#按需补采与恢复)。无 Colab 会话与算力租约 |
 | `research.v4` 本地计划 | Agent SDK 的 `controller` 用 `submit --mode publish` 登记。默认 `local_worker` 和显式 `hosted_colab` 均写本地工作区 | `published` 表示**已登记到本地队列**。用 [`track` 核对计划摘要](#增量研究快照统一-agent-cli-与并行算力闭环)。仅有本地登记时，Drive 投递未确认。未尝试的本地计划标为未计算，结果未核验 |
 | `research.v4` 托管计划 | 仅获准发布者可另行投递 `execution_venue=hosted_colab` 的计划。[生产机隔离调度器](configuration.md#研究快照和生产机调度器)由 `FERTILE_ENABLE_RESEARCH_DISPATCHER` 独立控制，默认关闭。核对期限、许可、预算、主机健康、设备上限与租约 | 查单轮摘要的 `held_reasons`，结合 `run/research-dispatcher/dispatcher-status.json` 和 `colab_sessions.sqlite` 核对已有会话回收。策略允许的档位不证明实时库存。研究页缺少算力快照时库存未知 |
 | `colab-task.v1` [旧 Drive 任务包](#drive-研究任务) | 原发布者的清单与载荷沿用专用 `research-in`。8091 的 `drive_colab_enabled` 只控制此协调器。按原账号、`approved_research_data`、逐来源托管许可及预算补数，依 `colab.hardware` 执行获准任务 | 按任务身份和清单原文摘要查 `research-out` 认领、输出和终态回执。按[原授权与控制记录](research-acceptance.md#谁可以做什么)查询、暂停或取消，确认专属会话释放，另以独立计量结算 |
