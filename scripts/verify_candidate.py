@@ -20,6 +20,7 @@ from release_bundle import REPO, registry_coverage, require_sources
 from release_identity import (
     RESEARCH_WHEELS,
     digest,
+    handoff_digests,
     require,
     tree_digest,
     verify_builder,
@@ -172,6 +173,7 @@ def payload(directory, metadata):
     )
     for name in ("bin", "static", "finance", "web", "fertile"):
         require(tree_digest(root / name) == identity["sha256"][name], f"incorrect tree {name}")
+    require(handoff_digests(root) == identity["handoff"], "inconsistent service handoff evidence")
     verify_research_tools(root, checkout=REPO)
     runtime = {row["name"] for row in metadata["wheelhouse"] if row["group"] == "venv"}
     require(RESEARCH_WHEELS <= runtime, "missing packaged research dependencies")

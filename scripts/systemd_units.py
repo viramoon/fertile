@@ -633,6 +633,36 @@ def write_unit(path, content):
             temp.unlink(missing_ok=True)
 
 
+def rebase(root, previous, target, user, group, *, commit=False, resume=False):
+    """Update next-start paths only. Never allow topology changes on an active host."""
+    before = render(root, previous, user, group)
+    after = render(root, target, user, group)
+    if before.keys() != after.keys() or any(
+        before[name].replace(previous, target) != after[name] for name in before
+    ):
+        raise ValueError("systemd service graph changed, use --maintenance")
+    with lock_unit_directory():
+        present, states = check_ownership(root, list(before))
+        for name, old in before.items():
+            if name not in present or states[name]["FragmentPath"] != str(UNIT_DIR / name):
+                raise ValueError("incomplete systemd unit set")
+            actual = (UNIT_DIR / name).read_text()
+            if actual != old and not (resume and actual == after[name]):
+                raise ValueError(f"systemd unit drift, inspect before upgrade: {name}")
+        if not commit:
+            return
+        # The target marker is written last. A crash at any point may be
+        # resumed from the exact old or new renderings under the boot fence.
+        for name, content in after.items():
+            write_unit(UNIT_DIR / name, content)
+        fd = os.open(UNIT_DIR, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        systemctl("daemon-reload", check=True)
+
+
 def install(root, user, group):
     if pwd.getpwnam(user).pw_uid == 0 or grp.getgrnam(group).gr_gid == 0:
         raise ValueError("systemd services must use a non-root user and group")

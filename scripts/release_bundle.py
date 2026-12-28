@@ -336,7 +336,9 @@ def build(args):
             f"Wheel SHA-256 为 {proof['sha256']}。\n\n"
             "本包使用 NautilusTrader，适用 LGPL-3.0-or-later。对应源码见同页 nautilus-source.tar.zst。"
             "安装前验证签名和摘要。首次启动为本机 replay。升级前按部署手册备份、排空并核对数据兼容性。\n\n"
-            f"[部署手册](https://github.com/viramoon/fertile/blob/{identity['fertile']}/deploy/linux-server.md)\n"
+            f"[本版变更](https://github.com/viramoon/fertile/blob/{identity['fertile']}/RELEASES.md) · "
+            f"[安装、首次信任及恢复](https://github.com/viramoon/fertile/blob/{identity['fertile']}/deploy/installation.md) · "
+            f"[热升级范围](https://github.com/viramoon/fertile/blob/{identity['fertile']}/deploy/hot-upgrade.md)\n"
         )
         sums = {}
         for file in sorted(out.iterdir()):

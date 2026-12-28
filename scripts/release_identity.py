@@ -346,6 +346,68 @@ def provenance(root, common, proof):
     }
 
 
+def handoff_digests(root):
+    """A signed footprint for planning. Verification recomputes it from staged bytes."""
+    paths = {
+        "web": ("bin/web", "web/config"),
+        "finance-api": (
+            "bin/finance-api",
+            "finance/config/base.yaml",
+            "finance/config/stable.yaml",
+        ),
+        "finance-collector": (
+            "bin/finance-collector",
+            "finance/python/fertile_finance/collector_store.py",
+            "finance/python/fertile_finance/data_layer/collector_store.py",
+            "finance/python/fertile_finance/data_layer/watermark_io.py",
+            "finance/python/fertile_finance/core/epoch.py",
+            "finance/python/fertile_finance/core/history_paths.py",
+        ),
+        "collector-config": ("finance/config/collector",),
+        "queue-schema": ("finance/sql",),
+        "finance-backtest-worker": (
+            "finance/scripts/finance-backtest-worker",
+            "finance/python",
+            "bin/finance-strategy",
+        ),
+        "migration": ("web/migrations",),
+        "service-contract": (
+            "fertile/deploy/services.yaml",
+            "fertile/deploy/systemd",
+            "fertile/scripts/supervision.py",
+            "fertile/scripts/systemd_runtime.py",
+            "fertile/scripts/systemd-service.sh",
+            "fertile/scripts/postgres.sh",
+            "fertile/scripts/handoff_start.py",
+            "fertile/scripts/prepare-web-db.sql",
+            "fertile/scripts/service_releases.py",
+            "fertile/scripts/runtime_root.py",
+            "fertile/scripts/hot_upgrade.py",
+        ),
+    }
+    values = {}
+    for group, parts in paths.items():
+        files = {}
+        for part in parts:
+            path = root / part
+            require(path.exists() and not path.is_symlink(), f"missing handoff input: {part}")
+            files[part] = tree_digest(path) if path.is_dir() else digest(path)
+        values[group] = fingerprint(files)
+    # Host services are long-lived Python applications. Do not treat a change
+    # to a host writer or the dispatcher as an update to an offline CLI.
+    scripts = root / "fertile/scripts"
+    values["host"] = fingerprint(
+        {
+            p.name: digest(p)
+            for p in scripts.glob("*.py")
+            if p.name.startswith(
+                ("host_", "production_", "ibkr_", "ibgateway", "holder_", "market_")
+            )
+        }
+    )
+    return values
+
+
 def create(root, common, scratch, wheel):
     proof = json.loads((root / "runtime/nautilus.json").read_bytes())
     recipe = proof["inputs"]
@@ -375,6 +437,7 @@ def create(root, common, scratch, wheel):
         "built_at": datetime.now(UTC).isoformat(),
         "toolchain": compiler(root, recipe),
         "dependency_sha256": lock_digests,
+        "handoff": handoff_digests(root),
     }
     if portable:
         value["build_source"]["builder"] = candidate_builder(root, recipe)
@@ -385,6 +448,8 @@ def verify(root, common, manifest, *, reuse):
     unsigned = dict(manifest)
     seal = unsigned.pop("release_id")
     require(seal == fingerprint(unsigned), "release manifest digest mismatch")
+    if "handoff" in manifest:
+        require(handoff_digests(root) == manifest["handoff"], "service handoff digest mismatch")
     proof_path = root / "runtime/nautilus.json"
     require(proof_path.is_file() and not proof_path.is_symlink(), "missing wheel evidence")
     proof = json.loads(proof_path.read_bytes())

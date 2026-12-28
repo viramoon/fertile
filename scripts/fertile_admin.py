@@ -1,6 +1,7 @@
 """Fertile 安装与维护。production 启用本机管理页，research 仅运行离线研究任务。"""
 
 import argparse
+import base64
 from contextlib import ExitStack, contextmanager
 import json
 import os
@@ -19,12 +20,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import admin_access as access
 import admin_host as host
 import admin_transaction as trx
+import controller_handoff as handoff
 import release_control as protocol
-from release_identity import COMMIT, digest, require
+from release_identity import COMMIT, DIGEST, digest, require
 
 ROOT_RECORD = host.STATE / "installation.json"
+SOURCE_PINS = Path("/etc/fertile/source-controllers")
 VERSION = protocol.VERSION
-READ_ONLY = ("check-update", "version", "status", "logs", "doctor")
+READ_ONLY = ("check-update", "version", "status", "logs", "doctor", "upgrade-status")
 INSTALL_PATHS = (
     "默认安装需要正式签名包，历史标签 v1.0.0 不提供签名包。"
     "隔离验收可在受信、已审核且已推送的总仓提交根目录运行 "
@@ -47,6 +50,11 @@ def parser():
                 help="生产机选 production，独立研究机选 research。省略角色保留旧版高级安装行为",
             )
             access.options(sub, required=False)
+            sub.add_argument(
+                "--migrate-controller",
+                action="store_true",
+                help="仅迁移已登记生产机的可信管理入口，不切服务",
+            )
             sub.add_argument("--root", type=Path, help="默认 /var/lib/fertile")
             sub.add_argument(
                 "--setup", action="store_true", help="仅主生产机。安装成功后初始化本机 Web 配置"
@@ -56,17 +64,29 @@ def parser():
                 action="store_true",
                 help="配合 --setup 安装只读 IB Gateway，暂不登录",
             )
+        if name == "upgrade":
+            mode = sub.add_mutually_exclusive_group()
+            mode.add_argument("--hot", action="store_true", help="仅允许可证明安全的热升级（默认）")
+            mode.add_argument(
+                "--maintenance", action="store_true", help="显式允许通过安全检查后的停机维护"
+            )
         sub.add_argument("--dry-run", action="store_true", help="只检查环境和目标")
         sub.add_argument("--version", help="GitHub Release 标签 vX.Y.Z")
         sub.add_argument("--commit", help="完整 40 位候选或回滚提交")
         if name != "rollback":
             sub.add_argument(
-                "--from-source", action="store_true", help="递归拉取指定 tag 或候选提交并构建"
+                "--from-source",
+                action="store_true",
+                help="拉取最新稳定版、指定正式 tag 或完整 SHA，在干净目录构建",
             )
             sub.add_argument(
                 "--candidate-dir", type=Path, help="本地演练，必须配合 --trust-key 和 --commit"
             )
+            sub.add_argument(
+                "--package-dir", type=Path, help="受保护的绝对目录，包含完整正式签名包"
+            )
             sub.add_argument("--trust-key", type=Path, help="独立配置的候选签名公钥")
+    commands.add_parser("upgrade-status", help="查看已登记的组件、实际进程和未完成事务")
     for name in ("check-update", "version", "doctor", "start", "stop", "restart", "recover"):
         commands.add_parser(name)
     entry = commands.add_parser("access", help="切换生产机访问方式，保留采集和密钥")
@@ -114,9 +134,9 @@ def latest():
     return item["tag_name"]
 
 
-def check_remote(args, ref):
+def check_remote(args, ref, *, binary_only=False):
     """An online dry run verifies availability, never grants permission to install."""
-    if args.from_source:
+    if not binary_only and args.from_source:
         path = "scripts/release_identity.py"
         item = github(f"contents/{path}?ref={ref}")
         require(
@@ -127,21 +147,16 @@ def check_remote(args, ref):
     item = github("releases/tags/" + ref)
     if item is None or item["draft"] or item["prerelease"] or item["tag_name"] != ref:
         raise ValueError("没有这个正式 GitHub Release。" + INSTALL_PATHS)
-    names = {
-        protocol.archive_name(ref),
-        "SHA256SUMS",
-        "SHA256SUMS.sigstore.json",
-        "manifest.json",
-        "install.sh",
-        "RELEASE-NOTES.md",
-        "nautilus-source.tar.zst",
-    }
+    names = protocol.release_assets(ref) | {"SHA256SUMS", "SHA256SUMS.sigstore.json"}
     uploaded = {
         row["name"]
         for row in item["assets"]
         if row["state"] == "uploaded" and 0 < row["size"] < protocol.MAX_BYTES
     }
-    require(names <= uploaded, "正式制品缺失或大小不合法。" + INSTALL_PATHS)
+    require(
+        names <= uploaded and len(item["assets"]) == len(uploaded),
+        "正式制品缺失或大小不合法。" + INSTALL_PATHS,
+    )
 
 
 def local_file(folder, name, path):
@@ -156,10 +171,35 @@ def local_file(folder, name, path):
             shutil.copyfileobj(stream, out, length=1024**2)
 
 
-def transfer(args, folder):
+def offline_version(directory):
+    require(
+        directory.is_absolute() and directory.resolve() == directory, "正式包必须使用无链接绝对目录"
+    )
+    for component in [*reversed(directory.parents), directory]:
+        host.trusted(component)
+    names = {p.name for p in directory.iterdir()}
+    versions = [
+        n.removeprefix("fertile-").removesuffix("-linux-amd64.tar.zst")
+        for n in names
+        if n.startswith("fertile-") and n.endswith("-linux-amd64.tar.zst")
+    ]
+    require(len(versions) == 1 and VERSION.fullmatch(versions[0]), "需要一个精确版本的正式签名包")
+    version = versions[0]
+    require(
+        names == protocol.release_assets(version) | {"SHA256SUMS", "SHA256SUMS.sigstore.json"},
+        "正式离线包缺件或夹带额外文件",
+    )
+    for name in names:
+        protocol.protected_file(directory / name)
+    return version
+
+
+def transfer(args, folder, *, controller_only=False):
+    package = args.package_dir
+
     def acquire(asset, checksum=None):
-        if args.candidate_dir:
-            local_file(args.candidate_dir, asset, folder / asset)
+        if args.candidate_dir or package:
+            local_file(args.candidate_dir or package, asset, folder / asset)
         else:
             base = f"https://github.com/{protocol.REPOSITORY}/releases/download/{args.version}"
             protocol.fetch(f"{base}/{asset}", folder / asset, checksum)
@@ -168,16 +208,45 @@ def transfer(args, folder):
 
     acquire("SHA256SUMS")
     acquire("SHA256SUMS.sig" if args.candidate_dir else "SHA256SUMS.sigstore.json")
-    sums = protocol.authenticate(folder, args.version, args.trust_key)
-    for name in ("manifest.json", "install.sh", protocol.archive_name(args.version)):
+    sums = protocol.authenticate(folder, args.version, args.trust_key, offline=bool(package))
+    require(set(sums) == protocol.release_assets(args.version), "签名索引遗漏制品或含未知制品")
+    for name in ("manifest.json", "install.sh"):
         acquire(name, sums[name])
-    return protocol.verify_release(folder, sums, args.version, args.commit)
+    if controller_only:
+        metadata = json.loads((folder / "manifest.json").read_bytes())
+        identity = metadata["release"]
+        require(
+            "v" + identity["fertile_version"] == args.version
+            and COMMIT.fullmatch(identity["fertile"])
+            and identity["fertile"] == identity["fertile_commit"]
+            and metadata["asset"] == protocol.archive_name(args.version)
+            and metadata["sha256"] == sums[metadata["asset"]],
+            "签名源码与目标版本不匹配",
+        )
+        return metadata
+    for name in (
+        "RELEASE-NOTES.md",
+        "nautilus-source.tar.zst",
+        protocol.archive_name(args.version),
+    ):
+        acquire(name, sums[name])
+    metadata = protocol.verify_release(folder, sums, args.version, args.commit)
+    require(
+        metadata["compressed_size"] == (folder / metadata["asset"]).stat().st_size,
+        "制品长度与签名清单不符",
+    )
+    return metadata
+
+
+def checked_controller(folder, metadata):
+    control = host.deploy_control(folder / "install.sh", metadata["controller_sha256"])
+    return handoff.verified(control.name)
 
 
 def binary(folder, manifest):
     identity = manifest["release"]
     target = identity["fertile"]
-    control = host.deploy_control(folder / "install.sh", manifest["controller_sha256"])
+    control = checked_controller(folder, manifest)
     # The receipt used by the service UID is immutable to that UID. Never
     # execute a file extracted by the service account as the system user.
     evidence = host.STATE / (identity["release_id"] + ".bundle.json")
@@ -193,8 +262,15 @@ def source(args, account):
     host.protected(host.SOURCE)
     path = host.SOURCE / "build"
     host.prepare_root(path, account)
-    ref = args.version or args.commit
-    host.user("/bin/bash", host.CONTROL_ROOT / "scripts/source_install.sh", path, ref)
+    ref = args.commit or args.version
+    host.user(
+        "/bin/bash",
+        host.CONTROL_ROOT / "scripts/source_install.sh",
+        path,
+        ref,
+        "production",
+        host.CONTROL_ROOT.name,
+    )
     sha = host.user("cat", path / "result", capture=True)
     require(
         sha and COMMIT.fullmatch(sha) and (not args.commit or sha == args.commit),
@@ -213,6 +289,10 @@ def source(args, account):
     )
     require(
         acceptance["fertile"] == sha
+        and acceptance["finance"] == identity["finance_commit"]
+        and acceptance["modes"]["release"]["manifest_sha256"]
+        == identity["nautilus"]["manifest_sha256"]
+        and acceptance["modes"]["ci-pr"]["sha256"] != identity["nautilus"]["sha256"]
         and acceptance["exact_match"] is True
         and acceptance["golden_match"] is True
         and acceptance["modes"]["release"]["sha256"] == identity["nautilus"]["sha256"],
@@ -222,23 +302,40 @@ def source(args, account):
 
 
 def identifier(args):
-    if args.version:
+    if args.version is not None:
         require(VERSION.fullmatch(args.version), "使用 vX.Y.Z 格式的正式标签")
-    if args.commit:
+    if args.commit is not None:
         require(COMMIT.fullmatch(args.commit), "提交必须是完整 40 位小写 SHA")
     if args.action == "rollback":
         return trx.rollback_target(args.version, args.commit)
-    if args.candidate_dir or args.trust_key:
+    if args.package_dir:
+        require(
+            not (args.from_source or args.candidate_dir or args.trust_key or args.commit),
+            "--package-dir 不能混用源码、提交或候选演练",
+        )
+        version = offline_version(args.package_dir)
+        require(not args.version or args.version == version, "离线包版本与指定版本不符")
+        require(version != "v1.0.0", "历史版本无正式签名包")
+        args.version = version
+    elif args.candidate_dir or args.trust_key:
         require(
             args.candidate_dir
             and args.trust_key
             and args.commit
             and args.version
             and not args.from_source
-            and args.candidate_dir.resolve() == args.candidate_dir,
+            and args.candidate_dir.resolve() == args.candidate_dir
+            and not args.trust_key.resolve().is_relative_to(args.candidate_dir),
             "演练需要 --version --commit --candidate-dir 绝对目录及独立 --trust-key",
         )
     elif args.from_source:
+        if (
+            not args.commit
+            and not args.version
+            and (args.action == "upgrade" or getattr(args, "role", None) == "production")
+        ):
+            args.version = latest()
+            require(args.version, "尚无稳定 Release 对应的源码。" + INSTALL_PATHS)
         require(bool(args.commit) != bool(args.version), "源码安装须指定一个 tag 或精确提交")
     else:
         require(not args.commit, "正式二进制按签名 tag 安装，候选请显式指定演练目录")
@@ -259,8 +356,17 @@ def report(sha):
 
 def diagnostics(args):
     active = trx.current()
+    if args.action == "upgrade-status":
+        import admin_upgrade
+
+        result = admin_upgrade.status()
+        result["controller_handoff"] = handoff.read_record() if handoff.journal().exists() else None
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        return
     if args.action == "check-update":
         version = latest()
+        if version:
+            check_remote(args, version, binary_only=True)
         installed = trx.read(active)["version"] if active else "未安装"
         print(f"installed={installed} latest={version or 'none'} automatic_upgrade=false")
         return
@@ -282,7 +388,10 @@ def diagnostics(args):
             *(["--json"] if args.json else []),
         )
     elif args.action == "doctor":
-        require(not trx.PENDING.exists(), "上次切换尚未完成，请重新执行原命令")
+        require(
+            not trx.PENDING.exists() and not handoff.journal().exists(),
+            "上次切换尚未完成，请先 recover",
+        )
         trx.verify(active)
         trx.owned(active)
         trx.check_running(active)
@@ -410,11 +519,16 @@ def preflight(args, selected):
         )
         missing.extend(host.setup_packages(args.with_gateway))
     print(f"端口 {values}，待安装依赖 {', '.join(missing) or '无'}")
-    if args.action != "rollback" and not args.candidate_dir:
+    if getattr(args, "package_dir", None):
+        print("正式离线包，使用本机预置的 cosign 和独立 Sigstore 信任根")
+        require(not missing, "离线安装前请通过可信系统源预装所列依赖")
+    elif args.action != "rollback" and not args.candidate_dir:
         print(
             "需要 GitHub HTTPS"
             + ("、Rust、PyPI、npm 与 PostgreSQL 下载源" if from_source else " 和 Sigstore")
         )
+        if from_source and args.version:
+            check_remote(args, selected, binary_only=True)
         if not from_source:
             if args.version:
                 # Fail before changing host packages. This check never
@@ -432,29 +546,135 @@ def preflight(args, selected):
             trx.check_running(active)
             if args.action == "rollback":
                 trx.verify(selected)
-                trx.check_upgrade(active, selected, rollback=True)
+                migration = trx.check_upgrade(active, selected, rollback=True)
+                print(
+                    f"回退 {active} -> {selected}，来源为本机登记版本，完整性及兼容检查已通过。"
+                    f"整栈停机，采集暂停，隔离数据库回退={bool(migration)}。"
+                    "执行前重新检查未结交易、排空、备份和写入历史。"
+                )
             else:
                 trx.validate_schema(active, trx.ledger())
             size = int(host.helper("snapshot-size", capture=True))
             host.resources(host.ROOT, from_source, extra=size * 2)
-        if getattr(args, "candidate_dir", None):
-            with tempfile.TemporaryDirectory() as tmp:
-                transfer(args, Path(tmp))
-        elif from_source:
-            check_remote(args, selected)
+        if args.action != "rollback":
+            preview_delivery(args, selected)
     if not args.dry_run:
         require(Path("/run/systemd/system").is_dir(), "需要以 systemd 启动的独立 Linux 主机")
     return missing
+
+
+def preview_delivery(args, selected):
+    identity = None
+    if args.from_source:
+        check_remote(args, selected)
+        print("来源为远端源码，提交、子模块、非特权构建和双模式回放待验证")
+        if args.commit:
+            source_controller(args.commit, dry_run=True)
+            print("源码指定 SHA，待核对预置信任控制器与远端源码的一致性")
+    offline = args.candidate_dir or args.package_dir
+    if offline or (args.action == "upgrade" and args.version):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            metadata = transfer(args, folder, controller_only=not offline)
+            identity = metadata["release"]
+            control = folder / "controller"
+            protocol.write_control(folder / "install.sh", control)
+            require(
+                protocol.controller_id(control) == metadata["controller_sha256"], "控制器摘要不符"
+            )
+            handoff.compatibility(control)
+            print(
+                "来源",
+                "隔离演练" if args.candidate_dir else "正式离线包" if offline else "在线稳定版",
+                "签名、清单和控制器校验完成，目标",
+                identity["fertile"],
+            )
+            print("全部制品摘要已验证" if offline else "应用制品下载、摘要与解包待验证")
+    elif not args.from_source:
+        print("在线签名和制品摘要待验证")
+    if args.action == "upgrade":
+        import admin_upgrade
+
+        plan = admin_upgrade.preview(identity, maintenance=args.maintenance, hot=args.hot)
+        print(json.dumps(plan, ensure_ascii=False, sort_keys=True))
+        print("排空、迁移和备份在执行时重验。回退须保持数据结构兼容，存在新写入时先隔离对账。")
+
+
+def source_controller(commit, *, dry_run=False):
+    """An explicit SHA selects build inputs. Only a separate pin can change root's code."""
+    require(COMMIT.fullmatch(commit), "完整源码提交无效")
+    pin = SOURCE_PINS / (commit + ".sha256")
+    if not os.path.lexists(pin):
+        # The unprivileged checkout must still match the trusted bootstrap.
+        return host.CONTROL_ROOT
+    protocol.protected_file(pin)
+    require(pin.stat().st_size <= 65, "控制器审批摘要过长")
+    expected = pin.read_text(encoding="ascii").strip()
+    require(DIGEST.fullmatch(expected), "控制器审批摘要无效")
+    if os.path.lexists(host.LIB / "controllers" / expected):
+        return handoff.verified(expected)
+    # Materialize only the fixed controller inventory, never a checkout or
+    # executable supplied by the service UID. Verify the whole set first.
+    with tempfile.TemporaryDirectory(dir=None if dry_run else host.LIB) as tmp:
+        folder = Path(tmp)
+        for name in protocol.CONTROL:
+            item = github(f"contents/{name}?ref={commit}") or {}
+            require(
+                item.get("type") == "file"
+                and item.get("path") == name
+                and item.get("encoding") == "base64"
+                and 0 < item["size"] < 1024**2,
+                f"指定提交缺少受信控制器文件 {name}",
+            )
+            data = base64.b64decode("".join(item["content"].splitlines()), validate=True)
+            require(len(data) == item["size"], "源码控制器传输长度不符")
+            path = folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as output:
+                output.write(data)
+        require(protocol.controller_id(folder) == expected, "远端控制器与独立审批摘要不符")
+        handoff.compatibility(folder)
+        if dry_run:
+            return None
+        return handoff.verified(host.deploy_control(folder, expected).name)
+
+
+def signed_source(args, folder):
+    metadata = transfer(args, folder, controller_only=True)
+    sha = metadata["release"]["fertile"]
+    ref = github("git/ref/tags/" + args.version) or {}
+    require(
+        ref and ref["object"]["type"] == "tag" and COMMIT.fullmatch(ref["object"]["sha"]),
+        "正式源码需要附注标签",
+    )
+    tag = github("git/tags/" + ref["object"]["sha"])
+    require(
+        tag
+        and tag["tag"] == args.version
+        and tag["object"]["type"] == "commit"
+        and tag["object"]["sha"] == sha,
+        "远端标签与签名清单提交不匹配",
+    )
+    args.commit = sha
+    return checked_controller(folder, metadata)
 
 
 @contextmanager
 def operation(args):
     require(os.geteuid() == 0, "需要系统权限，请使用 sudo ./install.sh 或 sudo fertile")
     host.protected(host.STATE)
-    with host.lock(host.STATE / "operation.lock"), ExitStack() as staged:
+    with host.lock(host.STATE / "operation.lock") as operation_fd, ExitStack() as staged:
         binary_inputs = ()
         if ROOT_RECORD.exists():
             check_role(json.loads(ROOT_RECORD.read_bytes()), "production", host.ROOT)
+            if args.action == "install":
+                args.reinstall = True
+        if handoff.journal().exists():
+            require(args.action in ("upgrade", "recover"), "请先执行 sudo fertile recover")
+            with host.lock(host.ROOT / "run/control.lock", service=True) as service_fd:
+                handoff.launch(
+                    (operation_fd, service_fd), "recover" if args.action == "recover" else "retry"
+                )
         if not trx.PENDING.exists():
             # An interrupted switch may have changed current already. Do not
             # resolve the rollback history or contact the network until any
@@ -466,7 +686,17 @@ def operation(args):
                 # or release directories. The protected staging directory spans installation.
                 folder = Path(staged.enter_context(tempfile.TemporaryDirectory(dir=host.LIB)))
                 binary_inputs = folder, transfer(args, folder)
-        host.CONTROL_ROOT = host.deploy_control(host.CONTROL_ROOT)
+        bootstrap = host.deploy_control(host.CONTROL_ROOT)
+        host.CONTROL_ROOT = bootstrap
+        if not trx.PENDING.exists() and getattr(args, "from_source", False):
+            if args.version:
+                folder = Path(staged.enter_context(tempfile.TemporaryDirectory(dir=host.LIB)))
+                host.CONTROL_ROOT = signed_source(args, folder)
+            else:
+                control = source_controller(args.commit)
+                if control is None:
+                    raise ValueError("源码控制器尚未部署")
+                host.CONTROL_ROOT = control
         account = host.account()
         if args.action == "install":
             host.prepare_root(host.ROOT, account)
@@ -474,7 +704,17 @@ def operation(args):
                 host.helper("init")
             if not ROOT_RECORD.exists():
                 host.save(ROOT_RECORD, {"root": str(host.ROOT), "role": "production"})
-        with host.lock(host.ROOT / "run/control.lock", service=True):
+        with host.lock(host.ROOT / "run/control.lock", service=True) as service_fd:
+            if args.action == "upgrade" and not trx.PENDING.exists():
+                require(trx.current(), "没有可升级的实例")
+                target = source(args, account) if args.from_source else binary(*binary_inputs)
+                require(
+                    trx.read(target)["controller"] == host.CONTROL_ROOT.name, "已登记目标控制器不符"
+                )
+                staged.close()
+                handoff.prepare(target, bootstrap, args.hot, args.maintenance)
+                handoff.launch((operation_fd, service_fd), "upgrade")
+                raise RuntimeError("控制器未完成交接")
             yield account, binary_inputs
 
 
@@ -487,6 +727,33 @@ def main():
     os.umask(0o022)
     args = parser().parse_args()
     if args.action == "install":
+        if args.migrate_controller:
+            require(
+                args.role == "production"
+                and ROOT_RECORD.exists()
+                and not any(
+                    (
+                        args.root,
+                        args.setup,
+                        args.with_gateway,
+                        args.version,
+                        args.commit,
+                        args.from_source,
+                        args.package_dir,
+                        args.candidate_dir,
+                        args.trust_key,
+                        args.local_only,
+                        args.domain,
+                        args.public_origin,
+                    )
+                ),
+                "迁移只可使用 install.sh production --migrate-controller [--dry-run]",
+            )
+            record = json.loads(ROOT_RECORD.read_bytes())
+            host.ROOT = host.safe_root(record["root"])
+            check_role(record, "production", host.ROOT)
+            handoff.migrate(args.dry_run)
+            return
         if args.role == "production":
             args.setup = args.with_gateway = True
         if args.role == "research":
@@ -494,7 +761,8 @@ def main():
         require(not args.with_gateway or args.setup, "--with-gateway 仅与 --setup 配合使用")
         # An unsupported host must get the platform diagnostic before we inspect its paths.
         host.check_os(platform.freedesktop_os_release(), platform.machine())
-        root = args.root or os.environ.get("FERTILE_ROOT") or host.ROOT
+        registered = json.loads(ROOT_RECORD.read_bytes())["root"] if ROOT_RECORD.exists() else None
+        root = args.root or registered or os.environ.get("FERTILE_ROOT") or host.ROOT
     else:
         require(ROOT_RECORD.exists(), "未注册安装，请使用受信的 install.sh")
         root = json.loads(ROOT_RECORD.read_bytes())["root"]
@@ -508,9 +776,27 @@ def main():
     if installed:
         check_role(installed, role, host.ROOT)
     if args.action in ("access", "install"):
+        if (
+            args.action == "install"
+            and args.role == "production"
+            and not installed
+            and not args.domain
+            and not args.public_origin
+            and any(
+                (args.from_source, args.version, args.package_dir, args.candidate_dir, args.root)
+            )
+        ):
+            # Explicitly scripted selections must not wait for a TTY.
+            args.local_only = True
         args.entry = access.select(args, bool(installed))
     if role == "research":
-        require(args.action != "access", "入口仅限生产机")
+        require(
+            args.action not in ("access", "upgrade-status")
+            and not getattr(args, "hot", False)
+            and not getattr(args, "maintenance", False)
+            and not getattr(args, "package_dir", None),
+            "访问入口、离线正式包和分级升级仅限生产机",
+        )
         import admin_research
 
         return admin_research.manage(args, sys.modules[__name__])
@@ -529,7 +815,10 @@ def main():
         diagnostics(args)
         return
     if getattr(args, "dry_run", False):
-        require(not trx.PENDING.exists(), "存在中断事务，先用原命令或 recover 恢复")
+        require(
+            not trx.PENDING.exists() and not handoff.journal().exists(),
+            "存在中断事务，先用原命令或 recover 恢复",
+        )
         if args.action != "access":
             preflight(args, identifier(args))
         if getattr(args, "entry", None) is not None:
@@ -571,6 +860,15 @@ def main():
             target = trx.rollback_target(args.version, args.commit)
         else:
             target = source(args, account) if args.from_source else binary(*binary_inputs)
+        if args.action == "install":
+            if getattr(args, "reinstall", False):
+                require(
+                    trx.current() in (None, target),
+                    "重装不能隐式停机升版，请使用 sudo fertile upgrade",
+                )
+            # Reinstallation may reuse a receipt whose controller predates
+            # handoff support. Preserve the newly trusted recovery path.
+            host.recovery_launcher(host.CONTROL_ROOT)
         trx.apply(target, rollback=args.action == "rollback")
         report(target)
         if getattr(args, "setup", False):

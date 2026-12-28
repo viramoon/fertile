@@ -60,6 +60,7 @@ for test in "${cases[@]}"; do
     if [[ $test == legacy ]]; then
       docker cp "$RUNNER_TEMP/drill/legacy.tar.zst" "$guest:/opt/drill/legacy.tar.zst"
       docker cp tests/upgrade-drill.py "$guest:/opt/drill/upgrade.py"
+      docker cp tests/managed_hot_guest.py "$guest:/opt/drill/managed_hot_guest.py"
     fi
   else
     # Only the trusted bootstrap controller. It must fetch all application sources itself.

@@ -15,9 +15,15 @@ if ! command -v python3 >/dev/null; then
       echo 'sudo ./install.sh research       # 独立研究机，安装后连接 Google Drive'
       echo '高级选项  sudo ./install.sh [--version vX.Y.Z] [--root /var/lib/fertile] [--setup [--with-gateway]] [--dry-run]'
       echo "默认需要签名包。隔离验收可在受信、已审核且已推送的总仓根目录运行 sudo ./install.sh --from-source --commit \"\$(git rev-parse HEAD)\"。"
+      echo '正式离线包使用 production --package-dir /绝对目录，已登记旧实例可使用 production --migrate-controller。'
       echo '离线演练须同时指定 --version、--commit、--candidate-dir 和 --trust-key。'
       echo '主生产机可用 --setup 启用本机配置页，--with-gateway 同时准备只读 IB Gateway。'
       echo '系统缺少 python3，安装时将由 apt 准备。尚未预检主机和制品。'; exit 0 ;;
+    esac
+  done
+  for option in "$@"; do
+    case "$option" in --package-dir|--package-dir=*)
+      echo '离线安装前请先从可信系统源准备 Python 3 和 CA 证书。' >&2; exit 1 ;;
     esac
   done
   (( EUID == 0 )) || { echo '请使用 sudo ./install.sh' >&2; exit 1; }
@@ -33,7 +39,8 @@ if [[ -z $embedded ]]; then
 fi
 controller=$(mktemp -d /tmp/fertile-installer.XXXXXXXX)
 trap 'rm -rf -- "$controller"' EXIT
-printf '%s' "$embedded" | base64 --decode | tar -xz -C "$controller"
-# The unprivileged child must be able to read the verified public helpers.
+# tar creates implicit parent directories. A restrictive caller umask must
+# not prevent the service account from reading the public, trusted helpers.
+(umask 022; printf '%s' "$embedded" | base64 --decode | tar -xz -C "$controller")
 chmod 755 "$controller"
 /usr/bin/python3 -I -B "$controller/scripts/fertile_admin.py" install "$@"

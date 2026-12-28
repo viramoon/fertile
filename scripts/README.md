@@ -22,6 +22,8 @@
 
 已检出 finance 时，可用 `bash tests/colab-setup.sh` 在临时目录验证真实下载、重复安装和离线研究。测试不会连接 Google。Colab CLI 的直接依赖在 [requirements-colab.in](requirements-colab.in) 中指定。更新时须核对 finance 对 CLI 的精确版本要求，用总仓锁定的 uv 按 [requirements-colab.txt](requirements-colab.txt) 文件头的命令重新生成哈希，提交两份文件。更新 uv 或 rclone 发布包时同步核对 [colab-tools.sh](colab-tools.sh) 中的 SHA-256。
 
+受管生产机从任意目录使用 `sudo fertile upgrade --dry-run` 核对目标、签名进度、组件差异和停服范围。[控制器交接](controller_handoff.py)保留进程和两把锁，核对受信目标及恢复协议。[受管热升级](admin_upgrade.py)计算计划并核对进程、租约和采集进度。默认仅做可验证的热升级。原手动接口继续用于未接管的部署。使用 `python3 -IB tests/controller_handoff_test.py` 和 `python3 -IB tests/admin_upgrade_test.py` 回归控制器和计划，双系统整机交接在完整候选验收执行。
+
 ## 命令索引
 
 | 命令 | 输入与结果 |

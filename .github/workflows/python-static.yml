@@ -39,6 +39,8 @@ jobs:
       - name: Verify delivery, provenance and publication barriers offline
         run: |
           python -I -B tests/release_delivery_test.py -v
+          python -I -B tests/controller_handoff_test.py -v
+          python -I -B tests/admin_upgrade_test.py -v
           python -I -B tests/research_admission_test.py -v
           python -I -B tests/research_validation_test.py -v
           python -I -B tests/release_gate_test.py -v

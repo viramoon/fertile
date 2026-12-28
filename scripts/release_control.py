@@ -17,7 +17,13 @@ import tempfile
 from release_identity import COMMIT, DIGEST, digest, fingerprint, require
 
 NODE_CONTROL = ("scripts/admin_research.py", "scripts/node_runtime.py", "scripts/node_source.sh")
+HANDOFF_CONTROL = (
+    "scripts/controller_handoff.py",
+    "scripts/controller-protocol.json",
+    "scripts/admin_upgrade.py",
+)
 CONTROL = (
+    *HANDOFF_CONTROL,
     *NODE_CONTROL,
     "scripts/admin_access.py",
     "scripts/fertile_admin.py",
@@ -48,11 +54,24 @@ def controller_id(directory):
     # Receipts from before the two-role installer pin the old controller set.
     # A partially missing controller is never compatible.
     files = CONTROL
+    if not any(os.path.lexists(directory / name) for name in HANDOFF_CONTROL):
+        files = tuple(name for name in files if name not in HANDOFF_CONTROL)
     if not any(os.path.lexists(directory / name) for name in NODE_CONTROL):
-        files = tuple(name for name in CONTROL if name not in NODE_CONTROL)
+        files = tuple(name for name in files if name not in NODE_CONTROL)
     if not os.path.lexists(directory / "scripts/admin_access.py"):
         files = tuple(name for name in files if name != "scripts/admin_access.py")
     return fingerprint({name: digest(directory / name) for name in files})
+
+
+def require_source_controller(checkout, expected):
+    require(
+        all(
+            (checkout / name).is_file() and (checkout / name).resolve() == checkout / name
+            for name in CONTROL
+        )
+        and controller_id(checkout) == expected,
+        "源码控制器与可信入口不符，请先独立批准该提交的控制器摘要或迁移控制器",
+    )
 
 
 def add(stream, name, path):
@@ -164,7 +183,34 @@ def verifier_env(folder):
     return env
 
 
-def authenticate(folder, version, local_key=None):
+def release_assets(version):
+    return {
+        archive_name(version),
+        "manifest.json",
+        "install.sh",
+        "RELEASE-NOTES.md",
+        "nautilus-source.tar.zst",
+    }
+
+
+def protected_file(path):
+    require(path.is_absolute() and path.resolve() == path, "需要无符号链接的绝对路径")
+    for component in [*reversed(path.parents), path]:
+        info = component.lstat()
+        require(
+            (
+                stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                if component == path
+                else stat.S_ISDIR(info.st_mode)
+            )
+            and info.st_uid == 0
+            and not info.st_mode & 0o022,
+            f"需要 root 保护的文件与目录 {component}",
+        )
+
+
+def authenticate(folder, version, local_key=None, *, offline=False):
+    require(not offline or local_key is None, "离线正式包不能使用演练公钥")
     sums = folder / "SHA256SUMS"
     if local_key is not None:
         require(
@@ -204,11 +250,22 @@ def authenticate(folder, version, local_key=None):
     else:
         require(VERSION.fullmatch(version), "invalid tagged release")
         cosign = folder / "cosign"
-        fetch(
-            f"https://github.com/sigstore/cosign/releases/download/{COSIGN}/cosign-linux-amd64",
-            cosign,
-            COSIGN_SHA,
-        )
+        extra = []
+        if offline:
+            # Trust data is provisioned separately from the untrusted release.
+            root = Path("/etc/fertile/sigstore-trusted-root.json")
+            verifier = Path("/etc/fertile/cosign-linux-amd64")
+            protected_file(root)
+            protected_file(verifier)
+            shutil.copyfile(verifier, cosign)
+            require(digest(cosign) == COSIGN_SHA, "离线 cosign 摘要错误")
+            extra = ["--offline", "--trusted-root", str(root)]
+        else:
+            fetch(
+                f"https://github.com/sigstore/cosign/releases/download/{COSIGN}/cosign-linux-amd64",
+                cosign,
+                COSIGN_SHA,
+            )
         cosign.chmod(0o700)
         identity = (
             f"https://github.com/{REPOSITORY}/.github/workflows/release.yml@refs/tags/{version}"
@@ -217,6 +274,7 @@ def authenticate(folder, version, local_key=None):
             [
                 cosign,
                 "verify-blob",
+                *extra,
                 "--bundle",
                 folder / "SHA256SUMS.sigstore.json",
                 "--certificate-identity",

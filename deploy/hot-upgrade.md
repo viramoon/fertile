@@ -4,6 +4,34 @@
 
 升级可选择单进程热切换，也可在维护窗口按[受监管启停与手动排空](../ops/ruler-runbook.md#受监管启停与手动排空)切换整栈。后者在停 worker 前暂停提交并确认队列、租约及引擎进程均已排空。
 
+## 已登记生产机
+
+管理员在生产机的任意目录运行下列命令。先核对计划，确认目标和可用性影响后再执行升级。在线、离线和源码的信任要求见[安装与升级](installation.md#升级故障恢复和回滚)。操作期间保持配置、交易授权和数据卷不变。先核对外部备份及回退条件。
+
+```sh
+sudo fertile upgrade --dry-run
+sudo fertile upgrade
+sudo fertile upgrade-status
+sudo fertile doctor
+sudo fertile status --json
+```
+
+默认模式和 `sudo fertile upgrade --hot` 只允许可核验的逐服务交接。预演中 `maintenance_reasons` 列出已知阻断项，尚未取得的制品、实际部署和现场核对均标为待验证。缺少逐服务摘要的早期版本、迁移、平台或服务契约改变时停止。需要停机时另选维护窗口执行 `sudo fertile upgrade --maintenance --dry-run`，确认后用 `sudo fertile upgrade --maintenance`。维护会停止整栈并暂停采集，仍要验证来源、交易安全、排空、快照和数据库兼容性。
+
+当前自动交接范围为内置 stable replay、本机数据库和受管 systemd 单元。控制器会检查交易与策略开关、研究调度、生产采集设置、写入者和服务指针。额外来源、已配置的双通道交易、外置存储、自定义 collector 等缺少完整交接证据时会阻断。不要删除配置、授权或账本绕过检查。实际 IBKR、ThetaData、Databento 接入及外部进程需按各自授权和运维手册核对，回放凭证无法证明这些来源的连续性。
+
+### 服务交接与中断
+
+1. 旧控制器验证并交给受信目标控制器。后者在两把锁内重验两版制品、进程、运行参数、SQLx 迁移台账和磁盘，比较可执行文件、静态资源、解释器、Wheel、运行依赖和脚本摘要。受管 hook 随控制器提供，应用逻辑以服务账户运行。只有计划中的相应 unit 能收到控制器的启停指令，无需指定 hook 路径。
+2. 需要更换回测 worker 时，先等待两棵任务队列排空，再在现有 SQLite 库上锁住写入，复核任务、租约和执行锁。旧进程释放生命周期锁后才能启动新进程。核实新进程加载目标模块并持有锁后才恢复接单。期间提交可能等待或返回繁忙，请先核对任务编号及状态。
+3. Finance API 和 Web 各自在临时环回端口预热，确认监听归属、live、ready 和持久水位后，回收临时进程并由 systemd 优雅停止原进程。原子替换逐服务指针，凭一次性许可启动新进程，复核固定端口和实际可执行文件。静态资源目录与 Web 进程一起选定。固定端口重绑有短暂不可用窗口，现有 WebSocket 可能断开，Web 更换后内存会话失效。持有者须重新登录、刷新页面并按[实际访问入口复验 WebSocket](../ops/ruler-runbook.md#websocket-入口核对)。
+4. 只换读者或离线工具时保留回放采集器，核对 PID、启动时刻及系统启动标识。需更换回放源进程时，先核对订阅、状态目录和两把写锁，等待旧进程确认停止、缓冲归零且释放全部写锁后才启动新写者。按每个标的复核水位推进和实际 Parquet 分钟记录，检查重复和缺失。等待下一条记录可能需要一分钟。只报告已核对窗口，未知或未补齐的缺口不能判为成功。
+5. 全部就绪后更新下次启动所用的 systemd 单元与 `current`，清理本事务的临时指针，复查存活进程、数据库与采集后再提交。保留仍在使用的版本目录。`upgrade-status` 中 `selected` 是下次启动选择，`running` 是能核实的实际版本，字节相同的未重启进程可以仍来自原目录。未知值或 `incomplete` 需要排查。查看 `pending`、`phase`、`restarts` 和 `collection`，其中 `missing` 为空表示连续性尚未证明。
+
+预热失败且未停进程时，控制器复核原服务并结束可安全中止的事务。切换途中失败时保留双版本、逐服务日志和 `/usr/local/lib/fertile/state/pending.json`，阻止开机自动拉起混合服务。先检查 `sudo fertile upgrade-status`，排除故障后使用 `sudo fertile recover` 恢复同一事务，入口损坏时使用 `sudo fertile-recover`。恢复会核对实际归属，补完兼容的交接并重新检验持久记录。发生重启会另记事实。禁止手调 unit、清除事务、删锁或重写指针。
+
+需要回退时先运行 `sudo fertile rollback --dry-run`。仅在确认业务数据兼容并安排停机后执行 `sudo fertile rollback`。新增业务写入、迁移不可逆或无法核实时保留两版数据，按[隔离恢复与对账](../ops/ruler-runbook.md#从升级前快照回滚并切回新版)操作，不得直接覆盖。下文的手写 hook 示例供原有非受管部署和隔离演练使用，已登记生产机使用上述统一入口。
+
 ## 宿主与持久目录
 
 [进程清单](services.yaml) 提供命令、启用条件、启动依赖、健康检查、卷用途和限额。普通服务器通过 systemd 安装。容器使用 `scripts/fertile container` 以 tini 启动前台 supervisord，云盒子也可直接使用 supervisord。两种守护器使用同一个实例根，部署账户应能操作所选进程。systemd 热升级还需对目标 `fertile-*.service` 的启停权限。核心端口、容器入口和安装步骤见[普通服务器部署指南](linux-server.md)。
@@ -125,6 +153,8 @@ hook 是部署账户认可的绝对路径可执行文件，使用常规文件，
 T3a 的五个核心服务入口继续沿用，其中回测 launcher 加载 F13 worker。带 F3、W3 制品的发布支持各自的显式启用开关。独立行情、额外 worker 和实时决策模板维持默认关闭。交付验证使用隔离进程和生成模板，真实 paper 的连续性由获授权人员另在私有实例核实。[T3a 运行时核对](../ops/ruler-runbook.md#v1-t3a-首批运行时核对)
 
 ## 隔离验证
+
+`python3 -B tests/admin_upgrade_test.py -v` 覆盖计划、故障、执行锁与连续性。离线一次性系统演练由 [upgrade-drill.py](../tests/upgrade-drill.py) 调用 [managed_hot_guest.py](../tests/managed_hot_guest.py)。同一候选的独立物理副本充当未登记基准，指定四个服务执行真实交接，核对 PostgreSQL 不重启、逐服务 PID、回放数据、HTTP 会话失效、WebSocket 握手与控制帧。该演练验证接管机制，两版不同正式签名包之间的兼容性仍须按实际发布重验。
 
 演练只使用临时根、合成输入和本机环回。守护 CI 及集成 CI 要求实际入口演练通过。依赖准备与演练分开执行。[守护 CI](../.github/workflows/supervisor.yml) · [集成 CI](../.github/workflows/integration.yml)
 

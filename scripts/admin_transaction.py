@@ -168,6 +168,58 @@ class NoRedirect(HTTPRedirectHandler):
         raise ValueError("local health probe redirected")
 
 
+def identity(pid):
+    require(type(pid) is int and pid > 1, "expected a running process")
+    stats = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+    require(stats[0] not in ("Z", "X"), "process is no longer running")
+    return {
+        "pid": pid,
+        "start_ticks": int(stats[19]),
+        "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+    }
+
+
+def same_process(row, pid):
+    return row["pid"] == pid and all(row.get(k) == v for k, v in identity(pid).items())
+
+
+def process_release(sha, name, pid):
+    """An unchanged process may still hold the previous, byte-identical inode."""
+    source = sha
+    proof = STATE / "hot-processes.json"
+    if proof.exists():
+        recorded = json.loads(proof.read_bytes())
+        row = recorded["services"].get(name)
+        if row and recorded["target"] == sha and same_process(row, pid):
+            source = row["release"]
+    require(COMMIT.fullmatch(source), "invalid process receipt")
+    executable = Path("/proc") / str(pid) / "exe"
+    if name in ("finance-api", "finance-collector", "web"):
+        require(executable.samefile(release(source) / "bin" / name), f"wrong executable: {name}")
+        if source != sha:
+            require(
+                digest(executable) == digest(release(sha) / "bin" / name),
+                f"retained executable drift: {name}",
+            )
+    elif name == "finance-backtest-worker":
+        require(
+            executable.samefile(release(source) / "runtime/venv/bin/python")
+            and (executable.parent / "cwd").samefile(release(source) / "finance")
+            and b"\0-m\0fertile_finance.worker\0" in (executable.parent / "cmdline").read_bytes(),
+            "wrong backtest worker runtime",
+        )
+        if source != sha:
+            before = read(source)["manifest"]
+            after = read(sha)["manifest"]
+            require(
+                before["handoff"][name] == after["handoff"][name]
+                and before["python_site_sha256"] == after["python_site_sha256"]
+                and before["python_binary_sha256"] == after["python_binary_sha256"],
+                "incompatible retained worker",
+            )
+    return source
+
+
 def check_running(sha):
     record = read(sha)
     return probe(sha, record["version"][1:], record["manifest"]["components"]["web"])
@@ -189,23 +241,14 @@ def probe(sha, version, web_commit):
         if os.geteuid() == 0:
             proc = Path("/proc") / str(item["pid"])
             executable = proc / "exe"
-            if name == "finance-backtest-worker":
-                require(
-                    executable.samefile(release(sha) / "runtime/venv/bin/python")
-                    and (proc / "cwd").samefile(release(sha) / "finance")
-                    and b"\0-m\0fertile_finance.worker\0" in (proc / "cmdline").read_bytes(),
-                    "wrong backtest worker runtime",
-                )
-            elif name == "postgres":
+            if name == "postgres":
                 require(
                     executable.resolve(strict=True).name == "postgres"
                     and (proc / "cwd").samefile(host.ROOT / "data/postgres"),
                     "wrong PostgreSQL process or cluster",
                 )
             else:
-                require(
-                    executable.samefile(release(sha) / "bin" / name), f"wrong executable: {name}"
-                )
+                process_release(sha, name, item["pid"])
     port = host.ports(host.public_config())[0]
     if os.path.lexists(host.ROOT / "secrets/production.enabled"):
         state = json.loads(host.helper("web-status", str(port), capture=True, timeout=15))
@@ -416,6 +459,10 @@ def finish(change, result):
 
 
 def recover(change):
+    if change.get("kind") == "hot":
+        import admin_upgrade
+
+        return admin_upgrade.recover(change)
     previous = change["previous"]
     if change["phase"] in ("prepared", "draining") and previous:
         # We may have paused only the HTTP writers. Avoid killing an active
@@ -443,8 +490,15 @@ def recover(change):
     barrier(change, True)
     systemctl("stop", units.TARGET)
     if change["phase"] in ("switching", "checking", "restoring") and change["new_schema"]:
+        # Keep old journals readable. Re-establish the stopped-data guard on
+        # every real retry until the failed tree has been safely retained.
+        guard = (
+            [change.get("web_data", ""), change.get("migration_layout", "")]
+            if change.get("protect_writes")
+            else []
+        )
         record(change, "restoring")
-        host.helper("restore", change["id"], change["backup"])
+        host.helper("restore", change["id"], change["backup"], *guard)
     record(change, "recovering")
     host.helper("switch", previous)
     install_units(previous)
@@ -512,6 +566,7 @@ def apply(target, *, rollback=False):
         "previous": previous,
         "target": target,
         "new_schema": bool(migration),
+        "protect_writes": True,
         "rollback": rollback,
     }
     if isinstance(migration, dict):
@@ -529,6 +584,8 @@ def apply(target, *, rollback=False):
                 # operation locks after stopping the application writers.
                 require(check_upgrade(previous, target, rollback) == migration, "restore changed")
             elif previous == LEGACY and migration and replay_additions(schema(target)[1]):
+                additions = replay_additions(schema(target)[1])
+                change["migration_layout"] = "macro" if MACRO_MIGRATION in additions else "audit"
                 change["web_data"] = host.helper("web-data", "legacy", capture=True)
                 require(DIGEST.fullmatch(change["web_data"]), "invalid Web data fingerprint")
             record(change, "stopping")
