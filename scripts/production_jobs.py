@@ -278,9 +278,7 @@ def research_snapshot(root: Path) -> None:
     watermarks_path = work / "research-snapshot-status.json"
     watermarks: dict[str, str] = {}
 
-    def publish(product, kind, object_id, rows):
-        if not rows:
-            return
+    def license_for(product):
         entry = sources[product]
         check(entry["cross_device"] is True and type(entry["hosted_colab"]) is bool)
         license_policy = LicensePolicy(
@@ -292,6 +290,13 @@ def research_snapshot(root: Path) -> None:
             expires_at_ns=int(entry["expires_at_ns"]),
         )
         check(license_policy.is_active(now_ns) and license_policy.derive_allowed, "license")
+        return license_policy
+
+    def publish(product, kind, object_id, rows, *, stamp=None, binding=None, **options):
+        if not rows:
+            return
+        entry = sources[product]
+        license_policy = license_for(product)
         # Never reuse a version for changed data. Unchanged input does not
         # create new immutable manifests or advance the observed publication time.
         digest = hashlib.sha256(
@@ -310,7 +315,7 @@ def research_snapshot(root: Path) -> None:
             record = asdict(row) if is_dataclass(row) and not isinstance(row, type) else row
             digest.update(json.dumps(record, sort_keys=True, default=str).encode("utf-8"))
             digest.update(b"\n")
-        stamp = state_dir / f"{product}-published.json"
+        stamp = stamp or state_dir / f"{product}-published.json"
         previous = decode(read(stamp)) if stamp.exists() else {}
         if previous.get("input") != digest.hexdigest():
             result = publisher.publish_dataset(
@@ -325,9 +330,11 @@ def research_snapshot(root: Path) -> None:
                 if entry["hosted_colab"]
                 else "research_node_cross_device",
                 created_at_ns=now_ns,
+                **options,
             )
             previous = dict(
                 input=digest.hexdigest(),
+                binding=binding,
                 published_at=_rfc3339_utc_now() if result.dev_manifest else None,
             )
             write(stamp, encode(previous))
@@ -372,6 +379,36 @@ def research_snapshot(root: Path) -> None:
                 f"macro/{sources['macro']['source']}",
                 snap_mod.extract_macro_archive_records(events),
             )
+
+    if "databento" in sources:
+        from production_market import publish_minutes
+
+        binding = hashlib.sha256(
+            encode(
+                [
+                    sources["databento"],
+                    cutoff,
+                    dev_transport.target_identity(),
+                    holdout_transport.target_identity(),
+                ]
+            )
+        ).hexdigest()
+        publish_minutes(
+            spec_path.parent,
+            ledger_dir,
+            state_dir,
+            license_for("databento"),
+            now_ns,
+            binding,
+            publish,
+        )
+        saved = state_dir / "equity-watermark.json"
+        if "databento" in watermarks:
+            write(saved, encode({"binding": binding, "time": watermarks["databento"]}))
+        elif saved.exists():
+            prior = decode(read(saved))
+            if prior["binding"] == binding:
+                watermarks["databento"] = prior["time"]
 
     write(
         watermarks_path,

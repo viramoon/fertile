@@ -10,9 +10,12 @@ import subprocess
 
 from host_config import check, decode, fields, private_dir, read, write
 from host_drive import folder_id, profile
+import production_market as market
 import production_restore as restore
 
-INDEXES = ("SPX", "XSP", "VIX", "VVIX", "RUT", "NDX")
+import production_references as references
+
+INDEXES = references.INDEXES
 START = {"value": "2020-01-01", "standard": "2016-01-01", "pro": "2012-06-01"}
 TOKEN = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 FOLDER = re.compile(r"[A-Za-z0-9_-]{10,160}")
@@ -60,7 +63,8 @@ RESEARCH_SNAPSHOT_DEFAULTS = dict(
     macro_cross_device=False,
     macro_hosted_colab=False,
 )
-DEFAULT = dict(LEGACY_DEFAULT, **RESEARCH_SNAPSHOT_DEFAULTS, **RESEARCH)
+OPTIONAL = dict(RESEARCH_SNAPSHOT_DEFAULTS, **references.DEFAULTS)
+DEFAULT = dict(LEGACY_DEFAULT, **OPTIONAL, **RESEARCH)
 CHANNELS = {
     "ib": {"ib-bars": "bars.1m", "ib-index": "ingest.rows"},
     "theta": {
@@ -71,6 +75,8 @@ CHANNELS = {
         "theta-index": "ingest.rows",
     },
 }
+
+DEFAULT.update(market.DEFAULTS)
 
 
 def encode(value):
@@ -83,7 +89,9 @@ def save(path, value):
 
 
 def remote_enabled(cfg):
-    return bool(cfg["archive_ib"] or cfg["archive_theta"] or cfg["macro_source"])
+    return bool(
+        cfg.get("databento") or cfg["archive_ib"] or cfg["archive_theta"] or cfg["macro_source"]
+    )
 
 
 def research_snapshot_enabled(cfg):
@@ -91,7 +99,7 @@ def research_snapshot_enabled(cfg):
 
 
 def _with_optional_defaults(values, *, allow_internal) -> dict:
-    merged = dict(RESEARCH_SNAPSHOT_DEFAULTS, **upgrade(values))
+    merged = dict(OPTIONAL, **upgrade(values))
     expected = set(DEFAULT)
     if allow_internal:
         expected |= {"key", "password"}
@@ -175,6 +183,7 @@ def _other_configured_folders(config, *, skip_research_dev_consumer: bool = Fals
 def upgrade(cfg):
     """Only the complete pre-research shape receives defaults. Never repair partial grants."""
     check(type(cfg) is dict, "production")
+    cfg = {**market.DEFAULTS, **cfg}
     return cfg if cfg.keys() & RESEARCH.keys() else {**cfg, **RESEARCH}
 
 
@@ -201,6 +210,7 @@ def validate(raw_cfg):
         check(cfg["password"] == cfg["legacy"]["remotes"]["history"]["password"], "snapshot")
     for k, value in DEFAULT.items():
         check(type(cfg[k]) is type(value), "production")
+    market.validate(cfg)
     for k in ("key", "password"):
         check(isinstance(cfg[k], str), "production")
     check(1 <= cfg["budget_gib"] <= 1048576, "storage")
@@ -215,11 +225,12 @@ def validate(raw_cfg):
     check(TOKEN.fullmatch(cfg["ib_license"]) and TOKEN.fullmatch(cfg["theta_license"]), "license")
     check(cfg["theta"] == "off" or cfg["theta"] in START, "license")
     names = cfg["indexes"]
-    check(all(symbol in INDEXES for symbol in names) and len(set(names)) == len(names), "license")
+    references.plan(cfg, {})
     check(
         cfg["ib"]
         or not (
             names
+            or cfg["ib_futures"]
             or cfg["vx"]
             or cfg["archive_ib"]
             or cfg["ib_cross_device"]
@@ -286,7 +297,7 @@ def current(config, *, collection_only=False) -> dict:
     return cfg
 
 
-def summary(config):
+def summary(config) -> dict:
     cfg = current(config)
     # Never return folder identifiers, storage paths, or key material.
     return dict(
@@ -306,8 +317,11 @@ def summary(config):
 def prepare(config, raw_values, *, uploaded=None):
     old = current(config)
     values = _with_optional_defaults(raw_values, allow_internal=False)
+    for key in market.DEFAULTS:
+        if key not in raw_values:
+            values[key] = old[key]
     # Older consoles omit the entire snapshot section on unrelated edits.
-    for field in RESEARCH_SNAPSHOT_DEFAULTS:
+    for field in OPTIONAL:
         if field not in raw_values:
             values[field] = old[field]
     cfg: dict = dict(values, key=old["key"], password=old["password"])
@@ -329,6 +343,10 @@ def prepare(config, raw_values, *, uploaded=None):
             cfg[key] = folder(cfg[key])
     if uploaded is not None:
         restore.import_history(cfg, uploaded, CHANNELS, REMOTE, product)
+    if cfg["databento"] or old["references_only"]:
+        cfg["references_only"] = True
+    if cfg["databento"] and cfg["eq_live"]:
+        check(market.live_symbols(market.definitions(cfg["eq_definitions"])), "market_range")
     fresh = remote_enabled(cfg) and not cfg["key"]
     if fresh:
         check_folders(cfg)
@@ -408,9 +426,18 @@ def drive_profile(config, cfg):
     return result
 
 
+def check_snapshot_consumer(config, cfg):
+    """Match the v4 consumer even when its read-only target was saved first."""
+    dispatcher = config.directory / "research-dispatcher-rclone.conf"
+    if cfg.get("research_dev") and os.path.lexists(dispatcher):
+        consumer = _rclone_section_folders(read(dispatcher)).get("research-dev")
+        check(consumer == f"root_folder_id = {cfg['research_dev']}".encode(), "drive_folder")
+
+
 def research_drive_profile(config, cfg):
     """Build plain Drive remotes for dev and holdout snapshots without crypt or history keys."""
     check_research_folders(cfg)
+    check_snapshot_consumer(config, cfg)
     raw = profile(read(config.directory / "setup-rclone.conf").decode(), "setup")
     check(b"scope = drive.readonly" not in raw, "drive_config")
     base_used = {folder_id(raw)}
@@ -464,7 +491,7 @@ def materialize(config, raw_cfg, *, with_research=True):
     else:
         drive.unlink(missing_ok=True)
     budget = cfg["budget_gib"] * GIB
-    has_history = cfg["archive_ib"] or cfg["archive_theta"]
+    has_history = cfg["archive_ib"] or cfg["archive_theta"] or cfg["databento"]
     macro_budget = budget if not has_history else budget // 8 if cfg["macro_source"] else 0
     base = dict(catalog_key=cfg["key"], storage=dict(rclone_config=str(drive), timeout_seconds=120))
     if has_history:
@@ -480,6 +507,9 @@ def materialize(config, raw_cfg, *, with_research=True):
                     version="v1",
                     basis="split_adjusted" if channel == "bars.1m" else "native",
                 )
+        if cfg["databento"]:
+            for alias in market.selected(cfg):
+                series[alias] = dict(**REMOTE, **market.series(cfg, alias))
         retention = {}
         if "legacy" in cfg:
             binding = cfg["legacy"]
@@ -501,6 +531,7 @@ def materialize(config, raw_cfg, *, with_research=True):
         )
     else:
         history.unlink(missing_ok=True)
+    market.materialize(cfg, private, config.directory / "databento-key", save)
     macro_expires_ns = str(4_102_444_800 * 10**9)
     if cfg["macro_source"]:
         until = (date.fromisoformat(cfg["macro_until"]) + timedelta(days=1) - date(1970, 1, 1)).days
@@ -551,7 +582,17 @@ def materialize(config, raw_cfg, *, with_research=True):
     if research_snapshot_enabled(cfg):
         save(research_conf, research_drive_profile(config, cfg))
         sources = {}
-        if cfg["ib"] and cfg["ib_cross_device"]:
+        if cfg["databento"] and cfg["eq_cross_device"]:
+            sources["databento"] = dict(
+                license_id=cfg["databento_license"],
+                cross_device=True,
+                hosted_colab=cfg["eq_hosted_colab"],
+                display_allowed=True,
+                derive_allowed=True,
+                expires_at_ns=str(4_102_444_800 * 10**9),
+            )
+
+        if cfg["ib"] and cfg["ib_cross_device"] and not cfg["references_only"]:
             sources["ibkr"] = dict(
                 license_id=cfg["ib_license"],
                 cross_device=cfg["ib_cross_device"],
@@ -613,10 +654,8 @@ def radar(cfg, ib, theta, contracts):
 
     settings = {}
     if ib and cfg["ib"]:
-        refs = {k: "2007-01-03" for k in cfg["indexes"]}
-        if cfg["vx"]:
-            refs.update(contracts)
-        settings["core"] = list(refs)
+        settings["core"], refs = references.plan(cfg, contracts)
+        settings["budget"] = dict(lines=cfg["ib_lines"], reserve=cfg["ib_reserve"])
         settings["ib"] = dict(
             client_id=96,
             access=access("ib"),
