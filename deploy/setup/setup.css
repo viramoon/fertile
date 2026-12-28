@@ -75,3 +75,6 @@ input:is([type=checkbox],[type=radio]){accent-color:var(--green);width:17px;heig
 #collection details{margin-bottom:14px;color:#47615a;font-size:14px}
 #collection summary{cursor:pointer}
 @media(max-width:540px){nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px 10px}.indices{grid-template-columns:1fr 1fr}}
+#collection p,#marketResult{overflow-wrap:anywhere}
+#collection pre{white-space:pre-wrap}
+#collection textarea{display:block;width:100%;max-width:100%;margin-top:6px;border:1px solid #c4d4ce;border-radius:7px;padding:10px 12px;color:#223f35;background:#fcfdfd;resize:vertical}

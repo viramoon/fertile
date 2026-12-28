@@ -58,19 +58,48 @@
 <label>登录密码<input type="password" name="password" autocomplete="new-password" required></label></div>
 <button class="primary">保存 IBKR 凭据</button>
 </form></div>
+<div class="row" id="eqConnection" hidden><div><h2>Databento <span id="eqKey" class="state"></span></h2>
+<p>只保存 API Key。产品、名录与独立启停在「采集与存储」设置。</p></div>
+<form id="eqForm" method="post" autocomplete="off"><label>API Key<input type="password" name="key" minlength="8" required autocomplete="new-password"></label><button class="primary">保存或更换密钥</button></form></div>
 <div class="row"><div><h2>ThetaData <span id="theta" class="state"></span></h2>
 <p>供本机 Theta Terminal 使用。已启用采集时，更新后自动重启受管 Terminal。页面不会显示已保存的密钥。</p></div>
 <form id="thetaForm" method="post" autocomplete="off"><label>API Key<input type="password" name="key" autocomplete="new-password" required></label><button class="primary">保存 API Key</button></form></div>
 </section>
 <section id="collection" class="panel" hidden>
+<div class="row"><div><h2>按标的核对行情</h2><p id="sourceStates"></p>
+<small>只查本机账本，查询不会开户、换源或修改订阅。日期按纽约时间，最长 367 天。连接与实际收数分开核对。</small></div>
+<form id="marketQuery" method="post" autocomplete="off">
+<label>标的<input name="symbol" value="AAPL" maxlength="24" required></label>
+<label>类别<select name="asset"><option value="equity">股票、ETF 及关联期权</option><option value="option">期权根</option><option value="reference">参考合约</option></select></label>
+<label>用途<select name="use"><option value="history">历史</option><option value="live">实时</option><option value="snapshot">研究快照</option><option value="replay">回放</option></select></label>
+<label>开始<input type="date" name="start" required></label><label>结束<input type="date" name="end" required></label>
+<button class="primary">核对缺口</button><button type="button" id="sourceKeys">配置连接凭据</button>
+<div id="marketResult" aria-live="polite"></div></form></div>
 <form id="collectForm" method="post" autocomplete="off">
+<div class="row"><div><h2>美股与 ETF</h2>
+<p>EQUS.MINI 供盘中和日内回放。EQUS.SUMMARY 的综合量按 T+1 发布。只有已确认的免计量历史请求且估价为零才可下载。两种产品不互补。</p>
+<p>使用经审核的时点名录。每行填写 symbol,venue,asset,since,until,available_ns,version。资产为 stock 或 etf，日期为 YYYY-MM-DD，未到期可留空 until。不得用今天的成分反推过去。</p></div>
+<div><label class="check"><input type="checkbox" name="databento">启用 Databento</label>
+<label>许可标识<input name="databento_license" required maxlength="64"></label>
+<label class="check"><input type="checkbox" name="eq_mini">允许 MINI 分钟线</label>
+<label class="check"><input type="checkbox" name="eq_summary">允许 SUMMARY 分钟线</label>
+<label class="check"><input type="checkbox" name="eq_daily">允许 SUMMARY 日线</label>
+<label class="check"><input type="checkbox" name="eq_live">订阅 MINI 实时分钟线</label>
+<label class="check"><input type="checkbox" name="eq_l1">另行授权 MINI 实时一档 mbp-1</label>
+<label>历史起点（仅实时时留空）<input type="date" name="eq_start" min="2018-01-01"></label>
+<label class="check"><input type="checkbox" name="eq_unmetered">已核对历史授权、免计量范围与费用限制</label>
+<label>已批准名录 CSV<textarea name="eq_definitions" rows="4" maxlength="32768"></textarea></label>
+<label class="check"><input type="checkbox" name="eq_archive">允许本机记录、显示、非展示计算及个人 Drive 双副本加密归档</label>
+<label class="check"><input type="checkbox" name="eq_cross_device">另行允许跨机发布已核验的分钟研究快照</label>
+<label class="check"><input type="checkbox" name="eq_hosted_colab">另行允许托管计算</label>
+</div></div>
 <div class="notice" id="collectHelp">只启用已获准的用途。保存后将自动连接相应数据源，申请或购买订阅仍须在供应商处完成。</div>
-<div class="row"><div><h2>全市场行情</h2>
-<p>使用只读 Gateway 和 Nasdaq Trader 名录。每天更新股票、ETF 和上市状态，先满足实时请求，再回补可用的分钟数据。</p>
+<div class="row"><div><h2>IBKR 参考行情</h2>
+<p>三源版通过只读 Gateway 接收指定合约。换源前版本仍使用原有股票名录，不支持扩展清单。</p>
 <p>首次登录时请留意手机验证。需要暂停或重试时，前往「策略执行」中的只读 Gateway。</p></div>
-<div><label class="check"><input type="checkbox" name="ib">启用 IBKR 美股全市场采集</label>
-<small>已获 Network A、B、C 的相应显示、记录、名录和非展示计算许可。历史范围与可用行情以券商返回为准。</small>
-<fieldset class="indices"><legend>另有许可的指数</legend>
+<div><label class="check"><input type="checkbox" name="ib">启用 IBKR 只读行情采集</label>
+<small>请确认所选产品的显示、记录、名录和非展示计算许可。历史范围与可用行情以券商返回为准。</small>
+<fieldset class="indices"><legend>另有许可的参考品种</legend>
 <label><input type="checkbox" name="indexes" value="SPX"> SPX</label>
 <label><input type="checkbox" name="indexes" value="XSP"> XSP</label>
 <label><input type="checkbox" name="indexes" value="VIX"> VIX</label>
@@ -109,7 +138,7 @@
 <p id="historySaved" hidden>已绑定两个历史目录。关闭归档会保留远端数据和密钥。</p>
 </div></div>
 <div class="row"><div><h2>Drive 研究任务与 Colab</h2>
-<p>只从 research-in 接收新任务。正股和指数由 IBKR 补齐，期权历史只用 ThetaData。宏观资料单独维护。</p>
+<p>此处为旧版任务兼容配置。三源版本的股票数据只走 Databento，期权只走 ThetaData。宏观资料单独维护。</p>
 <p>至少为一个行情源启用双副本归档。研究使用独立明文数据池，核验所需分区后才能启动 Colab。当前版本缺少协调器时保持等待。</p></div>
 <div><label class="check"><input name="drive_colab_enabled" type="checkbox">在本机独占监听并调度研究任务</label>
 <fieldset id="researchSettings" hidden disabled>
@@ -136,8 +165,8 @@
 <label>独立留出目录（holdout）<input name="research_holdout" placeholder="另一个物理隔离文件夹链接或 ID"></label></div>
 <p id="researchSaved" hidden>已绑定物理隔离的 dev 与 holdout 研究目录。关闭快照会保留已发布分区。</p>
 <fieldset class="permissions"><legend>按数据源授权跨机研究与托管 Colab</legend>
-<label class="check"><input name="ib_cross_device" type="checkbox">IBKR 允许跨机 24h 研究节点</label>
-<label class="check"><input name="ib_hosted_colab" type="checkbox">IBKR 允许托管 Colab GPU 按需拉取 dev</label>
+<label class="check"><input name="ib_cross_device" type="checkbox">IBKR 旧股票版跨机许可（新参考清单不导出）</label>
+<label class="check"><input name="ib_hosted_colab" type="checkbox">IBKR 旧股票版托管许可（新参考清单不导出）</label>
 <label class="check"><input name="theta_cross_device" type="checkbox">ThetaData 允许跨机 24h 研究节点</label>
 <label class="check"><input name="theta_hosted_colab" type="checkbox">ThetaData 允许托管 Colab GPU 按需拉取 dev</label>
 <label class="check"><input name="macro_cross_device" type="checkbox">宏观事件允许跨机 24h 研究节点</label>

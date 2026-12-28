@@ -60,6 +60,7 @@ AUDITED = frozenset(
         "remove-credential",
         "drive",
         "library",
+        "databento",
         "backup",
         "restore",
         "strategy-source",
@@ -232,6 +233,13 @@ class Console:
 
     def apply(self, action, args, session):
         s = self.strategy
+        if action == "market-availability":
+            from production_market import availability
+
+            fields(args, "symbol", "start", "end", "asset", "use")
+            if self.production is None:
+                raise Refused("production")
+            return {"availability": availability(self.production, **args)}
         if action == "status":
             fields(args)
         elif action == "remove-credential":
@@ -328,7 +336,7 @@ class Console:
             s.start(args["auto"])
         else:
             check(not s.children, "busy")
-            if action in ("ibkr", "theta"):
+            if action in ("ibkr", "theta", "databento"):
                 fields(args, "value")
                 self.save({action: args["value"]})
             elif action == "production":
@@ -385,6 +393,7 @@ class Console:
                             "ticket": ticket,
                             "mode": values.get("ibkr", {}).get("mode"),
                             "theta": "theta" in values,
+                            "databento": "databento" in values,
                             "production": "production" in values,
                         }
                     }

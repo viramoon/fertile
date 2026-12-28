@@ -26,6 +26,9 @@ const errors = {
   account: "请核对唯一账号和账户类型。Paper 使用 DU 加数字，Live 使用 U 加数字。",
   duplicate_channel_login: "Paper 与 Live 必须使用不同的 IBKR 用户名。",
   stop_new_orders: "全局停单中。请先核查待处理委托、持仓及停单记录。",
+  databento:"请核对 Databento API Key 格式。",
+  market_grant:"请核对产品、个人双副本许可和两个历史目录。启用历史还需起始日和免计量许可。",
+  market_range:"请核对名录代码、有效日期、可用时间和标的范围。实时订阅须有当前有效的标的。",
   theta: "请核对 ThetaData API Key 格式。",
   busy: "有其他操作进行中，或策略尚未停止。请先检查当前状态。",
   plan: "无法核验计划，请先同步策略并检查 v2 绑定及历史回测记录。",
@@ -75,6 +78,8 @@ function lock() {
   for(const id of ["target","planDigest","risk"]) text(id,"");
   $("login").hidden=false;
   $("logout").hidden=$("console").hidden=true;
+  $("marketResult").replaceChildren();
+  text("sourceStates","");
   updateFenceFields();
   text("fenceReport","");
   text("channelBindings","");
@@ -89,7 +94,16 @@ function lock() {
 function renderCollection(s) {
   const cfg=s.production;
   $("collectionTab").hidden=!cfg;
+  $("eqConnection").hidden=!cfg;
   if(!cfg) return;
+  const today=new Intl.DateTimeFormat("sv-SE",{timeZone:"America/New_York"}).format(new Date());
+  for(const input of $("marketQuery").querySelectorAll('input[type=date]')) if(!input.value) input.value=today;
+  text("eqKey",s.databento?"凭据已保存":"未配置");
+  const states={unconfigured:"未启动",offline:"离线",running:"进程运行",starting:"启动中",version:"版本未支持",
+    retrying:"重试中",recovering:"恢复中",waiting:"等待",scope_changed:"原名录超出范围，已阻断",attention:"需检查"};
+  text("sourceStates",[["Databento","databento",cfg.databento,s.databento],["ThetaData","theta",cfg.theta!=="off",s.theta],
+    ["IBKR","ib",cfg.ib,s.ibkr]].map(([label,key,enabled,saved])=>label+" · "+(saved?"已保存":"无凭据")+" · "+
+      (enabled?"已启用":"已关闭")+" · "+(states[cfg.source_states?.[key]]||"待核对")).join("；"));
   const form=$("collectForm");
   form.querySelector('button').disabled=!!(s.orders || s.signals || cfg.invalid || cfg.manual);
   if(cfg.manual) {
@@ -101,6 +115,7 @@ function renderCollection(s) {
     return;
   }
   if(form.dataset.revision===s.revision) return;
+  $("marketResult").replaceChildren();
   form.dataset.revision=s.revision;
   form.reset(); // Clear pasted paths and folder links on each acknowledged change.
   for(const input of form.elements) {
@@ -141,18 +156,20 @@ $("collectForm").onsubmit=event=>{
       "macro_cross_device","macro_hosted_colab","drive_colab_enabled","approved_research_data"]) value[key]=data.has(key);
     for(const key of ["research_in","research_data","research_out","colab_account_sha256","colab_env"]) value[key]=(value[key] || "").trim();
     if(value.drive_colab_enabled && !(value.archive_ib||value.archive_theta)) throw new Error("research_grant");
+    for(const key of ["databento","eq_archive","eq_mini","eq_summary","eq_daily","eq_live","eq_l1","eq_unmetered","eq_cross_device","eq_hosted_colab"]) value[key]=data.has(key);
+    value.references_only=true;
     value.budget_gib=Number(value.budget_gib);
     value.indexes=data.getAll("indexes");
     value.cache=value.location==="mount"?value.cache.trim():value.location;
     delete value.location;
-    if((value.archive_ib||value.archive_theta||value.macro_source||value.research_snapshot)&&!state.drive) throw new Error("drive_config");
+    if((value.databento||value.archive_ib||value.archive_theta||value.macro_source||value.research_snapshot)&&!state.drive) throw new Error("drive_config");
     const history=$("legacyHistory").files[0], remotes=$("legacyRemotes").files[0];
     if(history||remotes) {
       if(!history||!remotes||history.size+remotes.size>60000) throw new Error("snapshot");
       const restore={history:await history.text(), remotes:await remotes.text()};
       await request("production",{value,restore});
     } else await request("production",{value});
-    return value.archive_ib||value.archive_theta||value.macro_source?
+    return value.databento||value.archive_ib||value.archive_theta||value.macro_source?
       "设置已保存。请在备份与恢复中创建加密快照，保管归档密钥。":"已保存，后台将自动应用新的采集设置。";
   });
 };
@@ -220,7 +237,7 @@ function render(s) {
   text("strategyInfo", errors[s.failure] || (s.source==="ib" ?
     "启动前确认只读行情网关已登录，行情权限和订阅齐备。启用信号不会提交委托。" :
     "默认使用回放行情，无法下单。先保存 IBKR 账户，再为策略启用只读 IB 行情。"));
-  for(const id of ["broker","thetaForm","connect","restore","backup","selectPlan","libraryForm"]) {
+  for(const id of ["broker","thetaForm","eqForm","connect","restore","backup","selectPlan","libraryForm"]) {
     $(id).querySelector("button").disabled=running;
   }
   $("reload").disabled=!s.drive || running;
@@ -335,6 +352,30 @@ submit("connect",async data=>{
   panel("history");
   return "已连接配置盘，已读取可用快照";
 });
+submit("eqForm",async data=>{
+  await request("databento",{value:data.get("key")});
+  return "凭据已保存。请在采集与存储中核对许可、进程和实际收数。";
+});
+click("sourceKeys",async()=>panel("connections"));
+$("marketQuery").onsubmit=event=>{
+  event.preventDefault();
+  const query=Object.fromEntries(new FormData(event.currentTarget));
+  query.symbol=query.symbol.trim().toUpperCase();
+  $("marketResult").replaceChildren();
+  run(async()=>{
+    const response=await request("market-availability",query);
+    const reasons={unsupported:"不支持该用途",unconfigured:"未配置凭据",not_entitled:"未授权或未启用产品",outside_scope:"未选择该范围",
+      unpublished:"尚未发布",version:"当前版本未接入",scope_changed:"原名录超出许可范围",offline:"采集服务离线",
+      published:"已有开发区发布记录，未证明全区间齐备",no_ledger:"暂无收数记录",missing:"区间缺失或不完整",observed:"已有收数证据，未证明全区间齐备",
+      observed_only:"仅有历史证据，实时新鲜度未确认",no_trade:"已确认无成交",unknown:"暂时无法核对"};
+    $("marketResult").replaceChildren(...response.availability.map(item=>{
+      const row=document.createElement("p");
+      row.textContent=query.symbol+" · "+item.kind+" · "+item.source+" · "+reasons[item.reason]+
+        (item.latest?" · 最近数据日 "+item.latest:"")+(item.reason==="unconfigured"?" · 需 "+item.credential:"");
+      return row;
+    }));
+  });
+};
 submit("broker",async data=>{
   if(data.get("mode")==="live" && !confirm("将保存 Live 账户凭据。行情网关保持只读，不会发出委托。"))return;
   await request("ibkr",{value:Object.fromEntries(data)});
@@ -351,7 +392,7 @@ submit("backup",async data=>{
 submit("restore",async data=>{
   const args=Object.fromEntries(data);
   const {preview}=await request("preview",args);
-  const items=[preview.mode && "IBKR "+preview.mode.toUpperCase(),preview.theta && "ThetaData API Key",preview.production && "采集设置和历史归档密钥"].filter(Boolean);
+  const items=[preview.mode && "IBKR "+preview.mode.toUpperCase(),preview.theta && "ThetaData API Key",preview.databento && "Databento API Key",preview.production && "采集设置和历史归档密钥"].filter(Boolean);
   if(!confirm("即将从 "+args.name+" 覆盖本机的 "+items.join("、")+"。请确认已备份本机旧值。不会恢复委托授权。")) return;
   await request("restore",{...args,ticket:preview.ticket});
   return "已恢复选定凭据，策略和委托保持关闭";
