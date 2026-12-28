@@ -65,7 +65,7 @@ jobs:
           name: fertile-candidate
           path: ${{ runner.temp }}/output/candidate
           digest-mismatch: error
-      - name: 在离线 Ubuntu 24.04 访客中连续压测 4 小时，回放 48 小时合成业务
+      - name: 在离线 Ubuntu 24.04 访客中连续压测 4 小时，以 60 倍速回放 10 天合成行情
         run: bash scripts/observe_candidate.sh "$RUNNER_TEMP/output/candidate" "$RUNNER_TEMP/observation"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

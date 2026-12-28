@@ -56,7 +56,7 @@ class Observation(unittest.TestCase):
         return {
             "stress": self.proofs[sequence].copy(),
             "batch_ms": [
-                i * 5000 + 2501 for i in range((sequence - 1) * 12, sequence * 12)
+                i * 1000 + 101 for i in range((sequence - 1) * 60, sequence * 60)
             ]
             if 0 < sequence <= 240
             else [],
@@ -106,10 +106,10 @@ class Observation(unittest.TestCase):
         self.assertTrue(result["completed_4h"])
         self.assertNotIn("completed_24h", result)
         self.assertEqual(result["seconds"], 14400)
-        self.assertEqual(result["stress"]["speedup"], 12)
-        self.assertEqual(result["stress"]["simulated_seconds"], 48 * 3600)
-        self.assertEqual(result["stress"]["minutes"], 2880)
-        self.assertEqual(result["stress"]["events"], 172800)
+        self.assertEqual(result["stress"]["speedup"], 60)
+        self.assertEqual(result["stress"]["simulated_seconds"], 10 * 86400)
+        self.assertEqual(result["stress"]["minutes"], 14400)
+        self.assertEqual(result["stress"]["events"], 864000)
         self.assertEqual(result["platform"], UBUNTU)
         for key in ("github_run_id", "github_run_attempt"):
             source = self.metadata["release"]["build_source"]
@@ -292,9 +292,9 @@ class Observation(unittest.TestCase):
             {"batch_ms": [clock[0] - 2, *clock[1:]]},
             {"batch_ms": [*clock[:-1], 420000]},
             {"stress": proof | {"events": proof["events"] - 1}},
-            {"stress": proof | {"minutes": 83}},
-            {"stress": proof | {"speedup": 24}},
-            {"stress": proof | {"simulated_seconds": 172800}},
+            {"stress": proof | {"minutes": 419}},
+            {"stress": proof | {"speedup": 12}},
+            {"stress": proof | {"simulated_seconds": 864000}},
             {"stress": proof | {"digest": "f" * 64}},
             {"stress": self.sample(6)["stress"]},
         ):
@@ -311,7 +311,7 @@ class Observation(unittest.TestCase):
         self.end += timedelta(minutes=1)
         self.write(rows)
         self.assertEqual(self.verify()["stress"], rows[240]["stress"])
-        rows[-1]["batch_ms"] = [14402500]
+        rows[-1]["batch_ms"] = [14400100]
         self.write(rows)
         with self.assertRaises(ValueError):
             self.verify()
@@ -376,29 +376,47 @@ class Observation(unittest.TestCase):
             tick=quote,
         )
 
-        def run():
+        def run(completed_ms=101):
             output = StringIO()
             with (
-                patch.object(stress, "EVENTS", 720),
+                patch.object(stress, "EVENTS", 3600),
                 patch.object(stress, "time") as clock,
                 patch.object(sys, "stdin", StringIO("0\n")),
                 redirect_stdout(output),
             ):
                 clock.monotonic_ns.side_effect = [
                     ns
-                    for i in range(12)
-                    for ns in (5 * i * 10**9, (5000 * i + 2501) * 10**6)
+                    for i in range(60)
+                    for ns in (i * 10**9, (1000 * i + completed_ms) * 10**6)
                 ]
                 stress.stream(fixture, self.bound)
+                self.assertEqual(clock.sleep.call_count, 60)
+                for call in clock.sleep.call_args_list:
+                    self.assertEqual(call.args, (0.1,))
             return output.getvalue().splitlines()
 
         drift = 0
         ready, line = run()
         self.assertEqual(ready, "ready")
-        self.assertEqual(engine.strategy.count, 720)
+        self.assertEqual(engine.strategy.count, 3600)
         self.assertTrue(engine.closed and engine.finished)
         row = self.sample(1)
         self.assertEqual(json.loads(line), [row["stress"], row["batch_ms"]])
+        for ms in (100, 700, 999):
+            with self.subTest(completed_ms=ms):
+                proof, times = json.loads(run(ms)[1])
+                self.assertEqual(times, [i * 1000 + ms for i in range(60)])
+                stress.validate(
+                    row | {"stress": proof, "batch_ms": times},
+                    self.sample(0),
+                    self.bound,
+                )
+        for ms in (99, 1000):
+            with (
+                self.subTest(completed_ms=ms),
+                self.assertRaisesRegex(ValueError, "fell behind"),
+            ):
+                run(ms)
         drift = 1
         with self.assertRaisesRegex(ValueError, "out-of-order"):
             run()
