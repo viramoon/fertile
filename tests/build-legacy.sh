@@ -6,14 +6,25 @@ cd -- "$(dirname -- "$0")/.."
 repo=$PWD
 sha=953f5032a37ac2c108bd0d21737a8b66312855e4
 [[ $(git rev-parse 'v1.0.0^{commit}') == "$sha" ]]
+base=$(mktemp -d)
+trap 'rm -rf -- "$base"' EXIT
+old=$(git rev-parse "$sha:finance")
+mkdir "$base/inputs"
+git -C finance archive "$old" toolchain.env uv.lock pyproject.toml scripts/build.sh | tar -x -C "$base/inputs"
+cmp "$base/inputs/toolchain.env" finance/toolchain.env
+python3 -I -B tests/legacy_runtime.py "$base/inputs" finance
+[[ $(git -C finance rev-parse "$old:vendor/nautilus_trader") == "$(git -C finance rev-parse HEAD:vendor/nautilus_trader)" ]]
+if [[ $# == 1 && $1 == --check-inputs ]]; then
+  echo 'Verified v1.0.0 build inputs and locked dependencies'
+  exit 0
+fi
 wheel=$1
 output=$2
-[[ $wheel == /* && $output == /* && ! -e $output ]]
+manifest=$3
+[[ $wheel == /* && $output == /* && ! -e $output && $manifest == /* && -f $manifest ]]
 (cd "$wheel"; sha256sum --check SHA256SUMS)
 # shellcheck source=/dev/null
 source "$FERTILE_ROOT/env.sh"
-base=$(mktemp -d)
-trap 'rm -rf -- "$base"' EXIT
 git clone --quiet --no-hardlinks --no-checkout "$repo" "$base/source"
 git -C "$base/source" checkout --quiet --detach "$sha"
 cd "$base/source"
@@ -23,10 +34,7 @@ for child in finance web frontend; do
   rmdir "$child"
   ln -s "$repo/$child" "$child"
 done
-old=$(git rev-parse HEAD:finance)
-mkdir "$base/inputs"
-git -C finance archive "$old" toolchain.env uv.lock pyproject.toml scripts/build.sh | tar -x -C "$base/inputs"
-for file in toolchain.env uv.lock pyproject.toml; do cmp "$base/inputs/$file" "finance/$file"; done
+[[ $(git rev-parse HEAD:finance) == "$old" ]]
 export BUILD_MODE=release HIGH_PRECISION=true FERTILE_PROFILE=cloudbox
 export FERTILE_ROOT="$base/rehearsal" FINANCE_BUILD_ROOT="$base/finance"
 # shellcheck source=/dev/null
@@ -60,6 +68,8 @@ PY
 revisions=("$sha" "$old" "$(git rev-parse HEAD:web)" "$(git rev-parse HEAD:frontend)")
 python3 -B scripts/release-manifest.py create "$legacy" "${revisions[@]}" "$NAUTILUS_COMMIT" "$cached"/*.whl
 python3 -B scripts/release-manifest.py verify "$legacy" "${revisions[@]}"
-# The guest creates a fresh venv from the exact same offline dependencies.
-tar --zstd -cf "$output" -C "$legacy" bin static web finance fertile manifest.json
+# The guest receives only the list of wheels used by the old frozen runtime.
+python3 -I -B "$repo/tests/legacy_runtime.py" "$base/inputs" finance "$legacy" "$manifest" \
+  > "$base/legacy-wheels.json"
+tar --zstd -cf "$output" -C "$legacy" bin static web finance fertile manifest.json -C "$base" legacy-wheels.json
 sha256sum "$output"

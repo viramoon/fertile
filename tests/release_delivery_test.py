@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import socket
 import sqlite3
@@ -20,8 +21,8 @@ import threading
 import unittest
 from unittest.mock import patch
 
-REPO = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import admin_access as access
 import admin_host as host
@@ -30,7 +31,9 @@ import fertile_admin as cli
 import install_runtime as runtime
 import release_control as protocol
 import release_identity as identity
+import legacy_runtime as legacy
 
+REPO = Path(__file__).resolve().parents[1]
 REV = "a" * 40
 OLD = "b" * 40
 VERSION = "v1.0.0"
@@ -46,6 +49,145 @@ class Workspace(unittest.TestCase):
 
     def replace(self, module, **fields):
         self.stack.enter_context(patch.multiple(module, **fields))
+
+
+class LegacyWheels(Workspace):
+    def setUp(self):
+        super().setUp()
+        self.old = self.path / "old"
+        self.new = self.path / "new"
+        for directory in self.old, self.new:
+            directory.mkdir()
+        self.project = '[project]\nname="fertile-finance"\ndependencies=["nautilus-trader","a==1"]\n'
+        self.lock = """
+version=1
+[[package]]
+name="fertile-finance"
+version="0"
+dependencies=[{name="nautilus-trader"}, {name="a"}]
+[package.metadata]
+requires-dist=[{name="nautilus-trader"}, {name="a",specifier="==1"}]
+[[package]]
+name="nautilus-trader"
+version="2"
+[[package]]
+name="a"
+version="1"
+wheels=[{url="https://example.invalid/a.whl",hash="sha256:SUM"}]
+""".replace("SUM", hashlib.sha256(b"old").hexdigest())
+        self.write(self.old, self.project, self.lock)
+        self.expanded = (
+            self.lock.replace('name="a"}]', 'name="a"}, {name="new"}]').replace(
+                'specifier="==1"}]', 'specifier="==1"},{name="new",specifier="==2"}]'
+            )
+            + '[[package]]\nname="new"\nversion="2"\n'
+        )
+        self.write(
+            self.new, self.project.replace('"a==1"', '"a==1","new==2"'), self.expanded
+        )
+
+    @staticmethod
+    def write(directory, project, lock):
+        (directory / "pyproject.toml").write_text(project)
+        (directory / "uv.lock").write_text(lock)
+
+    def test_only_additive_application_requirements_can_share_the_wheel(self):
+        self.assertEqual(
+            legacy.compatible(self.old, self.old), legacy.compatible(self.old, self.new)
+        )
+        for bad in (
+            self.expanded.replace('version="1"', 'version="3"'),
+            self.expanded.replace('url="https:', 'url="http:'),
+            self.expanded.replace("sha256:", "sha256:f"),
+            self.expanded.replace(
+                'name="a",specifier="==1"', 'name="a",specifier=">=1"'
+            ),
+            self.expanded.replace(
+                'name="new",specifier="==2"', 'name="new",specifier=">=2"'
+            ),
+            self.expanded.replace("version=1", "version=2"),
+            self.expanded.replace('name="a"\nversion="1"', 'name="dropped"\nversion="1"'),
+            self.expanded + '[[package]]\nname="a"\nversion="1"\n',
+        ):
+            with self.subTest(case=bad), self.assertRaises(ValueError):
+                (self.new / "uv.lock").write_text(bad)
+                legacy.compatible(self.old, self.new)
+        for bad in (
+            self.project.replace("a==1", "a>=1"),
+            self.project + 'requires-python=">=4"\n',
+        ):
+            self.write(self.new, bad, self.lock)
+            with self.assertRaises(ValueError):
+                legacy.compatible(self.old, self.new)
+
+    def test_exact_frozen_runtime_and_guest_filter(self):
+        packages, direct = legacy.compatible(self.old, self.new)
+        runtime = {"nautilus-trader": "2", "a": "1"}
+        self.assertEqual(direct, runtime.keys())
+        native = {"wheel": "core.whl", "sha256": hashlib.sha256(b"core").hexdigest()}
+        wheelhouse = self.path / "wheelhouse"
+        wheelhouse.mkdir()
+        rows = []
+        for name, version, file, data in (
+            ("nautilus-trader", "2", "core.whl", b"core"),
+            ("a", "1", "a.whl", b"old"),
+            ("new", "2", "new.whl", b"extra"),
+        ):
+            (wheelhouse / file).write_bytes(data)
+            rows.append(
+                dict(
+                    group="venv",
+                    name=name,
+                    version=version,
+                    file=file,
+                    sha256=hashlib.sha256(data).hexdigest(),
+                )
+            )
+        expected = legacy.select(packages, runtime, native, rows)
+        self.assertEqual(set(expected), {"core.whl", "a.whl"})
+        # Use actual distribution metadata so the CLI must inspect the old venv.
+        release = self.path / "release"
+        site = release / "runtime/venv/lib/python3.12/site-packages"
+        site.mkdir(parents=True)
+        (release / "manifest.json").write_text(json.dumps({"nautilus": native}))
+        manifest = self.path / "bundle.json"
+        manifest.write_text(json.dumps({"wheelhouse": rows}))
+        command = [
+            sys.executable, "-IB", str(REPO / "tests/legacy_runtime.py"),
+            self.old, self.new, release, manifest,
+        ]
+        failed = subprocess.run(command, capture_output=True, text=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("incomplete frozen legacy runtime", failed.stderr)
+        for name, version in runtime.items():
+            record = site / f"{name}-{version}.dist-info"
+            record.mkdir()
+            (record / "METADATA").write_text(f"Name: {name}\nVersion: {version}\n")
+        self.assertEqual(json.loads(subprocess.check_output(command)), expected)
+        for bad in (
+            rows[:1],
+            rows + [rows[0]],
+            [dict(rows[0], sha256="0" * 64), *rows[1:]],
+            [rows[0], dict(rows[1], version="2")],
+            [rows[0], dict(rows[1], sha256="0" * 64)],
+            [rows[0], dict(rows[1], file="../a.whl")],
+        ):
+            with self.subTest(case=bad), self.assertRaises(ValueError):
+                legacy.select(packages, runtime, native, bad)
+        narrow = runpy.run_path(str(REPO / "tests/upgrade-drill.py"))["legacy_wheels"]
+        with self.assertRaises(ValueError):
+            narrow(wheelhouse, {**expected, "absent.whl": "0" * 64}, native)
+        with self.assertRaises(ValueError):
+            narrow(wheelhouse, {"a.whl": expected["a.whl"]}, native)
+        with self.assertRaises(ValueError):
+            narrow(
+                wheelhouse,
+                dict.fromkeys(expected, "0" * 64) | {"core.whl": native["sha256"]},
+                native,
+            )
+        self.assertTrue((wheelhouse / "new.whl").exists())
+        narrow(wheelhouse, expected, native)
+        self.assertEqual({p.name for p in wheelhouse.iterdir()}, set(expected))
 
 
 class ProductionAccess(Workspace):

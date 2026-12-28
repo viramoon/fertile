@@ -37,6 +37,7 @@ cat /audit/{upstream,security}.md
 python3 -I -B scripts/approved_wheels.py verify --directory /native
 python3 -B tests/release_delivery_test.py -v
 bash scripts/check-submodules.sh
+bash tests/build-legacy.sh --check-inputs
 bash scripts/contract-diff.sh --check-pins
 bash scripts/contract-diff.sh --check-integration-pins
 # Compile portable PostgreSQL against the same ABI as the services.
@@ -132,6 +133,7 @@ python3 -ISB tests/candidate_audit.py verify /audit
 mkdir "$HOME/standalone"
 tar --zstd -xf /output/candidate/nautilus-source.tar.zst -C "$HOME/standalone"
 FINANCE_BUILD_ROOT="$HOME/library-validation" bash "$HOME/standalone/scripts/rebuild-nautilus.sh" --check
-PATH="/opt/fertile-abi/bin:$PATH" bash tests/build-legacy.sh /native/nautilus-release /drill/legacy.tar.zst
+PATH="/opt/fertile-abi/bin:$PATH" bash tests/build-legacy.sh /native/nautilus-release \
+    /drill/legacy.tar.zst /output/candidate/manifest.json
 git diff --exit-code HEAD --ignore-submodules=none
 df -h /output

@@ -1,6 +1,7 @@
 """Exercise the old application and SQLx database in a disposable systemd guest."""
 
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,19 @@ def expect_failure(*command):
     return result
 
 
+def legacy_wheels(directory, expected, native):
+    """Filter only this guest's verified scratch copy. Never alter the candidate archive."""
+    found = {p.name: p for p in directory.glob("*.whl")}
+    if expected.get(native["wheel"]) != native["sha256"] or not expected.keys() <= found.keys():
+        raise ValueError("incomplete legacy wheel set")
+    for name, checksum in expected.items():
+        with found[name].open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != checksum:
+                raise ValueError(f"legacy wheel digest mismatch: {name}")
+    for name in found.keys() - expected.keys():
+        found[name].unlink()
+
+
 def prepare():
     # The legacy deployment receives its own interpreter, PostgreSQL and
     # environment. Only the dependency bytes, verified against its manifest,
@@ -42,6 +56,9 @@ def prepare():
     old.mkdir()
     run("tar", "--no-same-owner", "--zstd", "-xf", DRILL / "legacy.tar.zst", "-C", old)
     legacy = json.loads((old / "manifest.json").read_bytes())
+    selection = old / "legacy-wheels.json"
+    expected = json.loads(selection.read_bytes())
+    selection.unlink()
     bundle = json.loads((DRILL / "bundle.json").read_bytes())
     assert legacy["format"] == 1 and legacy["fertile"] == OLD
     assert legacy["nautilus"]["sha256"] == bundle["release"]["nautilus"]["sha256"]
@@ -50,6 +67,7 @@ def prepare():
     with TemporaryDirectory(dir=runtime.ROOT) as tmp:
         scratch = Path(tmp)
         unpack(sys.stdin.buffer, scratch, bundle["files"])
+        legacy_wheels(scratch / "wheelhouse/venv", expected, legacy["nautilus"])
         (scratch / "platform").rename(tools)
         runtime.install_environments(scratch, old, tools)
     # Use the original legacy env.sh and supervisor location, including after rollback.
