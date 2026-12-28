@@ -4,13 +4,11 @@
 
 fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部署在同一台 Linux 主机上。浏览器访问 web，web 经 HTTP 调用 finance。finance 将行情写入 Nautilus Parquet catalog，worker 从持久队列执行回测。PostgreSQL 保存 web 的 app 和 blog 数据。IBKR 受管行情网关保持只读。独立的 Paper 模拟委托和 Live 真实委托各自需要对应账户、网关和单独授权。
 
-[市场雷达](docs/configuration.md#市场雷达) 可选启用。从仪表盘进入 `/market/radar` 看盘前候选、IBKR 扫描榜单与底层覆盖、3 分钟异动、ThetaData 全期限大单与每日 OI、0DTE 和盘后漏报。无需账户可打开 `/market/radar?market=replay`，或用 `/market/radar?market=replay&view=scan` 直接试用扫描。IBKR OPRA 的两日接收时间轴和 0DTE 专注面板另见 `/options/interest?market=replay`。
+在受管生产机上，游客默认进入[公开看板](docs/configuration.md#生产游客看板)，只能查看持有者选择公开的匿名收益、公开研究内容、通用事件和博客。首次安装不公开账户或策略。系统、行情、回测、私人研究和交易配置需要管理会话。
 
-[期权热力图与采集核验](ops/option-history.md) 从仪表盘进入 `/options/heatmap`，按实际期权根、交易日、行权价与到期日查询。可用 `/options/heatmap?market=replay` 离线体验。受管补录默认关闭，实收、当日顺序和次日两种历史配对分别保留。
+持有者可在[市场雷达](docs/configuration.md#市场雷达)、[期权热力图](ops/option-history.md)和[分钟覆盖](ops/minute-coverage.md)查看获准的行情。生产采集按[三源分工](ops/market-sources.md)分别授权。股票与 ETF 使用 Databento，期权使用 ThetaData，IBKR 仅采集获准的参考合约和市场宽度。合成回放与真实接收分开核对，修改自选不改变采集范围。
 
-[Paper 分钟策略](ops/paper-trial.md#固定计划)支持固定版与角色模板。管理员可登记规范文档、核验回读、查看完整研究记录并导出绑定草稿。只允许本机批准的唯一目标进入执行。独立的[策略同步](docs/configuration.md#私有分钟策略同步)和[席位快照](docs/configuration.md#从私有快照准备席位)分别管理策略与市场覆盖。
-
-[分钟历史与空洞图](ops/minute-coverage.md) 支持从空库使用 IBKR 补录底层，以 ThetaData 获取期权分钟柱。用 `/market/coverage?market=replay` 查看合成缺口，按日期和分钟定位。
+[Paper 分钟策略](ops/paper-trial.md#固定计划)支持固定版与角色模板。管理员可登记规范文档、核验回读、查看研究记录并导出绑定草稿。旧 IB 股票分钟跟随已停用。交易前报价、[双通道与单账户授权](ops/host-setup.md#双通道与执行账本的许可核对)须另行确认。
 
 ## 普通服务器快速安装
 
@@ -20,9 +18,9 @@ fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部�
 sudo ./install.sh production
 ~~~
 
-保存终端显示一次的管理密钥。打开 [本机配置页](ops/host-setup.md) `http://127.0.0.1:8091/`，连接 Google Drive，配置 IBKR、ThetaData、许可和存储，或恢复加密快照。打开 `http://127.0.0.1:8090/settings/integrations` 查看自动采集、回补和归档状态。未接入账户时后台即可用。采集不会开启委托。
+保存终端仅显示一次的管理密钥。按[同站 HTTPS 设置](ops/host-setup.md#通过同站-https-操作)配置域名、证书和 `WEB_PUBLIC_ORIGIN`，登录后打开「接口设置 → 管理生产机」。在此绑定 Drive、选择行情源、核对许可与缺口或恢复加密快照。8091 只供本机维护。保存配置不会开启委托。
 
-新课题请先看[研究任务入口](docs/research-workflow.md#研究任务入口)。正式计算方向是 `research.v4` 的 Drive → Colab，锁定版尚无获准程序。`sudo ./install.sh research` 会安装并启动旧常驻服务，新课题不要执行。
+新课题按[研究任务入口](docs/research-workflow.md#研究任务入口)通过 Drive 投递 `research.v4` 计划。在[研究调度](docs/managed-research.md)预检配置，按[计算准入](docs/research-acceptance.md#v4-列计算准入与复核)分别核对程序、输入、预算、许可和计算回执。`sudo ./install.sh research` 用于维护旧常驻服务，新课题不要执行。
 
 默认只使用受信任的稳定签名包。Git 标签和候选不能作为正式安装包。安装可重复执行，保留配置和进度。见[发布条件、升级与回滚](deploy/installation.md)及[旧实例维护](deploy/research-service.md)。
 
