@@ -12,6 +12,28 @@ sudo ./install.sh production
 
 两种角色都支持 `sudo fertile status --json`、`sudo fertile doctor`、启停、升级和回滚。同角色重复安装保留配置及进度，角色冲突会拒绝。安装失败先检查网络和磁盘，再用原命令重试。
 
+## 选择生产机访问方式
+
+首次运行 `sudo ./install.sh production` 时，交互终端询问一次，回车选仅本机。下面三个参数互斥，均可跳过询问，适用于签名包和指定提交的源码安装。无人值守及 `--dry-run` 不提问。省略选项时新机仅本机可用，重装或升级保留已有入口。预演只展示计划并做预检，不申请证书。
+
+| 安装命令 | 使用条件和结果 |
+| --- | --- |
+| `sudo ./install.sh production --local-only` | 不需要域名，先通过本机 8091 初始化和采集。 |
+| `sudo ./install.sh production --domain dashboard.example.com` | 先把公网 DNS 的 A 和所有 AAAA 记录指向本机或对应 NAT，放行并转发 TCP 80/443。安装器检查解析、端口和现有 Caddy，使用系统软件包自动签发、续期并将 HTTP 重定向至 HTTPS。 |
+| `sudo ./install.sh production --public-origin https://dashboard.example.com` | 复用 [已有反代](linux-server.md#5-可选-https-反代与公网验证) 或隧道。可用带匹配受信证书的 IP 和非默认端口。域名无需直接解析到本机。只填浏览器来源，不能附带路径、凭据或查询。 |
+
+装好后可以单独切换，先用 `--dry-run` 查看实际 Web 上游。以下命令按需任选一个。
+
+```bash
+sudo fertile access --domain dashboard.example.com
+sudo fertile access --public-origin https://dashboard.example.com:8443
+sudo fertile access --local-only
+```
+
+来源写入实例的 `config/runtime.env`。变更时只重启 Web，浏览器需重新登录，无需重编译或轮换 Token，采集和账本保留。自动模式在空白机屏蔽软件包默认的 `caddy.service`，使用独立的 `fertile-https.service`、`/usr/local/lib/fertile/state/Caddyfile` 和持久证书目录 `/var/lib/fertile-https`。不要手改受管站点。切回本机时会关闭受管代理并删除公开来源。已有网关或隧道仍由持有者负责，务必自行撤掉公网转发。
+
+入口验证使用系统信任库，检查首页、游客权限和未登录的管理页，不携带 Token。若提示本机已就绪而入口未就绪，先用本机 8091 维护。检查 `sudo fertile doctor`、`systemctl status fertile-https.service`、域名解析、证书链、80/443、出口及回环 NAT。服务器也须能访问填写的 HTTPS 网址。验证失败会尝试恢复原来源和受管站点，修复后重试 `sudo fertile access` 对应选项。已有站点请按手册手动接入，避免抢占端口。最后用浏览器按[同站登录步骤](../ops/host-setup.md#通过同站-https-操作)确认保存、回读和退出。
+
 ## 发布状态与最低条件
 
 源码版本见 [VERSION](../VERSION)。`v1.0.0` 的标签和旧清单保持原样，未提供签名的 GitHub Release。候选以完整提交、验收运行、release_id 及摘要识别。本文中 `TAG` 仅指已正式发布、获准部署的签名版本。仅有标签、版本号或候选时，默认安装安全停止。可对照下文选择已审核且已推送的源码，或在隔离主机上演练独立签名的候选。

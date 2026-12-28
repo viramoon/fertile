@@ -23,6 +23,7 @@ from unittest.mock import patch
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 
+import admin_access as access
 import admin_host as host
 import admin_transaction as trx
 import fertile_admin as cli
@@ -45,6 +46,231 @@ class Workspace(unittest.TestCase):
 
     def replace(self, module, **fields):
         self.stack.enter_context(patch.multiple(module, **fields))
+
+
+class ProductionAccess(Workspace):
+    def setUp(self):
+        super().setUp()
+        self.replace(host, ROOT=self.path)
+        self.replace(access, SITE=self.path / "Caddyfile", UNIT=self.path / "service")
+        self.config = self.path / "config/runtime.env"
+        self.config.parent.mkdir(mode=0o750)
+        self.config.write_text("# retained\nWEB_PORT=9182\n")
+        self.config.chmod(0o600)
+        self.replace(runtime, CONFIG=self.config)
+
+    def choose(self, *options, installed=False):
+        args = cli.parser().parse_args(["install", "production", *options])
+        return access.select(args, installed)
+
+    def test_fresh_caddy_and_repeat_without_reinstall(self):
+        binary = self.path / "caddy"
+        self.replace(access, BINARY=binary)
+
+        def atomic(path, data):
+            path.write_bytes(data)
+
+        with (
+            patch.object(host, "atomic", atomic),
+            patch.object(
+                host, "install_dependencies", side_effect=lambda _: binary.touch()
+            ) as install,
+            patch.object(trx, "systemctl") as system,
+            patch.object(subprocess, "run") as run,
+        ):
+            access.prepare()
+            system.assert_any_call("mask", "caddy.service")
+            self.assertEqual(access.UNIT.read_bytes(), access.SERVICE)
+            self.assertIn(b"StateDirectory=fertile-https", access.SERVICE)
+            access.publish(access.site("dash.example.org", 9182))
+            self.assertEqual(run.call_args.args[0][1], "validate")
+            system.assert_any_call("enable", access.UNIT.name)
+            system.assert_any_call("restart", access.UNIT.name)
+            access.prepare()
+            install.assert_called_once_with(["caddy"])
+            access.publish(None)
+            system.assert_any_call("disable","--now",access.UNIT.name)
+            self.assertFalse(access.SITE.exists())
+
+    def test_first_prompt_and_unattended(self):
+        with (
+            patch.object(sys.stdin, "isatty", return_value=True),
+            patch.object(sys.stdout, "isatty", return_value=True),
+            patch(
+                "builtins.input",
+                side_effect=[
+                    "",
+                    "2",
+                    "Dash.Example.org",
+                    "3",
+                    "https://203.0.113.1:443/",
+                ],
+            ) as ask,
+        ):
+            self.assertEqual(self.choose("--dry-run"), ("", False))
+            self.assertIsNone(self.choose(installed=True))
+            self.assertEqual(self.choose("--local-only"), ("", False))
+            self.assertEqual(
+                self.choose("--domain", "Example.org"), ("https://example.org", True)
+            )
+            ask.assert_not_called()
+            self.assertEqual(self.choose(), ("", False))
+            self.assertEqual(self.choose(), ("https://dash.example.org", True))
+            self.assertEqual(self.choose(), ("https://203.0.113.1", False))
+        with patch.object(sys.stdin, "isatty", return_value=False):
+            self.assertEqual(self.choose(), ("", False))
+        with self.assertRaises(SystemExit):
+            self.choose("--domain", "example.org", "--local-only")
+        with self.assertRaises(ValueError):
+            access.select(
+                cli.parser().parse_args(["install", "research", "--local-only"]), False
+            )
+
+    def test_invalid_origin_and_conflicts(self):
+        self.assertEqual(
+            access.origin("https://[2001:db8::1]:8443/"), "https://[2001:db8::1]:8443"
+        )
+        for value in (
+            "http://a.org",
+            "https://a.org?x",
+            "https://key@a.org",
+            "https://a.org/path",
+            "https://a.org:0",
+            "https://a.org#x",
+            "https://a.org\n",
+        ):
+            with self.assertRaises(ValueError):
+                access.origin(value)
+        for name in (
+            "*.example.org",
+            "a.org\nimport x",
+            "127.0.0.1",
+            "https://a.org",
+            "a.org:443",
+        ):
+            with self.assertRaises(ValueError):
+                access.domain_name(name)
+        with (
+            patch.object(
+                socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("127.0.0.1", 443))]
+            ),
+            self.assertRaises(ValueError),
+        ):
+            access.precheck("a.org", False)
+        with (
+            patch.object(
+                socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("1.1.1.1", 443))]
+            ),
+            patch.object(socket, "socket") as sock,
+        ):
+            sock.return_value.__enter__.return_value.bind.side_effect = OSError("busy")
+            with self.assertRaisesRegex(ValueError, "80"):
+                access.precheck("a.org", False)
+        access.UNIT.write_bytes(b"other site")
+        with self.assertRaises(ValueError):
+            access.preview(("", False))
+        self.assertEqual(access.UNIT.read_bytes(), b"other site")
+
+    def test_switch_repeat_and_restore(self):
+        first = ("https://a.example.org", True)
+        original = self.config.read_bytes()
+
+        def helper(action, value):
+            self.assertEqual(action, "origin")
+            runtime.set_origin(value)
+
+        def publish(data):
+            if data is None:
+                access.SITE.unlink()
+            else:
+                access.SITE.write_bytes(data)
+
+        with (
+            patch.object(access, "prepare"),
+            patch.object(host, "helper", helper),
+            patch.object(access, "publish", side_effect=publish) as write,
+            patch.object(trx, "systemctl") as system,
+            patch.object(access, "wait_browser") as probe,
+        ):
+            access.configure(first, 9182)
+            access.configure(first, 9182)
+            write.assert_called_once_with(access.site("a.example.org", 9182))
+            self.assertIn(b"127.0.0.1:9182", access.SITE.read_bytes())
+            self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
+            probe.side_effect = [None, ssl.SSLCertVerificationError("wrong name")]
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                access.configure(("https://b.example.org", False), 9182)
+            self.assertEqual(
+                access.SITE.read_bytes(), access.site("a.example.org", 9182)
+            )
+            self.assertEqual(
+                runtime.read_settings(self.config)["WEB_PUBLIC_ORIGIN"], first[0]
+            )
+            probe.side_effect = None
+            access.configure(("", False), 9182)
+            self.assertFalse(access.SITE.exists())
+            self.assertEqual(self.config.read_bytes(), original)
+            for call in system.call_args_list:
+                self.assertIn(call.args[-1], ("fertile-web.service", access.UNIT.name))
+
+    def test_gateway_tls_dns_ip_and_mismatch(self):
+        cert, key = self.path / "cert", self.path / "key"
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "ed25519",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=dash.example.org",
+                "-addext",
+                "subjectAltName=DNS:dash.example.org,IP:127.0.0.1",
+                "-keyout",
+                key,
+                "-out",
+                cert,
+            ],
+            check=True,
+            capture_output=True,
+        )
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                requests.append(
+                    (self.headers.get("Origin"), self.headers.get("Authorization"))
+                )
+                self.send_response(401 if self.path == "/manage/production/" else 200)
+                self.end_headers()
+                self.wfile.write(b'{"subject":"anonymous","products":[]}')
+
+        server = self.stack.enter_context(
+            ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        )
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.stack.callback(server.shutdown)
+        port = server.server_port
+        local = socket.getaddrinfo("127.0.0.1", port, type=socket.SOCK_STREAM)
+        with (
+            patch.dict(os.environ, SSL_CERT_FILE=str(cert)),
+            patch.object(socket, "getaddrinfo", return_value=local),
+        ):
+            for name in ("dash.example.org", "127.0.0.1"):
+                value = f"https://{name}:{port}"
+                access.check_browser(value, 9182)
+                self.assertEqual(requests[-3:], [(value, None)] * 3)
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                access.check_browser(f"https://wrong.example.org:{port}", 9182)
 
 
 class Provenance(Workspace):

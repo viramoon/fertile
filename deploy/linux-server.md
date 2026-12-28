@@ -161,6 +161,8 @@ tests/e2e-smoke.sh local --paper-only
 
 ## 5. 可选 HTTPS 反代与公网验证
 
+受管生产机优先按[选择生产机访问方式](installation.md#选择生产机访问方式)操作。空白机可用 `sudo fertile access --domain dashboard.example.com`。以下手工方案适用于已有站点，请按实际 `WEB_PORT` 转发全部 Web 路径，保留 Host、Origin、Cookie、Authorization、SSE 和 WebSocket，禁止记录凭据。不要代理 8091。配置完成后用 `sudo fertile access --public-origin https://dashboard.example.com` 验证。
+
 需要外部访问时，选择 nginx 或 Caddy 在同一台服务器终止 HTTPS。准备目标域名、证书及入口防火墙规则，只将反向代理的 HTTP/HTTPS 端口对外开放。保持 8081、8082、5432 和 web 源站 8090 在本机。把下列 `dashboard.example.com` 替换为站点域名。
 
 nginx 示例使用已签发的证书和私钥。安装 nginx 后，将下段保存到 `/etc/nginx/conf.d/fertile.conf` 并修改证书路径。在 systemd 主机上执行 `sudo nginx -t` 和 `sudo systemctl reload nginx`。

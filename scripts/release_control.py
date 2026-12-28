@@ -19,6 +19,7 @@ from release_identity import COMMIT, DIGEST, digest, fingerprint, require
 NODE_CONTROL = ("scripts/admin_research.py", "scripts/node_runtime.py", "scripts/node_source.sh")
 CONTROL = (
     *NODE_CONTROL,
+    "scripts/admin_access.py",
     "scripts/fertile_admin.py",
     "scripts/admin_host.py",
     "scripts/admin_transaction.py",
@@ -49,6 +50,8 @@ def controller_id(directory):
     files = CONTROL
     if not any(os.path.lexists(directory / name) for name in NODE_CONTROL):
         files = tuple(name for name in CONTROL if name not in NODE_CONTROL)
+    if not os.path.lexists(directory / "scripts/admin_access.py"):
+        files = tuple(name for name in files if name != "scripts/admin_access.py")
     return fingerprint({name: digest(directory / name) for name in files})
 
 
