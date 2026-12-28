@@ -182,6 +182,8 @@
 <p>许可本身不会下单。实体账户和子账户还需单独配置执行模式、风险限制与审批。</p>
 <div class="actions"><button id="channelLogin">登录只读网关</button><button id="channelLogout">停止网关</button></div></div>
 <form id="channelGrant" method="post" autocomplete="off">
+<label>绑定该通道的实体别名<select id="channelTarget" name="target"></select></label>
+<p id="channelBindings" aria-live="polite"></p>
 <button type="button" id="channelProbe">只读检查</button>
 <label>再次输入允许的唯一账号<input type="password" name="account" required autocomplete="off"></label>
 <label>确认通道<input name="confirm" required autocomplete="off" placeholder="输入 PAPER 或 LIVE"></label>

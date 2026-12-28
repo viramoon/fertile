@@ -263,8 +263,10 @@ class Console:
             check(type(args.get("retry", False)) is bool, "gateway")
             self.gateway.login_channel(args["channel"], args.get("retry", False))
         elif action == "probe-channel":
-            fields(args, "channel")
-            s.subaccounts.record_channel_probe(args["channel"], self.gateway)
+            fields(args, "channel", *(["target"] if "target" in args else []))
+            s.subaccounts.record_channel_probe(
+                args["channel"], self.gateway, target=args.get("target", "")
+            )
             self.channel_probes[args["channel"]] = digest(session)
         elif action == "arm-channel-orders":
             key = args.pop("key", None)
@@ -278,6 +280,7 @@ class Console:
                 "account",
                 "confirm",
                 *(["duration_seconds"] if "duration_seconds" in args else []),
+                *(["target"] if "target" in args else []),
             )
             return {
                 "channelOrderGrant": s.subaccounts.arm_channel(
@@ -285,6 +288,7 @@ class Console:
                     account=args["account"],
                     confirm=args["confirm"],
                     duration_seconds=args.get("duration_seconds", 3600),
+                    target=args.get("target", ""),
                 )
             }
         elif action == "ibkr-channel":
