@@ -154,6 +154,8 @@ class Console:
         strategy["probed"] = strategy["probed"] and self.probed_by == digest(session)
         for ch, status in strategy["channels"].items():
             status["probed"] = status["probed"] and self.channel_probes.get(ch) == digest(session)
+            if not status["probed"]:
+                status["probeTargetAccountId"] = None
         return {
             **files,
             "researchV4": self.research_manager.status() if self.production else None,
@@ -423,6 +425,7 @@ class Console:
             elif action == "strategy-source":
                 fields(args, "enabled")
                 check(not self.gateway.processes, "gateway")
+                check(not args["enabled"] or not s.legacy_feed_retired(), "ib_retired")
                 s.configure_source(args["enabled"])
             elif action == "sdk":
                 fields(args)

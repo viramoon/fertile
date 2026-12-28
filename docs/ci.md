@@ -28,6 +28,8 @@
 | Frontend | `check` 和文档检查 | [完整构建和浏览器](https://github.com/viramoon/frontend/actions/workflows/frontend.yml) |
 | Agent | 文档、Skill 元数据、历史和数据防护单测 | 没有独立重型验收 |
 
+版本 PR 的跨仓集成在安装好的隔离环境内测试 gitlink 对应的 Finance。支持决策时钟时运行 `tests/research_candidate.py` 复核迟到数据、报价与输出证据。具备三源模块时运行 `tests/market_candidate.py` 核对双副本、开发与留出分区。均使用本地合成数据。旧版模块不存在时沿用原有集成演练。
+
 发布前按[发版手册](release.md)核对独立生产验收的 `Production checks`、`candidate` 和两项 `source-install`。所有证据必须来自最终 main 提交、同一运行及同一次尝试。只有独立生产工作流的 main 推送或 main 手动完整验收可作为证据。缺项时整体重跑。PR 结果和集成演练制品不能用于正式提升。打标签、签名、发布与部署分别核准。
 
 ## 必检和回退

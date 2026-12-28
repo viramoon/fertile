@@ -207,9 +207,12 @@ def probe(sha, version, web_commit):
                     executable.samefile(release(sha) / "bin" / name), f"wrong executable: {name}"
                 )
     port = host.ports(host.public_config())[0]
-    url = f"http://127.0.0.1:{port}/api/v1/system/status"
-    with build_opener(ProxyHandler({}), NoRedirect()).open(url, timeout=10) as response:
-        state = json.loads(response.read(1024**2))
+    if os.path.lexists(host.ROOT / "secrets/production.enabled"):
+        state = json.loads(host.helper("web-status", str(port), capture=True, timeout=15))
+    else:
+        url = f"http://127.0.0.1:{port}/api/v1/system/status"
+        with build_opener(ProxyHandler({}), NoRedirect()).open(url, timeout=10) as response:
+            state = json.loads(response.read(1024**2))
     require(
         state["web"]["version"] == version
         and state["web"]["commit"] == web_commit

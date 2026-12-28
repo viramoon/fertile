@@ -16,7 +16,13 @@ from release_identity import COMMIT, digest, fingerprint, require, runtime_diges
 ROOT = runtime.ROOT
 TOOLS = ROOT / "tools/research"
 SCRIPTS = {"node_worker.py", "release_identity.py"}
-CONTROLLER = {"research_admission", "research_control", "research_routing"}
+CONTROLLER = {
+    "research_admission",
+    "research_control",
+    "research_routing",
+    "research_managed",
+    "research_index",
+}
 DATA = set(
     "option_slice research_validity "
     "collector_store drive_library_migration event_projection historical_catalog "
@@ -81,6 +87,7 @@ def selected(rel):
         return not rel.stem.startswith("paper_") and rel.stem not in {
             "drive_colab",
             "hosted_task",
+            "market_inputs",
             "task_ledger",
             "task_package",
             "task_storage",

@@ -830,6 +830,9 @@ else:
         synth_bars = []
         for t_idx in range(36):
             ts = base_ns + t_idx * day_ns
+            # The first daily close is late. It remains available to an
+            # as-of audit, but cannot enter the decision-time training panel.
+            visible = ts + (60_000_000_000 if t_idx == 0 else 0)
             for a_idx, sym in enumerate(("AAA", "BBB", "CCC", "DDD")):
                 px = Decimal("100.00") + Decimal(t_idx) * Decimal("0.75") + Decimal(a_idx * 5)
                 vol = Decimal(1000 + t_idx * 25 + a_idx * 100)
@@ -843,8 +846,8 @@ else:
                         adjustment_basis="point_in_time_split",
                         corporate_action_revision="rev-1",
                         exchange_ts_ns=ts,
-                        first_available_ts_ns=ts + 60_000_000_000,
-                        recorded_ts_ns=ts + 60_000_000_000,
+                        first_available_ts_ns=visible,
+                        recorded_ts_ns=visible,
                         gap_status="bar",
                         open_px=px - Decimal("0.25"),
                         high_px=px + Decimal("0.50"),
@@ -994,6 +997,10 @@ else:
                 f"req-{idx:03d}",
             )
             self.assertEqual(rc, 0, json.dumps(tmpl))
+            if hasattr(sdk_mod, "decision_grid"):
+                self.assertEqual(
+                    tmpl["data"]["plan"]["windows"]["train"]["start_ns"], str(base_ns + day_ns)
+                )
             plan_path = self.base / f"plan-{slug}.json"
             tmpl["data"]["plan"]["budget"]["expires_at"] = now_ts + 3600
             plan_path.write_text(json.dumps(tmpl["data"]["plan"], sort_keys=True))

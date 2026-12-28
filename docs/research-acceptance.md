@@ -112,7 +112,7 @@ python -I -B tests/e2e_closed_loop_acceptance.py
 
 精简研究节点没有部署目录和策略二进制，命令改用 `"$B/runtime/venv/bin/python" -I -B "$B/scripts/research_validation.py" --task read --release-id "$EXPECTED_RELEASE_ID"`，也可选 `matrix`。离线制品取独立批准的发布 ID。源码安装在验收时另行保存并批准节点清单的 `release_identity.fingerprint`，不得从待查主机反向取值作为批准。自检重算清单摘要、解释器与已安装依赖树，核对构建目标、Python ABI 和原生包证据。缺批准或证据不符返回 `unverified`。精简节点的策略入口始终关闭。
 
-[候选验收](../tests/research_candidate.py)只接受审阅过的本地 Finance 源码和该版本的合成夹具。运行 `python -I -B tests/research_candidate.py --finance "$CANDIDATE"`。若未传路径则使用 gitlink 检出的 Finance。缺少任何依赖时逐项报告 `unavailable` 并退出 2，不自行下载或切换分支。当前锁定的 Finance `45b776a0` 早于下列修复。独立检出联测后记录候选完整 SHA、依赖和启用条件，仅在获准的 [bumpversion PR](release.md#普通集成与版本准备) 中更新正式指针。脚本同时在临时目录按实际研究节点清单筛选源码，用全新隔离解释器复核策略、组合、离线覆盖及报价等读取路径。缺少任何必需模块或夹带采集、协调入口均验收失败。该步骤需要获准的本地依赖，也不代表批准运行策略。
+[候选验收](../tests/research_candidate.py)只接受审阅过的本地 Finance 源码和该版本的合成夹具。运行 `python -I -B tests/research_candidate.py --finance "$CANDIDATE"`。若未传路径则使用 gitlink 检出的 Finance。缺少任何依赖时逐项报告 `unavailable` 并退出 2，不自行下载或切换分支。旧版 Finance `45b776a0` 早于下列修复。独立检出联测后记录候选完整 SHA、依赖和启用条件，仅在获准的 [bumpversion PR](release.md#普通集成与版本准备) 中更新正式指针。脚本同时在临时目录按实际研究节点清单筛选源码，用全新隔离解释器复核策略、组合、离线覆盖及报价等读取路径。缺少任何必需模块或夹带采集、协调入口均验收失败。该步骤需要获准的本地依赖，也不代表批准运行策略。
 
 1. Finance #270 更改同一批迟到价格，比较同一决策点的全部因子面板。#271、#272 从采集器表结构读合约身份、时钟、双边量及报价来源。成交配对行保持不可执行。
 2. Finance #273、#245、#274 演练独立报价、质量回执、复读、撤权和隔离发布。24 张卖出订单按到达时可见 18 张买量模拟，剩余 6 张继续占用风险。按实收时钟没有合格报价时成交为零。
@@ -122,9 +122,9 @@ python -I -B tests/e2e_closed_loop_acceptance.py
 
 ## v4 列计算准入与复核
 
-新计算由研究 Agent 通过专用 Drive 投递 v4 规范计划。先核实投递回读和计划摘要。生产控制器只从 `research-in/plans` 发现任务。常驻节点和旧任务包只处理按原授权恢复的历史工作。Web 只读研究结果。快照发布、主机认领、计算结果和课题采信分别验收。
+新计算由研究 Agent 通过专用 Drive 投递 v4 规范计划。旧研究机的离线包不携带生产调度、控制端行情补缺入口或私有课题索引。先核实投递回读和计划摘要。生产控制器只从 `research-in/plans` 发现任务。常驻节点和旧任务包只处理按原授权恢复的历史工作。Web 只读研究结果。快照发布、主机认领、计算结果和课题采信分别验收。
 
-当前总仓锁定 Finance 45b776a0，缺少独立列程序和输出校验。此版本继续阻断新会话并回收旧会话。以下入口还要求包含 [Finance 计算证明](https://github.com/viramoon/finance/pull/290) 的受审安装，不会自动升级组件。
+旧版 Finance `45b776a0` 缺少独立列程序和输出校验。此版本继续阻断新会话并回收旧会话。以下入口还要求包含 [Finance 计算证明](https://github.com/viramoon/finance/pull/290) 的受审安装，不会自动升级组件。
 
 1. 管理者在停止新增派单期间按上文登记本机准入账本，按计划的 request_id、规范摘要、上限和失效时间发布 v4 准入。另备有效的手动授权或政策、匹配原目录和账号的许可、开发快照、隔离的调度器和锁定 Wheel。主机准入与付款许可都必须有效。重新生成隔离的 systemd 单元，额外只读挂载安装标记文件。标记缺失或所指安装不一致时停止派单。
 2. 本机所有者在私有目录 `secrets/research-dispatcher-grants` 下按完整计划摘要放置后缀 `.program` 的受审 JSON，0600、至多 64 KiB。它不能由收件箱写入，不含私有研究笔记。字段仅允许下表所列各项。计划、程序文件或账号改变均须重新审核。

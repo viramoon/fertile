@@ -37,6 +37,10 @@ class SmokeError(RuntimeError):
     pass
 
 
+class AuthenticationRequired(SmokeError):
+    pass
+
+
 def require(valid, message):
     if not valid:
         raise SmokeError(message)
@@ -88,6 +92,7 @@ class HTTP:
     def __init__(self, origin, local):
         self.origin = origin
         self.local = local
+        self.private_reads = False
         self._origin_key = origin_key(urlsplit(origin))
         self.opener = build_opener(NoRedirect(), *([ProxyHandler({})] if local else []))
 
@@ -96,6 +101,17 @@ class HTTP:
             return origin_key(parsed) == self._origin_key
         except ValueError:  # Invalid port.
             return False
+
+    def read_private(self, path, secret):
+        # Older releases allow anonymous reads. Only retry protected API GETs,
+        # never submit a job twice or put credentials on assets or health checks.
+        require(path.startswith("/api/v1/"), "expected an internal API route")
+        if not self.private_reads:
+            try:
+                return self.read(path)
+            except AuthenticationRequired:
+                self.private_reads = True
+        return self.read(path, headers={"Authorization": "Bearer " + token_from(secret)})
 
     def read(self, path, *, data=None, headers=None, expected=200, json_body=True, asset=False):
         url = urljoin(self.origin + "/", path)
@@ -111,7 +127,8 @@ class HTTP:
             # Never print upstream bodies or sensitive header values, including on redirects.
             if err.code != expected:
                 with err:
-                    raise SmokeError(f"{verb} {parsed.path} returned HTTP {err.code}, expected {expected}") from None
+                    failure = AuthenticationRequired if err.code == 401 else SmokeError
+                    raise failure(f"{verb} {parsed.path} returned HTTP {err.code}, expected {expected}") from None
             response = err
         with response:
             require(response.status == expected,
@@ -327,7 +344,7 @@ def smoke(http, secret, skipped, protocol_fixture=False, *, paper_only=False, re
     ready = http.read("/healthz/ready")
     require(ready.get("status") == "ready" and ready.get("checks")
             and all(c.get("ok") is True for c in ready["checks"]), "web readiness checks did not all pass")
-    state = http.read("/api/v1/system/status")
+    state = http.read_private("/api/v1/system/status", secret)
     require(state["database"]["ok"] is True and state["finance"]["ok"] is True and state["finance"]["circuit"] == "closed",
             "database/finance/circuit unhealthy in web system status")
     require(state["web"].get("version") and state["web"].get("commit") not in (None,"","unknown"), "missing web build identity")
@@ -345,8 +362,8 @@ def smoke(http, secret, skipped, protocol_fixture=False, *, paper_only=False, re
                 and system_market["instrument_count"] > 0 and system_market["stale_count"] == 0,
                 "unhealthy system market summary")
     log("system", web=state["web"], database=state["database"], finance=state["finance"], market=system_market)
-    log("sample", **summary(http.read("/api/v1/backtests/sample")))
-    market = http.read("/api/v1/market/status")
+    log("sample", **summary(http.read_private("/api/v1/backtests/sample", secret)))
+    market = http.read_private("/api/v1/market/status", secret)
     if recovering:
         instruments = market.get("instruments")
         require(market.get("state") == "recovering" and isinstance(instruments, list)
@@ -381,7 +398,7 @@ def smoke(http, secret, skipped, protocol_fixture=False, *, paper_only=False, re
     require(type(job_id) is int and job_id > 0, "web did not return an accepted job ID")
     phase = None
     while True:
-        job = http.read(f"/api/v1/backtests/{job_id}")
+        job = http.read_private(f"/api/v1/backtests/{job_id}", secret)
         require(job["id"] == job_id and job["request"] == JOB, "web returned a different job")
         if phase != job["status"]:
             phase = job["status"]
@@ -401,7 +418,7 @@ def smoke(http, secret, skipped, protocol_fixture=False, *, paper_only=False, re
 
 def research_smoke(http, secret, instrument, kind):
     base = "/api/v1/backtests"
-    datasets = http.read(base + "/datasets")["items"]
+    datasets = http.read_private(base + "/datasets", secret)["items"]
     dataset = next((row for row in datasets if row["instrument"] == instrument), None)
     require(dataset is not None, f"missing explicitly requested research dataset: {instrument}")
     require(dataset["data_kind"] == kind, "research dataset does not match the specified source kind")
@@ -420,7 +437,7 @@ def research_smoke(http, secret, instrument, kind):
     log("research key lookup and duplicate submit matched", id=job_id, data_kind=kind)
     phase = None
     while True:
-        job = http.read(f"{base}/{job_id}")
+        job = http.read_private(f"{base}/{job_id}", secret)
         require(job["request"] == request, "research request was changed")
         if phase != job["status"]:
             phase = job["status"]

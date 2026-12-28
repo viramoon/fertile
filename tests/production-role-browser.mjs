@@ -71,6 +71,58 @@ try {
   assert.equal(updated.production.budget_gib,16);
   await submit('#logout','logout');
   assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0);
+  // Exercise the HTTPS entry point's browser state with the same setup assets
+  // and a synthetic Web session. Hold DELETE so both tabs must clear first.
+  for(const lost of [false,true]){
+    const context=await browser.newContext();
+    const tabs=await Promise.all([context.newPage(),context.newPage()]);
+    let finish,started;
+    const deleting=new Promise(resolve=>{started=resolve;});
+    const resume=new Promise(resolve=>{finish=resolve;});
+    let signedIn=true;
+    await context.route('**/*',async route=>{
+      const req=route.request(), url=new URL(req.url());
+      if(url.origin!==origin) return route.abort();
+      if(url.pathname==='/') return route.fulfill({contentType:'text/html',body:'guest'});
+      if(url.pathname==='/api/v1/me/capabilities') {
+        return route.fulfill({json:signedIn?{subject:'admin',csrf_token:'synthetic'}:{subject:'anonymous'}});
+      }
+      if(url.pathname==='/api/v1/admin/session' && req.method()==='DELETE'){
+        if(req.headers()['x-csrf-token']!=='synthetic') errors.push('missing session binding');
+        started();
+        await resume;
+        if(lost) return route.abort();
+        signedIn=false;
+        return route.fulfill({status:204});
+      }
+      if(url.pathname==='/manage/production/action' && req.postDataJSON().action==='status')
+        return route.fulfill({json:{status:state}});
+      const asset=url.pathname.replace(/^\/manage\/production\//,'');
+      if(['','setup.js','setup.css','research.js'].includes(asset))
+        return route.fulfill({response:await route.fetch({url:origin+'/'+asset})});
+      return route.abort();
+    });
+    for(const tab of tabs){
+      tab.setDefaultTimeout(8000);
+      tab.on('pageerror',e=>errors.push(e.name));
+      await tab.goto(origin+'/manage/production/');
+      await tab.locator('#console').waitFor();
+      await tab.fill('#thetaForm input','example-in-flight');
+    }
+    try {
+      await tabs[0].click('#logout',{noWaitAfter:true});
+      await deleting;
+      for(const tab of tabs){
+        await tab.locator('#console').waitFor({state:'hidden'});
+        assert.equal(await tab.inputValue('#thetaForm input'),'');
+      }
+    } finally { finish(); }
+    for(const tab of tabs){
+      await tab.waitForURL(origin+'/');
+      assert.equal(await tab.evaluate(()=>sessionStorage.getItem('fertile.logout.pending')),lost?'1':null);
+    }
+    await context.close();
+  }
   assert.deepEqual(errors,[]);
   console.log('PASS desktop and 375px production configuration without providers');
 } finally {

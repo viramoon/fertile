@@ -172,7 +172,7 @@ class ResearchInstall(unittest.TestCase):
 
     def test_worker_excludes_production_drive_coordinator_and_payload(self):
         package = PurePosixPath("release/finance/python/fertile_finance/runtime/research")
-        for module in ("drive_colab", "hosted_task", "task_ledger", "task_package", "task_storage"):
+        for module in ("drive_colab", "hosted_task", "task_ledger", "task_package", "task_storage", "market_inputs"):
             with self.subTest(module=module):
                 self.assertFalse(runtime.selected(package / (module + ".py")))
         for module in ("distributed", "node", "worker", "ledger", "storage"):
@@ -185,6 +185,8 @@ class ResearchInstall(unittest.TestCase):
             "release/bin/finance-api",
             "platform/postgres/bin/postgres",
             "release/fertile/scripts/production_service.py",
+            "release/fertile/scripts/research_managed.py",
+            "release/fertile/scripts/research_index.py",
             "release/fertile/scripts/ibgateway.py",
             "wheelhouse/supervisor/supervisor.whl",
             "release/finance/scripts/finance-ingest",

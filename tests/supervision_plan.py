@@ -105,6 +105,39 @@ class FinanceReleaseArtifacts(unittest.TestCase):
                 rejected_by("fertile/scripts/market_seats.py")
                 module.unlink()
 
+    def test_host_manifest_checks_managed_features_without_breaking_older_bundles(self):
+        manifest = Path(__file__).resolve().parents[1] / "scripts/release-manifest.py"
+        with TemporaryDirectory() as directory:
+            release = Path(directory)
+            scripts = release / "fertile/scripts"
+            scripts.mkdir(parents=True)
+            deploy = release / "fertile/deploy"
+            (deploy / "setup").mkdir(parents=True)
+            (deploy / "services.yaml").write_text("services: [host-setup]")
+            entry = scripts / "host_setup.py"
+            entry.touch()
+
+            def missing(name):
+                result = subprocess.run(
+                    [sys.executable, manifest, "verify", release, "ref", "finance", "web", "frontend"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("missing host console", result.stderr)
+                self.assertIn(": " + name, result.stderr)
+
+            missing("host_drive.py")
+            entry.write_bytes(manifest.with_name("host_setup.py").read_bytes())
+            for name in ("host_research.py", "production_research_dispatcher.py", "research_routing.py",
+                         "research_admission.py", "research_managed.py", "research.js", "production_service.py",
+                         "production_policy.py", "production_market.py", "production_references.py", "host_holder.py"):
+                missing(name)
+                if name == "research.js":
+                    (deploy / "setup" / name).touch()
+                else:
+                    (scripts / name).write_bytes(manifest.with_name(name).read_bytes())
+            missing("host_drive.py")
+
     def test_optional_finance_binaries_come_from_selected_cargo_targets(self):
         manifest = Path(__file__).resolve().parents[1] / "scripts/release-manifest.py"
         with TemporaryDirectory() as directory:

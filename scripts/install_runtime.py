@@ -3,6 +3,7 @@
 from contextlib import ExitStack, closing, contextmanager, suppress
 import fcntl
 import hashlib
+from http.client import HTTPConnection
 from itertools import zip_longest
 import json
 import os
@@ -1160,6 +1161,29 @@ def switch(sha):
     sync(ROOT)
 
 
+def managed_web_status(port):
+    """Read the private readiness details as the service user, over loopback only."""
+    require(1024 <= port <= 65535 and port != 8080, "invalid Web port")
+    private = ROOT / "secrets"
+    path = private / "web.env"
+    require(
+        private.resolve() == private
+        and path.lstat().st_nlink == 1
+        and path.lstat().st_size <= 8192,
+        "invalid Web configuration",
+    )
+    token = read_settings(path, private=True).get("WEB_ADMIN_TOKEN", "")
+    require(re.fullmatch(r"[A-Za-z0-9._~+/-]{32,512}=*", token), "invalid Web configuration")
+    # HTTPConnection neither uses proxy settings nor follows redirects.
+    with closing(HTTPConnection("127.0.0.1", port, timeout=10)) as client:
+        client.request("GET", "/api/v1/system/status", headers={"Authorization": f"Bearer {token}"})
+        with client.getresponse() as response:
+            require(response.status == 200, "private Web status unavailable")
+            raw = response.read(1024**2 + 1)
+            require(len(raw) <= 1024**2, "unexpected Web status size")
+            return json.loads(raw)
+
+
 def main():
     require(os.getuid() != 0, "runtime operations require a service account")
     require(ROOT.resolve() == ROOT and ROOT.stat().st_uid == os.getuid(), "invalid root")
@@ -1179,6 +1203,8 @@ def main():
         check_release(release, receipt["manifest"] if receipt else None)
     elif action == "seal":
         print(runtime_seal(selected(args[0])))
+    elif action == "web-status":
+        print(json.dumps(managed_web_status(int(args[0]))))
     elif action == "ledger":
         cfg = settings()
         port = int(cfg.get("FERTILE_POSTGRES_PORT", 5432))

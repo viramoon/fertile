@@ -43,6 +43,7 @@ const errors = {
   sync: "拉取失败，请核对独立策略目录和授权。管理页要求关闭后台同步。",
   sync_mode: "策略库配置和手工拉取已停用。恢复期间请保持停用。确认使用正常数据库、后台同步和发布已停止，且 runtime.env 设置 FERTILE_ENABLE_STRATEGY_SYNC=0 和 FERTILE_ENABLE_STRATEGY_PUBLISH=0。连接文件变更后，请重启配置服务并重新登录。",
   sdk: "请核对执行 SDK、网络和所选发布中的 uv。",
+  ib_retired: "本版已停用 IBKR 股票采集和依赖它的分钟跟随。旧计划仅供核对。美股和 ETF 请在采集与存储中配置 Databento，交易前报价须另行授权。",
   ib_source: "行情路径或配置发生变化，请检查只读 IB 行情和订阅。",
   subscriptions: "策略专用采集支持美股和 ETF。需指数等参考行情时请配置完整 IB 采集和市场雷达。",
   grant: "请核对授权文件是否允许本地记录、实时显示和策略派生。",
@@ -73,7 +74,7 @@ function panel(id) {
   }
   message("");
 }
-function lock() {
+function clearConsole() {
   polling?.abort();
   clearTimeout(expiry);
   session=""; state=null;
@@ -96,8 +97,52 @@ function lock() {
   if(viaWeb) {
     $("login").hidden=true;
     $("reconfirm").close();
-    location.replace("/");
   } else $("auth").elements.namedItem("key").focus();
+}
+function lock() {
+  clearConsole();
+  if(viaWeb) location.replace("/");
+}
+
+// Match the Web application's logout protocol. Never persist the session or
+// send its CSRF token to another tab. A lost DELETE needs an explicit retry.
+const interrupted="fertile.logout.pending";
+const logoutBus=viaWeb && window.BroadcastChannel ? new BroadcastChannel("fertile.admin.logout") : null;
+let closingAttempt, logoutDeadline;
+function signOutState(attempt,status,notify=false) {
+  if(status==="pending") {
+    closingAttempt=attempt;
+    clearTimeout(logoutDeadline);
+    clearConsole();
+    if(!notify) logoutDeadline=setTimeout(()=>signOutState(attempt,"failed"),10000);
+  } else {
+    if(attempt!==closingAttempt) return;
+    clearTimeout(logoutDeadline);
+  }
+  try {
+    if(status==="closed") sessionStorage.removeItem(interrupted);
+    else sessionStorage.setItem(interrupted,"1");
+  } catch { /* A blocked storage API must not prevent clearing the page. */ }
+  if(notify) logoutBus?.postMessage({attempt,status});
+  if(status!=="pending") location.replace("/");
+}
+if(logoutBus) logoutBus.onmessage=({data})=>{
+  if(typeof data?.attempt==="string" && ["pending","closed","failed"].includes(data.status))
+    signOutState(data.attempt,data.status);
+};
+async function webLogout() {
+  if(!session) return;
+  const token=session;
+  const attempt=crypto.getRandomValues(new Uint32Array(4)).join("-");
+  signOutState(attempt,"pending",true);
+  try {
+    const options={credentials:"same-origin",cache:"no-store",redirect:"error",signal:AbortSignal.timeout(10000)};
+    const res=await fetch("/api/v1/admin/session",{...options,method:"DELETE",headers:{"X-CSRF-Token":token}});
+    if(!res.ok && res.status!==401) throw new Error("network");
+    const check=await fetch("/api/v1/me/capabilities",options);
+    if(!check.ok || (await check.json()).subject!=="anonymous") throw new Error("network");
+    signOutState(attempt,"closed",true);
+  } catch { signOutState(attempt,"failed",true); }
 }
 function renderCollection(s) {
   const cfg=s.production;
@@ -200,7 +245,7 @@ function render(s) {
   $("login").hidden=true;
   $("console").hidden=$("logout").hidden=false;
   const ib=s.source==="ib" && ["live","paper"].includes(s.mode);
-  text("source",s.source==="ib"?(s.localFeed?"IB · 策略专用":"IB · 实时源"):"Replay · 回放");
+  text("source",s.source==="ib"?(s.ibFeedRetired?"IB · 旧版已停用":s.localFeed?"IB · 策略专用":"IB · 实时源"):"Replay · 回放");
   text("mode",({paper:"Paper · 模拟",live:"Live · 实盘",invalid:"需检查"})[s.mode] || "未配置");
   text("signals",s.signals?(s.following?"决策心跳正常":"等待决策心跳"):"已停止");
   text("orders",s.orders?(live?"Live · 已启动":"Paper · 已启动"):"已关闭");
@@ -214,7 +259,8 @@ function render(s) {
     text(id,s[id]?"已保存":"未配置");
     $(id).classList.toggle("ok",s[id]);
   }
-  $("sourceRow").hidden=s.baseSource!=="replay";
+  $("sourceRow").hidden=s.baseSource!=="replay" || (s.ibFeedRetired && !s.localFeed);
+  $("sourceHelp").hidden=!!s.ibFeedRetired;
   const managed=!["external","stopped"].includes(s.gateway);
   $("strategySource").disabled=running || managed || (!s.ibkr && !s.localFeed);
   text("strategySource",s.localFeed?"停用策略专用 IB 行情":"为策略启用 IB 行情");
@@ -240,9 +286,9 @@ function render(s) {
   $("syncMode").hidden=s.manualSync;
   text("syncMode",s.manualSync ? "" : errors.sync_mode);
   $("pull").disabled=!s.manualSync || !s.library || running || !ib;
-  $("auto").disabled=running;
+  $("auto").disabled=s.ibFeedRetired || running;
   if (running || s.auto) $("auto").checked=s.auto;
-  $("start").disabled=running || !s.selected || !ib || (managed && s.gateway!=="ready");
+  $("start").disabled=s.ibFeedRetired || running || !s.selected || !ib || (managed && s.gateway!=="ready");
   $("stop").disabled=!running && !s.auto;
   $("stopOrders").disabled=!active.length;
   $("sdk").disabled=s.sdk || running;
@@ -253,7 +299,7 @@ function render(s) {
   $("confirm").placeholder=live?"输入 LIVE 确认真实资金交易":"输入 PAPER 确认模拟交易";
   text("orderTitle",live?"Live · 真实委托":"Paper · 模拟委托");
   text("arm",live?"授权实盘委托":"授权 Paper 模拟委托");
-  text("strategyInfo", errors[s.failure] || (s.source==="ib" ?
+  text("strategyInfo", errors[s.failure] || (s.ibFeedRetired ? errors.ib_retired : s.source==="ib" ?
     "启动前确认只读行情网关已登录，行情权限和订阅齐备。启用信号不会提交委托。" :
     "默认使用回放行情，无法下单。先保存 IBKR 账户，再为策略启用只读 IB 行情。"));
   for(const id of ["broker","thetaForm","eqForm","connect","restore","backup","selectPlan","libraryForm"]) {
@@ -359,12 +405,8 @@ submit("auth",async data=>{
   $("auto").checked=state.auto;
   if(state.drive && !state.signals) await request("list");
 });
-click("logout",async()=>{
-  if(!viaWeb) { try{await request("logout");}finally{lock();} return; }
-  const res=await fetch("/api/v1/admin/session",{method:"DELETE",headers:{"X-CSRF-Token":session},credentials:"same-origin",cache:"no-store",redirect:"error"});
-  if(!res.ok && res.status!==401) throw new Error("network");
-  lock();
-});
+if(viaWeb) $("logout").onclick=webLogout;
+else click("logout",async()=>{try{await request("logout");}finally{lock();}});
 $("refresh").onclick=()=>refresh(false);
 submit("connect",async data=>{
   await request("drive",{profile:await file(data,"profile")});
@@ -386,7 +428,7 @@ $("marketQuery").onsubmit=event=>{
     const reasons={unsupported:"不支持该用途",unconfigured:"未配置凭据",not_entitled:"未授权或未启用产品",outside_scope:"未选择该范围",
       unpublished:"尚未发布",version:"当前版本未接入",scope_changed:"原名录超出许可范围",offline:"采集服务离线",
       published:"已有开发区发布记录，未证明全区间齐备",no_ledger:"暂无收数记录",missing:"区间缺失或不完整",observed:"已有收数证据，未证明全区间齐备",
-      observed_only:"仅有历史证据，实时新鲜度未确认",no_trade:"已确认无成交",unknown:"暂时无法核对"};
+      observed_only:"仅有历史证据，实时新鲜度未确认",no_trade:"已确认无成交",quiet_days:"部分日期确认无成交，未证明全区间齐备",unknown:"暂时无法核对"};
     $("marketResult").replaceChildren(...response.availability.map(item=>{
       const row=document.createElement("p");
       row.textContent=query.symbol+" · "+item.kind+" · "+item.source+" · "+reasons[item.reason]+
@@ -499,7 +541,7 @@ function renderChannels(s) {
   $("channelLogin").disabled=cfg.simulated || !cfg.configured || !(gateway==="stopped" || retry);
   $("channelLogout").disabled=stopped;
   $("channelProbe").disabled=!cfg.configured || cfg.armed || (!cfg.simulated && gateway!=="ready");
-  $("channelArm").disabled=!cfg.probed || cfg.armed;
+  $("channelArm").disabled=!cfg.probed || cfg.armed || (cfg.probeTargetAccountId ?? "")!==target.value;
 }
 $("channelTarget").onchange=()=>renderChannels(state);
 $("channel").onchange=()=>{
@@ -574,8 +616,10 @@ if (viaWeb) {
     for (const form of document.forms) form.reset();
   });
   run(async()=>{
+    try { if(sessionStorage.getItem(interrupted)) { lock(); return; } } catch { /* optional */ }
     const reply=await fetch("/api/v1/me/capabilities",{cache:"no-store",credentials:"same-origin",redirect:"error"});
     const identity=await reply.json();
+    if(closingAttempt) return;
     if(!reply.ok || identity.subject!=="admin" || !identity.csrf_token){lock();return;}
     session=identity.csrf_token;
     await request("status");

@@ -50,6 +50,10 @@ class Site(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.reads.append((self.path, self.headers.get("Authorization") is not None))
+        if (getattr(self.server, "managed", False) and self.path.startswith("/api/v1/")
+                and self.headers.get("Authorization") != "Bearer " + self.server.token):
+            self.send(401, {})
+            return
         if self.path == "/":
             self.send(200, '<script type="module" src="/a.js"></script><link rel="stylesheet" href="/a.css">', "text/html")
         elif self.path == "/a.js":
@@ -134,6 +138,19 @@ class SmokeTests(unittest.TestCase):
         self.assertTrue(self.site.posts[0])
         self.assertIn(("/a.js", False), self.site.reads)
         self.assertIn(("/a.css", False), self.site.reads)
+
+    def test_managed_api_authenticates_private_reads_only(self):
+        self.site.managed = True
+        output = io.StringIO()
+        with redirect_stdout(output):
+            check.smoke(self.http, self.secret, {})
+        self.assertNotIn(self.site.token, output.getvalue())
+        self.assertEqual(len(self.site.posts), 1)
+        self.assertIn(("/api/v1/system/status", False), self.site.reads)
+        self.assertEqual([path for path, auth in self.site.reads if auth], [
+            "/api/v1/system/status", "/api/v1/backtests/sample", "/api/v1/market/status",
+            "/api/v1/backtests/5",
+        ])
 
     def test_release_identity_checked_before_submission(self):
         release = self.secret.parent / "release"

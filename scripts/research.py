@@ -82,6 +82,8 @@ AGENT_SDK_OPTIONS: dict[str, set[str]] = {
         "id",
         "version",
         "as-of-ns",
+        "version",
+        "clock",
         "columns",
         "symbols",
         "partition",
@@ -91,7 +93,7 @@ AGENT_SDK_OPTIONS: dict[str, set[str]] = {
     "factors": {"id", "kind", "review-state", "limit", "cursor"},
     "lineage": {"ref", "direction", "limit", "cursor"},
     "capacity": {"now-ts"},
-    "template": {"task-type", "venue", "research-id", "request-id"},
+    "template": {"task-type", "venue", "research-id", "request-id", "clock", "decision-delay-ns"},
     "estimate": {"plan-file"},
     "validate": {"plan-file", "submitter", "now-ts"},
     "results": {"plan", "limit", "cursor"},
@@ -246,6 +248,11 @@ def _parse_agent_sdk_invocation(
             _require_clean_abs_path(val)
         elif key in ("limit", "now-ts", "as-of-ns"):
             if not re.fullmatch(r"[0-9]{1,20}", val):
+                raise ValueError
+        elif key == "clock" and val not in {"public", "recorded"}:
+            raise ValueError
+        elif key == "decision-delay-ns":
+            if not re.fullmatch(r"[0-9]{1,11}", val) or int(val) >= 60_000_000_000:
                 raise ValueError
         elif key in ("task-type", "next-task") and val not in AGENT_TASK_TYPES:
             raise ValueError

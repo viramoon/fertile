@@ -482,6 +482,47 @@ class PlatformAndState(Workspace):
         self.replace(host, ROOT=self.path)
         runtime.init()
 
+    def test_production_probe_uses_rotated_local_identity_and_never_follows_redirects(self):
+        seen = []
+        secret = self.path / "secrets/web.env"
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                if len(seen) == 2:
+                    self.send_response(302)
+                    self.send_header("Location", "/unexpected")
+                else:
+                    self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                tokens = [os.urandom(20).hex() for _ in range(2)]
+                for i, token in enumerate(tokens):
+                    secret.write_text("WEB_ADMIN_TOKEN=" + token + "\n")
+                    secret.chmod(0o600)
+                    if not i:
+                        self.assertEqual(runtime.managed_web_status(server.server_port), {"ok": True})
+                    else:
+                        with self.assertRaisesRegex(ValueError, "status unavailable"):
+                            runtime.managed_web_status(server.server_port)
+                secret.chmod(0o644)
+                with self.assertRaises(ValueError):
+                    runtime.managed_web_status(server.server_port)
+                self.assertEqual(
+                    seen, [("/api/v1/system/status", "Bearer " + t) for t in tokens]
+                )
+            finally:
+                server.shutdown()
+                worker.join(timeout=3)
+
     def test_supported_arch_and_resources(self):
         for pair in protocol.SUPPORTED:
             self.assertEqual(

@@ -123,6 +123,109 @@ class HostChannels(unittest.TestCase):
             target=target,
         )["status"]["channels"][ch]
 
+    def add_sibling(self, coord, channel):
+        account = "other_" + channel
+        coord.register_entity_account(
+            account, environment=channel, currency="USD", verified_capital="100000"
+        )
+        with coord.risk_engine._immediate_tx() as db:
+            profile = coord.risk_engine._get_bound_entity_profile_tx(db, "entity_" + channel)
+        coord.bind_entity_risk_profile(account, profile)
+        coord.register_sub_account(
+            account,
+            "child",
+            allocated_capital="10000",
+            strategy_id="sibling",
+            strategy_version="1.0.0",
+            strategy_digest="b" * 64,
+        )
+        coord.bind_subaccount_risk_profile(account, "child", profile)
+        if channel == "live":
+            coord.record_preflight_check(account, passed=True, preflight_digest="e" * 64)
+            coord.authorize_live_execution(account, operator="test", issued_ns=time.time_ns())
+        coord.set_entity_execution_mode(account, "execution_enabled")
+        coord.set_subaccount_execution_mode(account, "child", "execution_enabled")
+
+    def assert_execution(self, coord, account, expected):
+        ledger = coord.risk_engine.load_entity_ledger(account)
+        self.assertEqual(ledger.execution_enabled, expected)
+        self.assertEqual(ledger.sub_accounts["child"].execution_enabled, expected)
+        self.assertEqual(
+            coord.inspect_strategy_switch(account, "child").execution_mode,
+            "execution_enabled" if expected else "signal_only",
+        )
+
+    def test_channel_stop_covers_siblings_but_not_the_other_environment(self):
+        coord = self.seed_accounts()
+        for ch in ("paper", "live"):
+            self.add_sibling(coord, ch)
+            self.targeted(ch, "entity_" + ch)
+        self.invoke("stop-channel-orders", channel="live")
+        for prefix in ("entity_", "other_"):
+            self.assert_execution(coord, prefix + "paper", True)
+            self.assert_execution(coord, prefix + "live", False)
+            with self.assertRaisesRegex(ValueError, "live_authorization"):
+                coord.set_entity_execution_mode(prefix + "live", "execution_enabled")
+        self.assertTrue(self.app.status()["channels"]["paper"]["armed"])
+        self.invoke("stop-channel-orders", channel="paper")
+        for prefix in ("entity_", "other_"):
+            self.assert_execution(coord, prefix + "paper", False)
+
+    def test_expiry_and_entity_fence_do_not_disarm_siblings(self):
+        coord = self.seed_accounts()
+        for ch in ("paper", "live"):
+            self.add_sibling(coord, ch)
+            self.targeted(ch, "entity_" + ch, duration=2)
+        self.invoke("stop-new-orders", scope="entity", account_id="entity_paper")
+        with patch("host_subaccounts.time.monotonic", return_value=time.monotonic() + 3):
+            status = self.app.status()["channels"]
+        for ch in ("paper", "live"):
+            self.assertFalse(status[ch]["armed"])
+            self.assert_execution(coord, "entity_" + ch, False)
+            self.assert_execution(coord, "other_" + ch, True)
+        coord.set_entity_execution_mode("other_live", "execution_enabled")
+
+    def test_profile_change_and_gateway_stop_revoke_the_selected_channel(self):
+        coord = self.seed_accounts()
+        for ch in ("paper", "live"):
+            self.add_sibling(coord, ch)
+            self.targeted(ch, "entity_" + ch)
+        self.invoke("ibkr-channel", channel="paper", value=self.cfg["paper"])
+        for prefix in ("entity_", "other_"):
+            self.assert_execution(coord, prefix + "paper", False)
+            self.assert_execution(coord, prefix + "live", True)
+        self.assertIn("liveGrant", self.app.status()["channels"]["live"])
+        self.invoke("stop-channel-gateway", channel="live")
+        for prefix in ("entity_", "other_"):
+            self.assert_execution(coord, prefix + "live", False)
+        self.assertNotIn("liveGrant", self.app.status()["channels"]["live"])
+
+    def test_pending_probe_tracks_its_target_and_only_its_original_session(self):
+        coord = self.seed_accounts()
+        self.add_sibling(coord, "paper")
+        sibling = "other_paper"
+        probe = self.invoke("probe-channel", channel="paper", target="entity_paper")
+        self.assertEqual(
+            probe["status"]["channels"]["paper"]["probeTargetAccountId"], "entity_paper"
+        )
+        other = self.app.authenticate("login", self.key)
+        self.assertIsNone(self.app.status(other)["channels"]["paper"]["probeTargetAccountId"])
+        self.invoke("stop-new-orders", scope="entity", account_id="entity_paper")
+        slot = self.app.status(self.session)["channels"]["paper"]
+        self.assertFalse(slot["probed"])
+        self.assertIsNone(slot["probeTargetAccountId"])
+        self.assert_execution(coord, sibling, True)
+        with self.assertRaisesRegex(Refused, "probe"):
+            self.arm("paper")
+        self.invoke("probe-channel", channel="paper", target=sibling)
+        with coord.risk_engine._immediate_tx() as db:
+            db.execute(
+                "UPDATE subaccount_strategy_bindings SET strategy_version='2.0.0' WHERE account_id=?",
+                (sibling,),
+            )
+        self.assertFalse(self.app.status(self.session)["channels"]["paper"]["probed"])
+        self.assert_execution(coord, sibling, True)
+
     def test_explicit_grant_uses_account_ledger_and_independent_modes(self):
         coord = self.seed_accounts()
         self.subs.disarm_channel("live")

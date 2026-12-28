@@ -81,6 +81,31 @@ class Setup(unittest.TestCase):
             action, kwargs, self.app.config.revision(), self.session
         )
 
+    def test_retired_stock_feed_cannot_start_or_resume_but_can_be_reconciled_and_disabled(self):
+        self.console()
+        self.invoke("ibkr", value=PAPER)
+        self.invoke("strategy-source", enabled=True)
+        module = self.release / "finance/python/fertile_finance/data_layer/databento.py"
+        module.parent.mkdir(parents=True)
+        module.touch()
+        strategy = self.app.strategy
+        self.assertTrue(strategy.status()["ibFeedRetired"])
+        with patch("host_strategy.subprocess.Popen") as spawn:
+            with self.assertRaisesRegex(Refused, "ib_retired"):
+                self.invoke("start", auto=True)
+            strategy.auto.write_text("prior-binding")
+            with patch.object(strategy, "stamp", return_value="prior-binding"):
+                strategy.resume()
+            self.assertEqual(strategy.failure, "resume")
+            self.assertFalse(strategy.children)
+            spawn.assert_not_called()
+        self.invoke("strategy-source", enabled=False)
+        self.assertFalse(strategy.local_feed.exists())
+        self.assertFalse(strategy.auto.exists())
+        with self.assertRaisesRegex(Refused, "ib_retired"):
+            self.invoke("strategy-source", enabled=True)
+        self.assertEqual(strategy.source, "replay")
+
     def test_research_and_default_install_have_no_admin_or_listener(self):
         self.assertFalse(fertile_admin.parser().parse_args(["install"]).setup)
         self.assertTrue(fertile_admin.parser().parse_args(["install", "--setup"]).setup)
@@ -559,6 +584,12 @@ time.sleep(120)
             self.app.status()["summary"]["limits"]["max_session_buy_usd"], "14.0001"
         )
         self.invoke("start", auto=True)
+        # Starting signals is asynchronous. Wait for the real heartbeat that
+        # the operator must also see before requesting an execution probe.
+        deadline = time.monotonic() + 10
+        while not self.app.status()["following"]:
+            self.assertLess(time.monotonic(), deadline, "missing decision heartbeat")
+            time.sleep(0.05)
         self.assertEqual(self.app.status()["orders"], False)
         self.auth = dict(
             mode=value["mode"], account=value["account"], confirm=value["mode"].upper()
