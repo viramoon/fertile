@@ -4,6 +4,8 @@
 
 ## 读写与保存
 
+研究 Agent 按[课题与计算索引](research-index.md)分开核对课题修订、v4 计划、分片和重试，生产机不读取私有档案。
+
 | 对象与入口 | 粒度、版本、精度 | 谁持有，如何恢复 |
 | --- | --- | --- |
 | 阅读，Web `scripts/research_library.py` | `library-sources.v2` 用文件身份、页签、修订和区间定位。每一来源在独立 `library-access.v1` 核实展示与派生许可和 UTC 截止。卡用研究 ID、版本和 `card_digest` 追踪 | 资料管理员独占写入，Web 只读。v1 单文件独立保留。v2 的 `DEST`、`DEST.readable`、`DEST.versions/index.json`、归档、标记和锁作为整体放在同一私有目录。只允许通过[资料工具](https://github.com/viramoon/web/blob/main/docs/library.md)核验、回退或撤权 |
