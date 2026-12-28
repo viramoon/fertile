@@ -453,7 +453,9 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--root", type=Path, default=Path("/var/lib/fertile"))
     cli.add_argument("--output", type=Path, required=True)
-    cli.add_argument("--stress", action="store_true", help="pace 48h of simulated quotes over 4h")
+    cli.add_argument(
+        "--stress", action="store_true", help="pace 10 days of simulated quotes over 4h"
+    )
     cli.add_argument("--seconds", type=int, default=86400)
     cli.add_argument("--interval", type=int, default=60)
     observe(cli.parse_args())

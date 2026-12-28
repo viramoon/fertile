@@ -14,8 +14,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from release_identity import fingerprint, require
 
 SECONDS = 4 * 3600
-SPEEDUP = 12
+SPEEDUP = 60
 BATCH_MS = 60_000 // SPEEDUP
+# Launch near the start of each second. A late batch cannot borrow the next window.
+LAUNCH_MS = 100
 EVENTS = SECONDS * SPEEDUP
 NANO = 10**9
 EPOCH = 1_638_370_800_000_000_000  # The locked Finance ALPHA fixture's epoch.
@@ -31,7 +33,7 @@ def encoded(stamp, bid, ask):
 
 
 def initial(candidate):
-    return fingerprint(["fertile-quote-replay-v1", candidate])
+    return fingerprint(["fertile-quote-replay-v2", candidate, SECONDS, SPEEDUP, LAUNCH_MS])
 
 
 def checkpoint(events, digest):
@@ -72,7 +74,7 @@ def validate(row, previous, candidate):
         and len(times) == expected["minutes"] - first
         and all(
             type(ms) is int
-            and i * BATCH_MS + BATCH_MS // 2 <= ms < (i + 1) * BATCH_MS
+            and i * BATCH_MS + LAUNCH_MS <= ms < (i + 1) * BATCH_MS
             and ms <= row["seconds"] * 1000
             for i, ms in enumerate(times, first)
         ),
@@ -117,7 +119,7 @@ def stream(fixture, candidate):
         start = int(sys.stdin.readline())
         times = []
         for minute in range(EVENTS // 60):
-            offset = minute * BATCH_MS + BATCH_MS // 2
+            offset = minute * BATCH_MS + LAUNCH_MS
             time.sleep(max(0, (start + offset * 10**6 - time.monotonic_ns()) / NANO))
             ticks = []
             for index in range(minute * 60 + 1, (minute + 1) * 60 + 1):
