@@ -1,6 +1,7 @@
 name: Cross-repository integration
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
   push:
     branches: [ha-runthrough, main]
   workflow_dispatch:
@@ -12,11 +13,96 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: integration-${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && '-manual' || '' }}
-  cancel-in-progress: true
+  group: ${{ github.repository }}-${{ github.workflow }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}-${{ (github.event.action == 'edited' && !github.event.changes.base || github.event.action == 'ready_for_review') && 'metadata' || 'code' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == 1 }}
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      checks: ${{ steps.select.outputs.checks }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: select
+        run: python3 -I -B scripts/ci_impact.py plan ci
+
+  docs:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    uses: ./.github/workflows/docs-check.yml
+
+  data-policy:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    uses: ./.github/workflows/data-policy.yml
+
+  static:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.checks), 'static')
+    uses: ./.github/workflows/python-static.yml
+
+  healthwatch:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.checks), 'healthwatch')
+    uses: ./.github/workflows/healthwatch.yml
+
+  gateway:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.checks), 'gateway')
+    uses: ./.github/workflows/ibgateway.yml
+
+  bootstrap:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.checks), 'bootstrap')
+    uses: ./.github/workflows/bootstrap-box.yml
+
+  supervisor:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.checks), 'supervisor')
+    uses: ./.github/workflows/supervisor.yml
+
+  recovery:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.checks), 'recovery')
+    uses: ./.github/workflows/recovery.yml
+
+  production:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.checks), 'production')
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/release-validation.yml
+
+  status:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.checks), 'status')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Load only the pinned Finance Python sources
+        run: |
+          git submodule update --init --depth 1 -- finance
+          test "$(git -C finance rev-parse HEAD)" = "$(git rev-parse HEAD:finance)"
+      - name: Exercise scheduler status and the synthetic closed loop
+        run: |
+          python3 -I -B tests/production_test.py \
+            Production.test_dispatcher_status_never_masks_drive_coordinator_failure_or_recovery \
+            Production.test_ledger_licenses_preserved_and_cold_study_count_uses_its_own_receipts \
+            Production.test_gaps_storage_and_symbols_do_not_include_an_account_or_raw_records
+          python3 -I -B tests/e2e_closed_loop_acceptance.py -v
+          python3 -I -B tests/host_channels_test.py
+          python3 -B tests/research_launcher_test.py
+          python3 -I -B tests/research_service_test.py
+
   integration:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.checks), 'integration')
     runs-on: ubuntu-24.04
     timeout-minutes: 220
     env:
@@ -27,11 +113,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check bumpversion scope against the PR merge parents
-        if: github.event_name == 'pull_request'
-        run: python3 -I -B scripts/check_bumpversion.py --event "$GITHUB_EVENT_PATH"
-      - name: Test component lock policy in isolated repositories
-        run: python3 -I -B tests/bumpversion_test.py -v
       - name: Verify public component commits and initialize recursive submodules
         env:
           GH_TOKEN: ${{ github.token }}
@@ -77,10 +158,10 @@ jobs:
           fi
           python3 -B tests/t3c_contract_test.py
           python3 -B tests/research_launcher_test.py
+          python3 -I -B tests/research_index_test.py -v
           python3 -I -B tests/research_service_test.py
           python3 -B tests/component_guard_test.py
           python3 -I -B tests/host_channels_test.py
-          python3 -I -B tests/e2e_closed_loop_acceptance.py
           source deploy/toolchain.env
           test "$(git -C finance/vendor/nautilus_trader rev-parse HEAD)" = "$NAUTILUS_COMMIT"
       - name: Verify isolated Colab tools and synthetic research without Google access
@@ -377,3 +458,18 @@ jobs:
             python3 -B scripts/release-manifest.py verify "$FERTILE_ROOT/current" "$GITHUB_SHA" \
               "$(git rev-parse HEAD:finance)" "$(git rev-parse HEAD:web)" "$(git rev-parse HEAD:frontend)"
           fi
+
+  summary:
+    name: ${{ (github.event.action == 'edited' && !github.event.changes.base || github.event.action == 'ready_for_review') && 'PR metadata' || 'Fertile checks' }}
+    if: always()
+    needs: [plan, docs, data-policy, static, healthwatch, gateway, bootstrap, supervisor, recovery, production, status, integration]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require every planned job to succeed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 -I -B scripts/ci_impact.py summary ci

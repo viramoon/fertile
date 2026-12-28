@@ -136,6 +136,8 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 
 计划[回退到 v1.0.0](../deploy/installation.md)时，先私下保存新版配置，停用日历和研究资料库，移除所有日历与费率键和 `WEB_RESEARCH_LIBRARY_FILE`。旧版连空值也不能识别。不同迁移终点需先对账并准备隔离副本，详见[本地回放的隔离数据库回退](../deploy/installation.md#本地回放的隔离数据库回退)。通过目标版本的回退预检后再停服切换。
 
+回退前还须停用公告取证，确认旧版环境中已移除费率与外部预留设置 `WEB_OPENAI_RATE_CARD`、`WEB_OPENAI_OTHER_RESERVED_MICROUSD`。保留当月累计预留和[待发布批次](../ops/macro-schedule.md#官方采集进程中断后如何恢复)，先对账再切换。
+
 默认省略所有日历设置。仅在已获付费授权后同时配置密钥文件路径、模型、单次预留和有效费率并重启 Web。其他用途月预留可选。两种守护均只传给 Web 服务。通知、数据库迁移和研究节点不接收这些设置。不要在共享数据库环境文件中设置。管理员通过 `GET /api/v1/market/calendar/external` 查看缓存状态。常规抓取相隔至少四小时，先在 PostgreSQL 的 `app.market_calendar_budget` 按 UTC 月预留，累计上限 100000000 微美元。失败仍占用预留额度。额度不足时暂停至下月，并在响应中标记 `budget_exhausted`。本机预留不代替供应商费用限制。
 
 停止抓取时从 `config/runtime.env` 移除所有日历与费率键，按本节步骤重新加载 Web。无缓存时显示 `disconnected`，启用但尚无结果时为 `empty`。已有结果在关闭、刷新失败、超额或距上次获取满 12 小时时显示 `stale`。保留原有预算和缓存记录，核对供应商授权后再决定是否恢复。`app.market_calendar_external` 是滚动候选缓存。研究使用前需另核实来源、许可和历史可见时间。CI 只使用替身和未启用状态。
@@ -144,7 +146,7 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 
 ## 生产机 Drive 研究调度
 
-在生产机[本机设置](../ops/host-setup.md#配置-drive-研究任务)保存。以下字段仅用于生产机私有 `secrets/production.json`，不得写入 `runtime.env`、安装参数、旧研究节点或浏览器存储。这三个目录不得与历史双副本、开发与留出快照、研究交换区或隔离调度器的目录重合。缺少 Finance 协调入口的旧发布保持等待。
+本节只适用于旧 `colab-task.v1` 协调器。新课题先查[研究任务入口](research-workflow.md#研究任务入口)和[独立的 v4 开关](#研究快照和生产机调度器)。旧任务配置在生产机[本机设置](../ops/host-setup.md#配置-drive-研究任务)保存。以下字段仅用于生产机私有 `secrets/production.json`，不得写入 `runtime.env`、安装参数、旧研究节点或浏览器存储。这三个目录不得与历史双副本、开发与留出快照、研究交换区或隔离调度器的目录重合。缺少 Finance 协调入口的旧发布保持等待。
 
 | 配置 | 约束 |
 | --- | --- |
@@ -300,7 +302,7 @@ scanner:
 
 ## 研究快照和生产机调度器
 
-当前 `research.v4` 生产入口只核对计划与回收已有受管会话。新付费分配保持关闭。V1 代码包走独立协调器。在同一安装使用两种协议前按[研究任务准入与回退](research-acceptance.md)停机登记。
+当前 `research.v4` 生产入口只核对计划与回收已有受管会话。新付费分配保持关闭。已有 `colab-task.v1` 代码包走独立协调器。在同一安装使用两种协议前按[研究任务准入与回退](research-acceptance.md)停机登记。
 
 主机 `:8091` 配置研究快照时，指定与配置、历史双副本、策略、收发队列完全独立的 `dev` 和 `holdout` 根。另行核对 Drive ACL 和目录树，保证根之间没有父子继承或快捷方式串联。每个源须有 `cross_device` 许可才可导出，托管计算还须有 `hosted_colab`。旧配置默认关闭这些开关。快照作业首次运行将开发截止点（默认当时前 30 天）写到私有的 `secrets/production/research-cutoff.json`。备份时保留该文件及发布水位，重启不能滚动开放历史留出集。不可将一次性导入数据套用 IBKR 许可。发现混合源未释放的行情行时会拒绝发布。
 

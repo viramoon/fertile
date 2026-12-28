@@ -82,9 +82,15 @@ CI 在同一作业继续执行完整导出和生成检查。若祖先和新 gitl
 
 相对 web `507e494`，新增管理员的 `GET /api/v1/system/dependencies`，以及 `ConnectionCheck`、`Dependency`、`DependencyHealth`、`DependencyProbeState`、`ProbeMethod` 五个模型。`Alert` 增加可选的 `incident_active` 与 `silenced_until`，`Rule` 增加可选的 `silenced_until`。原有路径和必填字段保持兼容。客户端来源分别为 finance `2801eec` 和 web `d706885`，按祖先提交和锁定提交独立导出核对。[升级与恢复](../docs/release.md#告警与回测组件升级)
 
+### 分批指针验收
+
+默认仍要求 `Closes #<号>` 和测试结果。仅本仓库向默认分支提交的 `-gitlink` 结尾分支，可按合并检出第一父提交已审查的 `.github/gitlink-approval.json` 单独引用父项。清单用 `branch` 指定确切分支，`label` 标识批次，`issue` 指定父项编号，`module` 指定子仓，`old` 和 `new` 记录完整的旧、新提交 SHA，`paths` 列出可一同变更的普通文件路径。当前没有生效的清单。PR 自带的清单不能授权本次变更。
+
+[文档检查](../scripts/check_docs_pr.py)核实事件基准与第一父提交一致，gitlink 前后模式均为 `160000` 且旧、新指针精确匹配。获准批次必须单独一行写 `Refs #<父项号>`，不得使用关闭 issue 的关键字，仍须填写测试结果。更新目标位于子仓主线及集成验收的要求保持不变。
+
 ### W17 指针更新
 
-W17 将 web 的 finance 客户端按路由组隔离熔断状态，继续使用既有 HTTP 与读流契约。fertile 在 `issue-44-web-w17-gitlink` 更新 web gitlink 并运行上述集成验证。PR 使用 `Refs #44`，端到端验收继续由 #44 跟踪。文档门禁从 GitHub 提供的 PR 基准比较合并候选，只接受 `87283ffa99ad36d1d57bdd44867741bc23eab247` 到 `9bab40608606489b3ef2ffaaab05e496d2fc3f3d` 的 web gitlink 变更及本次门禁、回归和文档更新。所有 PR 均需填写测试结果，其余分支继续使用 `Closes #<号>`。[W17](https://github.com/viramoon/web/pull/58) · [端到端验收](https://github.com/viramoon/fertile/issues/44)
+W17 将 web 的 finance 客户端按路由组隔离熔断状态，继续使用既有 HTTP 与读流契约。fertile 在 `issue-44-web-w17-gitlink` 更新 web gitlink 并运行上述集成验证。PR 使用 `Refs #44`，端到端验收继续由 #44 跟踪。当时文档门禁从 GitHub 提供的 PR 基准比较合并候选，只接受 `87283ffa99ad36d1d57bdd44867741bc23eab247` 到 `9bab40608606489b3ef2ffaaab05e496d2fc3f3d` 的 web gitlink 变更及本次门禁、回归和文档更新。[隔离回归](../tests/t3a_contract_test.py)保留这组历史指针和路径。[W17](https://github.com/viramoon/web/pull/58) · [端到端验收](https://github.com/viramoon/fertile/issues/44)
 
 ### T7 回测提交与匿名续页
 

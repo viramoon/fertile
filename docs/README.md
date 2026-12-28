@@ -13,6 +13,14 @@
 
 `TBD` 必须紧跟待确认事项、确认依据或负责阶段，不能用空文件代替说明。deploy/service.yaml 和 deploy/services.yaml 给出运行清单。普通服务器按部署指南操作，云盒子按 Ruler 手册和各服务 RUNBOOK 部署。
 
+## 文档检查与初始化历史
+
+普通 PR 需填写 `Closes #<号>` 和测试结果。全仓必需文件、Markdown、相对链接、YAML 和制品上传检查持续执行。已单独审查的分批指针更新还须满足[精确的 gitlink 条件](../contracts/README.md#分批指针验收)。
+
+`issue-<正整数>-init` 分支还要核对初始化范围。文档工作流要求 GitHub 事件中的完整基准 SHA 与合并检出的第一父提交一致。只检查本次变动，改名按删除和新增分别核对。允许普通非可执行的 `.md`、`.yaml`、`.yml` 文件和根目录的 `VERSION`、`.gitmodules`，拒绝符号链接和 gitlink。
+
+[最初的初始化任务](https://github.com/viramoon/fertile/issues/1)按方案 v2 只建立中文文档、仓库结构与最小文档检查 CI。当时不写 Rust、Python、TypeScript、JavaScript 实现，不添加 Cargo.toml、package.json 或 pyproject 等构建配置。预留目录只放 README，未定项以 `TBD` 注明待填内容。RELEASES.md 只写说明，不生成发版条目和契约快照。
+
 ## 系统共同约定
 
 | 仓库 | 在 fertile 系统中的职责 |
@@ -43,6 +51,7 @@ fertile 以 git submodule 引入 finance、web、frontend；agent 是独立仓�
 - [本地调度与独立评价的决策](adr/ADR-008-research-service.md)
 - [按角色运行研究工具的决策](adr/ADR-007-research-tools.md)
 - [部署与迁移边界](deploy-topology.md)
+- [CI 触发矩阵、检查迁移与测量](ci.md)
 - [唯一发版规则](release.md)
 - [环境与网络约束](adr/ADR-001-cloud-box-network-constraints.md)
 - [唯一服务部署来源](../deploy/README.md)

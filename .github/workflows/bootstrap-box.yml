@@ -1,11 +1,18 @@
 name: 云盒子初始化
 on:
-  pull_request:
+  workflow_call:
+    outputs:
+      checked:
+        description: 所有必需作业已执行到最后一步
+        value: ${{ jobs.dev-setup.outputs.checked && jobs.bootstrap.outputs.checked && jobs.debian-packages.outputs.checked }}
   workflow_dispatch:
+
 permissions:
   contents: read
 jobs:
   dev-setup:
+    outputs:
+      checked: ${{ steps.complete.outputs.checked }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -17,7 +24,12 @@ jobs:
           ./scripts/dev.sh --help
           shellcheck -x scripts/dev.sh scripts/dev-doctor.sh scripts/bootstrap-box.sh scripts/colab-tools.sh tests/colab-setup.sh tests/research-node-setup.sh
           python3 -B tests/dev_setup_test.py -v
+      - id: complete
+        run: echo "checked=success" >> "$GITHUB_OUTPUT"
+
   bootstrap:
+    outputs:
+      checked: ${{ steps.complete.outputs.checked }}
     runs-on: ubuntu-24.04
     container: ubuntu:24.04
     timeout-minutes: 60
@@ -49,7 +61,12 @@ jobs:
           name: bootstrap-timing
           path: ${{ runner.temp }}/bootstrap-timing.json
           if-no-files-found: error
+      - id: complete
+        run: echo "checked=success" >> "$GITHUB_OUTPUT"
+
   debian-packages:
+    outputs:
+      checked: ${{ steps.complete.outputs.checked }}
     runs-on: ubuntu-24.04
     container: debian:12
     timeout-minutes: 10
@@ -69,3 +86,5 @@ jobs:
           grep -Fxq 'libasound2' <<< "$packages"
           mapfile -t package_list <<< "$packages"
           apt-get --simulate install --no-install-recommends "${package_list[@]}"
+      - id: complete
+        run: echo "checked=success" >> "$GITHUB_OUTPUT"

@@ -1,13 +1,18 @@
 name: 进程守护与恢复
 on:
-  pull_request:
-  push:
-    branches: [ha-runthrough]
+  workflow_call:
+    outputs:
+      checked:
+        description: 所有必需作业已执行到最后一步
+        value: ${{ jobs.supervisor.outputs.checked && jobs.systemd-native.outputs.checked }}
   workflow_dispatch:
+
 permissions:
   contents: read
 jobs:
   supervisor:
+    outputs:
+      checked: ${{ steps.complete.outputs.checked }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -65,7 +70,12 @@ jobs:
           name: supervisor-drill
           path: ${{ runner.temp }}/supervisor-drill.json
           if-no-files-found: error
+      - id: complete
+        run: echo "checked=success" >> "$GITHUB_OUTPUT"
+
   systemd-native:
+    outputs:
+      checked: ${{ steps.complete.outputs.checked }}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -80,3 +90,5 @@ jobs:
           docker build -f tests/systemd-process.Dockerfile -t fertile-systemd-drill "$context"
       - name: Start and stop the rendered units in an isolated systemd manager
         run: python3 -B tests/systemd_process_test.py --image fertile-systemd-drill
+      - id: complete
+        run: echo "checked=success" >> "$GITHUB_OUTPUT"

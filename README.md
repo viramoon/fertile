@@ -14,7 +14,7 @@ fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部�
 
 ## 普通服务器快速安装
 
-在 Debian 12 或 Ubuntu 24.04 的 x86_64 systemd 主机上，从已验证的安装器选择一个角色。全局部署一台生产机，按需增加独立研究机。每台机器只执行对应的一条命令。
+在 Debian 12 或 Ubuntu 24.04 的 x86_64 systemd 主机上，用已验证的安装器部署一台生产机。
 
 ~~~bash
 sudo ./install.sh production
@@ -22,13 +22,9 @@ sudo ./install.sh production
 
 保存终端显示一次的管理密钥。打开 [本机配置页](ops/host-setup.md) `http://127.0.0.1:8091/`，连接 Google Drive，配置 IBKR、ThetaData、许可和存储，或恢复加密快照。打开 `http://127.0.0.1:8090/settings/integrations` 查看自动采集、回补和归档状态。未接入账户时后台即可用。采集不会开启委托。
 
-~~~bash
-sudo ./install.sh research
-~~~
+新课题请先看[研究任务入口](docs/research-workflow.md#研究任务入口)。正式计算方向是 `research.v4` 的 Drive → Colab，锁定版尚无获准程序。`sudo ./install.sh research` 会安装并启动旧常驻服务，新课题不要执行。
 
-用 `sudo fertile setup` 导入研究专用 Drive 配置和本机已有任务许可。研究机会逐个领取、计算、上传，再等待下一项任务。无需券商凭据或生产后台。
-
-默认只使用受信任的稳定签名包。Git 标签和候选不能作为正式安装包。安装可重复执行，保留配置和进度。见[发布条件、升级与回滚](deploy/installation.md)及[研究服务](deploy/research-service.md)。
+默认只使用受信任的稳定签名包。Git 标签和候选不能作为正式安装包。安装可重复执行，保留配置和进度。见[发布条件、升级与回滚](deploy/installation.md)及[旧实例维护](deploy/research-service.md)。
 
 ## 开发机快速安装
 
@@ -39,8 +35,8 @@ sudo ./install.sh research
 | 查看缺失项 | `./scripts/dev.sh doctor` |
 | 完整开发环境 | `./scripts/dev.sh setup` |
 | 本地回测和研究 | `./scripts/dev.sh setup-finance` |
-| 独立计算节点的开发依赖 | `./scripts/dev.sh setup-research-node` |
-| 可选的 Colab 研究控制端 | `./scripts/dev.sh setup-colab` |
+| 旧常驻节点的开发依赖，仅供识别 | `./scripts/dev.sh setup-research-node` |
+| 旧版单会话控制端的离线验证 | `./scripts/dev.sh setup-colab` |
 | 离线检查 Colab 控制端 | `./scripts/dev.sh doctor colab` |
 | 仅前端 | `./scripts/dev.sh setup-frontend` |
 | 按总仓提交构建 | `./scripts/dev.sh build` |
@@ -48,7 +44,7 @@ sudo ./install.sh research
 
 首次使用建议指定独立的 `FERTILE_ROOT`，例如 `export FERTILE_ROOT="$HOME/fertile-dev"`。安装成功后，复制最后一行 `source` 命令加载环境。安装不会启动服务或连接券商。构建默认切换该实例的 `current`，只暂存产物可用 `./scripts/dev.sh build --stage-only`。分仓诊断、空间要求和示例见[开发环境](docs/dev-environment.md)。
 
-开发环境的[研究服务](deploy/research-service.md)默认关闭。开发机安装独立节点依赖后执行 `bash scripts/dev.sh doctor research-node`，在私有目录选择一次 `init --mode research`，后续启停只需指定该目录。共用机器须接入可信业务信号。研究模式只计算开发分区，不启动交易、券商、Web 或管理服务。发布、独立评价和观察各自授权。接入前先核准逐计划用途、业务信号与两个研究专用远端。
+在开发机加载 Finance 环境后，从总仓根目录运行 `python3 -I -B scripts/research.py demo`。看到 `simulation` 即完成[隔离合成演练](docs/research-workflow.md#先选主机)，无需研究节点或云端账号。
 
 Colab 工具仅在显式选择 `setup-colab` 时安装。安装和诊断都不登录 Google、不申请算力。可先按[研究控制端说明](docs/dev-environment.md#colab-研究控制端)用合成数据在本机验证。
 

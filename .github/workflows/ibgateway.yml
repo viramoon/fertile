@@ -1,9 +1,8 @@
 name: IB Gateway safeguards
 on:
-  pull_request:
-  push:
-    branches: [ha-runthrough]
+  workflow_call:
   workflow_dispatch:
+
 permissions:
   contents: read
 jobs:
