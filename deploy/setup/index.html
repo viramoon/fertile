@@ -168,7 +168,7 @@
 <label class="check"><input name="approved_research_data" type="checkbox" required>已获准将所选历史行情明文存入研究盘，并由专用 Colab 账号托管执行任务，可能产生费用。</label>
 </fieldset></div></div>
 <div class="row"><div><h2>宏观、日历和新闻</h2>
-<p>可选。定期读取配置盘下 macro/来源标识/ 中的授权事件包。许可到期自动停止。历史内容保留可用时间和修订记录。</p></div>
+<p>可选。每次只读取一个已授权来源。财报来源读取配置盘的 fundamentals/来源标识/，仅在目录不存在时回退到 macro/来源标识/。其他来源只读取 macro/来源标识/。许可到期自动停止，保留可用时间和修订记录。</p></div>
 <div><label>宏观来源标识<input name="macro_source" placeholder="留空停用"></label>
 <div class="pair"><label>归档许可标识<input name="macro_license"></label><label>有效至（UTC）<input name="macro_until" type="date"></label></div>
 <label class="check"><input type="checkbox" name="news_text">许可允许同时保留新闻正文</label>

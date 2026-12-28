@@ -71,7 +71,8 @@ CALENDAR_SETTINGS = {
     "WEB_OPENAI_OTHER_RESERVED_MICROUSD",
 }
 GUEST_DIRECTORY = "WEB_GUEST_BOARD_DIR"
-WEB_ONLY_SETTINGS = {"WEB_RESEARCH_LIBRARY_FILE", *CALENDAR_SETTINGS}
+LAB_SETTINGS = {"WEB_STRATEGY_LAB_PYTHON", "FERTILE_LAB_ROOT"}
+WEB_ONLY_SETTINGS = {"WEB_RESEARCH_LIBRARY_FILE", *CALENDAR_SETTINGS, *LAB_SETTINGS}
 WEB_RUNTIME_SETTINGS = {
     "WEB_PUBLIC_ORIGIN",
     "WEB_ADMIN_SESSION_TTL_SECONDS",
@@ -565,7 +566,7 @@ def local_environment(service):
                 raise ValueError("guest board configuration changed. Rebuild the service plan")
             env[GUEST_DIRECTORY] = checked
     if service.get("handoff_name") == "web":
-        for key in CALENDAR_SETTINGS:
+        for key in CALENDAR_SETTINGS | LAB_SETTINGS:
             env.pop(key, None)
     if local_file := service.get("local_env_file"):
         local = read_env(ROOT / "secrets" / local_file, secret=True)
@@ -939,6 +940,15 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         PGDATABASE=web_db,
     )
     web_settings = {key: value for key, value in settings.items() if key in WEB_RUNTIME_SETTINGS}
+    if LAB_SETTINGS.intersection(web_settings):
+        if not LAB_SETTINGS.issubset(web_settings):
+            raise ValueError("strategy lab requires two private paths")
+        lab = Path(web_settings["FERTILE_LAB_ROOT"])
+        interpreter = Path(web_settings["WEB_STRATEGY_LAB_PYTHON"])
+        if any(not p.is_absolute() or ".." in p.parts or not p.name for p in (lab, interpreter)):
+            raise ValueError("strategy lab requires absolute paths")
+        if interpreter.resolve().is_relative_to(lab.resolve()) or interpreter.is_relative_to(lab):
+            raise ValueError("strategy lab interpreter must be separate from writable state")
     common.update(
         {
             key: value

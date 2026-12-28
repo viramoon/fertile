@@ -4,6 +4,7 @@ from configparser import ConfigParser
 from contextlib import redirect_stdout
 from datetime import date
 from io import StringIO
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,120 @@ RESEARCH = dict(
     colab_account_sha256="b" * 64,
     colab_env="cli-synthetic",
 )
+
+
+class MacroInbox(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        private_dir(self.root / "run")
+        archive = self.enterContext(patch.object(jobs, "import_module"))
+        self.archive = archive.return_value.MacroArchive.return_value
+        self.archive.resume.return_value = {"status": "ready"}
+        repo = self.archive._open.return_value
+        repo.root = private_dir(self.root / "archive")
+        repo.active.return_value = None
+        self.archive.import_seed.return_value = {"status": "unchanged"}
+        self.drive = self.enterContext(patch.object(jobs.subprocess, "run"))
+
+    def paths(self):
+        paths = []
+        for call in self.drive.call_args_list:
+            args = call.args[0]
+            self.assertIn("--drive-skip-shortcuts", args)
+            self.assertEqual(args[2], self.root / "secrets/setup-rclone.conf")
+            paths.extend(str(arg) for arg in args if str(arg).startswith("setup:"))
+        return paths
+
+    def test_exact_names_and_empty_primary_do_not_probe_siblings(self):
+        moved = {
+            "earnings_archive_analyst_counts",
+            "earnings_archive_surprise_pct",
+            "earnings_github",
+            "earnings_nasdaq",
+            "earnings_nasdaq_unpaired_actuals",
+            "eps_archive",
+            "nasdaq",
+            "nasdaq_fields",
+            "sec_eps",
+            "sec_facts",
+            "sec_filings",
+            "sec_issuers",
+        }
+        self.assertEqual(jobs.FUNDAMENTALS_SOURCES, moved)
+        self.drive.return_value.stdout = b""
+        for source in sorted(moved | {"nyfed", "sec_other", "nasdaq_fields_2", "earnings"}):
+            with self.subTest(source=source):
+                self.archive.source.return_value = source
+                self.drive.reset_mock()
+                jobs.macro(self.root)
+                parent = "fundamentals" if source in moved else "macro"
+                self.assertEqual(self.paths(), [f"setup:{parent}/{source}"])
+        self.archive.import_seed.assert_not_called()
+
+    def test_copy_uses_only_the_successfully_listed_folder(self):
+        self.archive.source.return_value = "sec_filings"
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                payload = b"old evidence" if fallback else b"new evidence"
+                digest = hashlib.sha256(payload).hexdigest()
+                filename = digest + ".zip"
+                primary = "setup:fundamentals/sec_filings"
+                legacy = "setup:macro/sec_filings"
+                selected = legacy if fallback else primary
+
+                def drive(args, **_):
+                    if "lsf" in args:
+                        if fallback and primary in args:
+                            raise subprocess.CalledProcessError(3, args)
+                        return Mock(stdout=(filename + "\n").encode())
+                    self.assertIn("copyto", args)
+                    Path(args[args.index("copyto") + 2]).write_bytes(payload)
+                    return Mock()
+
+                self.drive.reset_mock()
+                self.archive.import_seed.reset_mock()
+                self.drive.side_effect = drive
+                jobs.macro(self.root)
+                self.assertEqual(
+                    self.paths(),
+                    [primary] + ([legacy] if fallback else []) + [selected + "/" + filename],
+                )
+                self.archive.import_seed.assert_called_once()
+                self.assertEqual(self.archive.import_seed.call_args.args[0], "events")
+                self.assertEqual(
+                    self.archive.import_seed.call_args.kwargs["archive_sha256"], digest
+                )
+
+    def test_missing_both_paths_is_idle_and_not_a_switch_to_another_source(self):
+        self.drive.side_effect = subprocess.CalledProcessError(3, "lsf")
+        self.archive.source.return_value = "nasdaq"
+        jobs.macro(self.root)
+        self.assertEqual(self.paths(), ["setup:fundamentals/nasdaq", "setup:macro/nasdaq"])
+        self.drive.reset_mock()
+        self.archive.source.return_value = "calendar_live"
+        jobs.macro(self.root)
+        self.assertEqual(self.paths(), ["setup:macro/calendar_live"])
+        self.archive.import_seed.assert_not_called()
+
+    def test_listing_and_download_errors_never_trigger_a_second_directory(self):
+        self.archive.source.return_value = "sec_eps"
+        folder = "setup:fundamentals/sec_eps"
+        for code in (1, 4, 5, 7):
+            self.drive.reset_mock()
+            self.drive.side_effect = subprocess.CalledProcessError(code, "lsf")
+            with self.assertRaises(subprocess.CalledProcessError):
+                jobs.macro(self.root)
+            self.assertEqual(self.paths(), [folder])
+        self.drive.reset_mock()
+        filename = "a" * 64 + ".zip"
+        self.drive.side_effect = [
+            Mock(stdout=filename.encode()),
+            subprocess.CalledProcessError(3, "copyto"),
+        ]
+        with self.assertRaises(subprocess.CalledProcessError):
+            jobs.macro(self.root)
+        self.assertEqual(self.paths(), [folder, folder + "/" + filename])
+        self.archive.import_seed.assert_not_called()
 
 
 class Production(unittest.TestCase):

@@ -59,6 +59,34 @@ class RuntimeRoot(unittest.TestCase):
 
 
 class FinanceReleaseArtifacts(unittest.TestCase):
+    def test_strategy_lab_uses_only_the_pinned_release_in_isolated_mode(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            release = root / "releases/selected"
+            script = release / "fertile/scripts/strategy-lab-python"
+            python = release / "runtime/venv/bin/python"
+            module = release / "finance/python/fertile_finance/runtime/strategy_lab.py"
+            for item in (script, python, module):
+                item.parent.mkdir(parents=True)
+            shutil.copy(Path(ctl.__file__).with_name(script.name), script)
+            python.symlink_to(sys.executable)
+            current = root / "current"
+            current.symlink_to(release, target_is_directory=True)
+            command = [str(current / script.relative_to(release)), "-I", "-B", "-m"]
+            target = "fertile_finance.runtime.strategy_lab"
+            def invoke(*args):
+                return subprocess.run([*command, *args], capture_output=True, text=True,
+                                      env={"PYTHONPATH": str(root)}, cwd=root)
+            (root / "fertile_finance.py").write_text("raise ValueError()")
+            self.assertEqual(invoke("other").returncode, 64)
+            self.assertEqual(invoke(target, "catalog").returncode, 69)
+            module.write_text("import sys\nassert sys.flags.isolated and sys.dont_write_bytecode\n"
+                              "print(sys.argv[1])\n")
+            result = invoke(target, "catalog")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "catalog\n")
+
+
     def test_strategy_service_requires_executables_and_modules_in_its_release(self):
         manifest = Path(__file__).resolve().parents[1] / "scripts/release-manifest.py"
         with TemporaryDirectory() as directory:
@@ -839,6 +867,34 @@ class RuntimePlan(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "production marker"):
             ctl.local_environment(web)
         rows[0]["environment"] = {key: "/tmp/forbidden"}
+        self.manifest.write_text(json.dumps({"services": rows}))
+        with self.assertRaisesRegex(ValueError, "web-only"):
+            ctl.build_plan()
+
+    def test_lab_paths_are_paired_and_only_sent_to_the_final_web_service(self):
+        rows = [
+            {"name": name, "directory": str(self.root), "command": ["/bin/true"]}
+            for name in ("web", "web-notifier", "finance-api", "healthwatch")
+        ]
+        self.manifest.write_text(json.dumps({"services": rows}))
+        pair = {"WEB_STRATEGY_LAB_PYTHON": str(self.root / "venv/bin/python"),
+                "FERTILE_LAB_ROOT": str(self.root / "private/lab")}
+        path = self.root / "config/runtime.env"
+        for bad in ({"FERTILE_LAB_ROOT": "/lab"}, dict(pair, FERTILE_LAB_ROOT="."),
+                    dict(pair, FERTILE_LAB_ROOT=str(self.root))):
+            path.write_text("".join(f"{k}={v}\n" for k, v in bad.items()))
+            with self.assertRaisesRegex(ValueError, "strategy lab"):
+                ctl.build_plan()
+        path.write_text("".join(f"{k}={v}\n" for k, v in pair.items()))
+        services = ctl.build_plan()["services"]
+        for name, row in services.items():
+            env = ctl.local_environment(row)
+            self.assertEqual({k: env[k] for k in pair if k in env}, pair if name == "web" else {})
+        handoff = dict(services["web"], handoff_name="web")
+        self.assertTrue(pair.keys().isdisjoint(ctl.local_environment(handoff)))
+        with patch.dict(os.environ, pair):
+            self.assertTrue(pair.keys().isdisjoint(ctl.daemon_environment()))
+        rows[0]["environment"] = pair
         self.manifest.write_text(json.dumps({"services": rows}))
         with self.assertRaisesRegex(ValueError, "web-only"):
             ctl.build_plan()

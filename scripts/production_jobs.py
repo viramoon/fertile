@@ -25,6 +25,23 @@ from host_config import Config, check, private_dir, read, write
 from production_policy import current, encode
 
 COORDINATOR = "fertile_finance.runtime.research.drive_colab"
+# Only these sources moved. Do not infer a folder from prefixes or Drive listings.
+FUNDAMENTALS_SOURCES = frozenset(
+    {
+        "earnings_archive_analyst_counts",
+        "earnings_archive_surprise_pct",
+        "earnings_github",
+        "earnings_nasdaq",
+        "earnings_nasdaq_unpaired_actuals",
+        "eps_archive",
+        "nasdaq",
+        "nasdaq_fields",
+        "sec_eps",
+        "sec_facts",
+        "sec_filings",
+        "sec_issuers",
+    }
+)
 
 
 def has_coordinator(release):
@@ -150,7 +167,9 @@ def macro(root):
     repo = archive._open(alias)
     # Inbox is restricted to immutable, digest-named evidence for this licensed
     # source. Neither executable instructions nor destinations come from Drive.
-    folder = "setup:macro/" + source
+    folders = ("setup:macro/" + source,)
+    if source in FUNDAMENTALS_SOURCES:
+        folders = ("setup:fundamentals/" + source, *folders)
 
     def drive(*args):
         return subprocess.run(
@@ -175,13 +194,19 @@ def macro(root):
             check=True,
         )
 
-    try:
-        feed = drive(
-            "lsf", folder, "--files-only", "--max-depth", "1", "--include", "/*.zip"
-        ).stdout
-    except subprocess.CalledProcessError as exc:
-        if exc.returncode != 3:
-            raise
+    folder = folders[0]
+    for folder in folders:
+        try:
+            feed = drive(
+                "lsf", folder, "--files-only", "--max-depth", "1", "--include", "/*.zip"
+            ).stdout
+            break
+        except subprocess.CalledProcessError as exc:
+            # Only rclone's directory-not-found status permits legacy fallback.
+            # Empty folders, stale markers, download failures and access errors do not.
+            if exc.returncode != 3:
+                raise
+    else:
         feed = b""
     check(len(feed) <= 4 * 1024**2)
     done = private_dir(repo.root / "inbox")

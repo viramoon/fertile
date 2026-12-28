@@ -43,7 +43,10 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8091:127.0.0.1:8091 "$HOST"
 6. ThetaData 独立按档位回补。Value、Standard、Pro 的起始下限分别为 2020 年、2016 年、2012 年 6 月。只有 Pro 请求实时逐笔。实际返回为空、受限或未到可用时间时，不把缺口标成完成。期权流、报价、OI、Greeks 和敞口继续走原分析及对账流程。
 7. 选择允许远程保存的产品。新建历史盘需两个独立空目录的链接或 ID，和配置、策略目录分开。已有历史盘请恢复加密配置，或在首次接入时上传旧历史配置及配套的 rclone 历史配置，沿用密钥与远端身份。只填非空文件夹不能恢复密钥。已有本地账本优先，空机先恢复签名索引、回执与覆盖，再接续采集。配置丢失且无恢复密钥时不要另建同名归档。
 8. 缓存预算默认 32 GiB。可选择已挂载且运行账户可写的 `/mnt`、`/media` 或 `/srv` 下的本地卷。预算约束按需读取的缓存，热数据、未完成归档和正在使用的分区还需预留空间。双副本校验后按既有保留规则释放本地文件。断网期间会重试。不要手工清理账本或远端对象。
-9. 可选的宏观、经济日历、新闻等沿用已授权的事件包。在配置盘 `macro/<来源标识>/` 提供按内容摘要命名的 ZIP，填写许可和到期日。有原文许可时才启用正文。未设来源时不访问该目录。
+9. 可选的宏观、经济日历、财报和新闻沿用已授权的事件包。填写一个来源标识、许可和到期日，ZIP 按内容摘要命名。有原文许可时才启用正文。未设来源时不访问目录。配置盘在 Drive 改名为 `data` 后仍绑定原文件夹 ID，本机 rclone 段名保持 `[setup]`。
+
+   - 财报来源 `earnings_archive_analyst_counts`、`earnings_archive_surprise_pct`、`earnings_github`、`earnings_nasdaq`、`earnings_nasdaq_unpaired_actuals`、`eps_archive`、`nasdaq`、`nasdaq_fields`、`sec_eps`、`sec_facts`、`sec_filings`、`sec_issuers` 使用 `setup:fundamentals/<来源标识>/`。只有该来源目录不存在时才尝试旧的 `setup:macro/<同一来源标识>/`。
+   - 其他来源只使用 `setup:macro/<来源标识>/`。新目录为空时等待下次采集。权限、下载或摘要检查失败时修复对应来源，不切换目录。一次任务至多处理同一已授权来源的一个新包。
 10. 在「备份与恢复」创建加密快照。另设至少 16 位恢复口令，放入独立密码管理器。通过 scrypt 派生密钥，AES-GCM 认证加密，上传后回读。快照包括已保存的账户、采集设置和历史归档密钥。管理员密钥、Drive OAuth、策略、交易许可、限额、持仓与账本不在快照中。请在首次启用归档和变更设置后及时备份。
 
 在 `http://127.0.0.1:8090/settings/integrations` 查看连接、名录、历史缺口、磁盘和回执统计。状态过期时先检查 `fertile-host-setup.service`。可从该页打开市场雷达及研究计划。主服务仍保持原行情源，采集用私有套接字单独提供雷达读取。
@@ -107,3 +110,25 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8091:127.0.0.1:8091 "$HOST"
 - 确认后更换凭据、调整计划版本、分配资金或风险档案、撤销许可、到期、网关重连、重启或核验失败均须重新检查。新计划不会继承旧许可。单个实体和子账户可单独停发新单。停发只阻止新单，不会代替撤单或平仓；故障时独立核对券商回执。
 - 只读检查只对原会话、通道和所选实体有效。换选实体后，请重新检查该实体。等待确认时如果原实体被停单或绑定已变更，主机清除该次检查。已绑定实体的许可到期只停用该实体。
 - “停止当前通道委托”覆盖当前通道的全部实体及子账户。停止该通道网关或更换其凭据也会撤销该通道的许可。另一通道的同名子账户保持原状态。若只需停一个实体或子账户，在“停止新增委托”中选择对应范围，核对别名后操作。
+
+## 私有策略实验室
+
+需配套支持策略实验室的 Finance、Web、前端和 Agent 版本。以下为新版本运行配置，不会更新已有发布锁或自动启用服务。在 `config/runtime.env` 同时写入 `WEB_STRATEGY_LAB_PYTHON` 和 `FERTILE_LAB_ROOT` 两个绝对路径。前者是能以隔离模式导入配套 Finance 的受信 Python 3.12，后者是当前服务用户拥有的 0700 私有目录。解释器须在该目录外，两者均须与站点静态目录隔离。不要指向 Drive 根、交易配置、账户目录或备份。两项都不配置时保持关闭。配置变化后重建服务计划并重启 Web。通知进程、热切换候选、数据库迁移和其他服务不会继承这两项设置。回退到不支持这两个键的旧版前，先停用本地信号，再移除两项配置。
+
+- 私有目录由 Agent 单独核验并导入 `registry/catalog/strategy-lab.v1.json` 选定的对象。Web 服务不需要 rclone 配置。程序按版本关联 `research/documents/records`、`factors/definitions`、`strategies/definitions` 和 `registry/links`。旧的独立策略同步仍须指向 `strategies/compiled` 的文件夹 ID。不要将策略同步根绑定到 definitions 的上级。
+- `setup` 仍绑定数据根 `data`，宏观与基本面收件分开。历史主备分别绑定 `data/history` 与 `backups/history`，整机备份绑定 `backups/system`。原研究投递、结果、开发、留出角色分别绑定 `research/inbox`、`research/results`、`research/development`、`research/holdout`。投递器在 inbox 下继续使用 plans 子目录。各角色保持原隔离要求。
+- 登录后访问 `/strategies?library=lab`。无授权样本时只读，回测需登记开发面板。本地信号和交易执行分别确认，执行记录与研究预设分开。回滚、换版或换数据前先停发、查回执、处理未结仓位并停掉执行进程。
+
+### 运行和检查执行进程
+
+在主机上使用当前发布中的 `$FERTILE_ROOT/current/fertile/scripts/strategy-lab-python` 作为 `WEB_STRATEGY_LAB_PYTHON`。它按发布目录定位解释器和 Finance 源码，隔离运行且不使用系统 PYTHONPATH。下列命令由服务用户在独立进程执行，使用同一 `FERTILE_LAB_ROOT`。输入及授权按 [Finance 手册](https://github.com/viramoon/finance/blob/main/docs/strategy-lab.md)与已锁版本逐项核对。不可将券商凭据传给 Web。实验室和常驻执行进程均默认关闭。
+
+```sh
+export FERTILE_LAB_ROOT
+LAB="$FERTILE_ROOT/current/fertile/scripts/strategy-lab-python"
+"$LAB" -I -B -m fertile_finance.runtime.strategy_lab_execution plan --input "$PLAN"
+"$LAB" -I -B -m fertile_finance.runtime.strategy_lab_execution bind --input "$PLAN"
+"$LAB" -I -B -m fertile_finance.runtime.strategy_lab_execution run --follow
+```
+
+仅对已复核的单个回测、标的、预算、交易日与通道绑定。先启动报价与执行进程，再到策略页的执行面板核对绑定并确认启用。看到待命只说明获准，须检查执行回执和独立账本。模拟使用有效的一档报价与模拟账本。券商模拟还要满足原有账户、计划、报价、额度和执行授权。此入口不接通 Live。停发后不会自动撤单或平仓，未结清或回执不明转人工对账，先核实账户状态，禁止自动重试。不要让多个进程共用同一计划或账本。
