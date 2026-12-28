@@ -464,7 +464,7 @@ def build_runtime(
         }
     )
 
-    dispatcher = disp_mod.ParallelColabDispatcher(
+    options = dict(
         state_root=state_root,
         research_in=research_in,
         research_out=research_out,
@@ -490,14 +490,31 @@ def build_runtime(
         dispatcher_config=cfg,
         injected_env=loaded["env"],
     )
+    dispatcher = disp_mod.ParallelColabDispatcher(**options)
+    if colab_cli_override is None and not loaded["local_mode"]:
+        # Create a fresh scoped arbitrator per approved program. The Finance
+        # constructor owns scope selection, proof isolation and policy checks.
+        def read_approval(key):
+            path = loaded["root"] / "secrets/research-dispatcher-grants" / (key + ".program")
+            try:
+                raw = _private_regular_file(path, max_bytes=65536)
+            except FileNotFoundError:
+                return None
+            return import_module("fertile_finance.core.study_v4").decode_strict_json(raw)
+
+        dispatcher.folders = folder_ids
+        dispatcher.read_approval = read_approval
+        dispatcher.bind_approved = lambda program, cli: disp_mod.ParallelColabDispatcher(
+            **{**options, "program": program, "colab_cli": cli}
+        )
     return dispatcher, reaper, session_ledger
 
 
 def _poll_plans(
     dispatcher: Any, *, root: Path, now_ts: int | None, offline: bool
 ) -> tuple[list[Any], int]:
-    """The pinned hosted dispatcher is only usable with an injected offline fixture."""
-    from research_routing import hold_plan
+    """Admission is separate from offline simulation and from session recovery."""
+    from research_managed import route
 
     v4 = import_module("fertile_finance.core.study_v4")
     grants = import_module("fertile_finance.runtime.research.policy_grant")
@@ -518,7 +535,7 @@ def _poll_plans(
             if offline:
                 outcomes.append(dispatcher.dispatch_plan(plan, now_ts=now))
             else:
-                outcomes.append(hold_plan(root, plan, now=now))
+                outcomes.append(route(dispatcher, root, plan, now))
         except (ValueError, grants.PolicyGrantError):
             # Never log a private path, identifier, or the plan body.
             skipped += 1
@@ -557,11 +574,17 @@ def run_once(
         outcomes, skipped = _poll_plans(
             dispatcher, root=loaded["root"], now_ts=now_ts, offline=offline
         )
+        held = [] if offline else [o for o in outcomes if o.route == "blocked"]
+        dispatched = len(outcomes) - len(held)
         return {
-            "dispatched_plans": len(outcomes) if offline else 0,
-            "held_plans": 0 if offline else len(outcomes),
-            "held_reasons": {} if offline else dict(Counter(o.status for o in outcomes)),
-            "scope": "validation_only" if offline else "recovery_only",
+            "dispatched_plans": dispatched,
+            "held_plans": len(held),
+            "held_reasons": dict(Counter(o.status for o in held)),
+            "scope": "validation_only"
+            if offline
+            else "managed_column"
+            if dispatched
+            else "recovery_only",
             "skipped_plans": skipped,
             "outcomes": [
                 {

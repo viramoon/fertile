@@ -112,6 +112,8 @@
 
 **计算证据要按版本判读。** 在总仓 `403bee3` 锁定的 Finance `45b776a` 中， [调度器](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/python/fertile_finance/runtime/research/colab_dispatcher.py#L2050-L2078)合并分片并回读结果后可返回 `verified_complete`。[默认路径](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/python/fertile_finance/runtime/research/colab_dispatcher.py#L1675-L1708)在 Colab 生成分片元数据，主机计算指标，缺少有效观测时还可能[生成合成观测](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/python/fertile_finance/runtime/research/colab_dispatcher.py#L1183-L1203)。不能据此声称已使用真实样本、远端计算或 GPU。[Finance #290](https://github.com/viramoon/finance/pull/290) 已修复 [#275](https://github.com/viramoon/finance/issues/275)。在[新版本](https://github.com/viramoon/finance/blob/82940ee6b6c1b5f25eed2ed62f9ea6a084bec4cf/docs/colab-research.md#L252-L264)中，未绑定程序返回 `program_required`，`computation_verified` 只证明获准的列计算，不证明策略有效或课题已结题。
 
+**正式计算准入。** 总仓按[主机准入验收](docs/research-acceptance.md)绑定本机获准列程序，只有兼容 Finance 版本才可用。当前锁定版缺少对应能力，保持阻断。仅从 Drive 接受 v4 计划，常驻节点不作为备选目的地。
+
 **v4 调度的 Web 目标。** 持有者在管理页独立设置调度器启停、专用 Drive 目录与授权、Colab 身份、计算许可和预算，提供不占用算力的预检、实际运行状态和阻断原因。保持调度器只读 `research-dev`、`research-in`，受限写 `research-out`，隔离留出集和交易凭据。开启调度不代替付费授权。停止派单后仍需核实在途任务、回执和会话释放。快照发布、调度服务和单次任务分开显示。
 
 **现有开关容易混淆。** 8091 可配置开发与留出快照，但“Drive 研究任务与 Colab”开关 `drive_colab_enabled` 仍指向遗留 v1。v4 由运维按[调度器配置](docs/configuration.md#研究快照和生产机调度器)单独启用 `FERTILE_ENABLE_RESEARCH_DISPATCHER`，默认关闭。
