@@ -48,11 +48,11 @@
 
 ### 现有 Web 行为与迁移边界
 
-以下是总仓 `403bee3` 的实现，不能把开发目标当作已上线的功能。
+先查目标安装的 gitlink、生产标记与实际入口。下面的操作需要配套版本，不能从子仓合入推断生产机已启用。
 
-- [8090 看板](https://github.com/viramoon/web/blob/ca3c1489b2a7f61190e0c3d95be013b7a3136af9/docs/api.md#L227-L235)已有匿名与管理员两种身份，但仍公开系统、部分旧回测和行情状态。[前端页面](https://github.com/viramoon/frontend/blob/d489fa879604138c6be7624f3c05090f96813c26/docs/architecture.md#L12-L34)的账户收益、KOL 资料和事件日历受限。[行情终端](https://github.com/viramoon/frontend/blob/d489fa879604138c6be7624f3c05090f96813c26/src/features/market/README.md)已有自选和图表，完整终端仅供持有者使用。按 [#177](https://github.com/viramoon/fertile/issues/177) 单独提供游客可读数据并收紧旧的公开范围，不能直接放开现有管理接口。
-- [本机配置页 8091](ops/host-setup.md)与 8090 使用同一管理 Token，分别建立会话。8090 的生产摘要只读，配置向导[跳转到本机页](https://github.com/viramoon/frontend/blob/d489fa879604138c6be7624f3c05090f96813c26/src/features/integrations/ProductionPanel.tsx#L370-L383)。现阶段远程管理须通过受控 SSH 转发。统一入口应逐项鉴权并交给内部管理服务执行，不将 8091 整体代理到公网，不要求用户自行切换端口。内部服务如何通信由实现决定。
-- [8091 表单](deploy/setup/index.html)可导入专用 rclone 配置、填写 ThetaData 密钥，并在[双通道面板](scripts/host_subaccounts.py)分别保存 Paper 和 Live（各限一个账号，用户名须不同）。[8090 子账户操作](https://github.com/viramoon/web/blob/ca3c1489b2a7f61190e0c3d95be013b7a3136af9/src/subaccounts.rs)另有权限、模式和临时许可引用检查。核实本机许可与目标账户的关联和执行回执才能确认已联通。
+- 配套 Web 和前端在受管生产机按上表提供游客看板，持有者在同一站点设置展示范围。验证匿名直达旧系统状态、回测和行情接口均被拒绝。升级检查由服务账户在本机读取受限状态。未受管的旧版演练仍可能允许匿名查询，不能作为游客入口公开。
+- 持有者按[主机配置](ops/host-setup.md)在已配置的 HTTPS 入口登录，进入「接口设置 → 管理生产机」。Web 通过受限的本机套接字转交请求。8091 仅用于本机维护，保留独立会话，不能整体转发到公网。总仓 `403bee3` 的 Web `ca3c148` 和前端 `d489fa8` 缺少同站能力，只能通过本机或受控转发维护。
+- [配置表单](deploy/setup/index.html)可导入专用 rclone 配置、填写 Databento 和 ThetaData 密钥，并在[双通道面板](scripts/host_subaccounts.py)分别保存 Paper 和 Live。按目标账户核对绑定、限额、临时许可和实际执行回执。策略旧版 IB 美股分钟跟随在三源版停用，原账本保留供对账。
 
 ### 行情换源与复现
 
@@ -88,7 +88,7 @@
 
 例如查 AAPL 时，盘中分钟线缺连接就提示配置 Databento API Key 和 `EQUS.MINI`，关联期权链缺连接就提示配置 ThetaData API Key 和 Options Pro。只有 IBKR 交易账户也不能补这两项。有凭据但产品未授权、超出范围、源离线、数据尚未发布、历史区间缺失、版本未接入或类型不支持时，分别说明原因和可行操作。无法判断时显示未知，不一律要求重填密钥。
 
-**版本核验**（总仓 `0908523`）。主机配置支持按源启用、[查询缺口和分钟快照](ops/market-sources.md)。总仓仍锁定换源前的 Finance `45b776a`，该版不启动 EQUS 或新版 IBKR 清单。历史记录按原来源复现，旧页面的补数说明不能作为 IBKR 股票采集授权。
+**版本核验。** 主机配置支持按源启用、[查询缺口和分钟快照](ops/market-sources.md)。总仓 `0908523` 锁定的 Finance `45b776a` 不启动 EQUS 或新版 IBKR 清单。三源版按实际安装的采集模块、许可、进程和最近回执判定。历史记录按原来源复现，旧页面的补数说明不能作为 IBKR 股票采集授权。
 
 集成验收时以持有者身份依次只配置一个源，验证该源能独立启动。用合成数据核对管理页的来源、缺口与进度。增删自选、切换深度焦点、启停 Web 集成前后对比实际订阅，确认采集范围不变。
 
@@ -104,7 +104,7 @@
 4. **派单前**核对[生产机隔离调度器](scripts/production_research_dispatcher.py)的开关、计划期限、授权、预算、主机健康和分片租约。条件不满足时报告阻断或等待。旧代码返回 `route_to_local_node_only` 时也不能改派研究机。
 5. **回读时**按计划摘要查 `research-out` 下的分片回执和 `results/<计划摘要>/research-v4-result.v1.json`，另查会话释放。8090 只允许持有者读取已接入的研究记录，不能假设所有 Drive 结果都会显示。Agent 决定追加计算或结题，结论以私有课题档案对应修订的 `record.json` 为准，研究结果不授予交易权限。
 
-**关联多次计算**时按完整计划摘要定位具体任务，不能按课题号取首条，也不能把分片回执的 `task_id` 当计算次数。私有课题与各次计算的关联、Drive 格式是否调整见 [#171](https://github.com/viramoon/fertile/issues/171)。不要把未定的协议改动当作现有能力。
+**关联多次计算**时按完整计划摘要定位具体任务，不能按课题号取首条，也不能把分片回执的 `task_id` 当计算次数。按[私有索引](docs/research-index.md)逐次核对本地登记、投递回读与执行回执。不从该索引向生产端同步研究笔记。
 
 **分别回答计算是否结束、产物是否可信、Agent 是否采信、课题是否结题。** 采信要能追溯到具体计划、输入、结果版本和适用范围。反例也可作为有效证据。保留原始回执，不把机器状态直接映射成 Agent 意见、课题结论或交易授权。
 
@@ -112,7 +112,7 @@
 
 **计算证据要按版本判读。** 在总仓 `403bee3` 锁定的 Finance `45b776a` 中， [调度器](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/python/fertile_finance/runtime/research/colab_dispatcher.py#L2050-L2078)合并分片并回读结果后可返回 `verified_complete`。[默认路径](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/python/fertile_finance/runtime/research/colab_dispatcher.py#L1675-L1708)在 Colab 生成分片元数据，主机计算指标，缺少有效观测时还可能[生成合成观测](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/python/fertile_finance/runtime/research/colab_dispatcher.py#L1183-L1203)。不能据此声称已使用真实样本、远端计算或 GPU。[Finance #290](https://github.com/viramoon/finance/pull/290) 已修复 [#275](https://github.com/viramoon/finance/issues/275)。在[新版本](https://github.com/viramoon/finance/blob/82940ee6b6c1b5f25eed2ed62f9ea6a084bec4cf/docs/colab-research.md#L252-L264)中，未绑定程序返回 `program_required`，`computation_verified` 只证明获准的列计算，不证明策略有效或课题已结题。
 
-**正式计算准入。** 总仓按[主机准入验收](docs/research-acceptance.md)绑定本机获准列程序，只有兼容 Finance 版本才可用。当前锁定版缺少对应能力，保持阻断。仅从 Drive 接受 v4 计划，常驻节点不作为备选目的地。
+**正式计算准入。** 总仓按[主机准入验收](docs/research-acceptance.md)绑定本机获准列程序，只有兼容 Finance 版本才可用。缺少计算程序、身份或有效授权时保持阻断。仅从 Drive 接受 v4 计划，常驻节点不作为备选目的地。
 
 **v4 调度的 Web 目标。** 持有者在管理页独立设置调度器启停、专用 Drive 目录与授权、Colab 身份、计算许可和预算，提供不占用算力的预检、实际运行状态和阻断原因。保持调度器只读 `research-dev`、`research-in`，受限写 `research-out`，隔离留出集和交易凭据。开启调度不代替付费授权。停止派单后仍需核实在途任务、回执和会话释放。快照发布、调度服务和单次任务分开显示。
 
@@ -146,7 +146,7 @@
 | 主机 | 总仓入口 | 安装后如何核验 |
 | --- | --- | --- |
 | [开发机](docs/dev-environment.md) | `./scripts/dev.sh setup`，按输出加载环境 | `./scripts/dev.sh doctor` 后按需 `build` 或 `test`。setup 只准备开发环境。可选 `setup-finance` 准备本地研究依赖，`setup-colab` 只装控制端工具，不登录或申请算力。 |
-| 生产机 | `sudo ./install.sh production` | 当前版本在本机 8091 完成配置，8090 查实际状态。统一入口接入后验证同一网址的游客看板和持有者管理流程。默认回放可用不能证明真实行情已接通。 |
+| 生产机 | `sudo ./install.sh production` | 受管版本验证同一 HTTPS 网址的游客看板和持有者管理流程，8091 保留本机维护。默认回放可用不能证明真实行情已接通。 |
 
 系统安装默认需要[正式签名包](https://github.com/viramoon/fertile/releases)。先查[安装器](scripts/fertile_admin.py)所需的稳定 Release 与资产。只有 tag 或本地 `--dry-run` 通过时，不能声称可以一键装机。安装后用 `sudo fertile doctor` 和 `sudo fertile status --json` 核验。升级保留许可、账本和任务，遵循[安装说明](deploy/installation.md)。
 

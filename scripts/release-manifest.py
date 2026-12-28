@@ -111,13 +111,34 @@ def main():
     if b"finance-strategy-sync" in declared:
         check_strategy_artifacts(root)
     if b"host-setup" in declared:
+        # Inspect the packaged entry point so pre-migration releases can
+        # still be verified on rollback without requiring newer components.
+        scripts = root / "fertile/scripts"
+        entry = scripts / "host_setup.py"
+        if not entry.is_file():
+            raise ValueError("missing host console component: host_setup.py")
+        console = entry.read_bytes()
+        if b"host_research" in console:
+            for name in (
+                "host_research.py",
+                "production_research_dispatcher.py",
+                "research_routing.py",
+                "research_admission.py",
+                "research_managed.py",
+            ):
+                if not (scripts / name).is_file():
+                    raise ValueError(f"missing host console component: {name}")
+            if not (root / "fertile/deploy/setup/research.js").is_file():
+                raise ValueError("missing host console resource: research.js")
+        if b"production_market" in console:
+            for name in ("production_service.py", "production_policy.py", "production_market.py"):
+                if not (scripts / name).is_file():
+                    raise ValueError(f"missing host console component: {name}")
+            if b"production_references" in (scripts / "production_service.py").read_bytes():
+                if not (scripts / "production_references.py").is_file():
+                    raise ValueError("missing host console component: production_references.py")
         for name in (
-            "host_setup.py",
-            *(
-                ["host_holder.py"]
-                if b"holder_service" in (root / "fertile/scripts/host_setup.py").read_bytes()
-                else []
-            ),
+            *(["host_holder.py"] if b"holder_service" in console else []),
             "host_drive.py",
             "host_config.py",
             "host_strategy.py",

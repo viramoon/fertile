@@ -749,6 +749,33 @@ class RuntimeLayout(unittest.TestCase):
 
 
 class Readiness(unittest.TestCase):
+    def test_managed_status_is_read_by_service_user_and_still_validated(self):
+        with TemporaryDirectory() as tmp, patch.object(trx.host, "ROOT", Path(tmp)):
+            (Path(tmp) / "secrets").mkdir()
+            (Path(tmp) / "secrets/production.enabled").write_bytes(b"production-v1\n")
+            service = dict(pid=42, state="RUNNING", release=str(trx.release(SHA)), live=200, ready=200)
+            info = dict(systemd="active", services={name: service for name in trx.CORE})
+            state = dict(
+                web=dict(version="1.0.2", commit=SHA),
+                database=dict(ok=True),
+                finance=dict(ok=True, circuit="closed"),
+                market=dict(source="replay", instrument_count=1, fresh=True, state="ready"),
+            )
+            with (
+                patch.object(trx, "status", return_value=info),
+                patch.object(trx.os, "geteuid", return_value=1000),
+                patch.object(trx.host, "helper", return_value=json.dumps(state)) as helper,
+                patch.object(trx, "build_opener") as anonymous,
+            ):
+                self.assertEqual(trx.probe(SHA, "1.0.2", SHA), info)
+                helper.assert_called_once_with("web-status", "8090", capture=True, timeout=15)
+                state["market"]["fresh"] = False
+                helper.return_value = json.dumps(state)
+                with self.assertRaises(ValueError):
+                    trx.probe(SHA, "1.0.2", SHA)
+                anonymous.assert_not_called()
+
+
     def test_replay_requires_fresh_non_empty_market_and_matching_binary(self):
         info = {
             "systemd": "active",

@@ -80,7 +80,7 @@ sudo ./install.sh production --root /var/lib/fertile --version "$VERSION_TAG" --
 
 以下端口、数据库和回放检查仅用于生产机。研究机只需检查 `fertile-research.service`，用 `sudo fertile logs research` 看运行记录。
 
-root 只管理依赖、账户、系统状态、签名验证和 unit。专用无特权用户和同名组 `fertile` 负责编译、解包应用、数据库与业务进程。无需给运行账户 sudo。首次默认 `stable`、`replay`，策略同步关闭。PostgreSQL 走本地 Unix socket，Web、Finance API、collector 默认监听本地 8090、8081、8082。8080 保留。就绪检查核对进程、实际可执行文件、Web 版本与提交、SQLx 迁移历史、数据库、Finance 熔断和新鲜的非空回放行情。目标 unit 提前 active 时仍会等待，最长约 12 分钟。
+root 只管理依赖、账户、系统状态、签名验证和 unit。专用无特权用户和同名组 `fertile` 负责编译、解包应用、数据库与业务进程。无需给运行账户 sudo。首次默认 `stable`、`replay`，策略同步关闭。PostgreSQL 走本地 Unix socket，Web、Finance API、collector 默认监听本地 8090、8081、8082。8080 保留。就绪检查核对进程、实际可执行文件、Web 版本与提交、SQLx 迁移历史、数据库、Finance 熔断和新鲜的非空回放行情。受管生产机由服务用户从本机受保护的 `secrets/web.env` 读取当前凭据，直连环回 Web 检查上述详情，不经过代理或重定向。缺少有效凭据时检查失败，不能开放游客接口代替核验。目标 unit 提前 active 时仍会等待，最长约 12 分钟。
 
 | 位置 | 用途 |
 | --- | --- |

@@ -6,7 +6,9 @@
 
 **新课题的正式计算只走 `research.v4` 的 Drive → Colab。** 外部 Agent 按[课题工作流](../AGENTS.md#研究从哪里开始以什么结题)锁定版本。一个课题可以没有计算或包含多次计算，每次用一份计划。续做沿用原锁。用完整计划摘要区分同一课题的各次结果。
 
-**先核对安装的总仓提交和 Finance 指针。** 本仓锁定的 Finance `45b776a0` 尚无获准的生产托管计算程序，v4 新派单在预留和申请前阻断。即使 SDK 提示 `execute_plan` 或路由返回 `route_to_local_node_only`，也应记录阻断，禁止改派本机、常驻节点、旧任务包或手工控制端。
+**先核对安装的总仓提交和 Finance 指针。** 旧版 Finance `45b776a0` 尚无获准的生产托管计算程序，v4 新派单在预留和申请前阻断。即使 SDK 提示 `execute_plan` 或路由返回 `route_to_local_node_only`，也应记录阻断，禁止改派本机、常驻节点、旧任务包或手工控制端。
+
+支持决策时钟的 Finance 可在 `scripts/research.py --workspace "$WORK" sample` 和 `template` 使用 `--clock public` 或 `--clock recorded`。前者按首次公开可见时点，后者还要等本地实收。按对象标识抽样可用 `--version` 锁定版本。分钟模板可显式指定 `--decision-delay-ns`，范围为 0 到 59,999,999,999 纳秒。此参数移动决策时点，不能提前数据可见时间。日线不加延迟。若合格样本不足，核对时钟、可见时间和样本区间，不能填充迟到的收盘价。托管计算仍须通过[独立准入](research-acceptance.md#v4-列计算准入与复核)。
 
 | 来源和入口 | 谁执行、如何授权 | 如何确认结果与释放 |
 | --- | --- | --- |

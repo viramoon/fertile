@@ -16,6 +16,7 @@ import time
 from host_config import Refused, check, decode, exclusive, fields, private_dir, read, write, sync
 from host_subaccounts import DualChannelSubAccountSupervisor
 from ibkr_config import load_ibkr
+import production_market
 from runtime_root import (
     host_database_binding,
     market_data,
@@ -91,6 +92,9 @@ class Strategy:
         )
         # Use the regular IB data root and ledger, never the replay subdirectory.
         return "ib", self.root / "data"
+
+    def legacy_feed_retired(self):
+        return production_market.supported(self.release)
 
     def configure_source(self, enabled):
         check(type(enabled) is bool and not self.children, "busy")
@@ -437,6 +441,9 @@ class Strategy:
 
     def start(self, auto):
         check(type(auto) is bool and not self.children, "busy")
+        # Also guard auto-resume of a pre-migration binding. Keep the original
+        # data root and pending-order reconciliation available for that binding.
+        check(not self.legacy_feed_retired(), "ib_retired")
         cfg = self.ready()
         item, folder = self.selection()
         self.binding = self.stamp()
@@ -643,6 +650,7 @@ class Strategy:
                 pass
         return {
             "localFeed": self.local_feed.exists(),
+            "ibFeedRetired": self.legacy_feed_retired(),
             "baseSource": self.base[0],
             "summary": summary,
             "signals": "signals" in self.children,

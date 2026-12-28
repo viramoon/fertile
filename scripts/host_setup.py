@@ -423,6 +423,7 @@ class Console:
             elif action == "strategy-source":
                 fields(args, "enabled")
                 check(not self.gateway.processes, "gateway")
+                check(not args["enabled"] or not s.legacy_feed_retired(), "ib_retired")
                 s.configure_source(args["enabled"])
             elif action == "sdk":
                 fields(args)

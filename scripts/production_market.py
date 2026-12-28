@@ -253,8 +253,15 @@ def evidence(ledger, cfg, kind, symbol, start, end):
         r[3] in ("not_entitled", "NotEntitled", "denied", "permission") for r in rows
     ):
         return "not_entitled", latest
-    if kind == "reference" and any(r[3] == "no_trade_confirmed" for r in rows):
-        return "no_trade", latest
+    if kind == "reference":
+        quiet = [r for r in rows if r[3] == "no_trade_confirmed"]
+        if any(r[1] != 0 for r in quiet):
+            return "unknown", latest
+        if quiet:
+            # An explicit quiet day says nothing about the rest of a range.
+            if len(quiet) == len(rows):
+                return ("no_trade" if start == end else "quiet_days"), None
+            rows = [r for r in rows if r[3] != "no_trade_confirmed"]
     if kind == "chain":
         complete = all(r[1] and r[2] for r in rows)
     else:
@@ -303,7 +310,7 @@ def availability(owner, symbol, start, end, asset, use):
         elif kind in ("summary", "daily") and end >= today:
             reason = "unpublished"
         elif use == "live" and state != "running":
-            reason = "offline"
+            reason = "unknown" if state == "unknown" else "offline"
         else:
             reason, last = evidence(owner.ledger, cfg, kind, symbol, start, end)
             if reason in ("no_ledger", "missing") and state != "running":

@@ -426,6 +426,9 @@ class Launcher(unittest.TestCase):
             ("lineage", ["--ref", "fertile://dataset_bars/eq@1#sha256:" + "a" * 64]),
             ("capacity", []),
             ("template", ["--task-type", "factor_mining"]),
+            ("template", ["--task-type", "factor_mining", "--clock", "recorded",
+                          "--decision-delay-ns", "59999999999"]),
+            ("sample", ["--version", "1.0.0", "--clock", "public", "--as-of-ns", "1000"]),
             ("estimate", ["--plan-file", plan_file]),
             ("validate", ["--plan-file", plan_file]),
             ("submit", ["--plan-file", plan_file, "--mode", "publish"]),
@@ -458,6 +461,11 @@ class Launcher(unittest.TestCase):
             ["--workspace", "/tmp/../escape", "catalog"],
             ["--workspace", ws, "--role", "superuser", "catalog"],
             ["--workspace", ws, "template", "--task-type", "arbitrary"],
+            ["--workspace", ws, "sample", "--clock", "system"],
+            ["--workspace", ws, "template", "--clock", "public", "--clock=recorded"],
+            ["--workspace", ws, "template", "--decision-delay-ns", "60000000000"],
+            ["--workspace", ws, "template", "--decision-delay-ns", "0.1"],
+            ["--workspace", ws, "sample", "--decision-delay-ns", "1"],
             ["rehearse-migration", "--source-root", "relative", "--dry-run"],
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):

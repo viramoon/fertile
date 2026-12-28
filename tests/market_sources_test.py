@@ -80,6 +80,7 @@ class Sources(unittest.TestCase):
         self.policy(**GRANT, eq_start="2025-01-01", eq_unmetered=True, eq_summary=True)
         self.assertEqual(self.query(symbol="OTHER")[0]["reason"], "outside_scope")
         self.assertEqual(self.query()[0]["reason"], "offline")
+        self.assertEqual(self.query(use="live")[0]["reason"], "unknown")
         self.owner.source_states = {"databento": "running"}
         today = str(market.market_day())
         self.assertEqual(self.query(start=today, end=today)[1]["reason"], "unpublished")
@@ -220,6 +221,30 @@ class Sources(unittest.TestCase):
             db.commit()
         with patch("production_market.supported", return_value=True):
             self.assertEqual(market.schedule(self.owner, cfg, private), "scope_changed")
+
+    def test_quiet_reference_day_does_not_hide_receipts_or_other_gaps(self):
+        self.accounts()
+        self.policy(ib=True, indexes=["SPX"])
+        self.owner.source_states = {"ib": "running"}
+        def check_range(reason, start="2025-07-02", latest=None):
+            item = self.query(asset="reference", symbol="SPX", start=start)[0]
+            self.assertEqual((item["reason"], item["latest"]), (reason, latest))
+
+        with closing(sqlite3.connect(self.owner.ledger / "minutes-v1.sqlite")) as db:
+            db.execute("CREATE TABLE jobs(day,symbol,source,actual,expected,cause)")
+            db.execute("INSERT INTO jobs VALUES('2025-07-03','SPX','ibkr',0,210,'no_trade_confirmed')")
+            db.commit()
+            check_range("no_trade", start="2025-07-03")
+            check_range("quiet_days")
+            db.execute("INSERT INTO jobs VALUES('2025-07-02','SPX','ibkr',0,390,'gap')")
+            db.commit()
+            check_range("missing")
+            db.execute("UPDATE jobs SET actual=390, cause=NULL WHERE day='2025-07-02'")
+            db.commit()
+            check_range("observed", latest="2025-07-02")
+            db.execute("UPDATE jobs SET actual=1 WHERE day='2025-07-03'")
+            db.commit()
+            check_range("unknown", latest="2025-07-03")
 
     def test_separate_reference_and_chain_evidence(self):
         self.accounts()
