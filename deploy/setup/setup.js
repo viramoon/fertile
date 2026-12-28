@@ -17,6 +17,11 @@ const errors = {
   archive_exists: "历史目录已有内容。请恢复原加密快照或导入旧版历史配置，勿为已有数据创建新密钥。",
   storage: "请核对缓存预算及挂载点。挂载点须位于 /mnt、/media 或 /srv，且服务用户可写。",
   manual_collection: "已有独立的雷达或期权采集任务。请先核对现有账本并按升级说明停用旧写入端。",
+  ib_contract: "请检查期货根、实际到期日和 ROOT-YYYYMMDD 格式。",
+  ib_capacity: "实时清单超出行情线总额减预留，或总额与预留不合法。请减少合约或核对额度。",
+  ib_history: "历史参考清单超过 100 条，请核对自动 VX 与手工合约。",
+  ib_version: "当前发布尚不支持扩展参考清单。IBKR 暂停，需安装含三源采集的版本。",
+  ib_pending: "等待确认自动 VX 清单，完成额度复核后才启动。",
   license: "请核对已启用的来源、档位及许可标识。已有账本必须使用原许可。",
   password: "请使用至少 16 位的独立恢复口令。",
   drive: "云盘读写或回读校验失败，请核对 rclone 授权、目录和网络。",
@@ -73,6 +78,8 @@ function lock() {
   clearTimeout(expiry);
   session=""; state=null;
   delete $("collectForm").dataset.revision;
+  text("ibReport","");
+  text("ibUsage","");
   for (const form of document.forms) form.reset();
   $("snapshots").replaceChildren(new Option("请先连接配置盘",""));
   for(const id of ["target","planDigest","risk"]) text(id,"");
@@ -114,12 +121,19 @@ function renderCollection(s) {
     text("collectHelp","本机配置无法通过校验。请核对权限或从加密快照恢复。");
     return;
   }
+  const report=cfg.ib_report;
+  const labels={not_entitled:"未授权",no_trade:"确认无成交",gap:"数据缺口",complete:"已齐备",pending:"待处理"};
+  text("ibUsage",errors[cfg.ib_problem] || (cfg.ib ? "实时清单 "+cfg.ib_usage+" / "+(cfg.ib_lines-cfg.ib_reserve)+" 条（计划值）" : "未启用"));
+  text("ibReport",report ? [report.start+" 至 "+report.end+" · 仅历史分钟账本",
+    ...Object.entries(report.days).map(([symbol,days])=>symbol+" · "+(
+      Object.entries(days).map(([day,kind])=>day.slice(5)+" "+labels[kind]).join("，") || "暂无证据"))].join("\n") : "");
   if(form.dataset.revision===s.revision) return;
   $("marketResult").replaceChildren();
   form.dataset.revision=s.revision;
   form.reset(); // Clear pasted paths and folder links on each acknowledged change.
   for(const input of form.elements) {
     if(input.name==="indexes") input.checked=cfg.indexes.includes(input.value);
+    else if(input.name==="ib_futures") input.value=cfg.ib_futures.join(" ");
     else if(Object.hasOwn(cfg,input.name)) {
       if(input.type==="checkbox") input.checked=cfg[input.name];
       else input.value=cfg[input.name];
@@ -160,6 +174,9 @@ $("collectForm").onsubmit=event=>{
     value.references_only=true;
     value.budget_gib=Number(value.budget_gib);
     value.indexes=data.getAll("indexes");
+    value.ib_lines=Number(value.ib_lines);
+    value.ib_reserve=Number(value.ib_reserve);
+    value.ib_futures=value.ib_futures.trim().split(/[,，\s]+/).filter(Boolean);
     value.cache=value.location==="mount"?value.cache.trim():value.location;
     delete value.location;
     if((value.databento||value.archive_ib||value.archive_theta||value.macro_source||value.research_snapshot)&&!state.drive) throw new Error("drive_config");

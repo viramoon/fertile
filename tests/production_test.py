@@ -664,6 +664,7 @@ class Production(unittest.TestCase):
             "production_jobs",
             "production_market",
             "production_policy",
+            "production_references",
             "production_restore",
             "host_config",
             "host_drive",

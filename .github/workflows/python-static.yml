@@ -56,4 +56,5 @@ jobs:
           python -I -B tests/macro_schedule_test.py -v
           python -I -B tests/market_sources_test.py -v
           python -I -B tests/production_test.py -v
+          python -I -B tests/ib_reference_test.py -v
           python -I -B tests/node_install_test.py -v
