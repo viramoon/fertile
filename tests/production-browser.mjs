@@ -43,7 +43,7 @@ try {
   await page.getByRole('heading', { name: '仪表盘', level: 1 }).waitFor();
   await page.getByRole('button', { name: '建立管理员会话' }).waitFor();
   const nav = page.getByRole('navigation', { name: '主导航' });
-  await nav.getByRole('button', { name: '系统运维' }).click();
+  await nav.getByRole('button', { name: '数据链路与运维' }).click();
   const [posts] = await Promise.all([
     page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v1/blog/posts'),
     nav.getByRole('link', { name: '博客' }).click(),
