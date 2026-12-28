@@ -179,8 +179,10 @@ def release(cli, runtime, proof):
     )
 
 
-def route(dispatcher, root, plan, now):
+def route(dispatcher, root, plan, now, *, revision=None):
     """The only possible hosted entry, apart from injected local test fixtures."""
+    from production_research_dispatcher import accepting
+
     held = hold_plan(root, plan, now=now)
     if held.status != "program_required" or not hasattr(dispatcher, "bind_approved"):
         return held
@@ -208,7 +210,7 @@ def route(dispatcher, root, plan, now):
 
         def check():
             require(dispatcher.read_approval(plan.key) == approval, "program_withdrawn")
-            require(not (root / "data/research-dispatcher/paused").exists(), "paused")
+            require(accepting(root, revision), "paused")
             health = dispatcher.health_signal.check_health(now_ts=int(time.time()))
             require(not health.should_pause_new_allocations, "paused_production_health_guard")
 

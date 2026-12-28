@@ -11,6 +11,7 @@ from collections import Counter
 from configparser import ConfigParser, Error as ConfigError
 from decimal import Decimal
 from importlib import import_module
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -277,6 +278,8 @@ def load_dispatcher_config(
         | {
             "schema",
             "require_production_health",
+            "console_revision",
+            "console_remotes_sha256",
             "colab_account_email",
             "local_research_in",
             "local_research_out",
@@ -327,6 +330,13 @@ def load_dispatcher_config(
     else:
         folder_ids = validate_rclone_remotes(roots["rclone_config"])
         cfg["rclone_config"] = str(roots["rclone_config"])
+        if "console_revision" in cfg:
+            _require(
+                re.fullmatch("[a-f0-9]{32}", cfg["console_revision"])
+                and sha256(_private_regular_file(roots["rclone_config"])).hexdigest()
+                == cfg.get("console_remotes_sha256"),
+                "console_profile_incomplete",
+            )
 
     state_root = _private_directory(roots["state_root"])
     status_dir = _private_directory(roots["status_dir"])
@@ -510,6 +520,61 @@ def build_runtime(
     return dispatcher, reaper, session_ledger
 
 
+def accepting(root, revision=None):
+    state = root / "data/research-dispatcher"
+    if os.path.lexists(state / "paused"):
+        return False
+    if revision is None:
+        return True
+    try:
+        return _private_regular_file(state / "console-enabled", max_bytes=32).decode() == revision
+    except (OSError, ValueError):
+        return False
+
+
+PLAN_BLOCKS = {
+    "program_required": ("program_required", "program_mismatch", "program_withdrawn"),
+    "grant_required": ("approval_required", "not_enabled", "revoked", "cancelled", "expired"),
+    "license_required": ("hosted_license_required", "hosted_input_required"),
+    "health_or_budget": ("paused_production_health_guard", "budget_exhausted"),
+    "reconcile": ("started", "leased", "release_unconfirmed"),
+    "paused": ("paused",),
+    "verification_failed": (),
+}
+
+
+def acknowledge(loaded, allowed, outcomes=()):
+    from host_config import write
+
+    # Only fixed categories may leave the isolated dispatcher. Unknown status
+    # strings can contain provider diagnostics and private plan identifiers.
+    counts = Counter()
+    verified = 0
+    for outcome in outcomes:
+        if outcome.status == "computation_verified":
+            verified += 1
+        elif outcome.status not in ("released", "settled"):
+            reason = next(
+                (key for key, states in PLAN_BLOCKS.items() if outcome.status in states),
+                "verification_failed",
+            )
+            counts[reason] += 1
+    receipt = loaded["status_json_path"]
+    current = json.loads(_private_regular_file(receipt))
+    write(
+        receipt.parent / "console-status.json",
+        json.dumps(
+            dict(
+                revision=loaded["cfg"]["console_revision"],
+                accepting=allowed,
+                verified=verified,
+                blocked=counts,
+                at=current["last_orphan_reap_at"],
+            )
+        ).encode(),
+    )
+
+
 def _poll_plans(
     dispatcher: Any, *, root: Path, now_ts: int | None, offline: bool
 ) -> tuple[list[Any], int]:
@@ -518,9 +583,17 @@ def _poll_plans(
 
     v4 = import_module("fertile_finance.core.study_v4")
     grants = import_module("fertile_finance.runtime.research.policy_grant")
+    profile = getattr(dispatcher, "console_profile", None)
+    revision = profile["cfg"].get("console_revision") if profile and not offline else None
+    if not offline and not accepting(root, revision):
+        if revision:
+            acknowledge(profile, False)
+        return [], 0
     outcomes = []
     skipped = 0
     for name in sorted(dispatcher.research_in.list_files("plans")):
+        if not offline and not accepting(root, revision):
+            break
         if not name.endswith(".json"):
             continue
         try:
@@ -535,10 +608,12 @@ def _poll_plans(
             if offline:
                 outcomes.append(dispatcher.dispatch_plan(plan, now_ts=now))
             else:
-                outcomes.append(route(dispatcher, root, plan, now))
+                outcomes.append(route(dispatcher, root, plan, now, revision=revision))
         except (ValueError, grants.PolicyGrantError):
             # Never log a private path, identifier, or the plan body.
             skipped += 1
+    if revision:
+        acknowledge(profile, accepting(root, revision), outcomes)
     return outcomes, skipped
 
 
@@ -571,6 +646,7 @@ def run_once(
             research_out_transport=dispatcher.research_out,
         )
         offline = colab_cli_override is not None and loaded["local_mode"]
+        dispatcher.console_profile = loaded
         outcomes, skipped = _poll_plans(
             dispatcher, root=loaded["root"], now_ts=now_ts, offline=offline
         )
@@ -643,7 +719,27 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     config_path = args.config
     if args.action in ("preflight", "check"):
-        load_dispatcher_config(config_path, dict(os.environ))
+        loaded = load_dispatcher_config(config_path, dict(os.environ))
+        cfg = loaded["cfg"]
+        if "console_revision" in cfg:
+            _require(
+                Decimal(cfg["cu_budget_limit"]) > Decimal(cfg["low_cu_threshold"]) >= 0,
+                "invalid_budget",
+            )
+            if cfg.get("policy_grant_file"):
+                grants = import_module("fertile_finance.runtime.research.policy_grant")
+                raw = _private_regular_file(Path(cfg["policy_grant_file"]))
+                policy = grants.PolicyGrantV1.from_dict(json.loads(raw))
+                _require(
+                    not policy.revoked
+                    and policy.issued_at <= time.time() < policy.expires_at
+                    and "research.v4" in policy.allowed_schemas
+                    and policy.input_root_folder_id == loaded["folder_ids"]["research-in"]
+                    and policy.output_root_folder_id == loaded["folder_ids"]["research-out"]
+                    and policy.max_concurrent_sessions >= cfg["max_concurrent_sessions"]
+                    and policy.max_daily_cu_decimal >= Decimal(cfg["cu_budget_limit"]),
+                    "invalid_policy",
+                )
         return 0
     try:
         current_nice = os.nice(0)

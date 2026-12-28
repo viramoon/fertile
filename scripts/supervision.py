@@ -1094,6 +1094,15 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                 cmd.pop()
         elif not skip and setting:
             value = settings.get(setting, "0")
+            if name == "finance-research-dispatcher" and setting not in settings:
+                # An explicit runtime disable still wins. A paused console role
+                # stays installed for reconciliation, without new allocations.
+                marker = ROOT / "data/research-dispatcher/console-enabled"
+                if marker.is_file() and marker.resolve() == marker:
+                    from host_config import read
+
+                    if re.fullmatch(rb"[a-f0-9]{32}", read(marker, 32)):
+                        value = "1"
             if value not in {"0", "1"}:
                 raise ValueError(f"{setting} must be 0 or 1")
             if value == "0":

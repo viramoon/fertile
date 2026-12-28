@@ -37,7 +37,7 @@
 <div>策略信号<strong id="signals">—</strong></div>
 <div>委托通道<strong id="orders">—</strong></div>
 </div>
-<nav aria-label="配置分区"><button data-tab="connections" aria-pressed="true">连接与凭据</button><button id="collectionTab" data-tab="collection" aria-pressed="false" hidden>采集与存储</button><button data-tab="history" aria-pressed="false">备份与恢复</button><button data-tab="strategy" aria-pressed="false">策略执行</button><button data-tab="channels" aria-pressed="false">双通道与停单</button></nav>
+<nav aria-label="配置分区"><button data-tab="connections" aria-pressed="true">连接与凭据</button><button id="collectionTab" data-tab="collection" aria-pressed="false" hidden>采集与存储</button><button id="v4Tab" data-tab="v4" aria-pressed="false" hidden>研究调度</button><button data-tab="history" aria-pressed="false">备份与恢复</button><button data-tab="strategy" aria-pressed="false">策略执行</button><button data-tab="channels" aria-pressed="false">双通道与停单</button></nav>
 <section id="connections" class="panel">
 <div id="removeRow" hidden><h2>移除凭据</h2>
 <p>先停用相关采集、委托和网关。仅移除所选连接的本机凭据，历史备份和账本保留。</p>
@@ -194,6 +194,26 @@
 <button class="primary wide">保存许可与存储设置</button></div></div>
 </form>
 </section>
+<section id="v4" class="panel" hidden>
+<div class="row"><div><h2>正式研究调度 · v4</h2>
+<p>只接收 Agent 通过 Drive 投递的计划。开发快照在采集页单独发布。这里不提交单次计算，也不开启旧任务或常驻研究机。</p>
+<p>准备专用 Drive 配置，research-dev 与 research-in 只读，research-out 使用 drive.file。Colab 账号须与专用 CLI 已授权身份一致。</p></div>
+<form id="v4Form" autocomplete="off" method="post">
+<label>调度专用三目录配置<input name="drive" type="file" required></label>
+<label>获准的 Colab 账号<input type="email" name="email" maxlength="254" required></label>
+<label>已签发的 v4 策略许可（留空保留原授权）<input type="file" name="policy"></label>
+<div class="pair"><label>预算上限 · CU<input name="budget" inputmode="decimal" required></label>
+<label>低余额阈值 · CU<input name="threshold" inputmode="decimal" required></label></div>
+<label>并发上限<input name="sessions" type="number" min="1" max="8" value="1" required></label>
+<label class="check"><input name="authorization" type="checkbox" required>已核对目录隔离、账号和许可。保存会暂停派单，不授予付费权限。</label>
+<label>再次验证管理 Token<input name="key" type="password" autocomplete="off" required></label>
+<button class="primary">保存并保持停派</button></form></div>
+<div class="row"><div><h2>状态与回收</h2><p id="v4State" aria-live="polite"></p><p id="v4Reason"></p></div>
+<div><p>预检只核对本地配置，不申请资源。停派后保留结果回读、计量和释放核对。</p>
+<div class="actions"><button id="v4Probe">离线预检</button><button id="v4Pause" class="danger">停派并继续回收</button></div>
+<form id="v4Enable" autocomplete="off" method="post"><label>重新验证管理 Token<input name="key" type="password" autocomplete="off" required></label>
+<button class="primary">启用隔离调度</button></form></div></div>
+</section>
 <section id="history" class="panel" hidden>
 <div class="row"><div><h2>恢复主机配置</h2>
 <p>先核对快照内容，再确认覆盖对应凭据。未包含的项目保持不变。恢复不会启动策略或授权委托。恢复采集设置后须重新授权 Colab 调度。</p>
@@ -277,5 +297,6 @@
 </div>
 <p id="message" role="status" aria-live="polite" hidden></p>
 </main>
+<script defer src="./research.js"></script>
 </body>
 </html>

@@ -77,6 +77,7 @@ function lock() {
   polling?.abort();
   clearTimeout(expiry);
   session=""; state=null;
+  globalThis.renderResearch?.(null);
   delete $("collectForm").dataset.revision;
   text("ibReport","");
   text("ibUsage","");
@@ -191,6 +192,7 @@ $("collectForm").onsubmit=event=>{
   });
 };
 function render(s) {
+  globalThis.renderResearch?.(s.researchV4);
   renderCollection(s);
   state=s;
   renderChannels(s);

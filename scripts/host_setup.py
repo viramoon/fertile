@@ -37,9 +37,12 @@ from ibkr_config import load_ibkr
 from runtime_root import read_settings
 
 
+from host_research import ACTIONS as RESEARCH_ACTIONS, Manager as ResearchManager
+
 RESOURCES = Path(__file__).resolve().parents[1] / "deploy/setup"
 STATIC = {
     "/": ("index.html", "text/html"),
+    "/research.js": ("research.js", "text/javascript"),
     "/setup.js": ("setup.js", "text/javascript"),
     "/setup.css": ("setup.css", "text/css"),
 }
@@ -47,6 +50,7 @@ PORT = 8091
 # These are the only action names eligible for the local service journal.
 AUDITED = frozenset(
     {
+        *RESEARCH_ACTIONS,
         "ibkr",
         "ibkr-channel",
         "probe-channel",
@@ -100,6 +104,7 @@ class Console:
         self.channel_probes = {}
         self.closing = False
         self.key = self.current_key()
+        self.research_manager = ResearchManager(self.config, release)
         self.production = None
         if (self.config.directory / "production.enabled").exists():
             from production_service import Production
@@ -151,6 +156,7 @@ class Console:
             status["probed"] = status["probed"] and self.channel_probes.get(ch) == digest(session)
         return {
             **files,
+            "researchV4": self.research_manager.status() if self.production else None,
             "production": self.production.summary() if self.production else None,
             "mode": mode,
             "drive": self.drive.path.exists(),
@@ -305,6 +311,14 @@ class Console:
             check(ch in ("paper", "live"), "account")
             check(not self.gateway.channels[ch]["processes"], "gateway")
             s.subaccounts.save_channel_profile(ch, args["value"])
+        elif action in RESEARCH_ACTIONS:
+            check(self.production is not None, "production")
+            if action in ("research-save", "research-enable"):
+                key = args.pop("key", None)
+                check(isinstance(key, str), "auth")
+                with self.auth_lock:
+                    self.verify_key(digest(key), time.monotonic())
+            return self.research_manager.apply(action, args)
         elif action == "stop-gateway":
             fields(args)
             check(not s.children, "busy")

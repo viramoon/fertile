@@ -97,6 +97,8 @@ jobs:
             Production.test_gaps_storage_and_symbols_do_not_include_an_account_or_raw_records
           python3 -I -B tests/e2e_closed_loop_acceptance.py -v
           python3 -I -B tests/host_channels_test.py
+          python3 -I -B tests/host_research_test.py -v
+          node --check deploy/setup/research.js
           python3 -B tests/research_launcher_test.py
           python3 -I -B tests/research_service_test.py
 
