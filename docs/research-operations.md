@@ -117,7 +117,7 @@ python3 -I -B "$SERVICE" status --home "$ROLE_HOME"
 | 安装找不到签名资产 | 停止并核对目标、来源、签名和本机平台 | 按[安装](../deploy/installation.md)使用已审核来源。不得把普通源码包当签名制品 |
 | 生产机 `research` 显示 `disabled`、`waiting` 或 `unconfigured` | 查[本机开关](../ops/host-setup.md#配置-drive-研究任务)、所选发布内的 Finance 协调器和专用 CLI 目录 | 默认关闭。发布缺少模块时等待。若同时运行隔离调度器，单独核对 `research_dispatcher` 摘要。工具缺失时由管理员准备，禁止自动登录 |
 | 生产机缺少隔离调度器摘要，或摘要提示等待、需关注 | 按[隔离调度器配置](configuration.md#研究快照和生产机调度器)核对本机 `run/research-dispatcher/dispatcher-status.json` 的 `last_orphan_reap_at`。每轮对账都会更新时间。超过 300 秒、未来时间及缺少有效时间的运行记录不再进入摘要 | `healthy` 和 `idle` 表示调度器运行中，`paused_health_guard` 表示等待，`degraded_low_cu` 表示需关注。缺少摘要时状态未知。这里的会话上限不代表空闲 GPU，研究页另读获准快照。不要把原始节点信息复制到研究目录 |
-| `colab-task.v1` 补数未提权 | 查独立的 [backfill 信号](configuration.md#生产机-drive-研究调度)、有效期、系统时钟、归档许可和对应采集服务 | 等待两次有效采样。分别检查 IBKR 节流与行情线余量、ThetaData 档位与 Terminal。不得复制旧信号、填零或改用 OPRA 补期权历史 |
+| 常规或研究历史请求等待 | 先看「采集与存储」的分源原因，再查[历史调度信号](configuration.md#生产机历史请求调度)、有效期、系统时钟、许可和对应采集服务 | 等待两次有效采样。分别检查 IBKR 节流与行情线余量、ThetaData 档位与 Terminal。不得复制旧信号、填零或改用 OPRA 补期权历史 |
 | 生产机 `research` 显示 `attention`、`retrying`，或会话状态不明 | 检查目录隔离、权限、账号摘要、配置与本地账本。保留 `research-out` 的认领和回执 | 先核实原账号活动会话与费用，确认回收并对账。失败子进程独立退避，不能重投同名新任务或清空历史。主机 `running` 只说明进程运行，不代表任务已完成 |
 | `library_unconfigured`、`library_unavailable` | 查 Web 独有路径、当前身份、锁、读取凭据、索引和期限 | 在原授权内整套验证，必要时隔离重发。匿名拒绝属于正常行为 |
 | `source_changed`、`published_pending_recovery`、`withdrawal_pending` | 停止分发，核对来源、事务与撤回标记。出现 `stop_service_required` 时先停读服务 | 按资料手册恢复或继续撤权。禁止手删标记或单拷快照 |

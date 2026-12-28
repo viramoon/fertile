@@ -104,6 +104,28 @@ class Schedule(unittest.TestCase):
         self.assertFalse((folder / "pending").exists())
         self.assertEqual(self.run.call_count, 2)
 
+    def test_history_wait_does_not_exhaust_daily_budget_or_claim_completion(self):
+        self.policy.update(max_daily=1)
+        self.run.side_effect = [{"status": "deferred", "sent": False}, {"status": "published"}]
+        self.assertEqual(self.tick(), "deferred")
+        folder = self.root / "macro-jobs/prices"
+        self.assertEqual(json.loads(read(folder / "quota.json"))["attempts"], 0)
+        self.assertFalse((folder / "pending").exists())
+        env = self.run.call_args.args[1]
+        self.assertEqual(env["FINANCE_BACKFILL_HEALTH"], str(self.root / "run/production/backfill.json"))
+        self.assertEqual(self.tick(), "published")
+        self.assertEqual(json.loads(read(folder / "quota.json"))["attempts"], 1)
+
+    def test_veto_after_partial_download_keeps_quota_and_retry_delay(self):
+        self.policy.update(max_daily=1)
+        self.run.return_value = {"status": "deferred", "sent": True}
+        self.assertEqual(self.tick(), "deferred")
+        folder = self.root / "macro-jobs/prices"
+        self.assertEqual(json.loads(read(folder / "quota.json"))["attempts"], 1)
+        self.assertEqual(self.tick(), "waiting")
+        self.assertEqual(self.tick(now=today("2025-04-04T12:20:00Z")), "limited")
+        self.assertEqual(self.run.call_count, 1)
+
     def test_missing_durable_intent_does_not_start_collector(self):
         def no_space(path, data):
             if path.name == "pending":

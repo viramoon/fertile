@@ -301,6 +301,7 @@ class RuntimePlan(unittest.TestCase):
               patch.object(ctl.shutil, "which", return_value="/bin/true")):
             disabled = ctl.build_plan()["services"]["finance-api"]
             self.assertNotIn("FINANCE_MARKET_RADAR_FILE", ctl.local_environment(disabled))
+            self.assertNotIn("FINANCE_BACKFILL_HEALTH", ctl.local_environment(disabled))
             self.assertNotIn(str(data / "market-radar"), disabled["volumes"])
             with runtime.open("a") as stream:
                 stream.write("FERTILE_ENABLE_MARKET_RADAR=1\n")
@@ -317,7 +318,15 @@ class RuntimePlan(unittest.TestCase):
                     self.assertNotIn(str(data / "market-radar"), service["volumes"])
             probe = dict(api, handoff_name="finance-api", pinned=True)
             self.assertNotIn("FINANCE_MARKET_RADAR_FILE", ctl.local_environment(probe))
+            self.assertNotIn("FINANCE_BACKFILL_HEALTH", ctl.local_environment(probe))
             serving = ctl.local_environment(dict(api, pinned=True))
+            expected = str(self.root / "run/production/backfill.json")
+            self.assertEqual(serving["FINANCE_BACKFILL_HEALTH"], expected)
+            injected = private.parent / "override.env"
+            injected.write_text("FINANCE_BACKFILL_HEALTH=/tmp/wrong-host\n")
+            injected.chmod(0o600)
+            overridden = ctl.local_environment(dict(api, env_file=injected.name))
+            self.assertEqual(overridden["FINANCE_BACKFILL_HEALTH"], expected)
             self.assertEqual(serving["FINANCE_MARKET_RADAR_FILE"], str(private))
             self.assertEqual(serving["FERTILE_MARKET_SOURCE"], "replay")
             private.chmod(0o644)

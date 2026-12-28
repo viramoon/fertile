@@ -168,16 +168,21 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 
 主机以原配置盘的授权生成单独的 `secrets/production/research.conf`，权限 0600，仅有 `research-in`、`research-data`、`research-out` 三个普通 Drive 连接。加密的 `history` 和 `history-backup` 及其密码仍只在独立的历史归档配置。设置不同的根 ID 不能代替 Drive 访问控制，须核对父目录和继承权限。上述连接文件、密钥和生产凭据都留在生产机，Colab 仅用专用研究身份按授权读写研究区。
 
-只有启用时才在雷达和 `finance-options` 进程设置 `FINANCE_BACKFILL_HEALTH`。路径是 `run/production/backfill.json`，目录 0700，文件 0600，独立于 Web 的 `status.json`。信号格式 `production-backfill.v1` 以 Unix 整秒记录 `observed` 和 `valid_until`。两次 CPU 读数形成一个区间，通常每 10 秒采一次，30 秒失效。过期、采样异常或时钟未同步时不能提权。
+## 生产机历史请求调度
+
+配套 Finance 包含 `data_layer/backfill.py` 时，`production_service.py` 在采集监管循环中调用 `production_backfill.py`，独立于研究开关和 Drive 授权。雷达、独立 EQUS、`finance-options`、日链与官方宏观采集使用同一个 `FINANCE_BACKFILL_HEALTH` 绝对路径。显式启用独立雷达的旧部署由 `supervision.py` 传递路径，生产监管器仅采样，不再启动第二组写者。尚未锁入配套 Finance 的发布仍按旧规则提供 v1 信号，用于已开启的旧 Drive 任务或独立纯数据请求。
+
+`run/production/backfill.json` 是服务用户私有的 `production-backfill.v2` 信号，目录 0700，文件 0600。它与 Web 的 `status.json`、研究会话的 `research-health.json` 分开维护。`observed` 和 `valid_until` 为 Unix 整秒。通常相隔 10 秒采集两次 CPU 读数，信号最长有效 30 秒。启动首样、失效、采样异常或时钟未同步时暂停新历史请求，恢复采样后常驻写者自动续跑。研究开关改变无需重启这些采集进程。
 
 | 量 | 口径 |
 | --- | --- |
 | `cpu_bps`、`load_bps` | CPU 忙碌比例和按可用 CPU 数归一的一分钟负载，单位为整数基点。后者可以超过 10000 |
 | `memory`、`swap`、`disk`、`cache_disk` | 可用内存、已用 Swap、行情数据盘和缓存盘的可用字节数 |
 | `io_ms`、`clock_error` | 两个目录中较慢的同步写入毫秒数、内核报告的时钟误差整秒上界 |
-| `ibkr_ready`、`theta_ready` | 分别核对同源双副本授权、Gateway 与雷达、Terminal 与期权采集状态。一个来源不可用时另一来源仍可独立就绪 |
+| `ibkr_ready`、`theta_ready`、`databento_ready` | 托管模式分别核对 Gateway 与雷达、Terminal 与期权写者心跳及暂停状态、独立 EQUS 写者。各自的产品许可和配速仍由 Finance 核实 |
+| `realtime_ready` | 交易告警或期权写入积压时暂停后台派发。只计已到期的盘中热点及顺序证据和待投影写入，超过 50 项触发。历史缺口数量不会使回补自行停摆 |
 
-Finance 仅在 CPU 忙碌度不超过 7500 基点、归一负载不超过 8500 基点、可用内存至少 1 GiB、已用 Swap 不超过 512 MiB、两盘各剩至少 2 GiB、同步写入不超过 50 毫秒且时钟误差不超过 1 秒时考虑提权。还要对应来源就绪并有实际请求余量。ThetaData 的历史请求独立走 Terminal HTTP，无需等待 IBKR 或 Pro 实时流。生产机不会代替 Finance 判断行情是否完整。详见[Drive 研究任务](research-workflow.md#drive-研究任务)和[异常处理](research-operations.md#故障处理)。
+Finance 仅在 CPU 忙碌度不超过 7500 基点、归一负载不超过 8500 基点、可用内存至少 1 GiB、已用 Swap 不超过 512 MiB、两盘各剩至少 2 GiB、同步写入不超过 50 毫秒且时钟误差不超过 1 秒时派发后台历史请求。还要实时采集正常、对应来源就绪并有实际请求余量。各写者在 `run/production/history-slot` 上共用一个非阻塞名额，实时订阅和交易报价不占用它。ThetaData 的历史请求独立走 Terminal HTTP，无需等待 IBKR 或 Pro 实时流。分源状态、最近成功时间与验证方法见[生产行情](../ops/market-sources.md#历史调度与等待原因)。发布条件见[Drive 研究任务](research-workflow.md#drive-研究任务)和[异常处理](research-operations.md#故障处理)。
 
 ## 研究与战绩
 

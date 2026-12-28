@@ -66,6 +66,9 @@
 <form id="thetaForm" method="post" autocomplete="off"><label>API Key<input type="password" name="key" autocomplete="new-password" required></label><button class="primary">保存 API Key</button></form></div>
 </section>
 <section id="collection" class="panel" hidden>
+<div id="historyStatus" hidden><h2>历史补数</h2>
+<p>实时采集优先。等待时保留进度，条件恢复后常驻进程会继续。进度按已完成分片或成功请求批次计。</p>
+<ul id="historySources"></ul></div>
 <div class="row"><div><h2>按标的核对行情</h2><p id="sourceStates"></p>
 <small>只查本机账本，查询不会开户、换源或修改订阅。日期按纽约时间，最长 367 天。连接与实际收数分开核对。</small></div>
 <form id="marketQuery" method="post" autocomplete="off">
