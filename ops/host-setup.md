@@ -8,6 +8,8 @@
 
 ### 通过同站 HTTPS 操作
 
+可先仅本机采集，域名就绪后用 `sudo fertile access --domain dashboard.example.com`。已有网关用 `sudo fertile access --public-origin https://dashboard.example.com`。见[安装及停用说明](../deploy/installation.md#选择生产机访问方式)。在 HTTPS 首页核对游客看板，点击「管理」输入管理员 Token，进入「数据链路与运维 → 接口设置 → 管理生产机」。在隔离实例保存合成配置后重新打开核对，退出后直接访问管理页应被拒绝。
+
 启动器逐次核验私有生产标记 `secrets/production.enabled`，仅对该机 Web 设置 `WEB_HOST_SETUP_DIR` 指向 `run/production`。同站管理独立于行情雷达和旧期权采集开关。共享环境文件不能指定该目录。旧服务未报告同站管理能力时仅保留本机维护链接。
 
 配套 Web 与前端均已集成时，在生产机的 `config/runtime.env` 设置规范化的 `WEB_PUBLIC_ORIGIN=https://你的域名`，由受控 HTTPS 入口转发到 Web。重启服务，在同一网址登录，打开「接口设置 → 管理生产机」。页面位于 `/manage/production/`，每次请求都检查 Web 会话。退出时同站主页面和配置页同步撤下私有信息，清空表单并核对会话撤销结果。如果请求中断，回到游客页点击「重试安全退出」。更新 Token 后旧会话失效。连接行情、登录、恢复备份都不会授予实盘交易权限。

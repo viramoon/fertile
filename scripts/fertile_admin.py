@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import admin_access as access
 import admin_host as host
 import admin_transaction as trx
 import release_control as protocol
@@ -45,6 +46,7 @@ def parser():
                 choices=("production", "research"),
                 help="生产机选 production，独立研究机选 research。省略角色保留旧版高级安装行为",
             )
+            access.options(sub, required=False)
             sub.add_argument("--root", type=Path, help="默认 /var/lib/fertile")
             sub.add_argument(
                 "--setup", action="store_true", help="仅主生产机。安装成功后初始化本机 Web 配置"
@@ -67,6 +69,9 @@ def parser():
             sub.add_argument("--trust-key", type=Path, help="独立配置的候选签名公钥")
     for name in ("check-update", "version", "doctor", "start", "stop", "restart", "recover"):
         commands.add_parser(name)
+    entry = commands.add_parser("access", help="切换生产机访问方式，保留采集和密钥")
+    access.options(entry, required=True)
+    entry.add_argument("--dry-run", action="store_true")
     setup = commands.add_parser("setup", help="生产机初始化本机 Web，研究机导入 Drive 配置")
     setup.add_argument("--drive-config", type=Path, help="研究机授权的 rclone 配置文件")
     setup.add_argument("--grants", type=Path, help="研究机已批准的任务授权目录")
@@ -502,7 +507,10 @@ def main():
     )
     if installed:
         check_role(installed, role, host.ROOT)
+    if args.action in ("access", "install"):
+        args.entry = access.select(args, bool(installed))
     if role == "research":
+        require(args.action != "access", "入口仅限生产机")
         import admin_research
 
         return admin_research.manage(args, sys.modules[__name__])
@@ -522,7 +530,10 @@ def main():
         return
     if getattr(args, "dry_run", False):
         require(not trx.PENDING.exists(), "存在中断事务，先用原命令或 recover 恢复")
-        preflight(args, identifier(args))
+        if args.action != "access":
+            preflight(args, identifier(args))
+        if getattr(args, "entry", None) is not None:
+            access.preview(args.entry)
         print("DRY RUN，未安装、停服、修改配置或切换版本")
         return
     require(os.geteuid() == 0, "需要系统权限，请使用 sudo")
@@ -540,6 +551,12 @@ def main():
                 raise RuntimeError("已经恢复上一个健康版本。确认原因和运行状态后重新执行请求")
             if getattr(args, "role", None) == "production":
                 setup_console(args)
+                access.apply(args.entry)
+            if args.action == "access":
+                raise RuntimeError("恢复已完成，请重新执行 access")
+            return
+        if args.action == "access":
+            access.apply(args.entry)
             return
         if args.action == "setup":
             setup_console(args)
@@ -558,6 +575,7 @@ def main():
         report(target)
         if getattr(args, "setup", False):
             setup_console(args)
+            access.apply(args.entry)
 
 
 if __name__ == "__main__":

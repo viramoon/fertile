@@ -54,6 +54,36 @@ def directory(path, mode=0o750):
         require(not info.st_mode & 0o077, f"private directory must have mode 0700: {path}")
 
 
+def set_origin(origin):
+    directory(CONFIG.parent)
+    info = CONFIG.lstat()
+    require(
+        stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022,
+        "unsafe runtime.env",
+    )
+    settings = read_settings(CONFIG)
+    if settings.get("WEB_PUBLIC_ORIGIN") == (origin or None):
+        return
+    lines = [
+        line
+        for line in CONFIG.read_text().splitlines(keepends=True)
+        if not line.lstrip().startswith("WEB_PUBLIC_ORIGIN=")
+    ]
+    contents = "".join(lines)
+    if origin:
+        if contents and not contents.endswith("\n"):
+            contents += "\n"
+        contents += f"WEB_PUBLIC_ORIGIN={origin}\n"
+    with tempfile.NamedTemporaryFile(dir=CONFIG.parent, delete=False) as out:
+        out.write(contents.encode())
+        out.flush()
+        os.fchown(out.fileno(), -1, info.st_gid)
+        os.fchmod(out.fileno(), stat.S_IMODE(info.st_mode))
+        os.fsync(out.fileno())
+    os.replace(out.name, CONFIG)
+    sync(CONFIG.parent)
+
+
 def init():
     for name in ("releases", "tools", "tools/production", "logs", "run", "config", "data", "cache"):
         directory(ROOT / name)
@@ -1191,6 +1221,8 @@ def main():
     action, *args = sys.argv[1:]
     if action == "init":
         init()
+    elif action == "origin":
+        set_origin(*args)
     elif action == "offline":
         install_offline(json.loads(Path(args[0]).read_bytes()))
     elif action == "switch":
