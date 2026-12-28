@@ -16,6 +16,16 @@ from release_control import REPOSITORY, VERSION, archive_name
 from release_identity import DIGEST, digest, fingerprint, require
 from verify_candidate import verify
 
+# Exact Actions display names for the standalone validation, independent of
+# its plan output and the jobs returned by the API.
+PRODUCTION_JOBS = {
+    "plan",
+    "candidate",
+    "source-install (debian)",
+    "source-install (ubuntu)",
+    "Production checks",
+}
+
 
 def api(endpoint):
     return json.loads(
@@ -122,16 +132,15 @@ def approved_run(run, sha, number):
 
 def approved_jobs(run, report):
     jobs = report["jobs"]
-    required = {"candidate", "source-install (debian)", "source-install (ubuntu)"}
-    names = [job["name"] for job in jobs]
     require(
-        report["total_count"] == len(jobs)
-        and all(names.count(name) == 1 for name in required)
+        report["total_count"] == len(jobs) == len(PRODUCTION_JOBS)
+        and {job.get("name") for job in jobs} == PRODUCTION_JOBS
         and all(
-            job["run_id"] == run["id"]
-            and job["head_sha"] == run["head_sha"]
-            and job["run_attempt"] == run["run_attempt"]
-            and job["conclusion"] == "success"
+            job.get("run_id") == run["id"]
+            and job.get("head_sha") == run["head_sha"]
+            and job.get("run_attempt") == run["run_attempt"]
+            and job.get("status", "completed") == "completed"
+            and job.get("conclusion") == "success"
             for job in jobs
         ),
         "expected complete successful production acceptance from a single attempt",
@@ -214,7 +223,11 @@ def authorize(folder, run_id, comment_id, confirmation):
 
 
 def main():
-    cli = argparse.ArgumentParser(description=__doc__)
+    cli = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="正式提升时，以下作业须在同一提交、同一运行的同一次尝试中各成功一次。"
+        + "、".join(sorted(PRODUCTION_JOBS)),
+    )
     cli.add_argument("candidate", type=Path)
     cli.add_argument(
         "--draft", type=Path, metavar="OBSERVATION", help="print unsigned review template"

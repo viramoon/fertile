@@ -50,6 +50,8 @@ sudo -u fertile /usr/bin/python3 -I -B "$root/current/fertile/scripts/release_ob
 
 ### 正式提升
 
+先在独立生产验收的同一次尝试中展开作业列表，逐项核对[五项必检](ci.md#必检和回退)。计划和汇总也必须各成功一次。若提示 `expected complete successful production acceptance from a single attempt`，检查该次尝试的作业名称、总数、提交及各项结论。旧版只有构建和两项安装的报告无法通过当前校验。保留失败记录，排查后重新完整验收，不能跨尝试补齐。
+
 以下步骤只在仓库所有者另行明确授权创建新 tag 和公开发布时执行。验收、观察和依赖审查均完成后，在受控验证机设置 `CANDIDATE` 指向未添加演练签名的六文件目录、`SUMMARY` 指向同一制品的观察汇总，然后生成待审草稿。
 
 ~~~bash

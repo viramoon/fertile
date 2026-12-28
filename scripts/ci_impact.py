@@ -26,47 +26,83 @@ MULTI_JOB = {"bootstrap", "supervisor"}
 INSTALL = {"candidate", "debian", "ubuntu"}
 # Ordinary paths can add only these bounded, offline jobs. Version gates are
 # selected by the verified event below, never by an unmatched path.
-GROUPS = {
+# Kept separate from test helpers so the workflow commands can be checked
+# against their entry points in both directions.
+WORKFLOW_TESTS = {
     "status": {
-        "scripts/production_status.py",
         "tests/e2e_closed_loop_acceptance.py",
         "tests/host_channels_test.py",
+        "tests/host_research_test.py",
+        "tests/production_test.py",
         "tests/research_launcher_test.py",
         "tests/research_service_test.py",
     },
     "healthwatch": {
-        "scripts/healthwatch",
-        "scripts/healthwatch.py",
-        "scripts/soak_report.py",
+        "tests/account_services_test.py",
+        "tests/backup_schedule.py",
+        "tests/chaos/network_test.py",
+        "tests/diagnostics_test.py",
+        "tests/healthwatch_test.py",
+        "tests/http_deadline_test.py",
+        "tests/observation_test.py",
+        "tests/option_history_test.py",
+        "tests/paper_trial_test.py",
+        "tests/soak_report_test.py",
+    },
+    "gateway": {"tests/ibgateway.py", "tests/ibgateway_java.py"},
+}
+GROUPS = {
+    "status": {
+        *WORKFLOW_TESTS["status"],
+        "scripts/production_status.py",
+        "tests/research_service_acceptance.py",
+        "tests/research_test_remote.py",
+    },
+    "healthwatch": {
+        *WORKFLOW_TESTS["healthwatch"],
+        ".github/workflows/healthwatch.yml",
+        "deploy/healthwatch.yaml",
+        "deploy/service.yaml",
+        "deploy/supervisor-requirements.txt",
+        "scripts/backup.py",
+        "scripts/backup_job.py",
+        "scripts/backup_remote.py",
         "scripts/diagnostic_archive.py",
         "scripts/diagnostic_events.py",
         "scripts/diagnostics",
         "scripts/diagnostics.py",
+        "scripts/healthwatch",
+        "scripts/healthwatch.py",
         "scripts/http_deadline.py",
         "scripts/observation_drive.py",
         "scripts/observation_inputs.py",
         "scripts/observation_store.py",
         "scripts/observations.py",
-        "tests/healthwatch_test.py",
-        "tests/diagnostics_test.py",
-        "tests/soak_report_test.py",
-        "tests/observation_test.py",
-        "tests/chaos/network_test.py",
-        "tests/http_deadline_test.py",
+        "scripts/soak_report.py",
+        "tests/chaos/network-filter.sh",
+        "tests/chaos/network.py",
+        "tests/chaos/network.sh",
+        "tests/observation_feedback.py",
     },
     "gateway": {
+        *WORKFLOW_TESTS["gateway"],
+        ".github/workflows/ibgateway.yml",
+        "deploy/ibkr.env.example",
+        "deploy/toolchain.env",
         "scripts/ib-check.sh",
         "scripts/ibgateway-java",
         "scripts/ibgateway.sh",
         "scripts/ibgateway.py",
+        "scripts/ibkr_config.py",
         "scripts/install-ibgateway.sh",
-        "tests/ibgateway.py",
-        "tests/ibgateway_java.py",
     },
 }
 
 
 def impacts(path: str, modes: set[bytes]) -> set[str]:
+    # The Gateway safeguard reads every file here, including new policy inputs.
+    if path.startswith("deploy/ibgateway/"):
+        return {"static", "gateway"}
     if modes == {b"100644"} and (
         path in {"README.md", "AGENTS.md", ".github/pull_request_template.md"}
         or (
@@ -154,10 +190,17 @@ def summarize(scope: str, needs: dict) -> None:
     if set(needs) != jobs | {"plan"} or needs["plan"]["result"] != "success":
         raise ValueError("incomplete job graph or classification failed")
     selected = json.loads(needs["plan"]["outputs"]["checks"])
-    if not isinstance(selected, list) or not set(selected) <= jobs:
+    if (
+        not isinstance(selected, list)
+        or not all(isinstance(job, str) and job in jobs for job in selected)
+        or len(selected) != len(set(selected))
+    ):
         raise ValueError("invalid check plan")
-    if scope == "release" and selected and set(selected) != INSTALL:
+    if scope == "release" and set(selected) != INSTALL:
         raise ValueError("partial production plan")
+    # Manual integration selects FULL without the PR/push-only base jobs.
+    if scope == "ci" and set(selected) != FULL and not BASE.issubset(selected):
+        raise ValueError("missing mandatory CI checks")
     errors = []
     for job in sorted(jobs):
         expected = "success" if job in selected else "skipped"
@@ -174,8 +217,8 @@ def summarize(scope: str, needs: dict) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["plan", "summary"])
-    parser.add_argument("scope", choices=["ci", "release"])
+    parser.add_argument("mode", choices=["plan", "summary"], help="选择作业或逐项核验计划与结果")
+    parser.add_argument("scope", choices=["ci", "release"], help="日常集成或完整生产验收")
     args = parser.parse_args()
     if args.mode == "summary":
         summarize(args.scope, json.loads(os.environ["NEEDS"]))
