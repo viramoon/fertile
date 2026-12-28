@@ -107,7 +107,9 @@ scripts/release.sh --dry-run
 
 锁定 Web 提交时同步核对 [部署清单](../deploy/service.yaml) 的 `migration_head`（当前终点 `20261228000000`）。集成 CI 在编译前用 `"$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/web-database.py --check-migrations` 比对锁定源码的正向迁移终点。制品启动演练还会用 PostgreSQL 验证实际迁移台账、旧库升级和恢复。
 
-从 Web `ca3c148` 升级至 `b8eb0fc` 时，新增[迁移 20261228000000](https://github.com/viramoon/web/blob/b8eb0fcd6b1f3f0d0294569d9dc9981ae025b72b/migrations/20261228000000_openai_usage.sql)。升级前暂停外部日历和宏观取证请求并保存数据库快照。迁移按 UTC 日期记录 API 用量，新增 `app.openai_daily_usage` 和 `app.openai_usage_30d`，保留旧月预算表但不折算历史用量。旧月限触发的日历等待会解除。恢复请求前先核对供应商额度、运行角色和用量视图。回退须保留新增用量和审计记录，按 [Web 回退说明](https://github.com/viramoon/web/blob/b8eb0fcd6b1f3f0d0294569d9dc9981ae025b72b/docs/macro-evidence.md#离线验证与回退)操作。
+从 Web `ca3c148` 升级至 `b8eb0fc` 时，新增[迁移 20261228000000](https://github.com/viramoon/web/blob/b8eb0fcd6b1f3f0d0294569d9dc9981ae025b72b/migrations/20261228000000_openai_usage.sql)。升级前暂停外部日历和宏观取证请求并保存数据库快照。迁移新增按 UTC 日记录 API 用量的 `app.openai_daily_usage` 和视图 `app.openai_usage_30d`，保留旧月预算表但不折算历史用量。恢复请求前先核对供应商额度、运行角色和用量视图。回退须保留新增用量和审计记录，按 [Web 回退说明](https://github.com/viramoon/web/blob/b8eb0fcd6b1f3f0d0294569d9dc9981ae025b72b/docs/macro-evidence.md#离线验证与回退)操作。
+
+迁移会将日历中的 `budget_exhausted` 改为 `failed`，解除旧月限触发的等待。只要发生该改写、用量表已有记录或其他业务数据发生变化，就禁止用旧备份自动恢复，须保留两版数据并隔离对账。[本地回放的隔离数据库回退](../deploy/installation.md#本地回放的隔离数据库回退)还须逐项匹配已核准的 SQLx 迁移历史和校验和。
 
 三源升级前停止旧 IBKR 股票补录和分钟跟随。交易端先核对未决订单和持仓。原账本保留原来源，不能用新产品填补历史数据。启动后先以游客核对旧系统、行情和回测接口被拒绝，再由持有者核对公开范围、[采集许可与收数](../ops/market-sources.md)和双通道的目标账户。回退到仍有匿名接口的旧版本前先关闭公网入口。
 
@@ -116,9 +118,9 @@ scripts/release.sh --dry-run
 从 web `94ffd06` 升级至 `6b57a5f` 新增一项追加式审计迁移 `20261226000000`（建立只追加的 `app.subaccount_execution_audit` 表、索引与禁止修改删除触发器）。从 web `5c45707` 升级至 `0b19f9d` 没有新增 PostgreSQL 迁移；若从更早的 `507e494` 升级，还包含下方三项历史迁移。凡涉及新增迁移的升级均按[整栈升级和回退流程](../ops/ruler-runbook.md#从升级前快照回滚并切回新版)安排维护窗口，先保存迁移前备份，再顺序执行 `web migrate`。
 
 1. 清点待发、静默及在途投递，暂停 notifier，排空并停止旧写入进程。核对回测队列、运行中尝试及本地存储。保存迁移前 PostgreSQL 与授权数据根的同一恢复点，并在隔离目标演练恢复。使用实时权利金告警时，新旧键无法从旧记录互相推导。选择过去一个 `lookback_seconds` 窗口无触发的时段切换，降低旧观察重复发信的风险。
-2. 以新版 `web migrate` 按顺序应用迁移。`20261212001000` 增加告警变更序号、提交时更新的计数器和索引，`20261212001100` 补齐活跃周期起点及静默状态函数。独立写入角色需能读写 `app.alert_change_clock`、读取告警 ID 并更新 `app.alert_events.change_sequence`。备份范围包括计数器表。`20261213000000` 为 `app.notification_outbox` 的已抑制记录建立局部索引。`20261226000000` 创建子账户执行审计表 `app.subaccount_execution_audit` 并向运行角色授予 `SELECT, INSERT`。`20261226010000` 建立取证表，保留原有月度预留。普通建索引会阻塞写入，按表规模预留停写时间和磁盘空间，核对 SQLx 台账和索引有效性后再启动服务。
+2. 以新版 `web migrate` 按顺序应用迁移。`20261212001000` 增加告警变更序号、提交时更新的计数器和索引，`20261212001100` 补齐活跃周期起点及静默状态函数。独立写入角色需能读写 `app.alert_change_clock`、读取告警 ID 并更新 `app.alert_events.change_sequence`。备份范围包括计数器表。`20261213000000` 为 `app.notification_outbox` 的已抑制记录建立局部索引。`20261226000000` 创建子账户执行审计表 `app.subaccount_execution_audit` 并向运行角色授予 `SELECT, INSERT`。`20261226010000` 建立取证表，保留原有月度预留。`20261228000000` 新增每日用量表和近 30 天用量视图。普通建索引会阻塞写入，按表规模预留停写时间和磁盘空间，核对 SQLx 台账和索引有效性后再启动服务。
 3. 用同一版本的后端、worker 和静态资源核对管理端依赖检查、回测提交与重试、分页、期权续读、行情缺口处理、告警确认后的事件推送、静默与恢复。finance API 与 worker 首次打开不完整的 SQLite 队列时在同一事务中补齐对象，完整队列只读检查，不需要转换 WAL 文件。核对 outbox 后再恢复投递。新加入的独立模拟执行与双通道监督功能默认不自动启动任何委托。
-4. 如需回退，将迁移前备份恢复到独立的 `data-paper-rollback-<sha>` 和 `web_rollback_<sha>`，仅让旧版访问这对恢复目标。保留新版数据及投递台账供对账，禁止旧服务连接新版写过的数据库。保存取证尝试和私有候选，核对备份后新增的预留。确认当月累计预留不低于停机前，且相关授权仍然有效后，方可恢复付费请求。
+4. 如需回退，将迁移前备份恢复到独立的 `data-paper-rollback-<sha>` 和 `web_rollback_<sha>`，仅让旧版访问这对恢复目标。保留新版数据及投递台账供对账，禁止旧服务连接新版写过的数据库。保存取证尝试、私有候选和每日用量，对照供应商账单核实备份后的费用与未决请求。旧版依赖月度预留时，还须确认当月累计预留不低于停机前。核对授权仍然有效后，方可恢复付费请求。
 
 ### 行情投影与推送验收
 

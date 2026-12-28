@@ -1012,9 +1012,12 @@ def copy_backup(name, verify, inbox):
     return checksum
 
 
+REPLAY_LAYOUTS = ("audit", "macro", "usage")
+
+
 def web_data(mode, socket=None):
     """Compare replay business rows, large objects and sequence state, never export a dump."""
-    require(mode in ("legacy", "audit", "macro"), "unknown Web data layout")
+    require(mode == "legacy" or mode in REPLAY_LAYOUTS, "unknown Web data layout")
     port = str(int(settings().get("FERTILE_POSTGRES_PORT", 5432)))
     env_path = ACTIVE / "runtime/env.sh"
     env_path = env_path if env_path.exists() else ROOT / "env.sh"
@@ -1026,22 +1029,38 @@ def web_data(mode, socket=None):
     )
     if mode == "legacy":
         query += " AND to_regclass('app.subaccount_execution_audit') IS NULL"
-    if mode in ("audit", "macro"):
+    else:
         query += (
             " AND NOT EXISTS (SELECT FROM app.subaccount_execution_audit)"
             " AND NOT (SELECT is_called FROM app.subaccount_execution_audit_audit_id_seq)"
         )
-    if mode == "macro":
+    if mode in ("macro", "usage"):
         # A pending attempt is already evidence even when its candidates are NULL.
         query += " AND NOT EXISTS (SELECT FROM app.macro_evidence)"
     else:
         query += " AND to_regclass('app.macro_evidence') IS NULL"
+    if mode == "usage":
+        # The view generates 30 dates even without calls. Only a real, empty
+        # daily ledger can be omitted from the comparison with the old schema.
+        query += (
+            " AND EXISTS (SELECT FROM pg_catalog.pg_class"
+            " WHERE oid = to_regclass('app.openai_daily_usage')"
+            " AND relkind = 'r' AND relpersistence = 'p' AND NOT relrowsecurity)"
+            " AND EXISTS (SELECT FROM pg_catalog.pg_class"
+            " WHERE oid = to_regclass('app.openai_usage_30d') AND relkind = 'v')"
+            " AND NOT EXISTS (SELECT FROM app.openai_daily_usage)"
+        )
+    else:
+        query += (
+            " AND to_regclass('app.openai_daily_usage') IS NULL"
+            " AND to_regclass('app.openai_usage_30d') IS NULL"
+        )
     require(
         subprocess.check_output(
             [*prefix, "psql", *connection, "-XAt", "-v", "ON_ERROR_STOP=1", "-c", query]
         ).strip()
         == b"t",
-        "additional database, audit or macro evidence activity, reconcile manually",
+        "additional database, audit, macro evidence activity or usage activity, reconcile manually",
     )
     # Both toolchains use PostgreSQL 17.12. Pin only the random psql wrapper
     # for repeatable comparison. The stream is hashed, never saved or executed.
@@ -1055,10 +1074,12 @@ def web_data(mode, socket=None):
         "--exclude-table=app.subaccount_execution_audit",
         "--exclude-table=app.subaccount_execution_audit_audit_id_seq",
     ]
-    if mode == "macro":
-        # Only the empty new table has no pre-upgrade equivalent. The shared
-        # calendar budget must remain in both the online and stopped comparisons.
+    if mode in ("macro", "usage"):
         command.append("--exclude-table=app.macro_evidence")
+    if mode == "usage":
+        # Never exclude the calendar or its budget. A migration that rewrites
+        # a budget_exhausted marker must block both live and stopped checks.
+        command.append("--exclude-table=app.openai_daily_usage")
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as dump:
         assert dump.stdout is not None
         result = hashlib.sha256()
@@ -1118,7 +1139,7 @@ def verify_archive(name, expected):
 
 def restore_postgres(old, old_digest, transition, current_digest, approved_data, layout="audit"):
     """Promote a checked copy. No old process opens the migrated PostgreSQL files."""
-    require(layout in ("audit", "macro"), "unknown rollback layout")
+    require(layout in REPLAY_LAYOUTS, "unknown rollback layout")
     ensure_clear(drained=True)
     require(old != transition, "refusing to overwrite the migration snapshot")
     source = verify_archive(old, old_digest)
@@ -1160,7 +1181,7 @@ def check_restore(name, expected, before, layout):
     if tool_files(current) == tool_files(saved):
         return
     blocked = "数据库已改变，保留两版数据，须在隔离目标上恢复并对账"
-    require(before and layout in ("audit", "macro"), blocked)
+    require(before and layout in REPLAY_LAYOUTS, blocked)
     require(cold_web_data(saved, "legacy") == before, blocked)
     for mode in (layout, "legacy"):
         try:
@@ -1543,7 +1564,8 @@ def main():
     elif action == "backup":
         backup(*args)
     elif action == "web-data":
-        print(web_data(*args))
+        require(len(args) == 1, "expected a single Web data layout")
+        print(web_data(args[0]))
     elif action == "verify-archive":
         verify_archive(*args)
     elif action == "restore-postgres":
