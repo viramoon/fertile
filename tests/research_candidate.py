@@ -60,6 +60,9 @@ class Candidate(unittest.TestCase):
             "fertile/scripts/research_admission.py",
             "fertile/scripts/research_control.py",
             "fertile/scripts/research_routing.py",
+            "fertile/scripts/research_managed.py",
+            "fertile/scripts/research_index.py",
+            "finance/python/fertile_finance/runtime/research/market_inputs.py",
         ):
             self.assertFalse((stage / "release" / relative).exists(), relative)
         # Import from a fresh isolated interpreter. Loaded candidate modules in
