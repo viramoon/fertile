@@ -541,7 +541,7 @@ function renderChannels(s) {
   $("channelLogin").disabled=cfg.simulated || !cfg.configured || !(gateway==="stopped" || retry);
   $("channelLogout").disabled=stopped;
   $("channelProbe").disabled=!cfg.configured || cfg.armed || (!cfg.simulated && gateway!=="ready");
-  $("channelArm").disabled=!cfg.probed || cfg.armed;
+  $("channelArm").disabled=!cfg.probed || cfg.armed || (cfg.probeTargetAccountId ?? "")!==target.value;
 }
 $("channelTarget").onchange=()=>renderChannels(state);
 $("channel").onchange=()=>{

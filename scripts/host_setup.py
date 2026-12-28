@@ -154,6 +154,8 @@ class Console:
         strategy["probed"] = strategy["probed"] and self.probed_by == digest(session)
         for ch, status in strategy["channels"].items():
             status["probed"] = status["probed"] and self.channel_probes.get(ch) == digest(session)
+            if not status["probed"]:
+                status["probeTargetAccountId"] = None
         return {
             **files,
             "researchV4": self.research_manager.status() if self.production else None,

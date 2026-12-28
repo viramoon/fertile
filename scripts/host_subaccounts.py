@@ -171,11 +171,15 @@ class DualChannelSubAccountSupervisor:
                 is not None
             )
 
-    def record_channel_probe(self, channel: str, gateway, *, target: str = "") -> None:
-        check(channel in PORTS, "account")
+    def _forget_probe(self, channel: str) -> None:
         self.permits.pop(channel, None)
         self.probe_targets.pop(channel, None)
+        self.versions.pop(channel, None)
+
+    def record_channel_probe(self, channel: str, gateway, *, target: str = "") -> None:
+        check(channel in PORTS, "account")
         check(not self.armed_channels[channel], "busy")
+        self._forget_probe(channel)
         check(isinstance(target, str), "target")
         cfg = gateway.channel_credentials(channel)
         if not self.simulated:
@@ -208,8 +212,7 @@ class DualChannelSubAccountSupervisor:
         check(isinstance(target, str), "target")
         bound = self.probe_targets.get(channel)
         check((bound[0] if bound else "") == target, "target")
-        self.permits.pop(channel)
-        self.probe_targets.pop(channel, None)
+        self._forget_probe(channel)
         if bound:
             check(bound[1] == self._target(channel, target), "changed")
             self.targets[channel] = bound
@@ -231,8 +234,9 @@ class DualChannelSubAccountSupervisor:
                     )
                 check(self._verify_target(channel), "target")
             except Exception:
-                self.disarm_channel(channel)
+                self._disarm(channel, account_id=target)
                 raise Refused("target") from None
+        self.versions[channel] = dual[channel].secret_version
         self.armed_channels[channel] = True
         if channel == "live":
             self.live_grant_deadline = time.monotonic() + duration_seconds
@@ -245,11 +249,13 @@ class DualChannelSubAccountSupervisor:
         }
 
     def disarm_channel(self, channel: str) -> None:
+        """A channel stop or gateway change applies to every entity in this environment."""
+        self._disarm(channel, account_id=None)
+
+    def _disarm(self, channel: str, *, account_id: str | None) -> None:
         check(channel in PORTS, "account")
-        self.permits.pop(channel, None)
-        self.probe_targets.pop(channel, None)
-        bound = self.targets.pop(channel, None)
-        self.versions.pop(channel, None)
+        self._forget_probe(channel)
+        self.targets.pop(channel, None)
         self.armed_channels[channel] = False
         if channel == "live":
             self.live_grant_deadline = None
@@ -258,7 +264,7 @@ class DualChannelSubAccountSupervisor:
             return
         if channel == "live" and self.coordinator is not None:
             # Drop the coordinator's in-memory grants as well as persisted flags.
-            self.coordinator.handle_broker_reconnect(bound[0] if bound else None)
+            self.coordinator.handle_broker_reconnect(account_id)
             return
         path = self.ledger_path(channel)
         # Disarm just this environment atomically, retaining cash, positions,
@@ -266,9 +272,9 @@ class DualChannelSubAccountSupervisor:
         now = time.time_ns()
         targets = "SELECT account_id FROM entity_accounts WHERE environment=?"
         args = (channel,)
-        if bound:
+        if account_id is not None:
             targets += " AND account_id=?"
-            args = (channel, bound[0])
+            args = (channel, account_id)
         with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5)) as db, db:
             for table in ("entity_accounts", "virtual_sub_accounts"):
                 db.execute(
@@ -285,8 +291,9 @@ class DualChannelSubAccountSupervisor:
             )
             if channel == "live":
                 db.execute(
-                    "UPDATE entity_live_grants SET revoked=1, updated_ns=? WHERE revoked=0",
-                    (now,),
+                    "UPDATE entity_live_grants SET revoked=1, updated_ns=? "
+                    f"WHERE revoked=0 AND account_id IN ({targets})",
+                    (now, *args),
                 )
 
     def stop_new_orders(self, scope: str, **targets) -> dict[str, Any]:
@@ -314,12 +321,11 @@ class DualChannelSubAccountSupervisor:
 
     def poll(self) -> None:
         if self.live_grant_deadline is not None and time.monotonic() >= self.live_grant_deadline:
-            self.disarm_channel("live")
+            bound = self.targets.get("live")
+            self._disarm("live", account_id=bound[0] if bound else None)
         for ch, expires in tuple(self.permits.items()):
             if time.monotonic() >= expires:
-                self.permits.pop(ch)
-                self.versions.pop(ch, None)
-                self.probe_targets.pop(ch, None)
+                self._forget_probe(ch)
         if not self.versions:
             return
         try:
@@ -329,12 +335,23 @@ class DualChannelSubAccountSupervisor:
         except (OSError, GatewayError, Refused, sqlite3.Error):
             dual = {}
         for ch, version in tuple(self.versions.items()):
+            if ch not in dual or dual[ch].secret_version != version:
+                self.disarm_channel(ch)
+                continue
+            probe = self.probe_targets.get(ch)
             try:
-                valid = ch not in self.targets or self._verify_target(ch)
+                if probe:
+                    valid = probe[1] == self._target(ch, probe[0])
+                else:
+                    valid = ch not in self.targets or self._verify_target(ch)
             except (OSError, ValueError, sqlite3.Error):
                 valid = False
-            if not valid or ch not in dual or dual[ch].secret_version != version:
-                self.disarm_channel(ch)
+            if not valid:
+                if probe:
+                    # A stale read-only probe has no execution authority to revoke.
+                    self._forget_probe(ch)
+                else:
+                    self._disarm(ch, account_id=self.targets[ch][0])
 
     def summary(self) -> dict[str, Any]:
         self.poll()
@@ -385,6 +402,9 @@ class DualChannelSubAccountSupervisor:
                         entities.append(dict(id=alias, enabled=bool(enabled), children=children))
             result[ch] = {
                 "entities": entities,
+                "probeTargetAccountId": self.probe_targets[ch][0]
+                if ch in self.probe_targets
+                else None,
                 "targetAccountId": self.targets[ch][0] if ch in self.targets else None,
                 **({"liveGrant": dict(self.grant)} if ch == "live" and self.grant else {}),
                 "armed": self.armed_channels[ch],
