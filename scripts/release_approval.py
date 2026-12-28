@@ -49,9 +49,48 @@ def expected_issues(review):
     )
 
 
-def observation(metadata, summary):
+def require_replay(record):
+    """Check the same measured duration and replay totals on the report and owner decision."""
+    stress = record.get("stress")
+    totals = {"speedup": 12, "simulated_seconds": 172800, "minutes": 2880, "events": 172800}
+    require(
+        "completed_24h" not in record
+        and type(record.get("seconds")) in (int, float)
+        and 14400 <= record["seconds"] <= 14465
+        and isinstance(record.get("samples_sha256"), str)
+        and DIGEST.fullmatch(record["samples_sha256"])
+        and isinstance(stress, dict)
+        and stress.keys() == totals.keys() | {"digest"}
+        and all(type(stress[k]) is int and stress[k] == v for k, v in totals.items())
+        and isinstance(stress["digest"], str)
+        and DIGEST.fullmatch(stress["digest"]),
+        "expected 4h real observation and 48h accelerated replay",
+    )
+
+
+def observation(metadata, summary, *, candidate=False):
     identity = metadata["release"]
-    interval = summary["interval"]
+    interval = summary.get("interval")
+    if candidate:
+        require_replay(summary)
+        require(
+            summary.get("completed_4h") is True
+            and type(interval) is int
+            and interval == 60
+            and type(summary.get("samples")) is int
+            and summary["samples"] in (241, 242)
+            and type(summary.get("max_gap")) in (int, float)
+            and 0 < summary["max_gap"] <= 70,
+            "expected a complete 4h candidate observation with one-minute samples",
+        )
+    else:
+        require(
+            "completed_4h" not in summary
+            and "stress" not in summary
+            and summary.get("completed_24h") is True
+            and summary["seconds"] >= 86400,
+            "manual release requires a complete 24h observation",
+        )
     require(
         summary.get("platform") == OBSERVATION_PLATFORM
         and summary["fertile"] == identity["fertile"]
@@ -60,8 +99,6 @@ def observation(metadata, summary):
         and summary["wheel_sha256"] == identity["nautilus"]["sha256"]
         and summary["result_sha256"] == metadata["acceptance"]["result_sha256"]
         and DIGEST.fullmatch(summary["samples_sha256"])
-        and summary["seconds"] >= 86400
-        and summary["completed_24h"] is True
         and summary["passed"] is True
         and 1 <= interval <= 300
         and 0 < summary["max_gap"] <= 2 * interval
@@ -77,7 +114,7 @@ def observation(metadata, summary):
         <= summary["probe_ns"]["p99"]
         and 0 < summary["rss_kib"]["first"] <= summary["rss_kib"]["peak"]
         and 0 < summary["rss_kib"]["last"] <= summary["rss_kib"]["peak"],
-        "missing complete 24h systemd observation on the same approved bytes",
+        "missing complete systemd observation on the same approved bytes",
     )
 
 
@@ -92,7 +129,7 @@ def intent(metadata, sums):
     }
 
 
-def decision(metadata, sums, record):
+def decision(metadata, sums, record, *, candidate=False):
     expected = intent(metadata, sums)
     require(
         all(record[k] == v for k, v in expected.items()),
@@ -115,7 +152,7 @@ def decision(metadata, sums, record):
         record["license_review"].strip() and record["security_review"].strip(),
         "record the LGPL, bundled license and security review",
     )
-    observation(metadata, record["observation"])
+    observation(metadata, record["observation"], candidate=candidate)
 
 
 def approved_run(run, sha, number):

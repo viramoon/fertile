@@ -13,7 +13,7 @@ case $mode in
   source) network=bridge; cases=(source) ;;
   offline) network=none; cases=(fresh legacy research production); payload=$RUNNER_TEMP/output/candidate ;;
   observe)
-    [[ $host == ubuntu && ${RUNNER_ENVIRONMENT:-} == self-hosted && $# == 4 ]]
+    [[ $host == ubuntu && ${RUNNER_ENVIRONMENT:-} == github-hosted && $# == 4 ]]
     network=none; cases=(observe); payload=$3 ;;
   *) exit 2 ;;
 esac
@@ -40,12 +40,14 @@ for test in "${cases[@]}"; do
     "$image" /usr/lib/systemd/systemd --unit=multi-user.target --log-target=console)
   wait_manager
   docker exec "$guest" touch /run/fertile-disposable-drill
-  docker cp tests/roles-guest.sh "$guest:/opt/drill/roles-guest.sh"
   docker cp tests/production-guest.sh "$guest:/opt/drill/guest.sh"
-  docker cp tests/host_setup_guest.py "$guest:/opt/drill/host_setup_guest.py"
-  docker cp tests/production_research.py "$guest:/opt/drill/production_research.py"
-  docker cp tests/historical_studies.py "$guest:/opt/drill/historical_studies.py"
-  docker exec "$guest" chmod 0644 /opt/drill/production_research.py /opt/drill/historical_studies.py
+  if [[ $test != observe ]]; then
+    docker cp tests/roles-guest.sh "$guest:/opt/drill/roles-guest.sh"
+    docker cp tests/host_setup_guest.py "$guest:/opt/drill/host_setup_guest.py"
+    docker cp tests/production_research.py "$guest:/opt/drill/production_research.py"
+    docker cp tests/historical_studies.py "$guest:/opt/drill/historical_studies.py"
+    docker exec "$guest" chmod 0644 /opt/drill/production_research.py /opt/drill/historical_studies.py
+  fi
   if [[ $mode != source ]]; then
     docker cp "$payload" "$guest:/opt/drill/candidate"
     if [[ $test == production ]]; then
@@ -77,9 +79,13 @@ PY
     reports=/srv/fertile-replay/logs/observation
     docker exec "$guest" bash /opt/drill/guest.sh "$test" "$GITHUB_SHA" "$reports"
     for file in samples.jsonl summary.json; do
-      # Copy only the two expected small regular reports as the service user.
+      # Read as the service user. One extra byte makes oversized reports fail verification.
+      docker exec --user fertile "$guest" test -f "$reports/$file"
+      docker exec --user fertile "$guest" test ! -L "$reports/$file"
+      limit=16777216
+      if [[ $file == summary.json ]]; then limit=65536; fi
       docker exec --user fertile "$guest" cat "$reports/$file" \
-        | head -c 16777217 >"$4/$file"
+        | head -c "$((limit + 1))" >"$4/$file"
     done
     cleanup
     guest=

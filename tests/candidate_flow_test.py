@@ -32,6 +32,7 @@ def report():
             run_id=42,
             head_sha=SHA,
             run_attempt=1,
+            labels=["ubuntu-24.04", "x64"],
             status="completed",
             conclusion="skipped" if name in publish.EXCLUDED else "success",
         )
@@ -246,6 +247,8 @@ class Evidence(unittest.TestCase):
         self.assertEqual(jobs["full"]["with"]["run_t7"], "true")
         self.assertEqual(jobs["full"]["needs"], "preflight")
         self.assertEqual(jobs["observation"]["needs"], "full")
+        self.assertEqual(jobs["observation"]["runs-on"], "ubuntu-24.04")
+        self.assertTrue(240 < int(jobs["observation"]["timeout-minutes"]) <= 360)
         self.assertEqual(
             set(jobs["evidence"]["needs"]), {"preflight", "full", "observation"}
         )
@@ -303,9 +306,40 @@ class Evidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             publish.jobs(RUN, data)
 
+    def test_only_hosted_ubuntu_observation_is_eligible(self):
+        for labels in (
+            None,
+            [],
+            "ubuntu-24.04",
+            ["ubuntu-latest"],
+            ["Self-Hosted", "ubuntu-24.04"],
+            ["ubuntu-24.04", "self-hosted"],
+        ):
+            data = report()
+            row = next(job for job in data["jobs"] if job["name"] == "observation")
+            if labels is None:
+                del row["labels"]
+            else:
+                row["labels"] = labels
+            with self.subTest(labels=labels), self.assertRaisesRegex(ValueError, "hosted"):
+                publish.jobs(RUN, data)
+
     def test_only_new_owner_comment_on_preparation(self):
         record = dict(
-            publish=TAG, commit=SHA, validation_run="42", attempt=1, sha256sums="a" * 64
+            publish=TAG,
+            commit=SHA,
+            validation_run="42",
+            attempt=1,
+            sha256sums="a" * 64,
+            samples_sha256="b" * 64,
+            seconds=14400,
+            stress=dict(
+                speedup=12,
+                simulated_seconds=172800,
+                minutes=2880,
+                events=172800,
+                digest="c" * 64,
+            ),
         )
         comment = dict(
             id=19,
@@ -323,6 +357,18 @@ class Evidence(unittest.TestCase):
             patch.object(flow, "api", return_value=comment) as api,
         ):
             self.assertEqual(publish.decision("19")[0], record)
+            for fields in (
+                {"seconds": 86400},
+                {"completed_24h": True},
+                {"observation": {"passed": True}},
+                {"stress": None},
+                {"samples_sha256": "not a digest"},
+            ):
+                api.return_value = comment | {
+                    "body": publish.PREFIX + json.dumps(record | fields)
+                }
+                with self.subTest(fields=fields), self.assertRaises(ValueError):
+                    publish.decision("19")
             for change in [
                 dict(id=18),
                 dict(updated_at="2026-01-03"),

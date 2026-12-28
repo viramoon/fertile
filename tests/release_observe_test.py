@@ -1,7 +1,9 @@
 """Synthetic timelines exercise the verifier only. They never create release evidence."""
 
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from io import StringIO
 import json
 from pathlib import Path
 import sqlite3
@@ -14,6 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import release_observe as observer
+import release_stress as stress
 from release_identity import fingerprint
 
 REPO = Path(__file__).resolve().parents[1]
@@ -40,13 +43,23 @@ class Observation(unittest.TestCase):
             "acceptance": {"result_sha256": "5" * 64},
         }
         self.origin = datetime(2025, 1, 1, tzinfo=UTC)
-        self.end = self.origin + timedelta(days=1)
+        self.end = self.origin + timedelta(hours=4)
         self.mark = fingerprint("instrument")
         self.bound = fingerprint(self.metadata)
+        self.proofs = []
 
     def sample(self, sequence):
         stamp = self.origin + timedelta(minutes=sequence)
+        while len(self.proofs) <= sequence:
+            last = self.proofs[-1] if self.proofs else None
+            self.proofs.append(stress.projected(len(self.proofs), last, self.bound))
         return {
+            "stress": self.proofs[sequence].copy(),
+            "batch_ms": [
+                i * 5000 + 2501 for i in range((sequence - 1) * 12, sequence * 12)
+            ]
+            if 0 < sequence <= 240
+            else [],
             "sequence": sequence,
             "utc": stamp.isoformat(),
             "seconds": sequence * 60,
@@ -73,7 +86,9 @@ class Observation(unittest.TestCase):
         with self.log.open("w") as out:
             for row in rows:
                 print(json.dumps(row, sort_keys=True), file=out)
-        value = observer.report(self.metadata, rows, self.log, 86400, 60)
+        value = observer.report(
+            self.metadata, rows, self.log, 14400, 60, accelerated=True
+        )
         self.summary.write_text(json.dumps(value, sort_keys=True, indent=2) + "\n")
 
     def verify(self):
@@ -85,9 +100,16 @@ class Observation(unittest.TestCase):
         )
 
     def test_recompute_both_reports_and_bind_every_sample(self):
-        self.write([self.sample(i) for i in range(1441)])
+        self.write([self.sample(i) for i in range(241)])
         result = self.verify()
         self.assertTrue(result["passed"])
+        self.assertTrue(result["completed_4h"])
+        self.assertNotIn("completed_24h", result)
+        self.assertEqual(result["seconds"], 14400)
+        self.assertEqual(result["stress"]["speedup"], 12)
+        self.assertEqual(result["stress"]["simulated_seconds"], 48 * 3600)
+        self.assertEqual(result["stress"]["minutes"], 2880)
+        self.assertEqual(result["stress"]["events"], 172800)
         self.assertEqual(result["platform"], UBUNTU)
         for key in ("github_run_id", "github_run_attempt"):
             source = self.metadata["release"]["build_source"]
@@ -101,13 +123,13 @@ class Observation(unittest.TestCase):
             self.verify()
         self.metadata["sha256"] = "1" * 64
         self.summary.write_text(
-            self.summary.read_text().replace('"samples": 1441', '"samples": 1')
+            self.summary.read_text().replace('"samples": 241', '"samples": 1')
         )
         with self.assertRaisesRegex(ValueError, "summary"):
             self.verify()
 
     def test_reject_short_run_partial_logs_duplicate_and_wrong_job_window(self):
-        rows = [self.sample(i) for i in range(1441)]
+        rows = [self.sample(i) for i in range(241)]
         self.write(rows[:4])
         with self.assertRaises(ValueError):
             self.verify()
@@ -115,8 +137,8 @@ class Observation(unittest.TestCase):
         self.end -= timedelta(seconds=1)
         with self.assertRaisesRegex(ValueError, "job"):
             self.verify()
-        self.origin -= timedelta(days=1)
-        with self.assertRaisesRegex(ValueError, "full day"):
+        self.origin -= timedelta(minutes=1)
+        with self.assertRaisesRegex(ValueError, "four real hours"):
             self.verify()
         self.end += timedelta(seconds=1)
         self.write(rows[:8] + rows[9:])
@@ -128,7 +150,7 @@ class Observation(unittest.TestCase):
         self.write(rows)
         self.log.write_bytes(
             self.log.read_bytes().replace(
-                b'{"business"', b'{"seconds": 0, "business"', 1
+                b'{"batch_ms"', b'{"seconds": 0, "batch_ms"', 1
             )
         )
         with self.assertRaisesRegex(ValueError, "duplicate"):
@@ -149,14 +171,14 @@ class Observation(unittest.TestCase):
         ):
             local = observer.sample_platform()
         self.assertEqual(local, DEBIAN)
-        rows = [self.sample(i) | {"platform": local} for i in range(1441)]
+        rows = [self.sample(i) | {"platform": local} for i in range(241)]
         self.write(rows)
         self.assertEqual(json.loads(self.summary.read_bytes())["platform"], DEBIAN)
         with self.assertRaisesRegex(ValueError, "platform"):
             self.verify()
 
     def test_reject_one_changed_or_missing_platform_and_forged_summary(self):
-        rows = [self.sample(i) for i in range(1441)]
+        rows = [self.sample(i) for i in range(241)]
         for other in (
             DEBIAN,
             UBUNTU | {"release": "22.04"},
@@ -215,10 +237,10 @@ class Observation(unittest.TestCase):
                 timeout=10,
             ).returncode
 
-        self.assertNotEqual(command("debian", "self-hosted"), 0)
-        self.assertNotEqual(command("ubuntu", "github-hosted"), 0)
+        self.assertNotEqual(command("debian", "github-hosted"), 0)
+        self.assertNotEqual(command("ubuntu", "self-hosted"), 0)
         self.assertFalse(calls.exists())
-        self.assertEqual(command("ubuntu", "self-hosted"), 0)
+        self.assertEqual(command("ubuntu", "github-hosted"), 0)
         recorded = calls.read_text()
         self.assertIn(
             "tests/production-host.sh ubuntu observe",
@@ -232,7 +254,7 @@ class Observation(unittest.TestCase):
             self.assertEqual(file.read_text().strip(), f"{path}/{file.name}")
 
     def test_reject_even_if_summary_regenerated(self):
-        rows = [self.sample(i) for i in range(1441)]
+        rows = [self.sample(i) for i in range(241)]
         for key, value in (
             ("healthy", False),
             ("seconds", 3),
@@ -258,6 +280,131 @@ class Observation(unittest.TestCase):
                 rows[7]["process"]["web"][key] = value
                 self.write(rows)
                 self.verify()
+
+    def test_refuse_bogus_speedup_and_stale_or_late_batches_even_with_new_summary(self):
+        rows = [self.sample(i) for i in range(241)]
+        original = rows[7]
+        clock = original["batch_ms"]
+        proof = original["stress"]
+        for amendment in (
+            {"batch_ms": clock[1:]},
+            {"batch_ms": clock[:-1] + clock[:1]},
+            {"batch_ms": [clock[0] - 2, *clock[1:]]},
+            {"batch_ms": [*clock[:-1], 420000]},
+            {"stress": proof | {"events": proof["events"] - 1}},
+            {"stress": proof | {"minutes": 83}},
+            {"stress": proof | {"speedup": 24}},
+            {"stress": proof | {"simulated_seconds": 172800}},
+            {"stress": proof | {"digest": "f" * 64}},
+            {"stress": self.sample(6)["stress"]},
+        ):
+            with self.subTest(amendment=amendment), self.assertRaises(ValueError):
+                self.write([*rows[:7], original | amendment, *rows[8:]])
+                self.verify()
+        del original["batch_ms"]
+        self.write(rows)
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_clock_rounding_may_add_one_sample_but_no_extra_replay(self):
+        rows = [self.sample(i) for i in range(242)]
+        self.end += timedelta(minutes=1)
+        self.write(rows)
+        self.assertEqual(self.verify()["stress"], rows[240]["stress"])
+        rows[-1]["batch_ms"] = [14402500]
+        self.write(rows)
+        with self.assertRaises(ValueError):
+            self.verify()
+
+    def test_do_not_accept_a_short_monotonic_clock_or_a_legacy_day(self):
+        rows = [self.sample(i) for i in range(241)]
+        rows[-1]["seconds"] = 14399.9999
+        self.write(rows)
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.end = self.origin + timedelta(days=1)
+        with self.assertRaisesRegex(ValueError, "job window"):
+            self.verify()
+
+    def test_replay_counts_engine_callbacks_and_checks_engine_time(self):
+        class Engine:
+            def add_strategy(self, strategy):
+                self.strategy = strategy
+                strategy.subscribe_quote_ticks = lambda instrument: None
+                strategy.on_start()
+
+            def add_data(self, ticks):
+                self.ticks = ticks
+
+            def run(self, *, streaming):
+                assert streaming
+                for tick in self.ticks:
+                    self.strategy.clock = SimpleNamespace(
+                        timestamp_ns=lambda: tick.ts_event + drift
+                    )
+                    self.strategy.on_quote_tick(tick)
+
+            def clear_data(self):
+                self.ticks.clear()
+
+            def end(self):
+                self.finished = True
+
+            def dispose(self):
+                self.closed = True
+
+        def value(price):
+            return SimpleNamespace(as_decimal=lambda: Decimal(price))
+
+        def quote(asset, index, bid, ask):
+            stamp = stress.EPOCH + index * stress.NANO
+            return SimpleNamespace(
+                instrument_id=asset.id,
+                ts_init=stamp,
+                ts_event=stamp,
+                bid_price=value(bid),
+                ask_price=value(ask),
+                bid_size=value(20),
+                ask_size=value(20),
+            )
+
+        engine = Engine()
+        fixture = SimpleNamespace(
+            ALPHA=SimpleNamespace(id="synthetic"),
+            Strategy=object,
+            engine_for=lambda assets: engine,
+            tick=quote,
+        )
+
+        def run():
+            output = StringIO()
+            with (
+                patch.object(stress, "EVENTS", 720),
+                patch.object(stress, "time") as clock,
+                patch.object(sys, "stdin", StringIO("0\n")),
+                redirect_stdout(output),
+            ):
+                clock.monotonic_ns.side_effect = [
+                    ns
+                    for i in range(12)
+                    for ns in (5 * i * 10**9, (5000 * i + 2501) * 10**6)
+                ]
+                stress.stream(fixture, self.bound)
+            return output.getvalue().splitlines()
+
+        drift = 0
+        ready, line = run()
+        self.assertEqual(ready, "ready")
+        self.assertEqual(engine.strategy.count, 720)
+        self.assertTrue(engine.closed and engine.finished)
+        row = self.sample(1)
+        self.assertEqual(json.loads(line), [row["stress"], row["batch_ms"]])
+        drift = 1
+        with self.assertRaisesRegex(ValueError, "out-of-order"):
+            run()
+        with patch.object(engine, "run", return_value=None):
+            with self.assertRaisesRegex(ValueError, "missing quote callbacks"):
+                run()
 
     def test_read_only_queue_and_filtered_watermarks(self):
         state = self.path / "collector"

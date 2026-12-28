@@ -130,6 +130,33 @@ esac
 
 
 class IntegrationReplayPolicy(unittest.TestCase):
+    def test_candidate_stress_uses_one_hosted_job_and_the_current_artifact(self):
+        path = ROOT / ".github/workflows/candidate-acceptance.yml"
+        jobs = yaml.safe_load(path.read_text())["jobs"]
+        job = jobs["observation"]
+        self.assertEqual(job["needs"], "full")
+        self.assertEqual(job["runs-on"], "ubuntu-24.04")
+        self.assertEqual(job["timeout-minutes"], 330)
+        self.assertEqual(job["environment"], "candidate-observation")
+        self.assertEqual(job["permissions"], {"contents": "read", "actions": "read"})
+        self.assertIn("observation", jobs["evidence"]["needs"])
+        checkout, resources, download, observe, upload = job["steps"]
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        self.assertIn("bash tests/runner-resources.sh ", resources["run"])
+        self.assertTrue(download["uses"].startswith("actions/download-artifact@"))
+        self.assertEqual(download["with"], {
+            "name": "fertile-candidate",
+            "path": "${{ runner.temp }}/output/candidate",
+            "digest-mismatch": "error",
+        })
+        self.assertEqual(observe["run"], 'bash scripts/observe_candidate.sh "$RUNNER_TEMP/output/candidate" "$RUNNER_TEMP/observation"')
+        self.assertEqual(upload["with"]["name"], "fertile-observation")
+        for step in job["steps"]:
+            self.assertNotIn("if", step)
+            self.assertFalse(step.get("continue-on-error"))
+        guest = (ROOT / "tests/production-guest.sh").read_text()
+        self.assertIn('--seconds 14400 --interval 60 --stress --output "$3"', guest)
+
     def test_public_checkout_and_release_identity_are_checked_before_smoke(self):
         source = (ROOT / ".github/workflows/integration.yml").read_text()
         workflow = yaml.safe_load(source)

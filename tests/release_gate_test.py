@@ -16,13 +16,16 @@ from zipfile import ZipFile
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import admin_transaction as trx
 import approved_wheels as wheels
+import candidate_publish as publish
 import release_approval as approval
 import release_bundle as bundle
 import release_identity as identity
 import release_notices as notices
+import release_observe_test as observations
 from release_control import REPOSITORY, archive_name
 from release_identity import digest
 from release_observe import OBSERVATION_PLATFORM, summarize
@@ -222,6 +225,145 @@ class Approval(unittest.TestCase):
         ):
             with self.subTest(field=key), self.assertRaises(ValueError):
                 approval.observation(self.metadata, self.observation | {key: value})
+
+    def replay_summary(self):
+        report = self.observation.copy()
+        del report["completed_24h"]
+        return report | {
+            "seconds": 14400,
+            "samples": 241,
+            "interval": 60,
+            "max_gap": 60,
+            "cpu_ticks": dict.fromkeys(trx.CORE, 14400),
+            "completed_4h": True,
+            "stress": {
+                "speedup": 12,
+                "simulated_seconds": 172800,
+                "minutes": 2880,
+                "events": 172800,
+                "digest": "d" * 64,
+            },
+        }
+
+    def test_manual_and_candidate_evidence_cannot_be_interchanged(self):
+        report = self.replay_summary()
+        replay = self.decision | {"observation": report}
+        approval.decision(self.metadata, SUM, replay, candidate=True)
+        with self.assertRaises(ValueError):
+            approval.decision(self.metadata, SUM, self.decision, candidate=True)
+        with patch.dict(os.environ, FERTILE_CANDIDATES="enabled"):
+            with self.assertRaises(ValueError):
+                approval.decision(self.metadata, SUM, replay)
+        for extra in ({"stress": report["stress"]}, {"completed_4h": True}):
+            with self.assertRaises(ValueError):
+                approval.observation(self.metadata, self.observation | extra)
+
+    def test_candidate_requires_real_time_complete_replay_and_same_bytes(self):
+        report = self.replay_summary()
+        approval.observation(
+            self.metadata,
+            report | {"seconds": 14465, "samples": 242, "max_gap": 70},
+            candidate=True,
+        )
+        for key, value in (
+            ("completed_24h", False),
+            ("completed_4h", 1),
+            ("seconds", 14399.999),
+            ("seconds", 14465.001),
+            ("seconds", 172800),
+            ("samples", 240),
+            ("samples", 243),
+            ("interval", 61),
+            ("max_gap", 70.001),
+            ("max_gap", 0),
+            ("stress", None),
+            ("samples_sha256", "g" * 64),
+            ("fertile", "f" * 40),
+            ("platform", OBSERVATION_PLATFORM | {"release": "22.04"}),
+            ("archive_sha256", WHEEL),
+            ("wheel_sha256", SUM),
+            ("result_sha256", WHEEL),
+            ("recoveries", 1),
+            ("errors", 1),
+            ("passed", False),
+        ):
+            with self.subTest(field=key, value=value), self.assertRaises(ValueError):
+                approval.observation(self.metadata, report | {key: value}, candidate=True)
+        stress = report["stress"]
+        for key, value in (
+            ("speedup", 1),
+            ("simulated_seconds", 172799),
+            ("events", 172801),
+            ("minutes", 2879),
+            ("minutes", 2880.0),
+            ("digest", "A" * 64),
+            ("digest", "a" * 63),
+            ("extra", 0),
+        ):
+            with self.subTest(field=key, value=value), self.assertRaises(ValueError):
+                approval.observation(
+                    self.metadata, report | {"stress": stress | {key: value}}, candidate=True
+                )
+
+    def test_candidate_draft_and_publication_bind_recomputed_evidence(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        self.metadata["release"]["build_source"]["github_run_attempt"] = "1"
+        timeline = observations.Observation()
+        timeline.setUp()
+        self.addCleanup(timeline.doCleanups)
+        timeline.metadata = self.metadata
+        timeline.bound = identity.fingerprint(self.metadata)
+        timeline.write([timeline.sample(i) for i in range(241)])
+        report = json.loads(timeline.summary.read_bytes())
+        job = {"started_at": timeline.origin.isoformat(), "completed_at": timeline.end.isoformat()}
+        (folder / "manifest.json").write_text(json.dumps(self.metadata))
+        for name in ("install.sh", "RELEASE-NOTES.md"):
+            (folder / name).write_text("test")
+        (folder / "SHA256SUMS").write_text(
+            "".join(
+                f"{digest(folder / name)}  {name}\n"
+                for name in ("manifest.json", "install.sh", "RELEASE-NOTES.md")
+            )
+        )
+        output = folder / "step.md"
+        with (
+            patch.dict(
+                os.environ, GITHUB_SHA=SHA, GITHUB_RUN_ID="314", GITHUB_STEP_SUMMARY=str(output)
+            ),
+            patch.object(publish, "context", return_value=({}, job, 31)),
+        ):
+            publish.draft(folder, timeline.path)
+        record = json.loads(output.read_text().split(publish.PREFIX)[1].split("~~~")[0])
+        for key in ("samples_sha256", "seconds", "stress"):
+            self.assertEqual(record[key], report[key])
+        for key in ("license_review", "security_review", "advisories"):
+            record[key] = self.decision[key]
+
+        def extract(number, sha, directory):
+            self.assertEqual((number, sha), ("314", SHA))
+            for path in (timeline.summary, timeline.log):
+                (directory / path.name).write_bytes(path.read_bytes())
+
+        with (
+            patch.object(publish.flow, "git", return_value=SHA),
+            patch.object(approval, "verify", return_value=self.metadata),
+            patch.object(publish, "extract_observation", side_effect=extract),
+        ):
+            publish.inspect(folder, record, job)
+            for change in (
+                {"samples_sha256": WHEEL},
+                {"seconds": 14401},
+                {"stress": report["stress"] | {"digest": WHEEL}},
+            ):
+                with self.subTest(change=change), self.assertRaisesRegex(
+                    ValueError, "different observation"
+                ):
+                    publish.inspect(folder, record | change, job)
+            # A correct owner decision cannot replace a missing or altered raw sample.
+            lines = timeline.log.read_bytes().splitlines(keepends=True)
+            timeline.log.write_bytes(b"".join(lines[:11] + lines[12:]))
+            with self.assertRaises(ValueError):
+                publish.inspect(folder, record, job)
 
     def test_missing_samples_pid_changes_and_recoveries_fail(self):
         for case in ("short", "stalled", "restart", "recovery"):
