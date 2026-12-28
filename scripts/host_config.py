@@ -264,6 +264,7 @@ class Config:
             self.root / "data/research-dispatcher/paused",
             self.root / "data/research-dispatcher/console-enabled",
             self.directory / "setup-rclone.conf",
+            self.directory / "databento-key",
             self.directory / "paper-strategies.conf",
             self.root / "config/runtime.env",
             self.root / "strategy-session/selection.json",

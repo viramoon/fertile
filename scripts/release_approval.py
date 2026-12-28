@@ -120,6 +120,24 @@ def approved_run(run, sha, number):
     )
 
 
+def approved_jobs(run, report):
+    jobs = report["jobs"]
+    required = {"candidate", "source-install (debian)", "source-install (ubuntu)"}
+    names = [job["name"] for job in jobs]
+    require(
+        report["total_count"] == len(jobs)
+        and all(names.count(name) == 1 for name in required)
+        and all(
+            job["run_id"] == run["id"]
+            and job["head_sha"] == run["head_sha"]
+            and job["run_attempt"] == run["run_attempt"]
+            and job["conclusion"] == "success"
+            for job in jobs
+        ),
+        "expected complete successful production acceptance from a single attempt",
+    )
+
+
 def approval_comment(comment, sha, completed):
     require(
         comment["user"]["type"] == "User"
@@ -164,16 +182,16 @@ def authorize(folder, run_id, comment_id, confirmation):
     subprocess.run(["git", "merge-base", "--is-ancestor", sha, "origin/main"], check=True)
     run = api("actions/runs/" + run_id)
     approved_run(run, sha, int(run_id))
-    jobs = api("actions/runs/" + run_id + "/jobs?filter=latest&per_page=100")["jobs"]
-    names = {"candidate", "source-install (debian)", "source-install (ubuntu)"}
-    require(
-        {job["name"] for job in jobs} >= names and all(j["conclusion"] == "success" for j in jobs),
-        "missing or skipped production acceptance",
-    )
+    attempt = run["run_attempt"]
+    report = api(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+    approved_jobs(run, report)
     artifacts = api("actions/runs/" + run_id + "/artifacts?per_page=100")["artifacts"]
     (asset,) = [a for a in artifacts if a["name"] == "fertile-candidate"]
     require(
-        not asset["expired"] and asset["workflow_run"]["head_sha"] == sha, "stale or unbound build"
+        not asset["expired"]
+        and asset["workflow_run"]["id"] == run["id"]
+        and asset["workflow_run"]["head_sha"] == sha,
+        "stale or unbound build",
     )
     metadata = verify(folder, sha, run_id)
     require(

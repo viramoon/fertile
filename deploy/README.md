@@ -1,6 +1,6 @@
 # 部署
 
-普通服务器从[统一安装与升级](installation.md)开始。生产机执行 `sudo ./install.sh production`，独立研究机执行 `sudo ./install.sh research`。当前历史 v1.0.0 没有签名安装包，新流程按完整提交验收，不改标签。编译与 Wheel 选择见[构建说明](build.md)，对应源码与替换见[重编说明](rebuild-nautilus.md)，发布门禁见[发版规则](../docs/release.md)。
+普通服务器从[统一安装与升级](installation.md)开始。生产机执行 `sudo ./install.sh production`。`sudo ./install.sh research` 属于旧常驻服务，新课题按[研究任务入口](../docs/research-workflow.md#研究任务入口)核对版本，不安装此角色。当前历史 v1.0.0 没有签名安装包，新流程按完整提交验收，不改标签。编译与 Wheel 选择见[构建说明](build.md)，对应源码与替换见[重编说明](rebuild-nautilus.md)，发布门禁见[发版规则](../docs/release.md)。
 
 [系统清单](service.yaml) 记录部署契约、健康端点和持久路径。[服务配置](services.yaml) 同时为 systemd 与 supervisord 提供进程、启用条件、依赖、就绪、卷和运行限额。[普通服务器部署指南](linux-server.md) 包含 Ubuntu 24.04 和 Debian 12 的构建、systemd、tini 与 supervisord 及 HTTPS 反代步骤。Ruler 按[操作手册](../ops/ruler-runbook.md)管理本地压测盒子。
 
@@ -28,7 +28,7 @@ API 的队列数据库同时承载作业、策略登记和回放输入快照。w
 
 `ro` 与 `rw` 声明进程的预期读写归属。systemd 使用声明路径生成 `RequiresMountsFor`，核对为这些目录提供存储的文件系统。可选数据子目录可以尚未生成。实际访问沿用宿主文件系统权限。单服务热升级的兼容检查要求 `after` 和卷布局一致，卷布局变化属于整栈维护范围。[热升级边界](hot-upgrade.md#升级与兼容回退)
 
-[双机研究服务](research-service.md)是独立用户可选的本地调度，默认禁用。它不继承下列核心服务环境。启用前核对收件箱、输入、审批、时钟和交换区权限。
+[旧双机研究服务](research-service.md)由独立用户维护，本地调度默认禁用。它不继承下列核心服务环境。启用前核对收件箱、输入、审批、时钟和交换区权限。
 
 使用[研究计划](../docs/distributed-research.md#只在批准环境启用实际输入)前，核对 `FERTILE_RESEARCH_ROOT` 是获准的本地绝对目录并确认挂载就绪。首次安装会在新建的默认研究根内准备 `research-v2`。自定义或已有目录需预建此独立子目录，由 API 运行身份持有，权限为 `0700`，不得使用符号链接。只在此子目录允许 API 写入收件箱及 SQLite 辅助文件。研究根和行情分区仍按只读提供，旧回测 worker 不获得写权限。单独挂载收件箱时依照服务清单重新生成 systemd 依赖。首次引入或回退这个卷均须整栈维护。通用快照不包含该目录，按[备份与恢复边界](../ops/backup.md#数据与位置)核对。
 

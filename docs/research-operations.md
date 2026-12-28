@@ -1,8 +1,10 @@
 # 研究数据字典和排错
 
-按[模块地图](agent-map.md)定位进程，用[同版合成演练](research-workflow.md#同版合成演练)取得一份可核验报告。下文路径缩写与地图相同。处理私有输入前先核实[数据政策](data-policy.md)。公开工单只描述类别、复现条件和脱敏故障码，禁止附上用户路径、链接、文件身份、原文、摘要、报告或凭据。
+先按[研究任务入口](research-workflow.md#研究任务入口)确认协议和版本，再按[模块地图](agent-map.md)定位进程，用[同版合成演练](research-workflow.md#同版合成演练)取得一份可核验报告。下文路径缩写与地图相同。处理私有输入前先核实[数据政策](data-policy.md)。公开工单只描述类别、复现条件和脱敏故障码，禁止附上用户路径、链接、文件身份、原文、摘要、报告或凭据。
 
 ## 读写与保存
+
+研究 Agent 按[课题与计算索引](research-index.md)分开核对课题修订、v4 计划、分片和重试，生产机不读取私有档案。
 
 | 对象与入口 | 粒度、版本、精度 | 谁持有，如何恢复 |
 | --- | --- | --- |
@@ -12,7 +14,7 @@
 | 宏观和财报，Finance `scripts/finance-macro` | `macro-config.v1` 区分来源。`macro.v1` 按来源、序列、指标、期间和事件版本保留原单位、空值和修订。公告号可对应多行。`available_ns` 是有证据的可见时刻，`recorded_ns` 是首次收录。`public` 受前者约束，`recorded` 同时受两者约束 | 种子只作核账和导入。核验每个流、双副本与外存检查点后才可使用。重放保留首次收录。按[归档恢复](https://github.com/viramoon/finance/blob/main/docs/macro-history.md)处理损坏。滚动日历、调查和事后回查不代表真实首报 |
 | 计划，Finance `research_plans/`、`core/study_request.py` | `Q/research-v2/requests.sqlite` 存确认过的计划和修订。`research.v2` 绑定 `daily-ridge-v1`。`research.v3` 以精确文本绑定模板、卡、成本、样本、冻结和输入。矩阵 `research.v4` 记录对象引用与分片证据 | Web 和 CLI 只回读已存在的请求。控制流水以原摘要和对应修订为准。收件箱独立冷备 |
 | 双协议主机准入 | `data/research-dispatcher/admission-v1` 以身份摘要、协议、代次、到期 UTC 秒及整数微 CU 绑定授权与尝试。V1 另存托管路线及逐来源批准摘要，身份或目录变更时在同步前阻断 | [登记、控制与回退](research-acceptance.md)。已启动尝试持续占用预留，须同时核对释放和计量。主机所有者独占写入 |
-| Drive 新任务，需授权 | 专用 `research-in` 接收不可变清单与载荷。Finance 使用本机 `Q/drive-colab/colab-tasks-v1.sqlite` 记录身份、缺口、会话和回执，按摘要与任务身份防重 | 每个入口仅由一台生产机消费，控制根 0700，SQLite 只留本地。停机后另行保护原账本及锁对应的完整目录。配置快照不能重建活动会话和认领历史 |
+| `colab-task.v1` 旧 Drive 任务，按原许可 | 专用 `research-in` 接收不可变清单与载荷。Finance 使用本机 `Q/drive-colab/colab-tasks-v1.sqlite` 记录身份、缺口、会话和回执，按摘要与任务身份防重 | 每个入口仅由一台生产机消费，控制根 0700，SQLite 只留本地。停机后另行保护原账本及锁对应的完整目录。配置快照不能重建活动会话和认领历史 |
 | 投影与证据，Finance `runtime/research/` | `projection-grant.v1` 核准设计和输入。规范 JSONL 依 `(decision_ns, ref)` 严格递增。实验绑定计划、版本、输入、分片、选择和回执。`study-evidence.v2` 是日线证据，`event-evidence.v1` 是事件报告 | 开发、留出和最终报告分根。发布前核实许可，撤权后停发。评价者从 `report-<摘要>.json` 逐字节复核报告及其请求，再按请求、卡和来源反查。Web 只读批准的有限统计 |
 | 因子，Finance `runtime/research/factor_store.py`、`domain/factor_dag.py` | `factor-review.v1` 记录定义、版本、状态和证据。`factor-publication.v1` 批准一次增量发布，绑定外存 head、旧摘要和逐项许可。读端 `S/factor-research/read-v1.json`。`factor_definition`、`factor_panel`、`factor_corr_matrix` 与 `model_artifact` 统一采用不可变 `ObjectRef`（`fertile://<kind>/<id>@<version>#sha256:<digest>`）与血缘信封 | 审核者私有目录与 API 读目录分离。按[因子手册](https://github.com/viramoon/finance/blob/main/docs/factor-research.md)恢复同一代目录、外部 head 和报告，复核旧项后原子发布。撤权先隔离读服务 |
 | Drive 研究快照与七类目录，Finance `data_layer/research_drive_snapshot.py`、`drive_library_migration.py` | 目录索引覆盖七大逻辑类别（行情、期权衍生品、宏观与财报事件、研究资料、因子、研究计划与结果、策略），强制精确 `Decimal` 与 PIT `first_available_ts_ns`，按时点与许可将 `dev` 与 `holdout` 分发至两个物理隔离 Drive 文件夹 | 生产机 `production_jobs.py research-snapshot` 独占增量发布，绝不写入 `catalog_key`；研究端仅持 `dev` 只读凭据按需拉取并逐分区校验 SHA-256。旧批次通过 `rehearse-migration` 在隔离目录验证后原子切换指针 |
@@ -44,7 +46,7 @@
 
 ## 只运行研究计算
 
-同一台机器可按需启停研究。角色和授权绑定到本地私有目录。先以独立非 root 用户按[最小安装](research-workflow.md#先选主机)加载环境。以下在本次核准的总仓根目录执行。`ROLE_HOME` 使用工作树、服务卷和云盘之外的新空目录。`init` 只执行一次，以下选择其中一种初始化方式。
+以下仅供核对旧常驻节点及隔离演练。新课题见[研究任务入口](research-workflow.md#研究任务入口)。原实例以独立非 root 用户在原获准提交下维护，`ROLE_HOME` 指向原角色的私有目录。已有实例跳过 `init`，先用 `status` 核对身份、授权与待处理记录。下例供识别原初始化记录。原流程在工作树、服务卷和云盘之外的空目录中二选一，只初始化一次。
 
 ~~~bash
 umask 077
@@ -65,7 +67,7 @@ python3 -I -B "$SERVICE" init --home "$ROLE_HOME" --mode research \
 python3 -I -B "$SERVICE" init --home "$ROLE_HOME" --mode research --offline-host
 ~~~
 
-按同版 `deploy/research-service.md` 核准逐请求的 `study-grant.v2`、本机策略与专用双根 rclone。`--mode research` 仅消费开发分区，状态角色为 `worker`，不能与 `--role` 同用。收件箱管理、发布和留出复核均须另行授权。此后在同一用户下按需运行以下命令。`start` 会核验交换区的读写权限，仅在获准后执行。
+按同版[研究服务](../deploy/research-service.md)核对逐请求的 `study-grant.v2`、本机策略与专用双根 rclone。`--mode research` 仅消费开发分区，状态角色为 `worker`，不能与 `--role` 同用。收件箱管理、发布和留出复核均须另行授权。在原用户下按需选择命令。`start` 会核验交换区的读写权限，仅在获准后执行。
 
 ~~~bash
 python3 -I -B "$SERVICE" doctor --home "$ROLE_HOME"
@@ -78,7 +80,7 @@ python3 -I -B "$SERVICE" stop --home "$ROLE_HOME"
 
 ## 角色和隔离
 
-研究调度默认关闭。发布与评价使用分开的系统身份，计算进程只分配开发输入。每个运行目录有独立持久根，目录 0700、普通文件 0600，凭据、授权、输入、状态、报告、灾备和诊断按用途分开。用系统身份、挂载与远端权限共同约束。不得传递 Web 管理令牌、交易账户、主机 setup 的 rclone 或个人云盘配置。
+旧节点的开发环境默认不启用常驻服务。发布与评价使用分开的系统身份，计算进程只分配开发输入。每个运行目录有独立持久根，目录 0700、普通文件 0600，凭据、授权、输入、状态、报告、灾备和诊断按用途分开。用系统身份、挂载与远端权限共同约束。不得传递 Web 管理令牌、交易账户、主机 setup 的 rclone 或个人云盘配置。
 
 | 角色 | 逐请求授权 | research-in / research-out | 本地读取边界 |
 | --- | --- | --- | --- |
@@ -105,7 +107,7 @@ python3 -I -B "$SERVICE" status --home "$ROLE_HOME"
 | 安装找不到签名资产 | 停止并核对目标、来源、签名和本机平台 | 按[安装](../deploy/installation.md)使用已审核来源。不得把普通源码包当签名制品 |
 | 生产机 `research` 显示 `disabled`、`waiting` 或 `unconfigured` | 查[本机开关](../ops/host-setup.md#配置-drive-研究任务)、所选发布内的 Finance 协调器和专用 CLI 目录 | 默认关闭。发布缺少模块时等待。若同时运行隔离调度器，单独核对 `research_dispatcher` 摘要。工具缺失时由管理员准备，禁止自动登录 |
 | 生产机缺少隔离调度器摘要，或摘要提示等待、需关注 | 按[隔离调度器配置](configuration.md#研究快照和生产机调度器)核对本机 `run/research-dispatcher/dispatcher-status.json` 的 `last_orphan_reap_at`。每轮对账都会更新时间。超过 300 秒、未来时间及缺少有效时间的运行记录不再进入摘要 | `healthy` 和 `idle` 表示调度器运行中，`paused_health_guard` 表示等待，`degraded_low_cu` 表示需关注。缺少摘要时状态未知。这里的会话上限不代表空闲 GPU，研究页另读获准快照。不要把原始节点信息复制到研究目录 |
-| 研究任务未提权 | 查独立的 [backfill 信号](configuration.md#生产机-drive-研究调度)、有效期、系统时钟、归档许可和对应采集服务 | 等待两次有效采样。分别检查 IBKR 节流与行情线余量、ThetaData 档位与 Terminal。不得复制旧信号、填零或改用 OPRA 补期权历史 |
+| `colab-task.v1` 补数未提权 | 查独立的 [backfill 信号](configuration.md#生产机-drive-研究调度)、有效期、系统时钟、归档许可和对应采集服务 | 等待两次有效采样。分别检查 IBKR 节流与行情线余量、ThetaData 档位与 Terminal。不得复制旧信号、填零或改用 OPRA 补期权历史 |
 | 生产机 `research` 显示 `attention`、`retrying`，或会话状态不明 | 检查目录隔离、权限、账号摘要、配置与本地账本。保留 `research-out` 的认领和回执 | 先核实原账号活动会话与费用，确认回收并对账。失败子进程独立退避，不能重投同名新任务或清空历史。主机 `running` 只说明进程运行，不代表任务已完成 |
 | `library_unconfigured`、`library_unavailable` | 查 Web 独有路径、当前身份、锁、读取凭据、索引和期限 | 在原授权内整套验证，必要时隔离重发。匿名拒绝属于正常行为 |
 | `source_changed`、`published_pending_recovery`、`withdrawal_pending` | 停止分发，核对来源、事务与撤回标记。出现 `stop_service_required` 时先停读服务 | 按资料手册恢复或继续撤权。禁止手删标记或单拷快照 |

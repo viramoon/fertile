@@ -32,6 +32,7 @@ from host_config import (
 from host_drive import Drive, profile, folder_id
 from host_strategy import Strategy
 from host_gateway import ManagedGateway
+from host_holder import holder_service, remove_credential
 from ibkr_config import load_ibkr
 from runtime_root import read_settings
 
@@ -60,6 +61,7 @@ AUDITED = frozenset(
         "stop-new-orders",
         "production",
         "theta",
+        "remove-credential",
         "drive",
         "library",
         "backup",
@@ -198,7 +200,7 @@ class Console:
         if self.production:
             self.production.changed()
 
-    def dispatch(self, action, args, revision, session):
+    def dispatch(self, action, args, revision, session, *, holder=False):
         check(type(args) is dict)
         check(self.lock.acquire(timeout=0.5), "busy")
         try:
@@ -216,7 +218,10 @@ class Console:
             check(fast or not self.closing, "busy")
             with nullcontext() if fast else exclusive(self.root / "run/control.lock"):
                 if not fast:
-                    self.authenticate("session", session)
+                    if holder:
+                        check(hmac.compare_digest(self.key, self.current_key()), "auth")
+                    else:
+                        self.authenticate("session", session)
                     check(revision == self.config.revision(), "changed")
                     check(not (self.root / "run/restore-journal.json").exists(), "busy")
                 try:
@@ -235,6 +240,9 @@ class Console:
         s = self.strategy
         if action == "status":
             fields(args)
+        elif action == "remove-credential":
+            check(session.startswith("web:"), "auth")
+            remove_credential(self, args)
         elif action in ("stop", "stop-orders"):
             fields(args)
             s.stop(orders_only=action == "stop-orders")
@@ -580,7 +588,8 @@ def main():
                 app.production.start()
             app.strategy.resume()
             write(ready, str(os.getpid()).encode())
-            server.serve_forever()
+            with holder_service(app):
+                server.serve_forever()
         finally:
             app.closing = True
             ready.unlink(missing_ok=True)

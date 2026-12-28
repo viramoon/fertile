@@ -20,7 +20,7 @@ source "$FERTILE_ROOT/frontend-env.sh"
 | --- | --- | --- |
 | `setup-frontend` | 只检出 frontend，安装锁定的 Node.js、pnpm，执行 `pnpm install --frozen-lockfile`。不调用 apt，不安装 Rust 和 PostgreSQL。 | `$FERTILE_ROOT/frontend-env.sh` |
 | `setup-finance` | 检出 finance 和嵌套的 Nautilus 源码，使用研究工具链，预取 Cargo 依赖，构建并验证源码 wheel，在同一虚拟环境同步 `research` 组，另装静态检查工具。 | `$FERTILE_ROOT/finance-env.sh` |
-| `setup-research-node` | 使用锁定的 Finance 源码与交易日历依赖准备[独立计算节点](../deploy/research-service.md)，安装 rclone。执行 `doctor research-node` 离线诊断。无需 apt、sudo、Nautilus、Web 或账户。 | `$FERTILE_ROOT/research-node-env.sh` |
+| `setup-research-node` | 仅供识别[旧节点](../deploy/research-service.md)依赖。使用锁定的 Finance 源码与交易日历依赖，安装 rclone。执行 `doctor research-node` 离线诊断。无需 apt、sudo、Nautilus、Web 或账户。 | `$FERTILE_ROOT/research-node-env.sh` |
 | `setup-colab` | 只检出 finance，独立准备控制端的 Python、官方 Colab CLI 和 rclone。无需 apt、sudo 或 Nautilus 源码。 | `$FERTILE_ROOT/colab-env.sh` |
 | `setup` | 检出三个子模块和 Nautilus，运行完整 bootstrap，准备前端、Finance 研究依赖、Web 的 Cargo 依赖、rustfmt、Clippy、Supervisor、PyYAML 和静态检查工具。 | `$FERTILE_ROOT/dev-env.sh` |
 
@@ -37,6 +37,8 @@ source "$FERTILE_ROOT/frontend-env.sh"
 `./scripts/dev.sh doctor` 检查全栈开发环境。`./scripts/dev.sh doctor frontend` 和 `./scripts/dev.sh doctor finance` 只检查对应范围。诊断可在安装前和安装后运行，无需提前加载环境文件。它读取选定目录下的工具版本、子模块、目录权限、系统包和资源信息，不拉取代码、不执行安装、不读取实例密钥。新机器缺少依赖时退出码为 1，按提示准备后重跑。仅有提醒时退出码为 0，例如可用空间低于首次编译建议或尚未准备契约检查工具。Bash 入口的参数错误返回 2。
 
 ### Colab 研究控制端
+
+本节用于旧版单会话控制端的隔离验证。新课题见[研究任务入口](research-workflow.md#研究任务入口)，不得用手工申请绕过 v4 阻断。
 
 在 Linux x86_64 上使用专用的普通用户和开发目录。除上述基础工具外需要 `flock`。在总仓根目录执行以下命令。首次安装需要访问 GitHub、PyPI 和 rclone 的官方发布站。
 
@@ -69,7 +71,7 @@ source "$FERTILE_ROOT/colab-env.sh"
 )
 ```
 
-最后一行应有 `cpu_verified` 和 `"trials": 4`。真实操作请按[锁定的 finance 研究手册](https://github.com/viramoon/finance/blob/fb884f78814c2d2362ca8d9031cf48f31c73e371/docs/colab-research.md)单独配置持久控制目录，并手动完成 Google 授权、专用 Drive 目录权限和预算核对。仅发布获批的 Parquet 时需要发布端的 PyArrow，可使用现有 finance 锁定环境。GPU 研究要求临时机预装计划指定的 PyTorch 和 CUDA。控制端安装不会引入这两类可选依赖。
+最后一行应有 `cpu_verified` 和 `"trials": 4`。维护原任务时按[锁定版的启动和释放说明](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/docs/colab-research.md#旧控制端的-cli-启动和释放)核对原持久控制目录、Google 授权、专用 Drive 权限与预算。仅发布获批的 Parquet 时需要发布端的 PyArrow，可使用现有 finance 锁定环境。GPU 研究要求临时机预装计划指定的 PyTorch 和 CUDA。控制端安装不会引入这两类可选依赖。
 
 ### 构建与启动
 

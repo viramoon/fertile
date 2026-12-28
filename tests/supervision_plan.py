@@ -698,6 +698,38 @@ class RuntimePlan(unittest.TestCase):
         with patch.object(sys, "argv", ["fertile", "down"]), patch.object(ctl, "daemon_pid", return_value=0):
             ctl.main()
 
+    def test_host_management_requires_private_marker_regardless_of_radar(self):
+        rows = [
+            {"name": name, "directory": str(self.root), "command": ["/bin/true"]}
+            for name in ("web", "web-notifier", "finance-api")
+        ]
+        self.manifest.write_text(json.dumps({"services": rows}))
+        private = self.root / "secrets"
+        private.mkdir(mode=0o700)
+        key = "WEB_HOST_SETUP_DIR"
+        injected = private / "injected.env"
+        injected.write_text(f"{key}=/tmp/forbidden\n")
+        injected.chmod(0o600)
+        marker = private / "production.enabled"
+        for radar in ("0", "1"):
+            def plan():
+                return ctl.build_plan(settings_overrides={"FERTILE_ENABLE_MARKET_RADAR": radar})["services"]
+
+            self.assertNotIn(key, ctl.local_environment(dict(plan()["web"], env_file=injected.name)))
+            marker.write_bytes(b"production-v1\n")
+            marker.chmod(0o600)
+            active = plan()
+            for name, service in active.items():
+                env = ctl.local_environment(dict(service, env_file=injected.name))
+                if name == "web":
+                    self.assertEqual(env[key], str(self.root / "run/production"))
+                else:
+                    self.assertNotIn(key, env)
+            marker.write_bytes(b"test\n")
+            with self.assertRaisesRegex(ValueError, "production marker"):
+                ctl.local_environment(active["web"])
+            marker.unlink()
+
     def test_profile_mode_and_deterministic_render(self):
         self.write()
         config = self.root / "config/runtime.env"
@@ -735,6 +767,48 @@ class RuntimePlan(unittest.TestCase):
         expected = {**settings, "WEB_ADMIN_SESSION_TTL_SECONDS": "120"}
         self.assertEqual({key: services["web"]["env"][key] for key in settings}, expected)
         self.assertTrue(settings.keys().isdisjoint(services["finance-api"]["env"]))
+
+    def test_guest_board_directory_is_private_and_bound_to_production_web(self):
+        rows = [
+            {"name": name, "directory": str(self.root), "command": ["/bin/true"]}
+            for name in ("web", "web-notifier", "finance-api")
+        ]
+        self.manifest.write_text(json.dumps({"services": rows}))
+        key = "WEB_GUEST_BOARD_DIR"
+        secrets = self.root / "secrets"
+        secrets.mkdir(mode=0o700)
+        unmanaged = ctl.build_plan()["services"]["web"]
+        self.assertNotIn(key, ctl.local_environment(unmanaged))
+        marker = secrets / "production.enabled"
+        marker.write_bytes(b"production-v1\n")
+        marker.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "Rebuild"):
+            ctl.local_environment(unmanaged)
+        board = secrets / "guest-board"
+        override = secrets / "override.env"
+        override.write_text(f"{key}=/tmp/forbidden\n")
+        override.chmod(0o600)
+        for radar in ("0", "1"):
+            services = ctl.build_plan(settings_overrides={"FERTILE_ENABLE_MARKET_RADAR": radar})["services"]
+            web = services["web"]
+            self.assertEqual(ctl.local_environment(dict(web, env_file=override.name))[key], str(board))
+            self.assertEqual(board.stat().st_mode & 0o777, 0o700)
+            for name in ("finance-api", "web-notifier"):
+                self.assertNotIn(key, ctl.local_environment(dict(services[name], env_file=override.name)))
+        board.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "guest board directory"):
+            ctl.local_environment(web)
+        board.rmdir()
+        board.symlink_to(secrets)
+        with self.assertRaisesRegex(ValueError, "guest board directory"):
+            ctl.local_environment(web)
+        marker.unlink()
+        with self.assertRaisesRegex(ValueError, "production marker"):
+            ctl.local_environment(web)
+        rows[0]["environment"] = {key: "/tmp/forbidden"}
+        self.manifest.write_text(json.dumps({"services": rows}))
+        with self.assertRaisesRegex(ValueError, "web-only"):
+            ctl.build_plan()
 
     def test_research_library_is_read_only_web_configuration(self):
         rows = [

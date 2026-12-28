@@ -4,13 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Fertile · 主机配置</title>
-<link rel="stylesheet" href="/setup.css">
-<script defer src="/setup.js"></script>
+<link rel="stylesheet" href="./setup.css">
+<script defer src="./setup.js"></script>
 </head>
 <body>
 <header><div class="bar"><div class="brand"><i aria-hidden="true"></i>Fertile</div><span class="separator">/</span>主机配置
-<span class="spacer"></span><span class="badge">本机管理</span><button class="plain" id="logout" hidden>退出</button></div></header>
+<span class="spacer"></span><a id="backToWeb" hidden href="/">返回看板</a><span class="badge">本机管理</span><button class="plain" id="logout" hidden>退出</button></div></header>
 <main>
+<dialog id="reconfirm">
+<form id="reconfirmForm" method="dialog" autocomplete="off">
+<label>变更敏感配置前，请再次输入本机管理员密钥<input name="key" type="password" autocomplete="off" required></label>
+<div class="actions"><button type="button" id="cancelConfirm">取消</button><button value="confirm" class="primary">确认变更</button></div>
+</form></dialog>
 <section id="login">
 <div class="eyebrow">FERTILE &nbsp; / &nbsp; production</div>
 <h1>验证管理员身份</h1>
@@ -34,6 +39,13 @@
 </div>
 <nav aria-label="配置分区"><button data-tab="connections" aria-pressed="true">连接与凭据</button><button id="collectionTab" data-tab="collection" aria-pressed="false" hidden>采集与存储</button><button id="v4Tab" data-tab="v4" aria-pressed="false" hidden>研究调度</button><button data-tab="history" aria-pressed="false">备份与恢复</button><button data-tab="strategy" aria-pressed="false">策略执行</button><button data-tab="channels" aria-pressed="false">双通道与停单</button></nav>
 <section id="connections" class="panel">
+<div id="removeRow" hidden><h2>移除凭据</h2>
+<p>先停用相关采集、委托和网关。仅移除所选连接的本机凭据，历史备份和账本保留。</p>
+<form id="removeCredential" method="post"><label>选择连接<select name="source" required>
+<option value="">请选择</option><option value="drive">配置盘</option><option value="library">策略库</option>
+<option value="databento">Databento</option><option value="theta">ThetaData</option><option value="ibkr">IBKR 行情</option>
+<option value="paper">Paper</option><option value="live">Live</option>
+</select></label><button class="danger">移除所选凭据</button></form></div>
 <div class="row"><div><h2>rclone · Google Drive <span id="drive" class="state"></span></h2>
 <p>连接私有配置文件夹后，可在「备份与恢复」选择已有快照。请使用只含一个 Drive 后端的配置文件，包含文件夹 ID 和 OAuth 授权。</p></div>
 <form id="connect" method="post" autocomplete="off"><label>配置盘授权文件<input type="file" name="profile" required></label><button class="primary">连接并查找历史配置</button></form></div>
