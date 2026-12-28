@@ -70,6 +70,7 @@ CALENDAR_SETTINGS = {
     "WEB_OPENAI_RATE_CARD",
     "WEB_OPENAI_OTHER_RESERVED_MICROUSD",
 }
+GUEST_DIRECTORY = "WEB_GUEST_BOARD_DIR"
 WEB_ONLY_SETTINGS = {"WEB_RESEARCH_LIBRARY_FILE", *CALENDAR_SETTINGS}
 WEB_RUNTIME_SETTINGS = {
     "WEB_PUBLIC_ORIGIN",
@@ -513,6 +514,30 @@ def ibkr_selection(config):
     return dict(mode=config.mode, secret_version=list(config.secret_version or ()))
 
 
+def guest_publication_directory():
+    # Also called by the standalone child launcher after an upgrade or restart.
+    marker = ROOT / "secrets/production.enabled"
+    if (
+        check_secret(marker)
+        or marker.resolve() != marker
+        or marker.stat().st_nlink != 1
+        or marker.stat().st_size != len(b"production-v1\n")
+        or marker.read_bytes() != b"production-v1\n"
+    ):
+        raise ValueError("invalid production marker for guest board")
+    path = ROOT / "secrets/guest-board"
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if (
+        path.resolve() != path
+        or not stat.S_ISDIR(info.st_mode)
+        or stat.S_IMODE(info.st_mode) != 0o700
+        or info.st_uid != os.getuid()
+    ):
+        raise ValueError("invalid guest board directory")
+    return str(path)
+
+
 def local_environment(service):
     if "strategy_overrides" in service and (service["skip"] or strategy_plan_changed(service)):
         raise ValueError("strategy sync settings changed. Rebuild the service plan")
@@ -529,6 +554,16 @@ def local_environment(service):
         # The shared database file must not grant an optional Web capability
         # or forward its paths to the notifier.
         env.update({key: value for key, value in settings.items() if key not in WEB_ONLY_SETTINGS})
+    # Publication scope belongs to this machine, never to a shared env file,
+    # notifier, market feed selection or a credential imported from a backup.
+    env.pop(GUEST_DIRECTORY, None)
+    if "WEB_STATIC_ROOT" in service["env"]:
+        planned = service["env"].get(GUEST_DIRECTORY)
+        if planned or os.path.lexists(ROOT / "secrets/production.enabled"):
+            checked = guest_publication_directory()
+            if planned != checked:
+                raise ValueError("guest board configuration changed. Rebuild the service plan")
+            env[GUEST_DIRECTORY] = checked
     if service.get("handoff_name") == "web":
         for key in CALENDAR_SETTINGS:
             env.pop(key, None)
@@ -599,6 +634,21 @@ def local_environment(service):
             raise ValueError("private accounts configuration changed. Rebuild the service plan")
         env["FINANCE_ACCOUNTS_FILE"] = account_file
         env["FINANCE_ACCOUNTS_FILE_VERSION"] = ":".join(map(str, service["accounts_version"]))
+    # Resolve the holder endpoint independently of legacy market reader flags.
+    # Re-evaluate on every start, including restarts of a rendered launcher.
+    env.pop("WEB_HOST_SETUP_DIR", None)
+    if "WEB_STATIC_ROOT" in service["env"]:
+        marker = ROOT / "secrets/production.enabled"
+        if os.path.lexists(marker):
+            if (
+                check_secret(marker)
+                or marker.resolve() != marker
+                or marker.stat().st_nlink != 1
+                or marker.stat().st_size != len(b"production-v1\n")
+                or marker.read_bytes() != b"production-v1\n"
+            ):
+                raise ValueError("invalid production marker for host management")
+            env["WEB_HOST_SETUP_DIR"] = str(ROOT / "run/production")
     if service.get("pinned") and "WEB_STATIC_ROOT" in env:
         env["WEB_AUTO_MIGRATE"] = "false"
     # The temporary listener overlaps the incumbent. Only the final process
@@ -1011,6 +1061,8 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                 FINANCE_BASE_URL=f"http://127.0.0.1:{fields['finance_port']}",
             )
             production = ROOT / "secrets/production.enabled"
+            if os.path.lexists(production):
+                env[GUEST_DIRECTORY] = str(ROOT / "secrets/guest-board")
             if (
                 radar != "1"
                 and not options
@@ -1020,7 +1072,7 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                 env["WEB_PRODUCTION_DIR"] = str(ROOT / "run/production")
             if pin:
                 env["WEB_AUTO_MIGRATE"] = "false"
-        if WEB_ONLY_SETTINGS.intersection(row.get("environment", {})):
+        if (WEB_ONLY_SETTINGS | {GUEST_DIRECTORY}).intersection(row.get("environment", {})):
             raise ValueError("web-only settings must come from runtime configuration")
         env.update({k: expand(v) for k, v in row.get("environment", {}).items()})
         skip = "" if row.get("enabled", True) else "disabled"
@@ -1847,7 +1899,11 @@ def prepare_web(plan):
         subprocess.run(
             [release / "bin/web", "migrate"],
             cwd=web["directory"],
-            env={k: v for k, v in web["env"].items() if k not in WEB_ONLY_SETTINGS},
+            env={
+                k: v
+                for k, v in web["env"].items()
+                if k not in WEB_ONLY_SETTINGS and k != GUEST_DIRECTORY
+            },
             check=True,
         )
     finally:

@@ -241,6 +241,7 @@ def dispatcher_sandbox(root, release):
         root / "secrets/research-dispatcher-rclone.conf",
         root / "secrets/research-dispatcher-policy.json",
         root / "secrets/research-dispatcher-grants",
+        root / "data/research/drive-colab/admission-v1.id",
         root / "run/production",
         root / "state/hot-upgrade",
     ]

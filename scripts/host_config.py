@@ -175,14 +175,25 @@ def theta_value(key):
     return f"THETADATA_API_KEY={key}\n".encode()
 
 
+def databento_value(key):
+    check(isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9._~+/=-]{8,256}", key), "databento")
+    return key.encode("ascii")
+
+
 class Config:
     def __init__(self, root):
         self.root = root
         self.directory = private_dir(root / "secrets")
         self.ib = self.directory / "ibkr.env"
         self.theta = private_dir(self.directory / "thetadata") / ".env"
+        self.databento = self.directory / "databento-key"
         self.production = self.directory / "production.json"
-        self.paths = {"ibkr": self.ib, "theta": self.theta, "production": self.production}
+        self.paths = {
+            "databento": self.databento,
+            "ibkr": self.ib,
+            "theta": self.theta,
+            "production": self.production,
+        }
         self.journal = self.directory / ".setup-rollback"
 
     def available(self):
@@ -204,6 +215,8 @@ class Config:
             key = raw.decode().removeprefix("THETADATA_API_KEY=").rstrip("\n")
             check(theta_value(key) == raw, "theta")
             values["theta"] = key
+        if os.path.lexists(self.databento):
+            values["databento"] = read(self.databento, 4096).decode()
         if self.production.exists():
             values["production"] = decode(read(self.production))
         self.validate(values)
@@ -213,7 +226,9 @@ class Config:
         check(type(values) is dict and values and values.keys() <= self.paths.keys(), "snapshot")
         from production_policy import validate
 
-        serializers = dict(ibkr=ibkr_values, theta=theta_value, production=validate)
+        serializers = dict(
+            databento=databento_value, ibkr=ibkr_values, theta=theta_value, production=validate
+        )
         return {k: serializers[k](v) for k, v in values.items()}
 
     def recover(self):
@@ -259,6 +274,7 @@ class Config:
             *self.paths.values(),
             *(self.directory / name for name in CHANNEL_SECRETS.values()),
             self.directory / "setup-rclone.conf",
+            self.directory / "databento-key",
             self.directory / "paper-strategies.conf",
             self.root / "config/runtime.env",
             self.root / "strategy-session/selection.json",

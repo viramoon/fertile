@@ -32,6 +32,7 @@ from host_config import (
 from host_drive import Drive, profile, folder_id
 from host_strategy import Strategy
 from host_gateway import ManagedGateway
+from host_holder import holder_service, remove_credential
 from ibkr_config import load_ibkr
 from runtime_root import read_settings
 
@@ -56,8 +57,10 @@ AUDITED = frozenset(
         "stop-new-orders",
         "production",
         "theta",
+        "remove-credential",
         "drive",
         "library",
+        "databento",
         "backup",
         "restore",
         "strategy-source",
@@ -192,7 +195,7 @@ class Console:
         if self.production:
             self.production.changed()
 
-    def dispatch(self, action, args, revision, session):
+    def dispatch(self, action, args, revision, session, *, holder=False):
         check(type(args) is dict)
         check(self.lock.acquire(timeout=0.5), "busy")
         try:
@@ -210,7 +213,10 @@ class Console:
             check(fast or not self.closing, "busy")
             with nullcontext() if fast else exclusive(self.root / "run/control.lock"):
                 if not fast:
-                    self.authenticate("session", session)
+                    if holder:
+                        check(hmac.compare_digest(self.key, self.current_key()), "auth")
+                    else:
+                        self.authenticate("session", session)
                     check(revision == self.config.revision(), "changed")
                     check(not (self.root / "run/restore-journal.json").exists(), "busy")
                 try:
@@ -227,8 +233,18 @@ class Console:
 
     def apply(self, action, args, session):
         s = self.strategy
+        if action == "market-availability":
+            from production_market import availability
+
+            fields(args, "symbol", "start", "end", "asset", "use")
+            if self.production is None:
+                raise Refused("production")
+            return {"availability": availability(self.production, **args)}
         if action == "status":
             fields(args)
+        elif action == "remove-credential":
+            check(session.startswith("web:"), "auth")
+            remove_credential(self, args)
         elif action in ("stop", "stop-orders"):
             fields(args)
             s.stop(orders_only=action == "stop-orders")
@@ -255,8 +271,10 @@ class Console:
             check(type(args.get("retry", False)) is bool, "gateway")
             self.gateway.login_channel(args["channel"], args.get("retry", False))
         elif action == "probe-channel":
-            fields(args, "channel")
-            s.subaccounts.record_channel_probe(args["channel"], self.gateway)
+            fields(args, "channel", *(["target"] if "target" in args else []))
+            s.subaccounts.record_channel_probe(
+                args["channel"], self.gateway, target=args.get("target", "")
+            )
             self.channel_probes[args["channel"]] = digest(session)
         elif action == "arm-channel-orders":
             key = args.pop("key", None)
@@ -270,6 +288,7 @@ class Console:
                 "account",
                 "confirm",
                 *(["duration_seconds"] if "duration_seconds" in args else []),
+                *(["target"] if "target" in args else []),
             )
             return {
                 "channelOrderGrant": s.subaccounts.arm_channel(
@@ -277,6 +296,7 @@ class Console:
                     account=args["account"],
                     confirm=args["confirm"],
                     duration_seconds=args.get("duration_seconds", 3600),
+                    target=args.get("target", ""),
                 )
             }
         elif action == "ibkr-channel":
@@ -316,7 +336,7 @@ class Console:
             s.start(args["auto"])
         else:
             check(not s.children, "busy")
-            if action in ("ibkr", "theta"):
+            if action in ("ibkr", "theta", "databento"):
                 fields(args, "value")
                 self.save({action: args["value"]})
             elif action == "production":
@@ -373,6 +393,7 @@ class Console:
                             "ticket": ticket,
                             "mode": values.get("ibkr", {}).get("mode"),
                             "theta": "theta" in values,
+                            "databento": "databento" in values,
                             "production": "production" in values,
                         }
                     }
@@ -566,7 +587,8 @@ def main():
                 app.production.start()
             app.strategy.resume()
             write(ready, str(os.getpid()).encode())
-            server.serve_forever()
+            with holder_service(app):
+                server.serve_forever()
         finally:
             app.closing = True
             ready.unlink(missing_ok=True)

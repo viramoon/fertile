@@ -4,6 +4,7 @@ from contextlib import closing
 from importlib import import_module
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 import stat
 import sys
@@ -33,6 +34,9 @@ class DualChannelSubAccountSupervisor:
         self.simulated = strategy.base[0] == "replay"
         self.path = self.data / "private-subaccounts/subaccounts.sqlite3"
         self.coordinator: Any = None
+        self.probe_targets: dict[str, tuple[str, tuple]] = {}
+        self.targets: dict[str, tuple[str, tuple]] = {}
+        self.grant: dict[str, str] | None = None
         self.permits: dict[str, float] = {}
         self.versions: dict[str, tuple[int, int, int] | None] = {}
         self.live_grant_deadline: float | None = None
@@ -75,6 +79,9 @@ class DualChannelSubAccountSupervisor:
             self.coordinator = None
 
     def on_boot_reset(self) -> None:
+        self.probe_targets.clear()
+        self.targets.clear()
+        self.grant = None
         self.permits.clear()
         self.versions.clear()
         self.live_grant_deadline = None
@@ -97,16 +104,87 @@ class DualChannelSubAccountSupervisor:
         self.disarm_channel(channel)
         write(self.secrets / CHANNEL_SECRETS[channel], payload)
 
-    def record_channel_probe(self, channel: str, gateway) -> None:
+    def _target(self, channel: str, alias: str) -> tuple:
+        """Pin funding, risk, and plan identities, excluding changing cash and mode fields."""
+        check(isinstance(alias, str) and alias and self.path.exists(), "target")
+        path = self.ledger_path(channel)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.execute("BEGIN")
+            parent = db.execute(
+                """SELECT e.currency,e.verified_capital,e.risk_profile_digest,c.preflight_digest
+                   FROM entity_accounts e JOIN entity_connection_status c USING(account_id)
+                   WHERE e.account_id=? AND e.environment=? AND e.reconciliation_clean=1
+                   AND e.external_quarantined=0 AND c.read_only_market_gateway=1
+                   AND e.risk_profile_digest IS NOT NULL
+                   AND (e.environment!='live' OR c.preflight_passed=1)
+                   AND NOT EXISTS (SELECT 1 FROM stop_new_orders_fences f WHERE f.active=1
+                       AND (f.scope='global' OR (f.scope='entity' AND f.account_id=e.account_id)))""",
+                (alias, channel),
+            ).fetchone()
+            check(parent, "target")
+            children = tuple(
+                db.execute(
+                    """SELECT s.sub_account_id,s.allocated_capital,s.risk_profile_digest,
+                   b.strategy_id,b.strategy_version,b.strategy_digest,b.binding_revision,b.switch_state
+                   FROM virtual_sub_accounts s LEFT JOIN subaccount_strategy_bindings b
+                   USING(account_id,sub_account_id) WHERE s.account_id=? ORDER BY s.sub_account_id""",
+                    (alias,),
+                )
+            )
+            check(
+                any(
+                    row[2] and row[3] and row[4] and row[5] and row[7] == "steady"
+                    for row in children
+                ),
+                "target",
+            )
+            return (parent, children)
+
+    def _verify_target(self, channel: str) -> bool:
+        alias, identity = self.targets[channel]
+        if identity != self._target(channel, alias):
+            return False
+        if channel != "live":
+            return True
+        grant = self.grant
+        if not grant:
+            return False
+        with closing(
+            sqlite3.connect(self.ledger_path(channel).as_uri() + "?mode=ro", uri=True, timeout=1)
+        ) as db:
+            now = time.time_ns()
+            return (
+                db.execute(
+                    """SELECT 1 FROM entity_live_grants WHERE account_id=? AND operator=?
+                   AND parent_profile_digest=? AND issued_ns=? AND expires_ns=? AND revoked=0
+                   AND armed_ns<=? AND expires_ns>?""",
+                    (
+                        alias,
+                        grant["reference"],
+                        identity[0][2],
+                        int(grant["issuedNs"]),
+                        int(grant["expiresNs"]),
+                        now,
+                        now,
+                    ),
+                ).fetchone()
+                is not None
+            )
+
+    def record_channel_probe(self, channel: str, gateway, *, target: str = "") -> None:
         check(channel in PORTS, "account")
         self.permits.pop(channel, None)
+        self.probe_targets.pop(channel, None)
         check(not self.armed_channels[channel], "busy")
+        check(isinstance(target, str), "target")
         cfg = gateway.channel_credentials(channel)
         if not self.simulated:
             gateway.probe_channel(channel)
             check(
                 cfg.secret_version == gateway.channel_credentials(channel).secret_version, "changed"
             )
+        if target:
+            self.probe_targets[channel] = (target, self._target(channel, target))
         self.versions[channel] = cfg.secret_version
         self.permits[channel] = time.monotonic() + 90
 
@@ -117,6 +195,7 @@ class DualChannelSubAccountSupervisor:
         account: str,
         confirm: str,
         duration_seconds: int = 3600,
+        target: str = "",
     ) -> dict[str, Any]:
         check(channel in PORTS, "account")
         check(confirm == channel.upper(), "confirm")
@@ -126,7 +205,34 @@ class DualChannelSubAccountSupervisor:
         check(channel in dual and dual[channel].allowed_account == account, "account")
         check(dual[channel].secret_version == self.versions.get(channel), "changed")
         check(not self.globally_stopped(), "stop_new_orders")
+        check(isinstance(target, str), "target")
+        bound = self.probe_targets.get(channel)
+        check((bound[0] if bound else "") == target, "target")
         self.permits.pop(channel)
+        self.probe_targets.pop(channel, None)
+        if bound:
+            check(bound[1] == self._target(channel, target), "changed")
+            self.targets[channel] = bound
+            try:
+                if channel == "live":
+                    reference = "grant-live-" + secrets.token_hex(16)
+                    issued = time.time_ns() // 1_000_000 * 1_000_000
+                    grant = self._coordinator().authorize_live_execution(
+                        target,
+                        operator=reference,
+                        issued_ns=issued,
+                        ttl_ns=duration_seconds * 10**9,
+                    )
+                    self.grant = dict(
+                        accountId=target,
+                        reference=reference,
+                        issuedNs=str(issued),
+                        expiresNs=str(grant.expires_ns),
+                    )
+                check(self._verify_target(channel), "target")
+            except Exception:
+                self.disarm_channel(channel)
+                raise Refused("target") from None
         self.armed_channels[channel] = True
         if channel == "live":
             self.live_grant_deadline = time.monotonic() + duration_seconds
@@ -141,34 +247,41 @@ class DualChannelSubAccountSupervisor:
     def disarm_channel(self, channel: str) -> None:
         check(channel in PORTS, "account")
         self.permits.pop(channel, None)
+        self.probe_targets.pop(channel, None)
+        bound = self.targets.pop(channel, None)
         self.versions.pop(channel, None)
         self.armed_channels[channel] = False
         if channel == "live":
             self.live_grant_deadline = None
+            self.grant = None
         if not self.path.exists():
             return
         if channel == "live" and self.coordinator is not None:
             # Drop the coordinator's in-memory grants as well as persisted flags.
-            self.coordinator.handle_broker_reconnect()
+            self.coordinator.handle_broker_reconnect(bound[0] if bound else None)
             return
         path = self.ledger_path(channel)
         # Disarm just this environment atomically, retaining cash, positions,
         # pending switches, reservations, risk limits and all three stop scopes.
         now = time.time_ns()
         targets = "SELECT account_id FROM entity_accounts WHERE environment=?"
+        args = (channel,)
+        if bound:
+            targets += " AND account_id=?"
+            args = (channel, bound[0])
         with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5)) as db, db:
             for table in ("entity_accounts", "virtual_sub_accounts"):
                 db.execute(
                     f"UPDATE {table} SET execution_enabled=0, updated_ns=? "
                     f"WHERE execution_enabled!=0 AND account_id IN ({targets})",
-                    (now, channel),
+                    (now, *args),
                 )
             db.execute(
                 "UPDATE subaccount_strategy_bindings SET execution_mode=CASE "
                 "WHEN switch_state!='steady' THEN 'pausing_old_binding' "
                 "WHEN strategy_id IS NULL THEN 'disabled' ELSE 'signal_only' END, updated_ns=? "
                 f"WHERE execution_mode='execution_enabled' AND account_id IN ({targets})",
-                (now, channel),
+                (now, *args),
             )
             if channel == "live":
                 db.execute(
@@ -206,6 +319,7 @@ class DualChannelSubAccountSupervisor:
             if time.monotonic() >= expires:
                 self.permits.pop(ch)
                 self.versions.pop(ch, None)
+                self.probe_targets.pop(ch, None)
         if not self.versions:
             return
         try:
@@ -215,7 +329,11 @@ class DualChannelSubAccountSupervisor:
         except (OSError, GatewayError, Refused, sqlite3.Error):
             dual = {}
         for ch, version in tuple(self.versions.items()):
-            if ch not in dual or dual[ch].secret_version != version:
+            try:
+                valid = ch not in self.targets or self._verify_target(ch)
+            except (OSError, ValueError, sqlite3.Error):
+                valid = False
+            if not valid or ch not in dual or dual[ch].secret_version != version:
                 self.disarm_channel(ch)
 
     def summary(self) -> dict[str, Any]:
@@ -227,6 +345,7 @@ class DualChannelSubAccountSupervisor:
         result = {}
         for ch in PORTS:
             counts = (0, 0, 0)
+            entities = []
             if self.path.exists():
                 path = self.ledger_path(ch)
                 with closing(
@@ -240,7 +359,34 @@ class DualChannelSubAccountSupervisor:
                         "(scope='global' OR account_id IN (SELECT account_id FROM targets)))",
                         (ch,),
                     ).fetchone()
+                    for alias, enabled in db.execute(
+                        "SELECT account_id,execution_enabled FROM entity_accounts WHERE environment=? ORDER BY account_id",
+                        (ch,),
+                    ):
+                        children = [
+                            dict(
+                                id=sub,
+                                plan=plan,
+                                version=version,
+                                capital=capital,
+                                risk=risk,
+                                mode=mode,
+                                enabled=bool(active),
+                                switch=switch,
+                            )
+                            for sub, plan, version, capital, risk, mode, active, switch in db.execute(
+                                """SELECT s.sub_account_id,b.strategy_id,b.strategy_version,s.allocated_capital,
+                                   s.risk_profile_id,b.execution_mode,s.execution_enabled,b.switch_state
+                                   FROM virtual_sub_accounts s LEFT JOIN subaccount_strategy_bindings b
+                                   USING(account_id,sub_account_id) WHERE s.account_id=? ORDER BY s.sub_account_id""",
+                                (alias,),
+                            )
+                        ]
+                        entities.append(dict(id=alias, enabled=bool(enabled), children=children))
             result[ch] = {
+                "entities": entities,
+                "targetAccountId": self.targets[ch][0] if ch in self.targets else None,
+                **({"liveGrant": dict(self.grant)} if ch == "live" and self.grant else {}),
                 "armed": self.armed_channels[ch],
                 "configured": ch in dual,
                 "executionPort": DEDICATED_PORTS[ch],

@@ -119,3 +119,24 @@ python -I -B tests/e2e_closed_loop_acceptance.py
 3. Finance #267、#275 在固定快照上核对本机列合计、行数、尝试和结果摘要。空分片、模拟校验、无观测、未确认释放、没有合格报价及未决退出分别阻断。合成产物始终保留 `ranking=false`。即使阻断列表为空也不构成策略审批。
 4. Finance #276、#277、#278 分别独立验证标签、缓存、实际设备与回退。#281、#282、#283 另核对共享交易日和资金路径、首次分歧及离线重建级别。运行反馈按总仓 #158、Finance #266 和 #267 的可用证据核对，不臆算缺失的请求或成本。
 5. 只有子仓主线提交可进入正式 gitlink。依次核对 Finance → Web → 前端的生产者提交、各自生成客户端与总仓快照。在临时工作树运行 `bash scripts/contract-diff.sh --write`、`bash scripts/contract-diff.sh --check-integration-pins` 与 `bash scripts/contract-diff.sh --check-pins`。锁定的 Wheel 必须按[发布规则](release.md)复核双模式制品和报告。任何一处不一致都不发布。保留上一个获准版本和停止写入后的冷备，通过 [回退演练](../tests/research_validation_test.py)验证新费用与认领不会被覆盖。
+
+## v4 列计算准入与复核
+
+新计算由研究 Agent 通过专用 Drive 投递 v4 规范计划。先核实投递回读和计划摘要。生产控制器只从 `research-in/plans` 发现任务。常驻节点和旧任务包只处理按原授权恢复的历史工作。Web 只读研究结果。快照发布、主机认领、计算结果和课题采信分别验收。
+
+当前总仓锁定 Finance 45b776a0，缺少独立列程序和输出校验。此版本继续阻断新会话并回收旧会话。以下入口还要求包含 [Finance 计算证明](https://github.com/viramoon/finance/pull/290) 的受审安装，不会自动升级组件。
+
+1. 管理者在停止新增派单期间按上文登记本机准入账本，按计划的 request_id、规范摘要、上限和失效时间发布 v4 准入。另备有效的手动授权或政策、匹配原目录和账号的许可、开发快照、隔离的调度器和锁定 Wheel。主机准入与付款许可都必须有效。重新生成隔离的 systemd 单元，额外只读挂载安装标记文件。标记缺失或所指安装不一致时停止派单。
+2. 本机所有者在私有目录 `secrets/research-dispatcher-grants` 下按完整计划摘要放置后缀 `.program` 的受审 JSON，0600、至多 64 KiB。它不能由收件箱写入，不含私有研究笔记。字段仅允许下表所列各项。计划、程序文件或账号改变均须重新审核。
+3. [主机控制器](../scripts/research_managed.py) 按真实版本构造固定列程序，拒绝模拟、保留集、不合时点或未获托管许可的输入。首次申请会话前持久认领及预留，每次申请、上传和执行前再查有效期、健康和撤权。停派后仍保留下载及回收能力。若中途失联，停止进一步执行，保留原代次与预留，先按主机恢复步骤独立对账。
+4. 逐分片核实程序、输入、尝试、输出、停止状态和本地证明。对照专用输出目录中 computations 下按程序和完整计划区分的报告，核验列计算实际观测及回读内容。服务器与本地会话状态都证明释放后才记 released。执行过程中停派或撤权，仍核对已完成的结果和服务端释放状态，保留预算等候结算，撤权后不采纳结果。按原 status 操作读取 release_sha，配合独立计量用 settle 记账，不以计划估价结账。仅有列计算回执不能用于策略排名，也不会关闭研究课题。
+
+| 字段 | 本机审核依据 |
+| --- | --- |
+| schema、plan | approved-column.v1 和完整规范计划摘要 |
+| input、column | 计划内固定输入的 canonical_uri 和 Finance ColumnProgram 白名单内的列 |
+| worker_sha256 | 独立核准的锁定 shard_worker 程序字节摘要 |
+| route_sha256 | 同上 hosted_route，四项依次为调度账号摘要、research-in、research-dev 和 research-out 的根 ID |
+| metadata | 计划引用中未走开发快照的全部 Envelope 对象数组，例如标的集合。按受信目录原样核对，不能替代开发快照或自行扩大许可 |
+
+在仓库中运行 `python3 -I -B tests/research_managed_test.py -v`。本机替身验证识别旧版、授权中断、回读不符、失联和重复计量，不连接真实账户。对兼容版本另按候选验收复验快照读回、列程序和分片。回退前停止派单，先核对所有授权、在途、结果和释放，保留私有配置、安装标记和账本。

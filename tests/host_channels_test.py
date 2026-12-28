@@ -111,6 +111,83 @@ class HostChannels(unittest.TestCase):
             coord.set_subaccount_execution_mode(account, "child", "execution_enabled")
         return coord
 
+    def targeted(self, ch, target, duration=60):
+        self.invoke("probe-channel", channel=ch, target=target)
+        return self.invoke(
+            "arm-channel-orders",
+            channel=ch,
+            account=self.cfg[ch]["account"],
+            confirm=ch.upper(),
+            key=self.key,
+            duration_seconds=duration,
+            target=target,
+        )["status"]["channels"][ch]
+
+    def test_explicit_grant_uses_account_ledger_and_independent_modes(self):
+        coord = self.seed_accounts()
+        self.subs.disarm_channel("live")
+        paper = self.targeted("paper", "entity_paper")
+        self.assertEqual(paper["targetAccountId"], "entity_paper")
+        self.assertNotIn("liveGrant", paper)
+        self.assertNotIn("liveGrant", self.app.status()["channels"]["live"])
+        status = self.targeted("live", "entity_live")
+        grant = status["liveGrant"]
+        self.assertEqual(grant["accountId"], "entity_live")
+        self.assertRegex(grant["reference"], r"^grant-live-[a-f0-9]{32}$")
+        self.assertEqual(int(grant["expiresNs"]) - int(grant["issuedNs"]), 60 * 10**9)
+        self.assertFalse(status["entities"][0]["enabled"])
+        self.assertEqual(status["entities"][0]["children"][0]["version"], "1.0.0")
+        coord.set_entity_execution_mode("entity_live", "execution_enabled")
+        self.assertTrue(self.app.status()["channels"]["live"]["entities"][0]["enabled"])
+        self.invoke("stop-channel-orders", channel="live")
+        channels = self.app.status()["channels"]
+        self.assertNotIn("liveGrant", channels["live"])
+        self.assertTrue(channels["paper"]["armed"])
+        self.assertTrue(channels["paper"]["entities"][0]["enabled"])
+
+    def test_no_alias_substitution_or_reuse_after_plan_change(self):
+        coord = self.seed_accounts()
+        with self.assertRaisesRegex(Refused, "target"):
+            self.invoke("probe-channel", channel="paper", target="entity_live")
+        self.invoke("probe-channel", channel="live", target="entity_live")
+        with self.assertRaisesRegex(Refused, "target"):
+            self.arm("live")
+        self.targeted("live", "entity_live")
+        with coord.risk_engine._immediate_tx() as db:
+            db.execute(
+                "UPDATE subaccount_strategy_bindings SET strategy_version='2.0' WHERE account_id='entity_live'"
+            )
+        self.assertNotIn("liveGrant", self.app.status()["channels"]["live"])
+        with self.assertRaisesRegex(ValueError, "live_authorization"):
+            coord.set_entity_execution_mode("entity_live", "execution_enabled")
+
+    def test_replaced_credentials_reboot_and_unknown_receipt_fail_closed(self):
+        coord = self.seed_accounts()
+        self.targeted("live", "entity_live")
+        self.invoke("ibkr-channel", channel="live", value=self.cfg["live"])
+        self.assertFalse(self.app.status()["channels"]["live"]["armed"])
+        self.targeted("live", "entity_live")
+        with coord.risk_engine._immediate_tx() as db:
+            db.execute("DELETE FROM entity_live_grants")
+        self.assertNotIn("liveGrant", self.app.status()["channels"]["live"])
+        self.targeted("live", "entity_live")
+        self.subs.on_boot_reset()
+        self.assertNotIn("liveGrant", self.app.status()["channels"]["live"])
+
+
+    def test_target_expiry_does_not_change_other_plan(self):
+        coord = self.seed_accounts()
+        with coord.risk_engine._immediate_tx() as db:
+            db.execute("UPDATE subaccount_strategy_bindings SET strategy_version='2.0' WHERE account_id='entity_paper'")
+        self.targeted("paper", "entity_paper")
+        self.targeted("live", "entity_live", duration=2)
+        with patch("host_subaccounts.time.monotonic", return_value=time.monotonic()+3):
+            channels = self.app.status()["channels"]
+        self.assertNotIn("liveGrant", channels["live"])
+        self.assertFalse(channels["live"]["entities"][0]["enabled"])
+        self.assertEqual(channels["paper"]["entities"][0]["children"][0]["version"],"2.0")
+        self.assertTrue(channels["paper"]["entities"][0]["enabled"])
+
     def test_expiry_revokes_only_live_including_bindings_and_grants(self):
         coord = self.seed_accounts()
         for ch in ("paper", "live"):

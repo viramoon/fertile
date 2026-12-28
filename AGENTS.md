@@ -88,7 +88,7 @@
 
 例如查 AAPL 时，盘中分钟线缺连接就提示配置 Databento API Key 和 `EQUS.MINI`，关联期权链缺连接就提示配置 ThetaData API Key 和 Options Pro。只有 IBKR 交易账户也不能补这两项。有凭据但产品未授权、超出范围、源离线、数据尚未发布、历史区间缺失、版本未接入或类型不支持时，分别说明原因和可行操作。无法判断时显示未知，不一律要求重填密钥。
 
-**旧版与集成缺口**（总仓 `403bee3`）。Finance #299 已合入子仓，总仓仍锁定换源前的 `45b776a`。8091 尚无 Databento 采集和研究快照许可配置，雷达启动仍依赖 IBKR 或 ThetaData。旧任务页和旧补数说明仍把正股归给 IBKR，不能据此恢复 IBKR 股票采集。
+**版本核验**（总仓 `0908523`）。主机配置支持按源启用、[查询缺口和分钟快照](ops/market-sources.md)。总仓仍锁定换源前的 Finance `45b776a`，该版不启动 EQUS 或新版 IBKR 清单。历史记录按原来源复现，旧页面的补数说明不能作为 IBKR 股票采集授权。
 
 集成验收时以持有者身份依次只配置一个源，验证该源能独立启动。用合成数据核对管理页的来源、缺口与进度。增删自选、切换深度焦点、启停 Web 集成前后对比实际订阅，确认采集范围不变。
 
@@ -111,6 +111,8 @@
 **下游计算何时可继续。** 若 B 使用 A 的结果，先核实 A 的实际计算产物通过机器校验，且 B 的许可、算力和费用授权有效。预先批准的固定步骤可继续，不必逐步等 Agent。临时追加或改动的 B 要先由 Agent 审核 A，确认该结果适用于 B。写结论前，Agent 仍须逐项采信要引用的证据，包括固定步骤的结果。任何一路缺少所需证据都应说明阻断原因。该规则是开发目标，旧回执本身不足以放行。
 
 **计算证据要按版本判读。** 在总仓 `403bee3` 锁定的 Finance `45b776a` 中， [调度器](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/python/fertile_finance/runtime/research/colab_dispatcher.py#L2050-L2078)合并分片并回读结果后可返回 `verified_complete`。[默认路径](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/python/fertile_finance/runtime/research/colab_dispatcher.py#L1675-L1708)在 Colab 生成分片元数据，主机计算指标，缺少有效观测时还可能[生成合成观测](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/python/fertile_finance/runtime/research/colab_dispatcher.py#L1183-L1203)。不能据此声称已使用真实样本、远端计算或 GPU。[Finance #290](https://github.com/viramoon/finance/pull/290) 已修复 [#275](https://github.com/viramoon/finance/issues/275)。在[新版本](https://github.com/viramoon/finance/blob/82940ee6b6c1b5f25eed2ed62f9ea6a084bec4cf/docs/colab-research.md#L252-L264)中，未绑定程序返回 `program_required`，`computation_verified` 只证明获准的列计算，不证明策略有效或课题已结题。
+
+**正式计算准入。** 总仓按[主机准入验收](docs/research-acceptance.md)绑定本机获准列程序，只有兼容 Finance 版本才可用。当前锁定版缺少对应能力，保持阻断。仅从 Drive 接受 v4 计划，常驻节点不作为备选目的地。
 
 **v4 调度的 Web 目标。** 持有者在管理页独立设置调度器启停、专用 Drive 目录与授权、Colab 身份、计算许可和预算，提供不占用算力的预检、实际运行状态和阻断原因。保持调度器只读 `research-dev`、`research-in`，受限写 `research-out`，隔离留出集和交易凭据。开启调度不代替付费授权。停止派单后仍需核实在途任务、回执和会话释放。快照发布、调度服务和单次任务分开显示。
 
