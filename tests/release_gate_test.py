@@ -303,6 +303,33 @@ class Approval(unittest.TestCase):
         with self.assertRaises(ValueError):
             approval.approved_jobs(run, {"jobs": jobs, "total_count": len(jobs)+1})
 
+    def test_production_report_matches_each_workflow_job_exactly_once(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release-validation.yml").read_text())
+        run = {"id": 314, "run_attempt": 2, "head_sha": SHA}
+        entries = [
+            dict(name=job.get("name", key), run_id=314, run_attempt=2, head_sha=SHA,
+                 status="completed", conclusion="success")
+            for key, job in workflow["jobs"].items()
+        ]
+
+        def check(jobs):
+            approval.approved_jobs(run, {"jobs": jobs, "total_count": len(jobs)})
+
+        check(entries[::-1])
+        for index, entry in enumerate(entries):
+            others = entries[:index] + entries[index + 1:]
+            for case, jobs in {
+                "missing": others,
+                "duplicate": entries + [entry],
+                "replaced": others + [others[0]],
+                "renamed": others + [entry | {"name": "renamed"}],
+                "extra": entries + [entry | {"name": "extra"}],
+                "timed_out": others + [entry | {"conclusion": "timed_out"}],
+                "in_progress": others + [entry | {"status": "in_progress"}],
+            }.items():
+                with self.subTest(job=entry["name"], case=case), self.assertRaises(ValueError):
+                    check(jobs)
+
     def test_only_successful_main_runs_for_each_project(self):
         for module, repo, workflow in (
             (approval, REPOSITORY, "release-validation"),

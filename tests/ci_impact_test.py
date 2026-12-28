@@ -4,6 +4,7 @@ from contextlib import chdir, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -101,6 +102,51 @@ class Routing(unittest.TestCase):
         expected = {"status", "static", "healthwatch"}
         self.assertEqual(ci.plan("ci", "pull_request", *self.event()), ci.BASE | expected)
 
+    def assert_routes(self, *groups):
+        event, sha = self.event()
+        push = {"before": self.base, "after": sha, "ref": "refs/heads/main"}
+        expected = ci.BASE | {"static", *groups}
+        self.assertEqual(ci.plan("ci", "pull_request", event, sha), expected)
+        self.assertEqual(ci.plan("ci", "push", push, sha), expected)
+        self.assertEqual(ci.plan("release", "push", push, sha), set())
+
+    def test_one_specialist_input_at_a_time_on_pr_and_main(self):
+        inputs = {
+            "healthwatch": (
+                "deploy/healthwatch.yaml", "deploy/service.yaml",
+                "deploy/supervisor-requirements.txt", "tests/backup_schedule.py",
+                "tests/account_services_test.py", "tests/option_history_test.py",
+                "tests/paper_trial_test.py",
+            ),
+            "gateway": (
+                "deploy/ibgateway/loopback.c", "deploy/ibkr.env.example",
+                "scripts/ibkr_config.py", "deploy/toolchain.env",
+            ),
+            "status": ("tests/host_research_test.py", "tests/production_test.py"),
+        }
+        for paths in inputs.values():
+            for path in paths:
+                self.write(path)
+        self.base = self.commit(self.base)
+        for group, paths in inputs.items():
+            for path in paths:
+                with self.subTest(path=path):
+                    git("read-tree", self.base)
+                    self.write(path, "changed")
+                    self.assert_routes(group)
+
+    def test_removed_gateway_input_and_renamed_config_keep_old_and_new_routes(self):
+        self.write("deploy/ibkr.env.example")
+        self.write("deploy/healthwatch.yaml")
+        self.base = self.commit(self.base)
+        git("update-ref", "HEAD", self.base)
+        git("rm", "-q", "deploy/ibkr.env.example")
+        self.assert_routes("gateway")
+        self.base = git("rev-parse", "HEAD")
+        Path("deploy/ibgateway").mkdir()
+        git("mv", "deploy/healthwatch.yaml", "deploy/ibgateway/new.conf")
+        self.assert_routes("healthwatch", "gateway")
+
     def test_locks_even_in_a_mixed_docs_pr_and_invalid_parents(self):
         self.write("deploy/nautilus-wheel.json")
         self.write("AGENTS.md", "ordinary")
@@ -184,6 +230,31 @@ class Routing(unittest.TestCase):
 
 
 class Contracts(unittest.TestCase):
+    def test_specialist_routes_match_workflow_inputs_in_both_directions(self):
+        caller = workflow("integration")["jobs"]
+        self.assertEqual(set(ci.GROUPS), {"gateway", "healthwatch", "status"})
+        for group, paths in ci.GROUPS.items():
+            with self.subTest(group=group):
+                job = caller[group]
+                if "uses" in job:
+                    source = Path(job["uses"])
+                    self.assertIn(source.as_posix(), paths)
+                    (job,) = workflow(source.stem)["jobs"].values()
+                inputs = {
+                    token.removeprefix("./")
+                    for step in job["steps"]
+                    for token in shlex.split(step.get("run", ""), comments=True)
+                    if token.removeprefix("./").startswith(("tests/", "deploy/", "scripts/"))
+                }
+                # Extra test paths would select a job that never runs the test.
+                self.assertEqual(
+                    {p for p in inputs if p.startswith("tests/")},
+                    ci.WORKFLOW_TESTS[group],
+                )
+                for path in paths | inputs:
+                    self.assertTrue((ROOT / path).is_file(), path)
+                    self.assertIn(group, ci.impacts(path, {b"100644"}), path)
+
     def test_specialists_and_sensitive_paths(self):
         def jobs(path):
             return ci.impacts(path, {b"100644"})
@@ -263,6 +334,47 @@ class Contracts(unittest.TestCase):
         status = caller["jobs"]["status"]["steps"][-1]["run"]
         self.assertIn("test_dispatcher_status", status)
         self.assertIn("e2e_closed_loop_acceptance.py", status)
+
+    def test_summary_checks_base_and_production_plans_even_when_results_match(self):
+        self.enterContext(redirect_stdout(StringIO()))
+
+        def check(scope, selected):
+            jobs = ci.BASE | ci.FULL if scope == "ci" else ci.INSTALL
+            needs = {
+                job: {"result": "success" if job in selected else "skipped"} for job in jobs
+            }
+            for job in ci.MULTI_JOB & selected:
+                needs[job]["outputs"] = {"checked": "success"}
+            needs["plan"] = {
+                "result": "success",
+                "outputs": {"checks": json.dumps(sorted(selected))},
+            }
+            ci.summarize(scope, needs)
+
+        check("ci", ci.BASE)
+        check("ci", ci.FULL)
+        check("ci", ci.BASE | (ci.FULL - {"production"}))
+        for scope, selected in (
+            ("ci", {"static"}),
+            ("ci", ci.BASE - {"docs"}),
+            ("ci", ci.BASE - {"data-policy"}),
+            ("release", set()),
+            ("release", {"candidate", "debian"}),
+        ):
+            with self.subTest(scope=scope, selected=selected), self.assertRaises(ValueError):
+                check(scope, selected)
+
+    def test_duplicate_plan_entries_cannot_share_a_single_result(self):
+        for scope, jobs in (("ci", ci.BASE | ci.FULL), ("release", ci.INSTALL)):
+            selected = sorted(jobs)
+            selected.append(selected[0])
+            needs = {
+                job: {"result": "success", "outputs": {"checked": "success"}}
+                for job in jobs
+            }
+            needs["plan"] = {"result": "success", "outputs": {"checks": json.dumps(selected)}}
+            with self.subTest(scope=scope), self.assertRaisesRegex(ValueError, "invalid check plan"):
+                ci.summarize(scope, needs)
 
     def test_skipped_missing_cancelled_failed_and_fresh_rerun(self):
         self.enterContext(redirect_stdout(StringIO()))
