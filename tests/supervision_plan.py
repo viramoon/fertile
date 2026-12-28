@@ -167,7 +167,9 @@ class FinanceReleaseArtifacts(unittest.TestCase):
             entry.write_bytes(manifest.with_name("host_setup.py").read_bytes())
             for name in ("host_research.py", "production_research_dispatcher.py", "research_routing.py",
                          "research_admission.py", "research_managed.py", "research.js", "production_service.py",
-                         "production_policy.py", "production_market.py", "production_references.py", "host_holder.py"):
+                         "production_policy.py", "production_market.py", "production_backfill.py",
+                         "production_status.py", "research_signals.py", "production_jobs.py",
+                         "production_data_only.py", "production_references.py", "host_holder.py"):
                 missing(name)
                 if name == "research.js":
                     (deploy / "setup" / name).touch()

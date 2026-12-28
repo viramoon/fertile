@@ -146,6 +146,7 @@ class Production:
         self.dirty = threading.Event()
         self.thread = threading.Thread(target=self.loop, name="production", daemon=True)
         self.generation = None
+        self.cfg: dict = {}
         self.last_radar = None
         self.source_states = {}
         self.market_day = None

@@ -157,6 +157,22 @@ class Backfill:
 def _waiting(record, now):
     if not record:
         return "missing"
+    flags = {"ibkr_ready", "theta_ready", "databento_ready", "realtime_ready"}
+    metrics = {
+        "observed",
+        "valid_until",
+        "cpu_bps",
+        "load_bps",
+        "memory",
+        "swap",
+        "disk",
+        "cache_disk",
+        "io_ms",
+        "clock_error",
+    }
+    check(record.keys() == flags | metrics | {"schema"})
+    check(all(type(record[key]) is bool for key in flags))
+    check(all(type(record[key]) is int and 0 <= record[key] < 2**64 for key in metrics))
     if not 0 < record["observed"] <= now < record["valid_until"] <= record["observed"] + LIFETIME:
         return "stale"
     if not record["realtime_ready"]:
@@ -212,6 +228,8 @@ def status(run, detail, states):
                     "rate_limited",
                     "payment_required",
                     "not_entitled",
+                    "unreported",
+                    "split_required",
                     "overloaded",
                     "realtime",
                     "stale",
@@ -224,10 +242,15 @@ def status(run, detail, states):
             check(event["last_success"] <= event["observed"] <= now)
         except (OSError, ValueError, TypeError, KeyError):
             event = {}
-        if not event and key not in ("ib", "theta", "databento"):
+        try:
+            wait = decode(read(run / "history-slot" / (source + ".waiting"), 256))["observed"]
+            busy = type(wait) is int and 0 <= now - wait < INTERVAL
+        except (OSError, ValueError, TypeError, KeyError):
+            busy = False
+        if not event and not busy and key not in ("ib", "theta", "databento"):
             continue
         row = coverage.get("theta" if key == "theta" else source, {})
-        reason = host or "ready"
+        reason = "ready"
         if states.get(key) in ("unconfigured", "version", "scope_changed"):
             reason = states[key]
         elif host:
@@ -236,10 +259,15 @@ def status(run, detail, states):
             reason = "rate_limited"
         elif key in ("ib", "theta", "databento") and sample.get(flag) is not True:
             reason = "unavailable"
+        elif busy:
+            reason = "busy"
         elif event.get("reason") in ("payment_required", "not_entitled", "unavailable"):
             reason = event["reason"]
-        elif event.get("reason") == "realtime" and now - event["observed"] < LIFETIME:
-            reason = "realtime"
+        elif (
+            event.get("reason") in ("realtime", "unreported", "split_required")
+            and now - event["observed"] < LIFETIME
+        ):
+            reason = event["reason"]
         elif row.get("backlog_by_cause", {}).get("not_entitled"):
             reason = "not_entitled"
         elif row.get("backlog_by_cause", {}).get("pacing"):

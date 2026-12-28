@@ -247,6 +247,13 @@ class Sources(unittest.TestCase):
         ))
         self.assertNotIn("must-not-be-displayed", str(details))
         self.assertNotIn("synthetic-private", str(details))
+        wait = receipt.with_name("fred.waiting")
+        write(wait, policy.encode({"observed": stamp}))
+        self.assertEqual(self.app.status()["production"]["history"]["fred"]["reason"], "busy")
+        write(wait, policy.encode({"observed": stamp - 11}))
+        self.assertNotIn("fred", self.app.status()["production"]["history"])
+        write(owner.backfill.path, policy.encode(dict(sample, realtime_ready=1)))
+        self.assertEqual(self.app.status()["production"]["history"]["databento"]["reason"], "missing")
 
     def test_only_live_work_and_fresh_writer_signal_count_towards_pressure(self):
         import production_backfill as health
