@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 from dataclasses import replace
+from decimal import Decimal
 import json
 from pathlib import Path
 import shutil
@@ -146,11 +147,20 @@ class Owner(unittest.TestCase):
             research_snapshot(self.root)
             self.assertEqual(owner.summary(self.work)["pending"], 1)
             self.assertEqual(len(self.inputs.interests()), 1)
-            self.deliver()
+            # Unequal windows reveal an off-by-one error that constant volumes cannot.
+            minute = stock.stock.minute
+            with patch.object(stock.stock, "minute", side_effect=lambda n: minute(n, n + 1)):
+                self.deliver()
             research_snapshot(self.root)
             self.assertEqual(owner.summary(self.work)["ready"], 1)
             result = self.desk.resume(ticket)
             self.assertEqual((result["state"], result["rows"]), ("ready", 210))
+            self.assertIsNone(result["late_for_next_open"])
+            self.assertEqual(result["received_after_event"], 210)
+            bars = self.ws.query(Source(**result["source"])).rows()
+            volume = [Decimal(row["volume_qty"]) for row in bars]
+            self.assertEqual(volume, list(range(1, 211)))
+            self.assertEqual((sum(volume[:30]), sum(volume[-30:])), (465, 5865))
             research_snapshot(self.root)
             self.assertFalse(endpoints["research-holdout"].list_files())
             self.assertFalse(self.inputs.interests())
