@@ -106,6 +106,13 @@ def inventory(wheel):
         }
 
 
+def compatible_platform(name):
+    if name in {"any", "manylinux1_x86_64", "manylinux2010_x86_64", "manylinux2014_x86_64"}:
+        return True
+    tag = re.fullmatch(r"manylinux_2_(\d+)_x86_64", name)
+    return bool(tag and int(tag[1]) <= 36)
+
+
 def locked_rows(runtime):
     packages = tomllib.loads((REPO / "finance/uv.lock").read_text())["package"]
     index = {(p["name"], p["version"]): p for p in packages}
@@ -116,7 +123,9 @@ def locked_rows(runtime):
         "supervisor requirements differ from offline lock",
     )
     tags = {
-        tag: rank for rank, tag in enumerate(importlib.import_module("packaging.tags").sys_tags())
+        tag: rank
+        for rank, tag in enumerate(importlib.import_module("packaging.tags").sys_tags())
+        if compatible_platform(tag.platform)
     }
     return [
         {"group": "venv", **select(index[(k, v)], tags)}

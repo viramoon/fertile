@@ -148,7 +148,7 @@ def changed_checks(base: str, tip: str = "HEAD") -> set[str]:
     return selected if changed else {"static"}
 
 
-def plan(scope: str, event: str, payload: dict, sha: str) -> set[str]:
+def plan(scope: str, event: str, payload: dict, sha: str, *, candidates: bool = False) -> set[str]:
     if git("rev-parse", "HEAD").decode().strip() != sha:
         raise ValueError("checkout does not match the event commit")
     if event == "workflow_dispatch":
@@ -156,6 +156,17 @@ def plan(scope: str, event: str, payload: dict, sha: str) -> set[str]:
     if event == "pull_request":
         pr = payload["pull_request"]
         bump = check(pr)
+        if pr["base"]["ref"].startswith("release/"):
+            from candidate_flow import changed, fix_paths
+
+            if (
+                not candidates
+                or pr["head"]["repo"]["full_name"] != pr["base"]["repo"]["full_name"]
+                or not re.fullmatch(r"issue-[1-9][0-9]*-.+", pr["head"]["ref"])
+                or pr["base"]["ref"] != "release/" + git("show", "HEAD:VERSION").decode().strip()
+            ):
+                raise ValueError("invalid candidate fix PR")
+            fix_paths(changed(pr["base"]["sha"], sha))
         if scope != "ci":
             raise ValueError("production validation requires the final main commit")
         if payload["action"] in {"edited", "ready_for_review"} and "base" not in payload.get(
@@ -163,6 +174,8 @@ def plan(scope: str, event: str, payload: dict, sha: str) -> set[str]:
         ):
             return BASE.copy()
         if bump:
+            if candidates:
+                return BASE | {"static", *GROUPS}
             # Run integration & drills once here. Only the final main commit can
             # produce a promotable candidate and the two source installations.
             return BASE | (FULL - {"production"})
@@ -180,7 +193,9 @@ def plan(scope: str, event: str, payload: dict, sha: str) -> set[str]:
         if scope == "release":
             if payload["ref"] != "refs/heads/main":
                 raise ValueError("production validation requires main")
-            return INSTALL.copy() if bump else set()
+            return INSTALL.copy() if bump and not candidates else set()
+        if bump and candidates:
+            return BASE.copy()
         return BASE | changed_checks(before)
     raise ValueError("unexpected event")
 
@@ -220,11 +235,35 @@ def main() -> None:
     parser.add_argument("mode", choices=["plan", "summary"], help="选择作业或逐项核验计划与结果")
     parser.add_argument("scope", choices=["ci", "release"], help="日常集成或完整生产验收")
     args = parser.parse_args()
+    enabled = os.environ.get("FERTILE_CANDIDATES") == "enabled"
     if args.mode == "summary":
-        summarize(args.scope, json.loads(os.environ["NEEDS"]))
+        needs = json.loads(os.environ["NEEDS"])
+        if enabled and args.scope == "release" and os.environ["GITHUB_EVENT_NAME"] == "push":
+            # This legacy push trigger is only a handoff. It has no publishable jobs.
+            if (
+                os.environ["GITHUB_REF"] != "refs/heads/main"
+                or set(needs) != INSTALL | {"plan"}
+                or needs["plan"]["result"] != "success"
+                or needs["plan"]["outputs"]["checks"] != "[]"
+                or any(needs[job]["result"] != "skipped" for job in INSTALL)
+            ):
+                raise ValueError("invalid legacy trigger handoff")
+            print("Delegated to candidate-route.yml. No production evidence in this run.")
+            return
+        summarize(args.scope, needs)
         return
     payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
-    checks = plan(args.scope, os.environ["GITHUB_EVENT_NAME"], payload, os.environ["GITHUB_SHA"])
+    event = os.environ["GITHUB_EVENT_NAME"]
+    if enabled and event == "workflow_dispatch":
+        if not (
+            os.environ["GITHUB_REF"].startswith("refs/heads/release/")
+            and payload.get("inputs", {}).get("candidate") == os.environ["GITHUB_SHA"]
+            and os.environ["GITHUB_WORKFLOW_REF"]
+            .split("@")[0]
+            .endswith("/candidate-acceptance.yml")
+        ):
+            raise ValueError("request a fresh dispatch via candidate-route.yml on main")
+    checks = plan(args.scope, event, payload, os.environ["GITHUB_SHA"], candidates=enabled)
     result = json.dumps(sorted(checks))
     print(f"Selected checks: {result}")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:

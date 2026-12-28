@@ -25,7 +25,8 @@ import release_identity as identity
 import release_notices as notices
 from release_control import REPOSITORY, archive_name
 from release_identity import digest
-from release_observe import summarize
+from release_observe import OBSERVATION_PLATFORM, summarize
+from release_wheels import compatible_platform
 import verify_candidate as candidate
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,6 +80,7 @@ class Approval(unittest.TestCase):
         }
         self.rows = [reading(i) for i in range(0, 86401, 300)]
         self.observation = {
+            "platform": OBSERVATION_PLATFORM,
             "fertile": SHA,
             "release_id": SUM,
             "archive_sha256": SUM,
@@ -209,6 +211,7 @@ class Approval(unittest.TestCase):
             ("wheel_sha256", SUM),
             ("archive_sha256", WHEEL),
             ("result_sha256", WHEEL),
+            ("platform", OBSERVATION_PLATFORM | {"distribution": "debian"}),
             ("seconds", 86399.999),
             ("errors", 1),
             ("recoveries", 1),
@@ -849,6 +852,121 @@ class Readiness(unittest.TestCase):
             ]:
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     probe(state | change)
+
+
+class UbuntuBuild(unittest.TestCase):
+    def setUp(self):
+        self.target = dict(identity.DEBIAN_ABI, arch="x86_64", os="Linux", abi="cp312")
+        self.producer = {
+            "target": self.target,
+            "toolchain": {"ld": "debian", "native_packages": ["debian"], "rust": "same"},
+            "mode": "release",
+            "sha256": {"uv.lock": SUM},
+            "high_precision": True,
+        }
+        self.consumer = {
+            **self.producer,
+            "target": self.target | identity.UBUNTU_BUILDER,
+            "toolchain": {"ld": "ubuntu", "native_packages": ["ubuntu"], "rust": "same"},
+        }
+
+    def test_native_wheel_inputs_stay_bound_across_distributions(self):
+        original = copy.deepcopy(self.producer)
+        wheels.match_consumer(self.producer, self.consumer)
+        self.assertEqual(self.producer, original)
+        for field, value in (
+            ("mode", "ci-pr"),
+            ("high_precision", False),
+            ("sha256", {"uv.lock": WHEEL}),
+            ("target", self.consumer["target"] | {"abi": "cp311"}),
+            ("target", self.consumer["target"] | {"release": "22.04"}),
+            ("toolchain", self.consumer["toolchain"] | {"rust": "different"}),
+        ):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                wheels.match_consumer(self.producer, self.consumer | {field: value})
+        with self.assertRaises(ValueError):
+            wheels.match_consumer(self.consumer, self.consumer)
+
+    def test_consumer_verifies_exact_pin_and_never_regenerates_the_producer_key(self):
+        with TemporaryDirectory() as folder:
+            checkout = Path(folder)
+            proof = {"inputs": self.producer, "sha256": WHEEL}
+            receipt = checkout / "build.json"
+            receipt.write_text(json.dumps(proof))
+            expected = digest(receipt)
+            selected = {"manifest_sha256": expected, "build_id": SUM, "sha256": WHEEL}
+            pin = {"finance": SHA, "wheels": {"release": selected}}
+            env = {"BUILD_MODE": "release", "FINANCE_WHEEL_MANIFEST_SHA256": expected}
+            with (
+                patch.dict(os.environ, env),
+                patch.object(wheels.subprocess, "check_output", return_value=SHA),
+                patch.object(wheels.importlib, "import_module") as load,
+                patch.object(sys, "path", list(sys.path)),
+            ):
+                module = load.return_value
+                module.inputs.return_value = self.consumer
+                wheels.consume(checkout, pin)
+                module.verify.assert_called_once_with(checkout, SUM, self.producer, expected)
+                receipt.write_text(json.dumps(proof | {"sha256": SUM}))
+                with self.assertRaisesRegex(ValueError, "unapproved"):
+                    wheels.consume(checkout, pin)
+                self.assertEqual(module.verify.call_count, 1)
+
+    def test_ubuntu_build_records_its_own_toolchain_and_target_abi(self):
+        def packages(ver):
+            return [f"{name}:amd64\t{ver}-1" for name in identity.NATIVE_PACKAGES]
+
+        builder = dict(
+            identity.UBUNTU_BUILDER,
+            arch="x86_64",
+            gcc="12.4.0",
+            ld="GNU ld",
+            native_packages=packages("2.39"),
+            sysroot_packages=packages("2.36"),
+        )
+        identity.verify_builder(builder, self.target)
+        for change in (
+            {"distribution": "debian"},
+            {"release": "22.04"},
+            {"arch": "aarch64"},
+            {"native_packages": packages("2.36")},
+            {"sysroot_packages": packages("2.39")},
+            {"sysroot_packages": packages("2.36")[:-1]},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                identity.verify_builder(builder | change, self.target)
+        with self.assertRaises(ValueError):
+            identity.verify_builder(builder, self.target | {"libc": "glibc 2.39"})
+
+    def test_postgres_and_offline_dependencies_respect_runtime_floor(self):
+        for name in ("any", "manylinux2014_x86_64", "manylinux_2_36_x86_64"):
+            self.assertTrue(compatible_platform(name))
+        for name in ("linux_x86_64", "manylinux_2_37_x86_64", "manylinux_2_28_aarch64"):
+            self.assertFalse(compatible_platform(name))
+        listing = (
+            "Class: ELF64\nMachine: Advanced Micro Devices X86-64\n"
+            "Name: GLIBC_2.36\n(RUNPATH) [$ORIGIN/../lib]"
+        )
+        path = Path("psql")
+        with patch.object(candidate.subprocess, "check_output", return_value=listing) as output:
+            candidate.postgres_linkage(path)
+            for marker in ("Name: GLIBC_2.38", "GLIBC_PRIVATE", "(RUNPATH) [/build]"):
+                output.return_value = listing + "\n" + marker
+                with self.subTest(marker=marker), self.assertRaises(ValueError):
+                    candidate.postgres_linkage(path)
+
+    def test_builder_is_ubuntu_and_both_guests_must_install_its_bytes(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release-validation.yml").read_text())
+        steps = workflow["jobs"]["candidate"]["steps"]
+        commands = "\n".join(step.get("run", "") for step in steps)
+        self.assertIn("docker build -t fertile-release-builder - < tests/production-host-builder.Dockerfile", commands)
+        self.assertEqual(commands.count("bash scripts/validate-candidate.sh"), 1)
+        self.assertIn("for host in ubuntu debian; do", commands)
+        self.assertIn('bash tests/production-host.sh "$host" offline', commands)
+        spec = (ROOT / "tests/production-host-builder.Dockerfile").read_text()
+        base = [line.split()[1] for line in spec.splitlines() if line.startswith("FROM ")]
+        self.assertRegex(base[-1], r"^ubuntu:24\.04@sha256:[a-f0-9]{64}$")
+        self.assertIn("ubuntu) base=" + base[-1], (ROOT / "tests/production-host.sh").read_text())
 
 
 class Workflow(unittest.TestCase):

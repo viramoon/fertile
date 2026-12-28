@@ -22,6 +22,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - id: select
+        env:
+          FERTILE_CANDIDATES: ${{ vars.FERTILE_CANDIDATES }}
         run: python3 -I -B scripts/ci_impact.py plan release
 
   candidate:
@@ -70,24 +72,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -I -B scripts/approved_wheels.py fetch --directory "$RUNNER_TEMP/native"
-      - name: 在 Debian 12 执行完整双模式构建、契约、T7、Paper、浏览器及恢复验收
+      - name: 在 Ubuntu 24.04 执行完整双模式构建、契约、T7、Paper、浏览器及恢复验收
         env:
           AUDIT_DIGEST: ${{ steps.audit.outputs.digest }}
         run: |
           mkdir "$RUNNER_TEMP/output" "$RUNNER_TEMP/drill"
-          docker run --rm --init --shm-size=1g \
+          docker build -t fertile-release-builder - < tests/production-host-builder.Dockerfile
+          docker run --rm --pull=never --init --shm-size=1g \
             -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP/native:/native:ro" \
             -v "$RUNNER_TEMP/nautilus-audit:/audit:ro" -e AUDIT_DIGEST \
             -v "$RUNNER_TEMP/output:/output" -v "$RUNNER_TEMP/drill:/drill" \
             -w /src -e GITHUB_SHA -e GITHUB_RUN_ID -e GITHUB_RUN_ATTEMPT \
-            debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6 \
+            fertile-release-builder \
             bash scripts/validate-candidate.sh
           cd "$RUNNER_TEMP/output/candidate"
           sha256sum --check SHA256SUMS
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
       - name: 在两个隔离的 systemd 主机安装同一份候选、升级、故障恢复及回滚
         run: |
-          for host in debian ubuntu; do
+          for host in ubuntu debian; do
             bash tests/production-host.sh "$host" offline
           done
       - name: 按清单复核每个二进制、源码及许可证，拒绝额外文件
@@ -149,5 +152,6 @@ jobs:
           persist-credentials: false
       - name: Require every planned job to succeed
         env:
+          FERTILE_CANDIDATES: ${{ vars.FERTILE_CANDIDATES }}
           NEEDS: ${{ toJSON(needs) }}
         run: python3 -I -B scripts/ci_impact.py summary release

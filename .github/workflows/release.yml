@@ -4,7 +4,7 @@ on:
     inputs:
       validation_run:
         required: true
-        description: 同一 main 提交的全部生产验收作业成功后的运行编号
+        description: 同一指定提交的全部生产验收作业成功后的运行编号
         type: string
       approval_comment:
         required: true
@@ -66,6 +66,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VALIDATION_RUN: ${{ inputs.validation_run }}
           APPROVAL_COMMENT: ${{ inputs.approval_comment }}
+          FERTILE_CANDIDATES: ${{ vars.FERTILE_CANDIDATES }}
           CONFIRM: ${{ inputs.confirm }}
         run: python3 -I -B scripts/release_approval.py "$RUNNER_TEMP/candidate"
 
@@ -77,9 +78,13 @@ jobs:
     permissions:
       contents: write
       actions: read
+      issues: read
+      pull-requests: read
       id-token: write
     env:
       GH_REPO: viramoon/fertile
+      APPROVAL_COMMENT: ${{ inputs.approval_comment }}
+      FERTILE_CANDIDATES: ${{ vars.FERTILE_CANDIDATES }}
       TAG: ${{ needs.authorization.outputs.tag }}
       TAG_OBJECT: ${{ needs.authorization.outputs.tag_object }}
       ASSET: ${{ needs.authorization.outputs.archive }}
@@ -92,6 +97,17 @@ jobs:
           name: fertile-candidate
           path: ${{ runner.temp }}/candidate
           digest-mismatch: error
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: vars.FERTILE_CANDIDATES == 'enabled'
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 由受保护主线复核当前候选与批准的制品
+        if: vars.FERTILE_CANDIDATES == 'enabled'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IB scripts/candidate_publish.py recheck
       - name: 核对受信清单并用 GitHub OIDC 签名
         run: |
           cd "$RUNNER_TEMP/candidate"
@@ -106,7 +122,13 @@ jobs:
           "$RUNNER_TEMP/cosign" verify-blob --bundle SHA256SUMS.sigstore.json \
             --certificate-identity "https://github.com/$GH_REPO/.github/workflows/release.yml@refs/tags/$TAG" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
+      - name: 核对同一候选并仅续传缺失资产
+        if: vars.FERTILE_CANDIDATES == 'enabled'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IB scripts/candidate_assets.py "$RUNNER_TEMP/candidate"
       - name: 上传到全新草稿，核对 GitHub 记录的七份摘要后公开
+        if: vars.FERTILE_CANDIDATES != 'enabled'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

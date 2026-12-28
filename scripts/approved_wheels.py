@@ -2,7 +2,9 @@
 
 import argparse
 import hashlib
+import importlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -14,7 +16,15 @@ import time
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from release_identity import COMMIT, DIGEST, digest, fingerprint, require
+from release_identity import (
+    COMMIT,
+    DEBIAN_ABI,
+    DIGEST,
+    UBUNTU_BUILDER,
+    digest,
+    fingerprint,
+    require,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 PIN = REPO / "deploy/nautilus-wheel.json"
@@ -266,6 +276,48 @@ def wheel_producer(pin, sha):
     return origin
 
 
+def match_consumer(producer, consumer):
+    """Allow only the reviewed Debian-to-Ubuntu change of native build environment."""
+    require(
+        all(producer["target"][k] == v for k, v in DEBIAN_ABI.items())
+        and all(consumer["target"][k] == v for k, v in UBUNTU_BUILDER.items()),
+        "unexpected wheel producer or consumer",
+    )
+    native = {k: consumer["toolchain"][k] for k in ("ld", "native_packages")}
+    expected = {
+        **producer,
+        "target": producer["target"] | UBUNTU_BUILDER,
+        "toolchain": producer["toolchain"] | native,
+    }
+    require(consumer == expected, "approved Wheel inputs differ on Ubuntu")
+
+
+def consume(directory, pin):
+    # Called in the clean Finance checkout after fetch and bind_reports.
+    # Keep the original producer's receipt and build ID intact.
+    mode = os.environ["BUILD_MODE"]
+    selected = pin["wheels"][mode]
+    require(
+        selected["manifest_sha256"]
+        == os.environ["FINANCE_WHEEL_MANIFEST_SHA256"]
+        == digest(directory / "build.json")
+        and subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        == pin["finance"],
+        "unapproved Finance checkout or Wheel receipt",
+    )
+    proof = json.loads((directory / "build.json").read_bytes())
+    require(
+        proof["sha256"] == selected["sha256"] and proof["inputs"]["mode"] == mode,
+        "wrong Wheel or build mode",
+    )
+    sys.path.insert(0, str(Path.cwd() / "scripts"))
+    wheel = importlib.import_module("nautilus_wheel")
+    match_consumer(proof["inputs"], wheel.inputs())
+    return wheel.verify(
+        directory, selected["build_id"], proof["inputs"], selected["manifest_sha256"]
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -276,11 +328,20 @@ def main():
         help="Explicit producer SHA if only existing service Rust files or docs changed",
     )
     draft.add_argument("--archives", type=Path, help="GitHub archive files named <artifact-id>.zip")
-    for child in (draft, commands.add_parser("fetch"), commands.add_parser("verify")):
+    for child in (
+        draft,
+        commands.add_parser("fetch"),
+        commands.add_parser("verify"),
+        commands.add_parser("consume"),
+    ):
         child.add_argument("--directory", type=Path, required=True)
     args = parser.parse_args()
     directory = args.directory.resolve()
     require(not directory.is_relative_to(REPO), "keep binaries outside the repository")
+    if args.action == "consume":
+        require(args.directory.is_absolute() and args.directory == directory, "unsafe wheel path")
+        print(consume(directory, json.loads(PIN.read_bytes())))
+        return
     sha = subprocess.check_output(
         ["git", "-C", REPO / "finance", "rev-parse", "HEAD"], text=True
     ).strip()

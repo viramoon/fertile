@@ -4,6 +4,11 @@ on:
     types: [opened, synchronize, reopened, edited, ready_for_review]
   push:
     branches: [ha-runthrough, main]
+  workflow_call:
+    inputs:
+      run_t7:
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       run_t7:
@@ -28,6 +33,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - id: select
+        env:
+          FERTILE_CANDIDATES: ${{ vars.FERTILE_CANDIDATES }}
         run: python3 -I -B scripts/ci_impact.py plan ci
 
   docs:
@@ -41,6 +48,9 @@ jobs:
   static:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.checks), 'static')
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/python-static.yml
 
   healthwatch:
@@ -173,11 +183,13 @@ jobs:
       - name: Prepare disposable runner
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          echo "FERTILE_BOX_HOME=$RUNNER_TEMP/box" >> "$GITHUB_ENV"
-          echo "FERTILE_ROOT=$RUNNER_TEMP/box/fertile" >> "$GITHUB_ENV"
-          echo "FINANCE_BUILD_ROOT=$RUNNER_TEMP/box/fertile/cache/finance" >> "$GITHUB_ENV"
-          echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
-          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+          {
+            echo "FERTILE_BOX_HOME=$RUNNER_TEMP/box"
+            echo "FERTILE_ROOT=$RUNNER_TEMP/box/fertile"
+            echo "FINANCE_BUILD_ROOT=$RUNNER_TEMP/box/fertile/cache/finance"
+            echo "CARGO_BUILD_JOBS=2"
+            echo "CARGO_INCREMENTAL=0"
+          } >> "$GITHUB_ENV"
           df -h "$RUNNER_TEMP"
       - name: Install the locked box environment
         run: |
@@ -256,6 +268,8 @@ jobs:
           generator=web/scripts/gen-finance-client.sh
           version=$(sed -n 's/^version=//p' "$generator")
           sha256=$(sed -n 's/^checksum=//p' "$generator")
+          # The dollar sign in the generator command is literal.
+          # shellcheck disable=SC2016
           url=$(sed -nE 's|^[[:space:]]*"(https://[^"]+)" -o "\$download"$|\1|p' "$generator")
           url=${url//\$version/$version}
           if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ! $sha256 =~ ^[0-9a-f]{64}$ ||
@@ -485,5 +499,6 @@ jobs:
           persist-credentials: false
       - name: Require every planned job to succeed
         env:
+          FERTILE_CANDIDATES: ${{ vars.FERTILE_CANDIDATES }}
           NEEDS: ${{ toJSON(needs) }}
         run: python3 -I -B scripts/ci_impact.py summary ci

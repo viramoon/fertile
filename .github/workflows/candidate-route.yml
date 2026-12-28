@@ -1,0 +1,91 @@
+name: 创建或重验候选
+on:
+  push:
+    branches: [main, 'release/*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已创建的候选版本 vX.Y.Z
+        type: string
+        required: true
+      candidate:
+        description: 需要全新验收的完整提交
+        type: string
+        required: true
+permissions: {}
+concurrency:
+  group: candidate-route-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: vars.FERTILE_CANDIDATES == 'enabled' && github.repository == 'viramoon/fertile'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.classify.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: classify
+        env:
+          BEFORE: ${{ github.event.before }}
+          PROTECTED: ${{ github.ref_protected }}
+        run: |
+          test "$PROTECTED" = true
+          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF == refs/heads/main ]]; then
+            [[ $BEFORE =~ ^[0-9a-f]{40}$ ]]
+            git cat-file -e "$BEFORE^{commit}"
+            if git diff --quiet "$BEFORE" "$GITHUB_SHA" -- VERSION; then exit 0; fi
+          fi
+          echo 'release=true' >> "$GITHUB_OUTPUT"
+  route:
+    needs: inspect
+    if: needs.inspect.outputs.release == 'true' && vars.FERTILE_CANDIDATES == 'enabled' && github.repository == 'viramoon/fertile' && github.ref_protected && (github.event_name == 'push' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: read
+      issues: read
+    outputs:
+      sync: ${{ steps.dispatch.outputs.sync }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          path: policy-main
+          persist-credentials: false
+      - id: dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FERTILE_CANDIDATES: ${{ vars.FERTILE_CANDIDATES }}
+        run: python3 -IB policy-main/scripts/candidate_flow.py route
+
+  sync:
+    needs: route
+    if: needs.route.outputs.sync != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          FERTILE_CANDIDATES: ${{ vars.FERTILE_CANDIDATES }}
+          FIX_SHA: ${{ needs.route.outputs.sync }}
+        run: python3 -IB scripts/candidate_flow.py sync

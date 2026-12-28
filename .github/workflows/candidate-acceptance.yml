@@ -1,0 +1,100 @@
+name: 完整候选验收
+run-name: 验收 ${{ github.ref_name }} · ${{ inputs.candidate }}
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        type: string
+        description: 已核准的候选完整 SHA
+        required: true
+      preparation:
+        type: string
+        description: 主线准备版本 PR
+        required: true
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+  issues: read
+concurrency:
+  group: acceptance-${{ github.run_attempt == 1 && inputs.candidate == github.sha && (github.actor == github.repository_owner || github.actor == 'github-actions[bot]') && github.ref || github.run_id }}
+  cancel-in-progress: true
+jobs:
+  preflight:
+    if: vars.FERTILE_CANDIDATES == 'enabled' && github.repository == 'viramoon/fertile' && github.ref_protected && startsWith(github.ref, 'refs/heads/release/') && inputs.candidate == github.sha && github.run_attempt == 1 && (github.actor == github.repository_owner || github.actor == 'github-actions[bot]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FERTILE_CANDIDATES: ${{ vars.FERTILE_CANDIDATES }}
+        run: python3 -IB scripts/candidate_flow.py validate
+      - env:
+          BASE: ${{ steps.source.outputs.baseline }}
+        run: |
+          python3 -B scripts/data-guard.py range "$BASE" HEAD
+          python3 -IB scripts/release-preview.py --check-record
+
+  full:
+    needs: preflight
+    uses: ./.github/workflows/integration.yml
+    with:
+      run_t7: true
+
+  observation:
+    needs: full
+    runs-on: [self-hosted, linux, x64, fertile-ephemeral]
+    environment: candidate-observation
+    timeout-minutes: 1800
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: fertile-candidate
+          path: ${{ runner.temp }}/output/candidate
+          digest-mismatch: error
+      - name: 在隔离的 Ubuntu 24.04 x86_64 上核对连续 24 小时原始采样
+        run: bash scripts/observe_candidate.sh "$RUNNER_TEMP/output/candidate" "$RUNNER_TEMP/observation"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: fertile-observation
+          path: |
+            ${{ runner.temp }}/observation/samples.jsonl
+            ${{ runner.temp }}/observation/summary.json
+          if-no-files-found: error
+          retention-days: 90
+
+  evidence:
+    needs: [preflight, full, observation]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: fertile-candidate-review
+          path: ${{ runner.temp }}/review
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: fertile-observation
+          path: ${{ runner.temp }}/observation
+          digest-mismatch: error
+      - name: 核对各作业、原始样本、摘要和最新候选，生成待审记录
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FERTILE_CANDIDATES: ${{ vars.FERTILE_CANDIDATES }}
+        run: python3 -IB scripts/candidate_publish.py draft "$RUNNER_TEMP/review" "$RUNNER_TEMP/observation"

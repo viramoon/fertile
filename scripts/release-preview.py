@@ -300,6 +300,8 @@ def render(*, record=False):
     tags = run("git", "tag", "--merged", "HEAD", "--sort=-version:refname").splitlines()
     tag = f"v{version}"
     releases = [name for name in tags if re.fullmatch("v" + VERSION, name)]
+    if record and tag not in releases and run("git", "tag", "--list", tag):
+        raise ValueError("version tag belongs to a different history")
     if record and tag in releases:
         if run("git", "rev-parse", f"refs/tags/{tag}^{{commit}}") != run(
             "git", "rev-parse", "HEAD"
