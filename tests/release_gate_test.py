@@ -237,10 +237,10 @@ class Approval(unittest.TestCase):
             "cpu_ticks": dict.fromkeys(trx.CORE, 14400),
             "completed_4h": True,
             "stress": {
-                "speedup": 12,
-                "simulated_seconds": 172800,
-                "minutes": 2880,
-                "events": 172800,
+                "speedup": 60,
+                "simulated_seconds": 864000,
+                "minutes": 14400,
+                "events": 864000,
                 "digest": "d" * 64,
             },
         }
@@ -258,6 +258,16 @@ class Approval(unittest.TestCase):
             with self.assertRaises(ValueError):
                 approval.observation(self.metadata, self.observation | extra)
 
+    def test_retired_48h_replay_is_ineligible_even_with_four_real_hours(self):
+        report = self.replay_summary()
+        report["stress"].update(
+            speedup=12, simulated_seconds=172800, minutes=2880, events=172800
+        )
+        with self.assertRaisesRegex(ValueError, "60x"):
+            approval.decision(
+                self.metadata, SUM, self.decision | {"observation": report}, candidate=True
+            )
+
     def test_candidate_requires_real_time_complete_replay_and_same_bytes(self):
         report = self.replay_summary()
         approval.observation(
@@ -271,6 +281,7 @@ class Approval(unittest.TestCase):
             ("seconds", 14399.999),
             ("seconds", 14465.001),
             ("seconds", 172800),
+            ("seconds", 864000),
             ("samples", 240),
             ("samples", 243),
             ("interval", 61),
@@ -292,10 +303,11 @@ class Approval(unittest.TestCase):
         stress = report["stress"]
         for key, value in (
             ("speedup", 1),
-            ("simulated_seconds", 172799),
-            ("events", 172801),
-            ("minutes", 2879),
-            ("minutes", 2880.0),
+            ("speedup", 12),
+            ("simulated_seconds", 863999),
+            ("events", 864001),
+            ("minutes", 14399),
+            ("minutes", 14400.0),
             ("digest", "A" * 64),
             ("digest", "a" * 63),
             ("extra", 0),
@@ -333,7 +345,10 @@ class Approval(unittest.TestCase):
             patch.object(publish, "context", return_value=({}, job, 31)),
         ):
             publish.draft(folder, timeline.path)
-        record = json.loads(output.read_text().split(publish.PREFIX)[1].split("~~~")[0])
+        draft = output.read_text()
+        self.assertIn("4 小时真实压测", draft)
+        self.assertIn("60 倍速回放 10 天的合成报价", draft)
+        record = json.loads(draft.split(publish.PREFIX)[1].split("~~~")[0])
         for key in ("samples_sha256", "seconds", "stress"):
             self.assertEqual(record[key], report[key])
         for key in ("license_review", "security_review", "advisories"):

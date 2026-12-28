@@ -227,8 +227,8 @@ def draft(folder, observation):
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as log:
         print(f"## {record['publish']} 生产验收\n", file=log)
         print(
-            f"GitHub 托管的 Ubuntu 24.04 实际运行 {summary['seconds']} 秒，"
-            "以 12 倍速回放 48 小时。请核对原始采样和回放摘要。\n",
+            f"GitHub 托管的 Ubuntu 24.04 已完成 4 小时真实压测（实测 {summary['seconds']} 秒）。"
+            "引擎以 60 倍速回放 10 天的合成报价，共 864,000 条。请核对原始采样和回放摘要。\n",
             file=log,
         )
         print(

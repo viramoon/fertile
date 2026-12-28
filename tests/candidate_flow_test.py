@@ -334,10 +334,10 @@ class Evidence(unittest.TestCase):
             samples_sha256="b" * 64,
             seconds=14400,
             stress=dict(
-                speedup=12,
-                simulated_seconds=172800,
-                minutes=2880,
-                events=172800,
+                speedup=60,
+                simulated_seconds=864000,
+                minutes=14400,
+                events=864000,
                 digest="c" * 64,
             ),
         )
@@ -362,6 +362,10 @@ class Evidence(unittest.TestCase):
                 {"completed_24h": True},
                 {"observation": {"passed": True}},
                 {"stress": None},
+                {
+                    "stress": record["stress"]
+                    | dict(speedup=12, simulated_seconds=172800, minutes=2880, events=172800)
+                },
                 {"samples_sha256": "not a digest"},
             ):
                 api.return_value = comment | {

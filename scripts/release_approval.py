@@ -52,7 +52,8 @@ def expected_issues(review):
 def require_replay(record):
     """Check the same measured duration and replay totals on the report and owner decision."""
     stress = record.get("stress")
-    totals = {"speedup": 12, "simulated_seconds": 172800, "minutes": 2880, "events": 172800}
+    # Keep the release policy independent of the replay worker's counters.
+    totals = {"speedup": 60, "simulated_seconds": 864000, "minutes": 14400, "events": 864000}
     require(
         "completed_24h" not in record
         and type(record.get("seconds")) in (int, float)
@@ -64,7 +65,7 @@ def require_replay(record):
         and all(type(stress[k]) is int and stress[k] == v for k, v in totals.items())
         and isinstance(stress["digest"], str)
         and DIGEST.fullmatch(stress["digest"]),
-        "expected 4h real observation and 48h accelerated replay",
+        "expected 4h real observation and 10 days of synthetic quotes at 60x",
     )
 
 
