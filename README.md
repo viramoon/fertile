@@ -12,10 +12,10 @@ fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部�
 
 ## 普通服务器快速安装
 
-在 Debian 12 或 Ubuntu 24.04 的 x86_64 systemd 主机上，用已验证的安装器部署一台生产机。
+在 Debian 12 或 Ubuntu 24.04 的 x86_64 systemd 主机上，先按[首次信任和取得单个安装器](deploy/installation.md#首次信任和取得单个安装器)独立核对正式 Release 的 `install.sh`，再部署生产机。
 
 ~~~bash
-sudo ./install.sh production
+sudo bash install.sh production
 ~~~
 
 保存终端仅显示一次的管理密钥。按[同站 HTTPS 设置](ops/host-setup.md#通过同站-https-操作)配置域名、证书和 `WEB_PUBLIC_ORIGIN`，登录后打开「接口设置 → 管理生产机」。在此绑定 Drive、选择行情源、核对许可与缺口或恢复加密快照。8091 只供本机维护。保存配置不会开启委托。
@@ -23,6 +23,8 @@ sudo ./install.sh production
 新课题按[研究任务入口](docs/research-workflow.md#研究任务入口)通过 Drive 投递 `research.v4` 计划。在[研究调度](docs/managed-research.md)预检配置，按[计算准入](docs/research-acceptance.md#v4-列计算准入与复核)分别核对程序、输入、预算、许可和计算回执。`sudo ./install.sh research` 用于维护旧常驻服务，新课题不要执行。
 
 默认只使用受信任的稳定签名包。Git 标签和候选不能作为正式安装包。安装可重复执行，保留配置和进度。见[发布条件、升级与回滚](deploy/installation.md)及[旧实例维护](deploy/research-service.md)。
+
+已登记且支持交接的生产机可从任意目录执行 `sudo fertile upgrade --dry-run` 预检，再用 `sudo fertile upgrade` 仅做安全的热升级。需要整栈停机时会阻断，另行安排[维护窗口或旧入口迁移](deploy/installation.md#已登记实例的操作)。中断后先查 `sudo fertile upgrade-status`，再用 `sudo fertile recover` 恢复原事务。
 
 ## 开发机快速安装
 

@@ -419,21 +419,33 @@ def deploy_control(source, expected=None):
 
 
 def launcher(controller):
-    protected(LAUNCHER.parent)
-    require(not LAUNCHER.is_symlink(), "请检查已有的管理命令符号链接")
+    # Rolling the application back to a pre-handoff receipt must not remove the
+    # only controller capable of recovering the current transaction protocol.
+    if not (controller / "scripts/controller-protocol.json").exists():
+        controller = CONTROL_ROOT
+    write_launcher(LAUNCHER, controller, '"$@"')
+
+
+def recovery_launcher(controller):
+    write_launcher(LAUNCHER.with_name("fertile-recover"), controller, "recover")
+
+
+def write_launcher(path, controller, arguments):
+    protected(path.parent)
+    require(not path.is_symlink(), "请检查已有的管理命令符号链接")
     mark = "# managed by fertile installer v1"
-    if LAUNCHER.exists():
+    if path.exists():
         require(
-            LAUNCHER.is_file()
-            and LAUNCHER.stat().st_uid == 0
-            and mark in LAUNCHER.read_text().splitlines()[:2],
+            path.is_file()
+            and path.stat().st_uid == 0
+            and mark in path.read_text().splitlines()[:2],
             "请先保存并移开其他来源的 /usr/local/bin/fertile",
         )
     content = (
         f"#!/bin/sh\n{mark}\n"
-        f'exec /usr/bin/python3 -I -B {controller}/scripts/fertile_admin.py "$@"\n'
+        f"exec /usr/bin/python3 -I -B {controller}/scripts/fertile_admin.py {arguments}\n"
     )
-    atomic(LAUNCHER, content.encode(), 0o755)
+    atomic(path, content.encode(), 0o755)
 
 
 @contextmanager
@@ -460,6 +472,6 @@ def lock(path, service=False):
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise RuntimeError("已有安装、构建、升级或恢复操作，稍后重试") from error
-        yield
+        yield descriptor
     finally:
         os.close(descriptor)

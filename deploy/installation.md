@@ -1,20 +1,20 @@
 # 单机安装、升级与回滚
 
-适用于普通 systemd 主机。开发机、非 root 研究目录和云盒子继续使用 [dev.sh](../docs/dev-environment.md)、[bootstrap](bootstrap.md) 及原有 [scripts/fertile](../scripts/README.md)。每台机器只安装一个角色，旧实例先读[升级与接管](#升级故障恢复和回滚)。用已验证的安装器在生产机执行下列命令。
+适用于普通 systemd 主机。开发机、非 root 研究目录和云盒子继续使用 [dev.sh](../docs/dev-environment.md)、[bootstrap](bootstrap.md) 及原有 [scripts/fertile](../scripts/README.md)。每台机器只安装一个角色，旧实例先读[升级与接管](#升级故障恢复和回滚)。正式版发布后，先按[首次信任](#首次信任和取得单个安装器)核实独立安装脚本，再在生产机执行安装。未发布时只在隔离机验收。
 
 ~~~bash
-sudo ./install.sh production
+sudo bash install.sh production
 ~~~
 
 **生产机**只部署一台。安装器启用数据库、Web、Finance、配置服务及开机自启。管理密钥只在受信终端初次生成时显示，非交互安装可用 `sudo fertile setup --rotate` 在本机终端重新生成。在已配置域名、证书和 `WEB_PUBLIC_ORIGIN` 的配套版本中，访问统一 HTTPS 入口，登录后从「接口设置」进入[生产机配置](../ops/host-setup.md#通过同站-https-操作)， 连接账户、许可和历史盘，或恢复加密快照。随后在 8090 的「系统运维 → 接口设置」查看进度。无需下载证券目录、购买历史种子或逐个启动进程。网关需要人工确认时按提示完成 2FA。
 
 **旧常驻研究机**的安装命令为 `sudo ./install.sh research`，会启动服务。新课题按[研究任务入口](../docs/research-workflow.md#研究任务入口)核对版本，不安装此角色。安装器校验相同发布凭证，只展开离线运行时和研究依赖。无需 Web、数据库服务、券商和行情密钥。旧实例的 `sudo fertile setup` 用于导入研究专用 Drive 配置和本机已批准的任务目录。缺少其中一项时服务保持等待。每次只执行一项本机获准的任务。见[授权与接收结果](research-service.md)。
 
-两种角色都支持 `sudo fertile status --json`、`sudo fertile doctor`、启停、升级和回滚。同角色重复安装保留配置及进度，角色冲突会拒绝。安装失败先检查网络和磁盘，再用原命令重试。
+两种角色都支持 `sudo fertile status --json`、`sudo fertile doctor`、启停、升级和回滚。同角色重复安装保留配置及进度，角色冲突会拒绝。已登记生产机如需切换版本，请使用 `sudo fertile upgrade`。重装会阻止隐式停机升版。安装失败先检查网络和磁盘，再用原命令重试。
 
 ## 选择生产机访问方式
 
-首次运行 `sudo ./install.sh production` 时，交互终端询问一次，回车选仅本机。下面三个参数互斥，均可跳过询问，适用于签名包和指定提交的源码安装。无人值守及 `--dry-run` 不提问。省略选项时新机仅本机可用，重装或升级保留已有入口。预演只展示计划并做预检，不申请证书。
+首次运行 `sudo ./install.sh production` 时，交互终端询问一次，回车选仅本机。下面三个参数互斥，均可跳过询问，适用于签名包和指定提交的源码安装。指定版本、源码、目录或入口时跳过提问。无人值守及 `--dry-run` 不提问。省略选项时新机仅本机可用，重装或升级保留已有入口。预演只展示计划并做预检，不申请证书。
 
 | 安装命令 | 使用条件和结果 |
 | --- | --- |
@@ -60,32 +60,83 @@ sudo ./install.sh research --dry-run
 
 系统缺少 Python 时仅显示引导提示，正式运行由 apt 补齐 Python 和 HTTPS 证书。已有 Python 时，上述预检只查本机平台、资源、端口和缺失包，此步不查询线上版本，不创建服务或切换指针。要核对线上目标，额外指定 `--version "$TAG"` 或 `--from-source --commit "$(git rev-parse HEAD)"`。预检通过 GitHub API 确认正式资产齐全或源码包含构建清单。在线预检不下载完整制品，安装时须逐项验签。指定离线候选时，预检会在临时目录读取实际文件并校验签名和摘要。升级与回退预检另查当前进程、迁移记录、维护条件及备份空间，回退还要复核旧版身份与迁移兼容性。
 
-### 使用已发布制品
+### 首次信任和取得单个安装器
 
-从同一 Release 取得 `SHA256SUMS`、`SHA256SUMS.sigstore.json` 与 `install.sh`。在受信的验证机使用已校验的 cosign，核对签名绑定的仓库、发布工作流、精确标签及 GitHub 身份签发方。再核对安装器 SHA256。以下是首个签名版发布后才适用的命令，须先设置 `TAG`。
+在非特权终端操作。需要系统信任的 Bash、CA 证书、curl 和 sha256sum。先从独立可信渠道取得所有者已验证的发布标签和安装脚本 SHA-256，例如在受控验证机上由发布管理员核对 Sigstore 工作流身份与签名，再通过已认证的部署清单分发两个值。不能从同一下载地址抄取摘要作为首次信任。缺少独立依据时停止，不授予 root 权限。
+
+在 Bash 中设置 `TAG` 和 `INSTALL_SHA256` 为上述真实值，以下命令只下载一个文件到新目录。网络或校验失败均会停止。最后一行按指定版本安装。若要选择最新稳定版，验证成功后将最后一行改为 `sudo bash install.sh production`。
 
 ~~~bash
-cosign verify-blob --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity "https://github.com/viramoon/fertile/.github/workflows/release.yml@refs/tags/$TAG" \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
-grep -E '^[0-9a-f]{64}  install\.sh$' SHA256SUMS | sha256sum --check --strict -
-chmod 0755 install.sh
-sudo ./install.sh production --version "$TAG"
+(
+  set -eu
+  umask 077
+  [[ ${TAG:?} =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+  [[ ${INSTALL_SHA256:?} =~ ^[0-9a-f]{64}$ ]]
+  dir=$(mktemp -d)
+  cd "$dir"
+  curl --disable -fsSL --proto '=https' --proto-redir '=https' \
+    "https://github.com/viramoon/fertile/releases/download/$TAG/install.sh" -o install.sh
+  printf '%s  install.sh\n' "$INSTALL_SHA256" | sha256sum --check --strict -
+  sudo bash install.sh production --version "$TAG"
+)
 ~~~
+
+### 使用已发布制品
+
+正式安装和升级先核对公开、非预发布的 GitHub Release、精确版本和完整资产。控制器自动获取并按固定摘要校验 cosign，用 `https://token.actions.githubusercontent.com` 和 `https://github.com/viramoon/fertile/.github/workflows/release.yml@refs/tags/$TAG` 验证 `SHA256SUMS.sigstore.json` 对 `SHA256SUMS` 的签名。逐一检查索引中的五份文件，包括发布说明与 Nautilus 源码，校验平台、提交、回放和控制器后才暂存。首台生产机无需另行安装 cosign。
 
 可追加 `--root /srv/fertile-replay`。若省略版本，显式执行安装时只选择 GitHub Latest 稳定发布。安装器在受保护的临时目录使用固定摘要的 cosign 再次验证索引，下载本平台包、清单和控制器并核对摘要。下载失败保留原实例，网络恢复后重跑原命令。没有匹配的签名制品时直接停止，源码模式须明确选择。
 
 验签机需要通过 HTTPS 刷新 Sigstore 的 TUF 信任元数据。必须经过代理时，由管理员为安装进程配置受信的 `HTTPS_PROXY` 与 `NO_PROXY`（或小写变量）。验证器仅继承这些路由设置，使用临时的独立缓存和系统信任库。不要在命令或日志中包含代理凭据。apt 和源码构建所需的网络访问要另外检查。无法刷新时先修复网络，禁止跳过身份、签发方或摘要核验。
 
-### 源码构建
+### 正式离线包
 
-已经发布的新版可用 `sudo ./install.sh --from-source --version "$TAG"`。当前可从已审核且已推送的候选总仓提交进行隔离验收，在对应源码根运行以下命令。
+将同一正式 Release 的七份文件原样放到空目录，包括 `SHA256SUMS`、`SHA256SUMS.sigstore.json`、`manifest.json`、`install.sh`、`RELEASE-NOTES.md`、`nautilus-source.tar.zst` 及 `fertile-$TAG-linux-amd64.tar.zst`。在受信联网机先核对已公开的稳定发布和七份资产。离线机无法在线确认发布是否已撤销。安装器从包名识别版本，要求绝对路径、root 所有且组和其他用户不可写，逐级检查父目录，拒绝链接、混入演练公钥、额外文件和版本冲突。
+
+离线机预装系统依赖，另由管理员在受保护的 `/etc/fertile/` 部署通过 Sigstore TUF 核验且仍有效的 `sigstore-trusted-root.json`，以及 `cosign-linux-amd64`。核对[控制器锁定的版本和摘要](../scripts/release_control.py)。这些信任材料独立于发行目录。离线验签用 `--offline --trusted-root`，不回退到网络或演练密钥。断网安装请选择仅本机入口。自动签发证书、外部数据源及网关下载另需联网。
 
 ~~~bash
-sudo ./install.sh production --from-source --commit "$(git rev-parse HEAD)" --root /var/lib/fertile
+sudo bash install.sh production --package-dir /srv/fertile-release
+sudo fertile upgrade --package-dir /srv/fertile-release
+~~~
+
+### 源码构建
+
+以下各行是独立选项。默认或指定正式标签时，从该正式发布验证控制器及源码提交，核对远端附注标签后按完整 SHA 拉取。显式 SHA 可在首个签名发布前用于隔离验收，须事先审核远端提交。此模式使用独立信任的安装器或已登记的控制器，远端源码中的控制器文件必须和它逐一匹配。控制器发生变化时，先按下文独立批准其摘要，或迁移至匹配的可信控制器。不得从服务账户的构建目录选择 root 入口。
+
+~~~bash
+sudo bash install.sh production --from-source
+sudo bash install.sh production --from-source --version "$TAG"
+sudo bash install.sh production --from-source --commit "$SHA"
 ~~~
 
 安装器在 `/opt/fertile-src/build` 创建临时 checkout，按指定 tag 或 40 位小写提交检出，检查总仓与所有嵌套 gitlink。临时 checkout 用后清理。工具和缓存依锁定输入隔离，编译使用普通账户。只有本机 release 与 ci-pr 的独立回放均通过固定预期、逐项相等且交付清单与 release 摘要相符，才允许切换。历史标签没有格式 2 的控制脚本，不能用它补造新式签名包。
+
+#### 无正式资产时的源码信任
+
+在受信验证机上先独立审核 `viramoon/fertile` 已推送的完整提交及其控制器。以下命令从审核过的 Git 对象生成隔离验收用的单文件安装器，不带工作区改动。仅在完成审核后运行。请在验证机的总仓中设置 `SHA` 为该 40 位提交号。
+
+~~~bash
+(
+  set -euo pipefail
+  [[ ${SHA:?} =~ ^[0-9a-f]{40}$ ]]
+  dir=$(mktemp -d)
+  git archive "$SHA" install.sh scripts deploy | tar -x -C "$dir"
+  cd "$dir"
+  python3 -IB - <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path.cwd() / "scripts"))
+from release_control import controller_id, installer
+print("controller SHA-256", controller_id(Path.cwd()))
+Path("install.sh").write_bytes(installer(Path.cwd()))
+PY
+  sha256sum install.sh
+  printf '已审核的隔离安装器 %s/install.sh\n' "$dir"
+)
+~~~
+
+在独立渠道分发安装器摘要和特定提交的控制器摘要，二者不可混用。新机验证安装器摘要后可直接用 `sudo bash install.sh production --from-source --commit "$SHA"`。已登记实例可在任意目录用 `sudo fertile upgrade --from-source --commit "$SHA"`。与当前受信控制器一致时，无需额外准备。否则由管理员把已批准的控制器摘要单独作为一行写入 `/etc/fertile/source-controllers/$SHA.sha256`，文件与父目录均由 root 所有且组和其他用户不可写。此时程序只从对应提交取得固定文件，核对完整控制器摘要和协议后使用。缺少审批、文件不全、协议不兼容、未能取得已推送的源码或不支持当前清单格式时停止。不得把未经审核的提交号或同源摘要直接作为执行 root 代码的授权。
 
 ### 隔离候选
 
@@ -102,7 +153,7 @@ sudo ./install.sh production --root /var/lib/fertile --version "$VERSION_TAG" --
 
 以下端口、数据库和回放检查仅用于生产机。研究机只需检查 `fertile-research.service`，用 `sudo fertile logs research` 看运行记录。
 
-root 只管理依赖、账户、系统状态、签名验证和 unit。专用无特权用户和同名组 `fertile` 负责编译、解包应用、数据库与业务进程。无需给运行账户 sudo。首次默认 `stable`、`replay`，策略同步关闭。PostgreSQL 走本地 Unix socket，Web、Finance API、collector 默认监听本地 8090、8081、8082。8080 保留。就绪检查核对进程、实际可执行文件、Web 版本与提交、SQLx 迁移历史、数据库、Finance 熔断和新鲜的非空回放行情。受管生产机由服务用户从本机受保护的 `secrets/web.env` 读取当前凭据，直连环回 Web 检查上述详情，不经过代理或重定向。缺少有效凭据时检查失败，不能开放游客接口代替核验。目标 unit 提前 active 时仍会等待，最长约 12 分钟。
+root 只管理依赖、账户、系统状态、签名验证、控制器交接和 unit。专用无特权用户和同名组 `fertile` 负责编译、解包应用、数据库与业务进程。无需给运行账户 sudo。首次默认 `stable`、`replay`，策略同步关闭。PostgreSQL 走本地 Unix socket，Web、Finance API、collector 默认监听本地 8090、8081、8082。8080 保留。就绪检查核对进程、实际可执行文件、Web 版本与提交、SQLx 迁移历史、数据库、Finance 熔断和新鲜的非空回放行情。受管生产机由服务用户从本机受保护的 `secrets/web.env` 读取当前凭据，直连环回 Web 检查上述详情，不经过代理或重定向。缺少有效凭据时检查失败，不能开放游客接口代替核验。目标 unit 提前 active 时仍会等待，最长约 12 分钟。
 
 | 位置 | 用途 |
 | --- | --- |
@@ -139,14 +190,43 @@ sudo fertile restart
 
 受管旧安装按生产机识别。停写并备份后，使用新安装器的 `production` 命令补齐配置页和客户端。已有手动采集进程先沿用原配置，接管同一账本前先停旧写入端。核对本地数据根、许可标识、历史盘和凭据，勿为已有归档新建密钥。升级后检查覆盖区间、采集进度、任务和历史回执。未确认停机对账时不要切换。原非 root 研究节点沿用原运行方式，先备份原私有目录和任务，再核对原授权与运行身份。禁止让两个进程使用同一工作目录。受管研究机升级仅切换程序和匹配的运行版本，保留 worker 下的策略、许可、缓存与进度。
 
+### 已登记实例的操作
+
+在任意目录运行。检查和预演可先执行，升级命令按需选择一个。发布不会主动更新生产机。
+
 ~~~bash
+sudo fertile version
 sudo fertile check-update
-sudo fertile upgrade --dry-run --version "$TAG"
+sudo fertile upgrade --dry-run
+sudo fertile upgrade
+sudo fertile upgrade --hot
+sudo fertile upgrade --maintenance
 sudo fertile upgrade --version "$TAG"
+sudo fertile upgrade --from-source
+sudo fertile upgrade --from-source --commit "$SHA"
+sudo fertile upgrade --package-dir /srv/fertile-release
+sudo fertile upgrade-status
+sudo fertile doctor
+sudo fertile status --json
+~~~
+
+`check-update` 查询线上发布及资产，不下载或验签应用。在线升级预演在临时目录核对签名、清单及控制器，不解包应用，不修改实例。离线预演核对全部文件摘要。源码指定 SHA 时，源码构建和组件差异待验证。根据可用证据查看目标、组件、迁移、磁盘、停服范围、采集和回退条件。执行会重新取证，需固定目标时显式传版本。
+
+默认升级和 `--hot` 均禁止退化为整栈停机。缺少依赖摘要、涉及写入端变更或有迁移时停止，先核对[热升级边界](hot-upgrade.md)。使用 `upgrade-status` 区分 current、下次启动选定版本和实际进程，未确认的版本保持未知。采集水位与缺口只证明核验过的来源和时间段。无法证明连续性时先保护现场。
+
+`--maintenance` 显式允许整栈停机，采集会暂停。先在外部保留经验证的灾备副本。全局操作锁与实例控制锁拒绝并发，签名、摘要、平台、服务身份与 PostgreSQL 迁移校验不通过时不切换。HTTP 写入口暂停后最多等待 90 秒排空排队和执行中的回测。超时恢复入口，不主动重投任务。随后停止整组服务，校验停机后的 `data`、`config`、`secrets` 拷贝并保存在 `backups/upgrade-<id>`，原子更新 current，重装与该提交对应的 unit，启动并验证后才记录成功。快照含机密，须限制访问与保留周期。
+
+### 控制器交接与一次性迁移
+
+已登记但没有交接能力的生产机，先核对现有实例及安装根，使用独立验证的新脚本执行一次迁移。旧事务须先使用原控制器恢复。仅更换管理入口和独立恢复入口，保留旧控制器、应用、配置和业务数据，不重启服务。没有登记记录的 v1.0.0 见[接管流程](#现有-v100-接管)。
+
+~~~bash
+sudo bash install.sh production --migrate-controller --dry-run
+sudo bash install.sh production --migrate-controller
 sudo fertile doctor
 ~~~
 
-`check-update` 只查询，不修改指针。升级由运维显式执行。切换前先在外部保留经验证的灾备副本。全局操作锁与实例控制锁拒绝并发，签名、摘要、平台、服务身份与 PostgreSQL 迁移校验不通过时不切换。HTTP 写入口暂停后最多等待 90 秒排空排队和执行中的回测。超时恢复入口，不主动重投任务。正常路径停止整组服务，校验停机后的 `data`、`config`、`secrets` 拷贝并保存在 `backups/upgrade-<id>`，原子更新 current，重装与该提交对应的 unit，启动并验证后才记录成功。快照含机密，须限制访问与保留周期。
+升级时，原控制器验证目标来源、文件清单、摘要、交接协议和恢复协议，完整暂存后把受保护的 `state/controller-handoff.json` 落盘。原进程通过 `execve` 交给受信目标控制器，保留 PID 和两把锁。新控制器复核登记的根、提交和文件，再制定并执行切换方案。旧控制器按摘要保留在 `/usr/local/lib/fertile/controllers/`。若交接中断，先运行 `sudo fertile upgrade-status`，再运行 `sudo fertile recover`。管理入口损坏时可单独运行 `sudo fertile-recover`。恢复只处理原事务，不会接着发起新升级。若校验仍失败，请保留事务和两个版本，按下文执行隔离恢复。
 
 新版回测工作进程与[备份恢复工具](../ops/backup.md)只按同一提交整包切换。启用前核对实际执行的 `scripts/backup.py` 已在 `writer_locks` 检查 `lease-*.lock` 和 `publishing-*.lock`，确认独立备份任务也已切到同版工具。禁止单换 worker 或用旧工具恢复新队列。降级先关闭接单，用新版本核对队列并排空任务，确认所有工作进程和子进程退出、执行锁已释放，再切回旧整包。停机或对账不完整时保持新工具并暂停降级。本项不需要数据库迁移。
 

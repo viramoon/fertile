@@ -7,7 +7,7 @@ instance=${FERTILE_ROOT:?}
 work=$1
 ref=$2
 [[ $ref =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ || $ref =~ ^[0-9a-f]{40}$ ]] || exit 2
-export GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https
+export GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 checkout=$(mktemp -d "$work/.checkout-XXXXXXXX")
 trap 'rm -rf -- "$checkout"' EXIT
 git -C "$checkout" init --quiet
@@ -35,6 +35,15 @@ if [[ ${3:-} == research ]]; then
   printf '%s\n' "$sha" >"$work/result"
   exit 0
 fi
+# Execute only the trusted controller to compare the clean remote checkout.
+# A service-account build must never select root's new Python entry point.
+python3 -I -B - "$(dirname "$(readlink -f "$0")")" "$4" <<'PYTHON'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from release_control import require_source_controller
+require_source_controller(Path.cwd(), sys.argv[2])
+PYTHON
 git submodule update --init --recursive
 bash scripts/check-submodules.sh
 unset GIT_ALLOW_PROTOCOL

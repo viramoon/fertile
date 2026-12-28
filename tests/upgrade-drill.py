@@ -174,6 +174,63 @@ def check_restored_cluster(host, trx):
     print("PASS isolated pre-migration cluster and retained migrated data", flush=True)
 
 
+def protected_handoff(host, trx, target, args):
+    """Run only on the adopted v1 guest. No operation here may stop even one core service."""
+    import controller_handoff as handoff
+
+    def processes():
+        state = trx.check_running(OLD)["services"]
+        return {name: trx.identity(state[name]["pid"]) for name in trx.CORE}
+
+    initial = processes()
+    history = trx.HISTORY.read_bytes()
+    config = (host.ROOT / "config/runtime.env").read_bytes()
+    receipts = {sha: trx.receipt(sha).read_bytes() for sha in (OLD, target)}
+
+    def unchanged():
+        assert trx.current() == OLD and processes() == initial
+        assert trx.HISTORY.read_bytes() == history
+        assert (host.ROOT / "config/runtime.env").read_bytes() == config
+        assert not trx.PENDING.exists() and not handoff.journal().exists()
+        for sha, receipt in receipts.items():
+            assert trx.receipt(sha).read_bytes() == receipt
+
+    migration = ("bash", DIR / "install.sh", "production", "--migrate-controller")
+    run(*migration, "--dry-run", cwd="/")
+    unchanged()
+    run(*migration, cwd="/")
+    unchanged()
+
+    for mode in ((), ("--hot",)):
+        preview = run(CLI, "upgrade", "--dry-run", *mode, *args, cwd="/",
+                      capture_output=True, text=True)
+        plans = [json.loads(line) for line in preview.stdout.splitlines() if line.startswith("{")]
+        plan, = plans
+        assert plan["mode"] == "hot" and plan["previous"] == OLD and plan["target"] == target
+        assert plan["maintenance_reasons"] and not plan["stop"]
+        unchanged()
+        denied = expect_failure(CLI, "upgrade", *mode, *args)
+        assert "--maintenance" in denied.stderr, denied.stderr
+        unchanged()
+
+    # Persist the real, protected request but end the process boundary before
+    # the new controller has begun switching. Recovery must not initiate it.
+    with (
+        host.lock(host.STATE / "operation.lock"),
+        host.lock(host.ROOT / "run/control.lock", service=True),
+    ):
+        handoff.prepare(target, trx.controller(target), True, False)
+    status = json.loads(run(CLI, "upgrade-status", capture_output=True).stdout)
+    assert status["current"] == OLD and status["controller_handoff"]["target"] == target
+    assert not status["pending"]
+    denied = expect_failure(CLI, "upgrade", "--dry-run", *args)
+    assert "中断事务" in denied.stderr
+    run("/usr/local/bin/fertile-recover", cwd="/")
+    unchanged()
+    check(host, trx, OLD)
+    print("PASS migrated entry, safe default and explicit hot refusal, interrupted controller recovery", flush=True)
+
+
 def failed_migration(host, trx, target):
     # No production DDL is changed. Rehearse the same stopped backup and
     # recovery path using an actual failing multi-step migration on the guest.
@@ -301,6 +358,8 @@ def main():
     run(CLI, "rollback", "--commit", OLD)
     check(host, trx, OLD)
     check_restored_cluster(host, trx)
+    protected_handoff(host, trx, target, args)
+    maintenance = (CLI, "upgrade", "--maintenance", *args)
     # Force the new target alone to fail at start. Automatic recovery must
     # restore the old unit set without resetting or discarding user data.
     folder = Path("/run/systemd/system/fertile.target.d")
@@ -311,7 +370,7 @@ def main():
     )
     run("systemctl", "daemon-reload")
     try:
-        expect_failure(CLI, "upgrade", *args)
+        expect_failure(*maintenance)
     finally:
         failure.unlink()
         run("systemctl", "daemon-reload")
@@ -321,7 +380,7 @@ def main():
     failed_migration(host, trx, target)
     # Kill the real controller at a persisted phase, then repeat the command.
     with subprocess.Popen(
-        [CLI, "upgrade", *args], stdout=subprocess.PIPE, text=True
+        maintenance, stdout=subprocess.PIPE, text=True
     ) as upgrading:
         assert upgrading.stdout is not None
         for line in upgrading.stdout:
@@ -330,16 +389,23 @@ def main():
                 break
         assert upgrading.wait(timeout=30) == -9
     assert trx.PENDING.exists()
-    retried = expect_failure(CLI, "upgrade", *args)
+    interrupted = json.loads((host.STATE / "controller-handoff.json").read_bytes())
+    assert interrupted["target"] == target and interrupted["maintenance"] and not interrupted["hot"]
+    retried = expect_failure(*maintenance)
     assert "已经恢复上一个健康版本" in retried.stderr
     check(host, trx, OLD)
-    run(CLI, "upgrade", *args)
+    run(*maintenance)
     check(host, trx, target)
     reconcile_replay(host, trx, target)
     run(CLI, "rollback", "--version", "v1.0.0")
     check(host, trx, OLD)
     check_restored_cluster(host, trx)
-    run(CLI, "upgrade", *args)
+    run(*maintenance)
+    check(host, trx, target)
+    run(
+        "/usr/bin/python3", "-I", "-B", DRILL / "managed_hot_guest.py",
+        trx.controller(target), root, target,
+    )
     check(host, trx, target)
     print(
         "PASS legacy v1.0.0 migration, health failure, interruption, retry, rollback, preserved data"

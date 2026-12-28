@@ -134,6 +134,7 @@ build_payload() {
       ':!scripts/release_bundle.py' ':!scripts/release_wheels.py' ':!scripts/release_notices.py'
       ':!scripts/validate-candidate.sh' ':!scripts/approved_wheels.py'
       ':!scripts/verify_candidate.py' ':!scripts/rebuild-nautilus.sh' ':!scripts/release_approval.py'
+      ':!scripts/candidate_*.py' ':!scripts/observe_candidate.sh'
       ':!deploy/*.md'
     )
   fi

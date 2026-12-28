@@ -1,6 +1,7 @@
 """Connect the journaled handoff to the installed process manager."""
 
 import argparse
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -557,10 +558,12 @@ def volume_layout(service):
     }
 
 
-def upgrade(args, hook):
-    with hot_upgrade.lock(ctl.ROOT):
+def upgrade(args, hook, *, broker=None):
+    with hot_upgrade.lock(ctl.ROOT) if broker is None else nullcontext():
         hot_upgrade.require_clear(ctl.ROOT)
         base, manager = installed()
+        if broker is not None:
+            manager = broker(base)
         name = args.service
         previous = service_releases.selected(ctl.ROOT, base, name)
         target = service_releases.release_path(ctl.ROOT, args.release)
@@ -636,9 +639,11 @@ def upgrade(args, hook):
             handoff.close_candidate()
 
 
-def reconcile(args, hook):
-    with hot_upgrade.lock(ctl.ROOT):
+def reconcile(args, hook, *, broker=None):
+    with hot_upgrade.lock(ctl.ROOT) if broker is None else nullcontext():
         base, manager = installed(recovery=True)
+        if broker is not None:
+            manager = broker(base)
 
         def verify(step, record):
             result = hook(step, record)

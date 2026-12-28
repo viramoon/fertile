@@ -197,6 +197,55 @@ def settings():
     return config
 
 
+def upgrade_safety():
+    """The replay handoff cannot prove a live provider or broker is quiescent."""
+    cfg = settings()
+    require(
+        cfg.get("FERTILE_ENABLE_RESEARCH_DISPATCHER", "0") == "0"
+        and not any(
+            os.path.lexists(ROOT / name)
+            for name in (
+                "secrets/.setup-rollback",
+                "secrets/ibkr-live-channel.env",
+                "secrets/ibkr-paper-channel.env",
+                "run/ibgateway/process.json",
+                "run/production/radar.sock",
+                "data/research-dispatcher/console-enabled",
+            )
+        ),
+        "检测到交易、采集或研究通道，须先隔离核对，保留原服务",
+    )
+    path = ROOT / "secrets/production.json"
+    if not os.path.lexists(path):
+        return
+    require(
+        path.resolve() == path
+        and path.is_file()
+        and path.stat().st_uid == os.getuid()
+        and path.stat().st_size <= 1024**2,
+        "无法核对生产配置",
+    )
+    policy = json.loads(path.read_bytes())
+    require(
+        isinstance(policy, dict)
+        and policy.get("ib") is False
+        and policy.get("theta") == "off"
+        and not any(
+            policy.get(key)
+            for key in (
+                "databento",
+                "archive_ib",
+                "archive_theta",
+                "macro_source",
+                "drive_colab_enabled",
+                "research_snapshot",
+                "cache",
+            )
+        ),
+        "真实行情、外部存储或调度未完成核对，自动升级已阻断，采集连续性未知",
+    )
+
+
 def platform_env(tools):
     return {
         "PATH": f"{tools}/bin:{tools}/python/bin:{tools}/postgres/bin:/usr/bin:/bin",
@@ -975,6 +1024,8 @@ def web_data(mode, socket=None):
         "SELECT NOT EXISTS (SELECT FROM pg_database WHERE datname NOT IN "
         "('web','postgres','template0','template1'))"
     )
+    if mode == "legacy":
+        query += " AND to_regclass('app.subaccount_execution_audit') IS NULL"
     if mode in ("audit", "macro"):
         query += (
             " AND NOT EXISTS (SELECT FROM app.subaccount_execution_audit)"
@@ -1101,7 +1152,27 @@ def restore_postgres(old, old_digest, transition, current_digest, approved_data,
         verify()
 
 
-def restore(name, expected):
+def check_restore(name, expected, before, layout):
+    """Compare the stopped cluster to a known business baseline prior to rollback."""
+    saved = verify_archive(name, expected)
+    current = ROOT / "data/postgres"
+    require(not (current / "postmaster.pid").exists(), "PostgreSQL must be stopped")
+    if tool_files(current) == tool_files(saved):
+        return
+    blocked = "数据库已改变，保留两版数据，须在隔离目标上恢复并对账"
+    require(before and layout in ("audit", "macro"), blocked)
+    require(cold_web_data(saved, "legacy") == before, blocked)
+    for mode in (layout, "legacy"):
+        try:
+            observed = cold_web_data(current, mode)
+        except (ValueError, subprocess.CalledProcessError):
+            continue
+        require(observed == before, blocked)
+        return
+    raise ValueError(blocked)
+
+
+def restore(name, expected, before=None, layout=""):
     """Only while stopped. Retain every byte of the failed cluster under a separate name."""
     path = snapshot(name)
     kept = path / "failed-data"
@@ -1128,6 +1199,8 @@ def restore(name, expected):
             )
 
         moved = kept.exists()
+        if before is not None and not moved:
+            check_restore(name, expected, before, layout)
         check_old = check_kept if moved else check_current
         verify_history(kept if moved else current)
         if moved and current.exists():
@@ -1189,6 +1262,186 @@ def switch(sha):
         check_release_settings(ROOT, sha)
         link.replace(ACTIVE)
     sync(ROOT)
+
+
+@contextmanager
+def hold_admission():
+    """Hold the real SQLite writer slot from the last idle check through worker handoff."""
+    data = market_data(ROOT, settings())[1]
+    with ExitStack() as guards:
+        replay = data / JOBS
+        require(replay.is_file(), "missing managed worker queue")
+        identities = {}
+        for name in QUEUES:
+            path = data.parent / name
+            pin = identities[path] = queue_identity(path)
+            if pin:
+                require(path.resolve() == path, "unsafe queue path")
+                db = guards.enter_context(
+                    closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=2))
+                )
+                db.execute("BEGIN IMMEDIATE")
+        check = guards.enter_context(guard_queue(data.parent, stopped=False))
+
+        def validate():
+            check()
+            require(
+                all(queue_identity(p) == pin for p, pin in identities.items()),
+                "queue replaced while admissions were paused",
+            )
+            require(
+                queue_empty(data) and queue_empty(data.parent),
+                "queued jobs or leases during handoff",
+            )
+
+        validate()
+        yield validate
+        validate()
+
+
+def released_worker():
+    data = market_data(ROOT, settings())[1]
+    lock = data / JOBS.parent / "worker.lock"
+    require(lock in queue_locks(data.parent, True), "worker lifetime lock unavailable")
+    fd = os.open(lock, os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
+
+
+def owns_lock(pid, path, access):
+    proc = Path("/proc") / str(pid)
+    for fd in (proc / "fd").iterdir():
+        try:
+            if fd.samefile(path):
+                info = (proc / "fdinfo" / fd.name).read_text()
+                if any(
+                    line.startswith("lock:") and "FLOCK" in line and access in line
+                    for line in info.splitlines()
+                ):
+                    return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def replay_writer(pid=None):
+    """Verify state ownership and both persistent writer locks or prove a clean sealed stop."""
+    data = market_data(ROOT, settings())[1]
+    state = data / "finance-state/collector"
+    locks = (data / "catalog/.finance-collector/writer.lock", state / "writer.lock")
+    report = json.loads((state / "status.json").read_bytes())
+    marks = watermarks()
+    require(
+        report["source"] == "replay"
+        and set(marks) == {row["instrument"] for row in report["instruments"]},
+        "collector subscription mismatch",
+    )
+    if pid is None:
+        require(
+            report["state"] == "stopped" and report["buffered"] == 0,
+            "collector did not acknowledge a drained shutdown",
+        )
+        with ExitStack() as guards:
+            for path in (state, *locks):
+                fd = os.open(path, os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK)
+                guards.callback(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        require(
+            report["state"] == "ready" and owns_lock(pid, state, "WRITE"),
+            "collector lost its exclusive state lock",
+        )
+        # /proc/TID/children is optional on kernels without CHECKPOINT_RESTORE.
+        children = []
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdecimal():
+                continue
+            try:
+                fields = (proc / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()
+                if int(fields[1]) == pid:
+                    children.append(int(proc.name))
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+        require(
+            any(all(owns_lock(child, path, "WRITE") for path in locks) for child in children),
+            "no single writer owns both persistent catalog locks",
+        )
+    return marks
+
+
+def watermarks():
+    settings()
+    data = ROOT / "data/replay"
+    state = data / "finance-state/collector"
+    marker = json.loads((state / "catalog.json").read_bytes())
+    require(
+        marker == json.loads((data / "catalog/.finance-collector/source.json").read_bytes())
+        and marker["source"] == "replay"
+        and marker["spec"] == "1-MINUTE-LAST",
+        "replay catalog identity mismatch",
+    )
+    rows = json.loads((state / "watermarks.json").read_bytes())
+    require(
+        isinstance(rows, dict)
+        and rows
+        and len(rows) <= 1000
+        and all(
+            re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", k) and type(v) is int and 0 < v <= time.time_ns()
+            for k, v in rows.items()
+        ),
+        "missing durable replay watermarks",
+    )
+    return rows
+
+
+def catalog_window(start, end):
+    # Only the unprivileged application interpreter can load the installed
+    # Nautilus distribution. Use its normal Parquet reader for each bar type.
+    require(start.keys() == end.keys(), "changed instrument set")
+    code = """
+import json, sys
+from nautilus_trader.persistence.catalog.parquet import ParquetDataCatalog
+catalog = ParquetDataCatalog(sys.argv[1])
+start, end = json.load(sys.stdin)
+counts = {}
+for symbol, first in start.items():
+    last = end[symbol]
+    if not first < last or last-first > 86400*10**9:
+        raise ValueError("invalid replay window")
+    bars = catalog.bars(bar_types=[symbol + "-1-MINUTE-LAST-EXTERNAL"], start=first, end=last)
+    stamps = sorted(b.ts_event for b in bars if first <= b.ts_event <= last)
+    if stamps != list(range(first, last + 1, 60_000_000_000)) or stamps[-1] != last:
+        raise ValueError("missing or duplicate replay bar")
+    counts[symbol] = len(stamps)
+print(json.dumps(counts))
+"""
+    result = subprocess.run(
+        [ACTIVE / "runtime/venv/bin/python", "-I", "-B", "-c", code, ROOT / "data/replay/catalog"],
+        input=json.dumps([start, end]),
+        text=True,
+        check=True,
+        capture_output=True,
+        timeout=50,
+    )
+    return json.loads(result.stdout)
+
+
+def retire_pins(previous, target, *readers):
+    require(ACTIVE.resolve(strict=True) == selected(target), "hot target not installed")
+    selected(previous)
+    path = ROOT / "config/service-releases.json"
+    if not os.path.lexists(path):
+        return
+    require(path.resolve() == path and stat.S_ISREG(path.lstat().st_mode), "invalid pin file")
+    require(
+        json.loads(path.read_bytes())
+        == {"version": 1, "base": previous, "services": dict.fromkeys(readers, target)},
+        "service pins changed during upgrade",
+    )
+    path.unlink()
+    sync(path.parent)
 
 
 def managed_web_status(port):
@@ -1267,6 +1520,19 @@ def main():
             ],
             check=True,
         )
+    elif action == "check-pins":
+        require(
+            not os.path.lexists(ROOT / "config/service-releases.json"),
+            "review existing service pins before a stack handoff",
+        )
+    elif action == "retire-pins":
+        retire_pins(*args)
+    elif action == "watermarks":
+        print(json.dumps(watermarks()))
+    elif action == "catalog-window":
+        print(json.dumps(catalog_window(*map(json.loads, args))))
+    elif action == "upgrade-safety":
+        upgrade_safety()
     elif action == "safety":
         ensure_clear()
     elif action == "drain":
