@@ -655,6 +655,14 @@ def local_environment(service):
     # The temporary listener overlaps the incumbent. Only the final process
     # may own the data directory and subscribe to IBKR / Theta.
     env.pop("FINANCE_MARKET_RADAR_FILE", None)
+    # All producers must contend on the same host directory. A restored
+    # credential file must never redirect, enable or disable admission.
+    env.pop("FINANCE_BACKFILL_HEALTH", None)
+    if (
+        service["env"].get("FINANCE_BACKFILL_HEALTH")
+        and service.get("handoff_name") != "finance-api"
+    ):
+        env["FINANCE_BACKFILL_HEALTH"] = str(ROOT / "run/production/backfill.json")
     radar_file = service["env"].get("FINANCE_MARKET_RADAR_FILE")
     if radar_file and service.get("handoff_name") != "finance-api":
         path = ROOT / "secrets/market-radar.yaml"
@@ -1267,6 +1275,9 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             str(ROOT / "run/research-dispatcher"): "rw",
         }:
             raise ValueError("invalid research dispatcher volumes")
+        env.pop("FINANCE_BACKFILL_HEALTH", None)
+        if (name == "finance-api" and radar == "1") or (name == "finance-options" and options):
+            env["FINANCE_BACKFILL_HEALTH"] = str(ROOT / "run/production/backfill.json")
         env.pop("FINANCE_MARKET_RADAR_FILE", None)
         if name == "finance-api" and radar == "1":
             if not row.get("market_radar_volume"):

@@ -402,6 +402,9 @@ jobs:
           if [[ -f finance/python/fertile_finance/data_layer/databento.py ]]; then
             PYTHONPATH="$PWD/finance/python" "$FERTILE_ROOT/current/runtime/venv/bin/python" -B tests/market_candidate.py
           fi
+          if [[ -f finance/python/fertile_finance/data_layer/backfill.py ]]; then
+            PYTHONPATH="$PWD/finance/python" "$FERTILE_ROOT/current/runtime/venv/bin/python" -B tests/history_candidate.py
+          fi
           if [[ -f finance/python/fertile_finance/runtime/research/data_only.py ]]; then
             PYTHONPATH="$PWD/finance/python:$PWD/finance/tests" "$FERTILE_ROOT/current/runtime/venv/bin/python" -B tests/research_data_only.py
           fi

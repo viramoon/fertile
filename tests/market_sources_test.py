@@ -152,6 +152,135 @@ class Sources(unittest.TestCase):
                         ["EXAMPLE"],
                     )
 
+    def test_history_signal_is_inherited_without_research_or_archiving(self):
+        import production_backfill as health
+        from production_service import Production
+
+        self.accounts()
+        self.policy(ib=True, indexes=["SPX"], theta="pro")
+        release = self.root / "candidate"
+        module = release / "finance/python/fertile_finance/data_layer/backfill.py"
+        module.parent.mkdir(parents=True)
+        module.touch()
+        self.app.strategy.release = release
+        owner = Production(self.app)
+        self.addCleanup(owner.close)
+        self.assertTrue(owner.unified)
+        private = policy.materialize(self.cfg, policy.current(self.cfg))
+        cache = policy.cache_directory(self.cfg, policy.current(self.cfg))
+        owner.jobs["terminal"] = base.service.Job("terminal")
+        owner.gateway_status = "running"
+        owner.gateway_observed = base.service.time.monotonic()
+        (owner.ledger / "minutes-v1.sqlite").touch()
+        (owner.ledger / "tape-v1.sqlite").touch()
+        with (
+            patch.object(owner, "job", return_value="running") as job,
+            patch.object(owner, "done", return_value=True),
+            patch("production_service.listening", return_value=True),
+            patch.object(Path, "is_socket", return_value=True),
+            patch.object(health, "option_pressure", return_value=(True, False)) as pressure,
+            patch.object(owner.backfill, "sample") as sample,
+            patch.object(owner, "research", return_value="disabled"),
+        ):
+            for enabled in (False, True):
+                cfg = dict(policy.current(self.cfg), drive_colab_enabled=enabled)
+                owner.schedule(cfg, private, cache)
+                calls = {call.args[0]: call for call in job.call_args_list}
+                for name in ("radar", "options", "snapshots"):
+                    self.assertEqual(
+                        calls[name].kwargs["env"]["FINANCE_BACKFILL_HEALTH"], str(owner.backfill.path)
+                    )
+                self.assertEqual(sample.call_args.kwargs, dict(
+                    ibkr=True, theta=True, databento=False, realtime=True
+                ))
+            pressure.return_value = (True, True)
+            owner.schedule(cfg, private, cache)
+            self.assertFalse(sample.call_args.kwargs["realtime"])
+            pressure.return_value = (False, False)
+            owner.schedule(cfg, private, cache)
+            self.assertFalse(sample.call_args.kwargs["theta"])
+            self.assertTrue(sample.call_args.kwargs["ibkr"])
+            self.assertTrue(sample.call_args.kwargs["realtime"])
+
+    def test_equity_only_worker_receives_shared_path_and_closed_status(self):
+        import production_backfill as health
+
+        self.remote()
+        self.invoke("databento", value="synthetic-private")
+        self.policy(**GRANT, eq_start="2025-01-01", eq_unmetered=True)
+        cfg = policy.current(self.cfg)
+        owner = self.owner
+        owner.unified = True
+        private = policy.materialize(self.cfg, cfg)
+        cache = policy.cache_directory(self.cfg, cfg)
+        metrics = dict(cpu_bps=2000, load_bps=1000, memory=2**32, swap=0, disk=2**32,
+                       cache_disk=2**32, io_ms=1, clock_error=0)
+        with (
+            patch("production_market.supported", return_value=True),
+            patch.object(owner, "job", return_value="running") as job,
+            patch.object(owner, "done", return_value=True),
+            patch.object(health, "cpu_ticks", side_effect=[(0,)*8, (1,)*8]),
+            patch.object(health, "measure", return_value=metrics),
+        ):
+            owner.schedule(cfg, private, cache)
+            self.assertFalse(owner.backfill.path.exists())
+            owner.backfill.next = 0
+            owner.schedule(cfg, private, cache)
+        calls = {call.args[0]: call for call in job.call_args_list}
+        env = calls["equities"].kwargs["env"]
+        self.assertEqual(env["FINANCE_BACKFILL_HEALTH"], str(owner.backfill.path))
+        self.assertNotIn("IB_ALLOWED_ACCOUNT", env)
+        self.assertNotIn("drive-colab", calls)
+        sample = json.loads(read(owner.backfill.path))
+        self.assertEqual(sample["schema"], "production-backfill.v2")
+        self.assertTrue(sample["databento_ready"] and sample["realtime_ready"])
+        self.assertFalse(sample["theta_ready"] or sample["ibkr_ready"])
+        stamp = sample["observed"]
+        receipt = owner.run / "history-slot/databento.json"
+        write(receipt, policy.encode(dict(
+            completed=7, last_success=stamp, observed=stamp, retry_at=0,
+            reason="payment_required", provider_error="must-not-be-displayed",
+        )))
+        details = self.app.status()["production"]["history"]
+        self.assertEqual(details["databento"], dict(
+            reason="payment_required", completed=7, last_success=stamp, pending=None
+        ))
+        self.assertNotIn("must-not-be-displayed", str(details))
+        self.assertNotIn("synthetic-private", str(details))
+        wait = receipt.with_name("fred.waiting")
+        write(wait, policy.encode({"observed": stamp}))
+        self.assertEqual(self.app.status()["production"]["history"]["fred"]["reason"], "busy")
+        write(wait, policy.encode({"observed": stamp - 11}))
+        self.assertNotIn("fred", self.app.status()["production"]["history"])
+        write(owner.backfill.path, policy.encode(dict(sample, realtime_ready=1)))
+        self.assertEqual(self.app.status()["production"]["history"]["databento"]["reason"], "missing")
+
+    def test_only_live_work_and_fresh_writer_signal_count_towards_pressure(self):
+        import production_backfill as health
+        import time
+
+        path = self.owner.ledger / "options-v1.sqlite"
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("""
+                CREATE TABLE option_health(id, updated_ns, pending);
+                CREATE TABLE work(kind,state,next_ns);
+                CREATE TABLE terminal_pause(id,until_ns);
+            """)
+            db.execute("INSERT INTO option_health VALUES(1,?,0)", (time.time_ns(),))
+            db.executemany("INSERT INTO work VALUES(?, 'waiting', 0)", [("oi",)] * 51)
+            db.commit()
+            self.assertEqual(health.option_pressure(self.owner.ledger), (True, False))
+            db.execute("UPDATE work SET kind='ohlc_live'")
+            db.commit()
+            self.assertEqual(health.option_pressure(self.owner.ledger), (True, True))
+            db.execute("INSERT INTO terminal_pause VALUES(1,?)", (time.time_ns() + 60_000_000_000,))
+            db.commit()
+            self.assertEqual(health.option_pressure(self.owner.ledger), (False, False))
+            db.execute("DELETE FROM terminal_pause")
+            db.execute("UPDATE option_health SET updated_ns=0")
+            db.commit()
+            self.assertEqual(health.option_pressure(self.owner.ledger), (False, False))
+
     def test_unsupported_reference_version_cannot_trigger_gateway_login(self):
         self.accounts()
         self.policy(ib=True, indexes=["SPX"], references_only=True)

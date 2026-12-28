@@ -36,7 +36,8 @@
 | `web-notifier`、外部日历，需配置 | 通知开关默认关，独立 SMTP 配置消费 PostgreSQL outbox。日历只在 Web 明确配置三项后抓取，以管理员路由读滚动缓存 | `tests/t3c_integration.py`、[日历](configuration.md#外部日历)。查出站限制和预算，演练用替身 |
 | `healthwatch`、`diagnostics`，按环境配置 | `healthwatch.py`、`http_deadline.py`、`http_origin.py` 执行有时限的本机和外部探测。`diagnostics.py`、`diagnostic_events.py`、`diagnostic_archive.py` 管理 `D/private-diagnostics` 与独立加密归档 | `tests/healthwatch_test.py`、`tests/diagnostics_test.py`、[诊断手册](../ops/accounts-diagnostics.md)。探测未运行与实际失败要区分 |
 | 旧实例的研究四角色与 24h 节点 | `research_service.py` 独立控制有限步循环，默认关闭，不属于主生产启动目标，受管节点由 `fertile-research.service` 与 `node_worker.py` 运行，支持 `--grant-policy` / `--revoke-policy`（`study-policy-grant.v1`）一次性策略自动授权及 `gpu_capabilities` / `node_selfcheck` 能力自检，兼容逐请求 `study-grant.v2`。读写权限见[角色表](research-operations.md#角色和隔离) | `tests/node_install_test.py`、`tests/research_service_test.py`、`tests/research_service_acceptance.py`。状态根和最终揭示账本需单独冷备 |
-| 旧 `colab-task.v1`，主机可配置 | `production_policy.py` 隔离三个 Drive 目录。`production_backfill.py` 采样到 `R/run/production/backfill.json`。`production_service.py` 管理单个 `production_jobs.py drive-colab` 子进程。Finance 负责账本、分源补数、云端核验与会话回收 | `tests/production_test.py`、`tests/host_setup_test.py`。默认关闭。发布缺少协调入口时 `research` 显示 `waiting`。不向生产状态文件增加组件、任务或路径 |
+| [后台历史请求](../ops/market-sources.md#历史调度与等待原因) | `production_service.py` 和 `production_backfill.py` 在生产监管循环中采样，`production_market.py`、`production_macro.py` 和 `supervision.py` 传递同一私有信号 | `tests/market_sources_test.py`、`tests/production_test.py`、`tests/macro_schedule_test.py` 和两仓联测 `tests/history_candidate.py` |
+| 旧 `colab-task.v1`，主机可配置 | `production_policy.py` 隔离三个 Drive 目录。`production_service.py` 管理单个 `production_jobs.py drive-colab` 子进程。Finance 负责账本、分源补数、云端核验与会话回收 | `tests/production_test.py`、`tests/host_setup_test.py`。默认关闭。发布缺少协调入口时 `research` 显示 `waiting`。不向生产状态文件增加组件、任务或路径 |
 
 ## 总仓代码定位
 

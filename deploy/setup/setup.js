@@ -146,11 +146,29 @@ async function webLogout() {
     signOutState(attempt,"closed",true);
   } catch { signOutState(attempt,"failed",true); }
 }
+function renderHistory(history) {
+  const labels={ibkr:"IBKR",thetadata:"ThetaData",databento:"Databento",hyperliquid:"Hyperliquid",binance:"Binance"};
+  const reasons={ready:"可调度",unconfigured:"未配置",version:"版本未支持",scope_changed:"名录超出范围",
+    stale:"健康信号过期",missing:"等待有效健康信号",overloaded:"主机繁忙或时钟异常",realtime:"实时采集优先",
+    rate_limited:"来源限流，等待重试",unavailable:"来源暂不可用",not_entitled:"未获授权",
+    busy:"等待其他历史批次完成",unreported:"尚未发布或暂无记录",split_required:"等待拆分区间",
+    payment_required:"报价非零，已停止下载"};
+  $("historyStatus").hidden=!history;
+  $("historySources").replaceChildren(...Object.entries(history||{}).map(([source,item])=>{
+    const li=document.createElement("li");
+    const when=item.last_success;
+    const last=when?new Date(typeof when==="number"?when*1000:when).toLocaleString("zh-CN"):"暂无记录";
+    li.textContent=[labels[source]||source.toUpperCase(),reasons[item.reason]||"待核对",
+      "已完成 "+item.completed,...(item.pending==null?[]:["待处理 "+item.pending]),"最近成功 "+last].join(" · ");
+    return li;
+  }));
+}
 function renderCollection(s) {
   const cfg=s.production;
   $("collectionTab").hidden=!cfg;
   $("eqConnection").hidden=!cfg;
   if(!cfg) return;
+  renderHistory(cfg.history);
   const today=new Intl.DateTimeFormat("sv-SE",{timeZone:"America/New_York"}).format(new Date());
   for(const input of $("marketQuery").querySelectorAll('input[type=date]')) if(!input.value) input.value=today;
   text("eqKey",s.databento?"凭据已保存":"未配置");

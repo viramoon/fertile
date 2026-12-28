@@ -206,6 +206,8 @@ def schedule(owner, cfg, private):
             )
             if key in owner.env
         }
+        if owner.unified:
+            env["FINANCE_BACKFILL_HEALTH"] = str(owner.backfill.path)
         return owner.job(
             "equities",
             [

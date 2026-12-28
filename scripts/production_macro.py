@@ -206,6 +206,7 @@ def _execute(
         return "waiting"
     if attempts >= limit:
         return "limited"
+    count = 0
     if quota is not None:
         previous = decode(read(quota)) if quota.exists() else {}
         count = previous.get("attempts", 0) if previous.get("day") == day else 0
@@ -228,7 +229,15 @@ def _execute(
         started = monotonic()
         result = run(args, env)
         status = result["status"]
-        if web:
+        if not web and not resuming and status == "deferred":
+            # A later page can be vetoed after the first used an attempt.
+            # Refund only an explicit admission refusal before any I/O.
+            if result.get("sent") is False:
+                if quota is not None:
+                    write(quota, encode({"day": day, "attempts": count}))
+                state.update(attempts=attempts, next=stamp)
+            ok = False
+        elif web:
             check(status in TERMINAL | {"busy", "failed"})
             ok = status in TERMINAL
         elif resuming:
@@ -404,6 +413,7 @@ def dispatch(root, release, name, *, now, run=_invoke, session=None):
         ):
             check(type(rule[field]) is int and lo <= rule[field] <= hi)
         env["FINANCE_PYTHON"] = sys.executable
+        env["FINANCE_BACKFILL_HEALTH"] = str(root / "run/production/backfill.json")
         config = private / f"macro-{name}.json"
         settings = private / f"feed-{name}.json"
         base = release / "finance/scripts"

@@ -708,10 +708,84 @@ class Production(unittest.TestCase):
             sample()
             self.assertFalse(path.exists())
 
-    def test_coordinator_capability_health_and_failure_do_not_interrupt_collection(self):
+    def test_research_switch_never_restarts_unified_market_owners(self):
         self.accounts()
         self.remote()
-        owner = self.owner
+        release = self.root / "candidate"
+        signal = release / "finance/python/fertile_finance/data_layer/backfill.py"
+        signal.parent.mkdir(parents=True)
+        signal.touch()
+        self.app.strategy.release = release
+        owner = service.Production(self.app)
+        self.addCleanup(owner.close)
+        self.assertTrue(owner.unified)
+        # Begin with recovered ledgers. Cold archive recovery separately
+        # stops radar before acquiring the directory lock.
+        with sqlite3.connect(owner.ledger / "minutes-v1.sqlite") as db:
+            db.executescript("""
+                CREATE TABLE handoff(id INTEGER, ib_license TEXT);
+                CREATE TABLE listings(until_day);
+                CREATE TABLE jobs(day,state,source,actual,archive);
+            """)
+            db.execute("INSERT INTO handoff VALUES(?, ?)", (1, policy.DEFAULT["ib_license"]))
+        self.enterContext(patch("production_service.signal_group"))
+
+        def launch(*args, **kwargs):
+            process = Mock(options=kwargs)
+            process.poll.return_value = None
+            return process
+
+        with (
+            patch.object(owner, "done", return_value=True),
+            patch("production_service.listening", return_value=False) as listening,
+            patch("production_service.subprocess.Popen", side_effect=launch),
+            patch.object(owner.backfill, "sample") as sample,
+            patch.object(owner.backfill, "reset") as reset,
+            patch("production_service.has_coordinator", return_value=False),
+        ):
+            owner.tick()
+            listening.return_value = True
+            owner.tick()
+            reset.assert_called_once()
+            running = {name: owner.jobs[name].process for name in ("radar", "options", "terminal")}
+            for enabled in (True, False):
+                self.update(**(RESEARCH if enabled else policy.RESEARCH))
+                owner.tick()
+                self.assertEqual(owner.cfg["drive_colab_enabled"], enabled)
+                for name, child in running.items():
+                    self.assertIsNotNone(child)
+                    self.assertIs(child, owner.jobs[name].process)
+            self.assertEqual(sample.call_count, 4)
+            reset.assert_called_once()
+
+    def test_manual_owner_only_runs_the_unified_sampler(self):
+        module = self.root / "candidate/finance/python/fertile_finance/data_layer/backfill.py"
+        module.parent.mkdir(parents=True)
+        module.touch()
+        self.app.strategy.release = self.root / "candidate"
+        with patch.dict(self.app.strategy.settings, {"FERTILE_ENABLE_MARKET_RADAR": "1"}):
+            manual = service.Production(self.app)
+            self.addCleanup(manual.close)
+            self.assertTrue(manual.summary()["manual"])
+            with (
+                patch.object(manual.thread, "start") as start,
+                patch.object(manual.backfill, "sample", side_effect=lambda *a, **kw: manual.shutdown.set()) as sample,
+                patch.object(manual, "job") as job,
+            ):
+                manual.start()
+                start.assert_called_once()
+                manual.loop()
+                sample.assert_called_once()
+                job.assert_not_called()
+
+    def test_coordinator_capability_health_and_failure_do_not_interrupt_collection(self):
+        # Exercise the closed v1 contract even after the next version bump.
+        self.app.strategy.release = self.root / "legacy-release"
+        self.accounts()
+        self.remote()
+        owner = service.Production(self.app)
+        self.addCleanup(owner.close)
+        self.assertFalse(owner.unified)
         spawned = []
 
         def spawn(argv, **kwargs):
@@ -1360,6 +1434,7 @@ def main(argv):
         self.assertIn("options", observe(self.owner.ledger, cache, 32)[1])
 
     def test_manual_writers_keep_the_original_market_owner(self):
+        self.app.strategy.release = self.root / "legacy-release"
         self.accounts()
         self.policy(ib=True, theta="standard")
         for flag in ("FERTILE_ENABLE_MARKET_RADAR", "FERTILE_ENABLE_OPTION_HISTORY"):

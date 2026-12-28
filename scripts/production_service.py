@@ -13,6 +13,7 @@ import time
 from host_config import Refused, check, decode, private_dir, read, write
 from host_drive import folder_id
 from ibkr_config import load_ibkr
+import production_backfill as health
 from production_backfill import Backfill, LIFETIME
 from production_jobs import colab_environment, has_coordinator
 import production_market as market
@@ -105,6 +106,7 @@ class Production:
         self.ledger = private_dir(self.data / "market-radar")
         self.run = private_dir(self.root / "run/production")
         self.backfill = Backfill(self.run)
+        self.unified = health.supported(self.release)
         self.research_pending = True
         self.research_invalid = False
         self.research_stopping = False
@@ -144,6 +146,7 @@ class Production:
         self.dirty = threading.Event()
         self.thread = threading.Thread(target=self.loop, name="production", daemon=True)
         self.generation = None
+        self.cfg: dict = {}
         self.last_radar = None
         self.source_states = {}
         self.market_day = None
@@ -153,6 +156,8 @@ class Production:
 
     def summary(self):
         if self.manual:
+            if self.unified:
+                return {"manual": True, "history": self.history_status()}
             return {"manual": True}
         try:
             result: dict = policy.summary(self.config)
@@ -161,6 +166,8 @@ class Production:
 
                 result["data_only_status"] = summary(self.run)
             result["source_states"] = dict(self.source_states)
+            if self.unified:
+                result["history"] = self.history_status()
             if not self.config.production.exists():
                 for key, value in self.existing_licenses():
                     result[key] = value
@@ -184,6 +191,9 @@ class Production:
             return result
         except Exception:
             return {"invalid": True}
+
+    def history_status(self):
+        return health.status(self.run, self.detail, self.source_states)
 
     def supports_references(self, cfg):
         # The three-source package introduced this adapter together with the
@@ -253,7 +263,7 @@ class Production:
             check(folder_id(raw) not in excluded, "drive_folder")
 
     def start(self):
-        if not self.manual:
+        if not self.manual or self.unified:
             self.thread.start()
 
     def request_shutdown(self):
@@ -356,7 +366,11 @@ class Production:
             # Keep ownership on an inconclusive stop. Retry that stop before
             # replacing its private inputs or launching another coordinator.
             self.research_stopping = "drive-colab" in self.jobs
-            if self.research_stopping:
+            if (
+                self.research_stopping
+                and not self.unified
+                and not self.cfg.get("data_only_enabled")
+            ):
                 self.backfill.reset()
 
     def job(self, name, argv, interval=None, **kwargs):
@@ -391,7 +405,7 @@ class Production:
 
     def market_environment(self, cfg):
         env = self.env.copy()
-        if cfg["drive_colab_enabled"]:
+        if self.unified or cfg["drive_colab_enabled"]:
             env["FINANCE_BACKFILL_HEALTH"] = str(self.backfill.path)
         return env
 
@@ -429,25 +443,6 @@ class Production:
             return "starting"
         return state
 
-    def sample_backfill(self, cfg, cache, states):
-        self.backfill.sample(
-            self.ledger,
-            cache,
-            ibkr=(
-                cfg["archive_ib"]
-                and states["ibkr"] == states["gateway"] == "running"
-                and 0 <= time.monotonic() - self.gateway_observed < LIFETIME
-                and "ibkr" not in self.errors
-            ),
-            theta=(
-                cfg["archive_theta"]
-                # The history client uses Terminal HTTP. A Pro stream or
-                # shared radar restart must not gate independent history.
-                and states["terminal"] == states["options"] == "running"
-                and "options" not in self.errors
-            ),
-        )
-
     def research(self, cfg, cache, jobs, states):
         # This optional integration has its own failure boundary. A missing
         # release capability, CLI or private file must not stop market writers.
@@ -461,8 +456,6 @@ class Production:
                 return "attention"
             if not cfg["drive_colab_enabled"]:
                 return "disabled"
-            if not cfg.get("data_only_enabled"):
-                self.sample_backfill(cfg, cache, states)
             if not has_coordinator(self.release):
                 return "waiting"
             try:
@@ -480,9 +473,37 @@ class Production:
         except Exception:
             self.required.discard("drive-colab")
             self.research_pending = True
-            if not cfg.get("data_only_enabled"):
+            if not self.unified and not cfg.get("data_only_enabled"):
                 self.backfill.reset()
             return "attention"
+
+    def sample_history(self, cfg, cache, states, equities):
+        # Older releases only consume v1 for Drive and pure data requests.
+        if not self.unified and not (cfg["drive_colab_enabled"] or cfg.get("data_only_enabled")):
+            return
+        ib = (
+            (self.unified or cfg["archive_ib"])
+            and states["ibkr"] == states["gateway"] == "running"
+            and 0 <= time.monotonic() - self.gateway_observed < LIFETIME
+            and "ibkr" not in self.errors
+        )
+        theta = (
+            (self.unified or cfg["archive_theta"])
+            and states["terminal"] == states["options"] == "running"
+            and "options" not in self.errors
+        )
+        if not self.unified:
+            self.backfill.sample(self.ledger, cache, ibkr=ib, theta=theta)
+            return
+        current, backlog = health.option_pressure(self.ledger) if theta else (False, False)
+        self.backfill.sample(
+            self.ledger,
+            cache,
+            ibkr=ib,
+            theta=theta and current,
+            databento=equities == "running",
+            realtime=not (backlog or self.app.strategy.failure),
+        )
 
     def schedule(self, cfg, private, cache):
         states = {}
@@ -726,7 +747,11 @@ class Production:
                 env=self.market_environment(cfg),
             )
             if (self.ledger / "tape-v1.sqlite").exists() and cfg["theta"] == "pro":
-                result = self.job("snapshots", [*ingest, "snapshots", "--follow"])
+                result = self.job(
+                    "snapshots",
+                    [*ingest, "snapshots", "--follow"],
+                    env=self.market_environment(cfg),
+                )
                 if result == "retrying":
                     states["options"] = result
         for key in self.errors:
@@ -738,9 +763,7 @@ class Production:
             "theta": states["theta"],
             "databento": equities,
         }
-        if cfg.get("data_only_enabled"):
-            # No hosted account, controller or notebook is required to promote a gap.
-            self.sample_backfill(cfg, cache, states)
+        self.sample_history(cfg, cache, states, equities)
         states["research"] = self.research(cfg, cache, jobs, states)
         return states
 
@@ -764,7 +787,6 @@ class Production:
             except ValueError:
                 (self.private / "equities.json").unlink(missing_ok=True)
         if dirty or self.generation != generation:
-            self.backfill.reset()
             self.research_pending = True
             try:
                 cfg = policy.current(self.config)
@@ -780,9 +802,14 @@ class Production:
                 and all(self.generation[k] == generation[k] for k in ("ibkr", "theta", "databento"))
                 and {**self.cfg, **policy.RESEARCH} == {**cfg, **policy.RESEARCH}
             )
+            if not research_only or not self.unified:
+                self.backfill.reset()
             if research_only:
                 self.stop("drive-colab")
-                if self.cfg["drive_colab_enabled"] != cfg["drive_colab_enabled"]:
+                if (
+                    not self.unified
+                    and self.cfg["drive_colab_enabled"] != cfg["drive_colab_enabled"]
+                ):
                     # Only these two processes inherit the opt-in health path.
                     self.stop("radar", "options")
             else:
@@ -857,10 +884,27 @@ class Production:
             ),
         )
 
+    def manual_sample(self):
+        # The standalone writers own their connections and check the actual
+        # grants, pacing and live lane locally. Never launch duplicate owners.
+        current, backlog = health.option_pressure(self.ledger)
+        self.backfill.sample(
+            self.ledger,
+            self.root / "cache",
+            ibkr=self.app.strategy.settings.get("FERTILE_ENABLE_MARKET_RADAR") == "1",
+            theta=current,
+            databento=True,
+            realtime=not (backlog or self.app.strategy.failure),
+        )
+
     def loop(self):
         try:
             while not self.shutdown.is_set():
                 try:
+                    if self.manual:
+                        self.manual_sample()
+                        self.shutdown.wait(health.INTERVAL)
+                        continue
                     self.tick()
                 except Exception:
                     self.backfill.reset()
@@ -874,4 +918,5 @@ class Production:
             self.backfill.reset()
             self.stop(*self.jobs)
             self.gateway_installed = False
-            (self.run / "status.json").unlink(missing_ok=True)
+            if not self.manual:
+                (self.run / "status.json").unlink(missing_ok=True)
