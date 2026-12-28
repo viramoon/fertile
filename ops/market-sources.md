@@ -17,4 +17,6 @@
 
 ## 离线验证
 
+在支持定月合约的配套版本中，持有者可在生产状态的 IBKR 缺口样例核对 `6E-YYYYMMDD`。按实际到期日与静态清单核对，不能用合约月份代替日期。样例最多展示 16 项，未列出的合约仍需按日检查。运行 `python -I -B tests/ib_reference_test.py` 可用本地合成账本验证日期筛选和来源隔离。
+
 运行 `python -I -B tests/market_sources_test.py` 核对零到三个行情源的八种组合及缺口。使用含三源支持的 Finance 环境运行 `PYTHONPATH=finance/python python -B tests/market_candidate.py`。该测试使用合成的 210 根分钟线和两个本地副本，验证开发与留出目录隔离和重复发布，不访问券商、Drive 或任何收费市场接口。

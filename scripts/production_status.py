@@ -10,7 +10,8 @@ import sqlite3
 import stat
 import time
 
-from host_config import check, decode, read
+from host_config import Refused, check, decode, read
+from production_references import expiration
 
 MIB = 1024**2
 MIN_EPOCH_S = 946_684_800
@@ -60,7 +61,14 @@ def valid_cause_slug(slug: str) -> bool:
     )
 
 
-def valid_gap_symbol(symbol: str) -> bool:
+def valid_gap_symbol(symbol: str, *, ibkr: bool = False) -> bool:
+    # The sole numeric-leading reference root is the dated CME euro future.
+    if ibkr and symbol.startswith("6E-"):
+        try:
+            expiration(symbol)
+        except Refused:
+            return False
+        return True
     if (
         not (1 <= len(symbol) <= 24)
         or not (symbol[0].isascii() and symbol[0].isupper())
@@ -220,7 +228,7 @@ def _enrich_ledger_coverage(product: str, path: Path, row: dict, now_s: float) -
                 f"SELECT DISTINCT {sym_col} FROM {table}{gap_where} ORDER BY {sym_col} ASC LIMIT 32"
             ).fetchall():
                 sym = str(raw_sym).strip().upper()
-                if valid_gap_symbol(sym) and sym not in seen:
+                if valid_gap_symbol(sym, ibkr=product == "ibkr") and sym not in seen:
                     seen.add(sym)
                     samples.append(sym)
                 if len(samples) >= 16:

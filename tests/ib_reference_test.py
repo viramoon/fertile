@@ -11,12 +11,51 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import production_policy as policy
 import production_references as refs
+import production_status as status
 from host_config import Refused
 
 
 class ReferenceTest(unittest.TestCase):
     def cfg(self, **settings):
         return {**policy.DEFAULT, "key": "", "password": "", "ib": True, **settings}
+
+    def test_status_preserves_dated_euro_contract_gaps_only_on_the_ib_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "minutes-v1.sqlite"
+            db = sqlite3.connect(path)
+            try:
+                db.execute(
+                    "CREATE TABLE jobs(day, symbol, source, state, actual, archive)"
+                )
+                db.executemany(
+                    "INSERT INTO jobs VALUES ('2026-12-15', ?, 'ibkr', 'retry', 0, NULL)",
+                    [
+                        (s,)
+                        for s in (
+                            "6E-20270315",
+                            "6E-20270229",
+                            "6E-202703",
+                            "6E-20270315.",
+                            "6A-20270315",
+                            "DU123456",
+                            "U765432",
+                            "TICK-NASD",
+                        )
+                    ],
+                )
+                db.execute("CREATE TABLE work(day, root, state)")
+                db.execute(
+                    "INSERT INTO work VALUES ('2026-12-15', '6E-20270315', 'retry')"
+                )
+                db.commit()
+            finally:
+                db.close()
+            ib = status.coverage("ibkr", path, status.IB)
+            self.assertEqual(ib["sample_gap_symbols"], ["6E-20270315", "TICK-NASD"])
+            self.assertEqual(ib["gaps"], 8)
+            self.assertNotIn(
+                "sample_gap_symbols", status.coverage("theta", path, status.OPTIONS)
+            )
 
     def test_old_host_cannot_start_an_unsupported_reference_gateway(self):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
