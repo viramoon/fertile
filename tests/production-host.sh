@@ -11,7 +11,10 @@ case $host in
 esac
 case $mode in
   source) network=bridge; cases=(source) ;;
-  offline) network=none; cases=(fresh legacy research production) ;;
+  offline) network=none; cases=(fresh legacy research production); payload=$RUNNER_TEMP/output/candidate ;;
+  observe)
+    [[ $host == debian && ${RUNNER_ENVIRONMENT:-} == self-hosted && $# == 4 ]]
+    network=none; cases=(observe); payload=$3 ;;
   *) exit 2 ;;
 esac
 [[ $GITHUB_SHA =~ ^[a-f0-9]{40}$ ]]
@@ -21,6 +24,7 @@ cleanup() {
   if [[ -n ${guest:-} ]]; then docker rm -f "$guest" >/dev/null; fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM
 wait_manager() {
   for _ in {1..45}; do
     if docker exec "$guest" systemctl is-active --quiet multi-user.target; then return; fi
@@ -42,8 +46,11 @@ for test in "${cases[@]}"; do
   docker cp tests/production_research.py "$guest:/opt/drill/production_research.py"
   docker cp tests/historical_studies.py "$guest:/opt/drill/historical_studies.py"
   docker exec "$guest" chmod 0644 /opt/drill/production_research.py /opt/drill/historical_studies.py
-  if [[ $mode == offline ]]; then
-    docker cp "$RUNNER_TEMP/output/candidate" "$guest:/opt/drill/candidate"
+  if [[ $mode != source ]]; then
+    docker cp "$payload" "$guest:/opt/drill/candidate"
+    if [[ $test == production ]]; then
+      docker cp tests/production_access.py "$guest:/opt/drill/production_access.py"
+    fi
     if [[ $test == fresh ]]; then
       for file in production-timer.sh production_timer.py research_test_remote.py; do
         docker cp "tests/$file" "$guest:/opt/drill/$file"
@@ -66,6 +73,16 @@ with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tar:
 PY
   fi
   docker exec "$guest" bash /opt/drill/guest.sh "$test" "$GITHUB_SHA"
+  if [[ $test == observe ]]; then
+    for file in samples.jsonl summary.json; do
+      # Copy only the two expected small regular reports as the service user.
+      docker exec --user fertile "$guest" cat "/var/lib/fertile/logs/observation/$file" \
+        | head -c 16777217 >"$4/$file"
+    done
+    cleanup
+    guest=
+    continue
+  fi
   docker restart --time 90 "$guest" >/dev/null
   wait_manager
   docker exec "$guest" touch /run/fertile-disposable-drill

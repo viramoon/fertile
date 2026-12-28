@@ -5,7 +5,6 @@ on:
       checked:
         description: 所有必需作业已执行到最后一步
         value: ${{ jobs.supervisor.outputs.checked && jobs.systemd-native.outputs.checked }}
-  workflow_dispatch:
 
 permissions:
   contents: read

@@ -188,6 +188,10 @@ def authorize(folder, run_id, comment_id, confirmation):
         == sha,
         "only an explicitly approved annotated tag is eligible",
     )
+    if os.environ.get("FERTILE_CANDIDATES") == "enabled":
+        from candidate_publish import authorize as approve_candidate
+
+        return approve_candidate(folder, run_id, comment_id, confirmation)
     subprocess.run(["git", "merge-base", "--is-ancestor", sha, "origin/main"], check=True)
     run = api("actions/runs/" + run_id)
     approved_run(run, sha, int(run_id))

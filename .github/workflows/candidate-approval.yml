@@ -1,0 +1,76 @@
+name: 处理所有者的候选审批
+on:
+  issue_comment:
+    types: [created]
+permissions: {}
+jobs:
+  authorize:
+    if: vars.FERTILE_CANDIDATES == 'enabled' && github.repository == 'viramoon/fertile' && github.event.issue.pull_request && github.actor == github.repository_owner && github.event.comment.author_association == 'OWNER' && startsWith(github.event.comment.body, '/fertile-publish')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      issues: read
+    outputs:
+      pin: ${{ steps.verify.outputs.pin }}
+      sha: ${{ steps.verify.outputs.sha }}
+    env:
+      FERTILE_CANDIDATES: ${{ vars.FERTILE_CANDIDATES }}
+      APPROVAL_COMMENT: ${{ github.event.comment.id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: locate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IB scripts/candidate_publish.py locate
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.locate.outputs.sha }}
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: fertile-candidate
+          run-id: ${{ steps.locate.outputs.run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/candidate
+          digest-mismatch: error
+      - id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/release.sh --check
+          python3 -IB scripts/candidate_publish.py verify "$RUNNER_TEMP/candidate"
+
+  create-tag:
+    needs: authorize
+    environment: candidate-tags
+    concurrency:
+      group: promote-fertile-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: write
+      issues: read
+      pull-requests: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 从受保护的主线再核对授权，创建不可移动的标签并显式派发签名
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FERTILE_CANDIDATES: ${{ vars.FERTILE_CANDIDATES }}
+          APPROVAL_COMMENT: ${{ github.event.comment.id }}
+          APPROVED_PIN: ${{ needs.authorize.outputs.pin }}
+          APPROVED_SHA: ${{ needs.authorize.outputs.sha }}
+        run: python3 -IB scripts/candidate_publish.py tag

@@ -5,6 +5,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   python-static:
@@ -30,6 +31,8 @@ jobs:
         run: |
           python -I -B tests/ci_impact_test.py -v
           python -I -B tests/bumpversion_test.py -v
+          python -I -B tests/candidate_flow_test.py -v
+          python -I -B tests/release_observe_test.py -v
           python -B tests/t3a_contract_test.py -v
       - name: Verify release preview pagination and failure handling offline
         run: python -B tests/release_preview_test.py -v
@@ -58,3 +61,19 @@ jobs:
           python -I -B tests/production_test.py -v
           python -I -B tests/ib_reference_test.py -v
           python -I -B tests/node_install_test.py -v
+
+      - name: 仅对新版升版 PR 读取锁定源码和双模式 Wheel 证据
+        if: vars.FERTILE_CANDIDATES == 'enabled' && github.event_name == 'pull_request' && endsWith(github.head_ref, '-bumpversion')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags --unshallow origin
+          git fetch --tags origin
+          git submodule update --init --recursive --jobs 3
+          bash scripts/check-submodules.sh
+          bash scripts/contract-diff.sh --check-pins
+          bash scripts/contract-diff.sh --check-integration-pins
+          python -IB scripts/release-preview.py --check-record
+          python -IB scripts/release-preview.py --check
+          python -IB scripts/approved_wheels.py fetch --directory "$RUNNER_TEMP/approved-wheels"
+          python -B tests/t3c_contract_test.py

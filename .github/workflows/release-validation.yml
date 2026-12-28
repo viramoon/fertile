@@ -22,6 +22,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - id: select
+        env:
+          FERTILE_CANDIDATES: ${{ vars.FERTILE_CANDIDATES }}
         run: python3 -I -B scripts/ci_impact.py plan release
 
   candidate:
@@ -149,5 +151,6 @@ jobs:
           persist-credentials: false
       - name: Require every planned job to succeed
         env:
+          FERTILE_CANDIDATES: ${{ vars.FERTILE_CANDIDATES }}
           NEEDS: ${{ toJSON(needs) }}
         run: python3 -I -B scripts/ci_impact.py summary release

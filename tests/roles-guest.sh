@@ -28,6 +28,9 @@ if [[ $# != 0 ]]; then
   sha256sum -c check
   if bash candidate/install.sh "$other" --dry-run --root "$root" 2>error; then exit 1; fi
   grep -q '另一角色' error
+  if [[ $role == production ]] && fertile upgrade --help | grep -F -- '--maintenance' >/dev/null; then
+    set -- --maintenance "$@"
+  fi
   fertile upgrade "$@"
   fertile stop
   fertile start

@@ -119,6 +119,9 @@ def check_changes(base: str, bump: bool | None = None) -> bool:
             raise ValueError(f"unrelated path in bumpversion PR: {path!r}")
     if version("HEAD") <= version(base):
         raise ValueError("VERSION must increase relative to the target branch")
+    tag = "v" + ".".join(map(str, version("HEAD")))
+    if git("tag", "--list", tag):
+        raise ValueError("version tag already exists")
     check_history(base)
     print("bumpversion scope verified. Exact pins and release record still require validation.")
     return True

@@ -107,6 +107,19 @@ jobs:
                               if not step.get("uses", "").lower().startswith("actions/upload-artifact@"):
                                   continue
                               upload = step.get("with", {})
+                              if (name, upload.get("name")) == (".github/workflows/candidate-acceptance.yml", "fertile-observation"):
+                                  assert job == document["jobs"]["observation"] and set(step) == {"uses", "with"}, name
+                                  assert step["uses"] == "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+                                  assert upload == {
+                                      "name": "fertile-observation",
+                                      "path": "".join(runner_temp_expression + "/observation/" + file + "\n"
+                                                      for file in ("samples.jsonl", "summary.json")),
+                                      "retention-days": 90,
+                                      "if-no-files-found": "error",
+                                  }, "只允许上传经核验的分钟样本和汇总"
+                                  assert i > 0 and set(steps[i-1]) == {"name", "run"}
+                                  assert steps[i-1]["run"] == 'bash scripts/observe_candidate.sh "$RUNNER_TEMP/output/candidate" "$RUNNER_TEMP/observation"'
+                                  continue
                               if (name, upload.get("name")) == (".github/workflows/release-validation.yml", "fertile-candidate-review"):
                                   assert i > 1 and set(step) == {"name", "uses", "with"}, name
                                   # The preceding upload is checked separately, including its mandatory verification.

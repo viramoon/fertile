@@ -1,5 +1,7 @@
 # 日常 CI 与版本验收
 
+> **治理切换**　下文的版本与手动验收流程适用于未启用候选路由的仓库。按 [ADR-0225](adr/ADR-0225-release-candidates.md) 完成保护、隔离和迁移并将 `FERTILE_CANDIDATES` 设为 `enabled` 后，升版 PR 只做轻量校验和锁验证。完整生产检查随受保护的候选 SHA 执行，所有者一次审批后按[候选发布手册](candidate-delivery.md)创建附注标签并签名发布。生产部署仍需单独授权。
+
 [Cross-repository integration](../.github/workflows/integration.yml) 的 `plan` 打印该提交应执行的作业，`Fertile checks` 按清单汇总。先确认最新提交与目标分支，再查必检是否成功。普通 PR、普通主线推送及新增文件都不会自动触发三组件构建、整机演练或双系统安装。没有定时全量任务。
 
 ## 总仓触发范围

@@ -16,8 +16,27 @@ research() {
   runuser -u fertile -- "$root/current/runtime/venv/bin/python" -I -B \
     /opt/drill/production_research.py "$root" "$commit" "$1"
 }
+migrate_controller() {
+  if ! bash "$candidate/install.sh" --help | grep -F -- '--migrate-controller' >/dev/null; then return; fi
+  local pid current
+  pid=$(systemctl show -p MainPID --value fertile-finance-collector.service)
+  current=$(readlink -f "$root/current")
+  [[ $pid -gt 1 && -n $current ]]
+  sha256sum /usr/local/bin/fertile >controller.check
+  bash "$candidate/install.sh" production --migrate-controller --dry-run
+  sha256sum -c controller.check
+  bash "$candidate/install.sh" production --migrate-controller
+  test "$(stat -c %u:%a /usr/local/bin/fertile-recover)" = 0:755
+  /usr/local/bin/fertile-recover
+  test "$pid" = "$(systemctl show -p MainPID --value fertile-finance-collector.service)"
+  test "$current" = "$(readlink -f "$root/current")"
+  fertile doctor
+  echo 'PASS controller bootstrap migration and recovery launcher preserved collection'
+}
 if [[ $case == reboot && ( $3 == production || $3 == research ) ]]; then
-  exec bash roles-guest.sh "$3" "$root" "$commit"
+  bash roles-guest.sh "$3" "$root" "$commit"
+  if [[ $3 == production ]]; then python3 -IB production_access.py "$root" reboot; fi
+  exit 0
 fi
 if [[ $case == reboot ]]; then
   [[ -f /opt/drill/installed && $(cat /opt/drill/installed) == "$commit" ]]
@@ -60,13 +79,23 @@ else
   openssl pkey -in /root/drill-private.pem -pubout -out /root/drill.pub
   openssl pkeyutl -sign -rawin -inkey /root/drill-private.pem \
     -in candidate/SHA256SUMS -out candidate/SHA256SUMS.sig
+  rm /root/drill-private.pem
   args=(--candidate-dir "$candidate" --trust-key /root/drill.pub --version "$version" --commit "$commit")
   if [[ $case == production || $case == research ]]; then
-    exec bash roles-guest.sh "$case" "$root" "$commit" "${args[@]}"
+    bash roles-guest.sh "$case" "$root" "$commit" "${args[@]}"
+    if [[ $case == production ]]; then python3 -IB production_access.py "$root" fresh "${args[@]}"; fi
+    exit 0
   fi
   installer=(bash "$candidate/install.sh" --root "$root" "${args[@]}")
   "${installer[@]}" --dry-run
   test ! -e "$root"
+  if [[ $case == observe ]]; then
+    "${installer[@]}"
+    fertile version | grep -F "$commit release"
+    fertile doctor
+    exec runuser -u fertile -- python3 -IB "$root/current/fertile/scripts/release_observe.py" \
+      --root "$root" --seconds 86400 --interval 60 --output "$root/logs/observation"
+  fi
   if [[ $case == fresh ]]; then
     bash "$candidate/install.sh" --dry-run --root "$root"
     test ! -e "$root"
@@ -102,6 +131,7 @@ PY
     mkdir -p "$root/cache"
     printf preserve > "$root/cache/sentinel"
     "${installer[@]}"
+    migrate_controller
     research seed
     test "$(cat "$root"/cache.held-*/sentinel)" == preserve
     test "$(stat -c %U "$root/cache")" == fertile
@@ -113,6 +143,7 @@ PY
     research verify
     python3 -I -B host_setup_guest.py "$root" "${installer[@]}" --setup
     pid=$(systemctl show -p MainPID --value fertile-web.service)
+    if fertile upgrade --help | grep -F -- '--maintenance' >/dev/null; then args+=(--maintenance); fi
     fertile upgrade --dry-run "${args[@]}"
     for lock in /usr/local/lib/fertile/state/operation.lock "$root/run/control.lock"; do
       (
