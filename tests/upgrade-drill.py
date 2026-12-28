@@ -137,16 +137,21 @@ def reconcile_replay(host, trx, target):
     upgrade = json.loads(trx.HISTORY.read_bytes())[-1]
     assert upgrade["previous"] == OLD and upgrade["target"] == target
     assert upgrade["new_schema"] and upgrade["result"] == "accepted"
-    assert trx.ledger()[-2:] == [trx.AUDIT_MIGRATION, trx.MACRO_MIGRATION]
+    assert upgrade["migration_layout"] == "usage"
+    applied = trx.ledger()
+    assert applied[-4][0] == "20261213000000"
+    assert applied[-3:] == [trx.AUDIT_MIGRATION, trx.MACRO_MIGRATION, trx.USAGE_MIGRATION]
     assert sql(host, "SELECT count(*) FROM app.subaccount_execution_audit") == "0"
     assert sql(host, "SELECT is_called FROM app.subaccount_execution_audit_audit_id_seq") == "f"
     assert sql(host, "SELECT count(*) FROM app.macro_evidence") == "0"
+    assert sql(host, "SELECT count(*) FROM app.openai_daily_usage") == "0"
+    assert sql(host, "SELECT count(*) FROM app.openai_usage_30d") == "30"
     denied = expect_failure(CLI, "rollback", "--dry-run", "--commit", OLD)
     assert "incompatible migration head" in denied.stderr
     denied = expect_failure(CLI, "rollback", "--commit", OLD)
     assert "incompatible migration head" in denied.stderr
     check(host, trx, target)
-    assert host.helper("web-data", "macro", capture=True) == upgrade["web_data"]
+    assert host.helper("web-data", "usage", capture=True) == upgrade["web_data"]
     host.helper("verify-archive", upgrade["id"], upgrade["backup"])
     # Only this disposable, offline fixture has no external writers or orders.
     approval = {k: upgrade[k] for k in ("id", "previous", "target", "backup", "web_data")}
@@ -162,6 +167,16 @@ def reconcile_replay(host, trx, target):
     assert "macro evidence activity" in denied.stderr
     assert trx.current() == target and not trx.PENDING.exists()
     sql(host, "DELETE FROM app.macro_evidence WHERE snapshot_id = repeat('a',64)")
+    # A single unmeasured attempt outside the 30-day view must also block rollback.
+    sql(host, "INSERT INTO app.openai_daily_usage(day, attempts) VALUES ('2001-01-01', 1)")
+    assert sql(host, "SELECT attempts FROM app.openai_daily_usage") == "1"
+    for flags in (("--dry-run",), ()):
+        denied = expect_failure(CLI, "rollback", *flags, "--commit", OLD)
+        assert "usage activity" in denied.stderr, denied.stderr
+        assert trx.current() == target and not trx.PENDING.exists()
+    sql(host, "DELETE FROM app.openai_daily_usage WHERE day = '2001-01-01'")
+    assert sql(host, "SELECT count(*) FROM app.openai_daily_usage") == "0"
+    assert host.helper("web-data", "usage", capture=True) == upgrade["web_data"]
     sql(
         host,
         "INSERT INTO app.market_calendar_budget(month_start, reserved_microusd) "
@@ -171,7 +186,7 @@ def reconcile_replay(host, trx, target):
     assert "incompatible migration head" in denied.stderr
     assert trx.current() == target and not trx.PENDING.exists()
     sql(host, "DELETE FROM app.market_calendar_budget WHERE month_start = '2098-01-01'")
-    assert host.helper("web-data", "macro", capture=True) == upgrade["web_data"]
+    assert host.helper("web-data", "usage", capture=True) == upgrade["web_data"]
     sql(host, "INSERT INTO public.fertile_drill VALUES (8, 'pending')")
     denied = expect_failure(CLI, "rollback", "--dry-run", "--commit", OLD)
     assert "incompatible migration head" in denied.stderr
@@ -183,11 +198,13 @@ def check_restored_cluster(host, trx):
     rollback = json.loads(trx.HISTORY.read_bytes())[-1]
     assert rollback["rollback"] and rollback["result"] == "accepted"
     assert rollback["isolated_restore"]["previous"] == OLD
-    assert rollback["isolated_restore"]["layout"] == "macro"
+    assert rollback["isolated_restore"]["layout"] == "usage"
     kept = host.ROOT / "backups" / ("upgrade-" + rollback["id"]) / "migrated-postgres"
     assert (kept / "PG_VERSION").is_file() and not (kept / "postmaster.pid").exists()
     assert sql(host, "SELECT to_regclass('app.subaccount_execution_audit') IS NULL") == "t"
     assert sql(host, "SELECT to_regclass('app.macro_evidence') IS NULL") == "t"
+    assert sql(host, "SELECT to_regclass('app.openai_daily_usage') IS NULL") == "t"
+    assert sql(host, "SELECT to_regclass('app.openai_usage_30d') IS NULL") == "t"
     assert trx.ledger()[-1][0] == "20261213000000"
     print("PASS isolated pre-migration cluster and retained migrated data", flush=True)
 
@@ -250,8 +267,9 @@ def protected_handoff(host, trx, target, args):
 
 
 def failed_migration(host, trx, target):
-    # No production DDL is changed. Rehearse the same stopped backup and
-    # recovery path using an actual failing multi-step migration on the guest.
+    # Rehearse physical recovery of a legacy journal without protect_writes.
+    # This synthetic migration changes business rows. A current transaction
+    # would require reconciliation before restoring the stopped snapshot.
     change = {
         "id": uuid.uuid4().hex,
         "previous": OLD,

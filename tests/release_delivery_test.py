@@ -1904,12 +1904,20 @@ db.close()
             macro = ledger + [trx.MACRO_MIGRATION]
             self.assertEqual(verify(macro), proof | {"layout": "macro"})
             helper.assert_any_call("web-data", "macro", capture=True)
+            usage = macro + [trx.USAGE_MIGRATION]
+            self.assertEqual(verify(usage), proof | {"layout": "usage"})
+            helper.assert_any_call("web-data", "usage", capture=True)
             for invalid in (
                 [ledger[0], trx.MACRO_MIGRATION],
                 ledger + [(trx.MACRO_MIGRATION[0], "0" * 96)],
                 [ledger[0], (trx.AUDIT_MIGRATION[0], "0" * 96), trx.MACRO_MIGRATION],
                 ledger + [("20261226003000", "1" * 96), trx.MACRO_MIGRATION],
                 macro + [("20261227000000", "2" * 96)],
+                ledger + [trx.USAGE_MIGRATION],
+                macro + [(trx.USAGE_MIGRATION[0], "0" * 96)],
+                ledger + [(trx.MACRO_MIGRATION[0], "0" * 96), trx.USAGE_MIGRATION],
+                usage + [("20261229000000", "3" * 96)],
+                [ledger[0], ("20261215000000", "4" * 96), *usage[1:]],
             ):
                 with self.subTest(applied=invalid), self.assertRaisesRegex(ValueError, "incompatible migration"):
                     verify(invalid)
@@ -1918,10 +1926,14 @@ db.close()
                 verify()
             with self.assertRaisesRegex(ValueError, "incompatible migration"):
                 verify(macro)
+            with self.assertRaisesRegex(ValueError, "incompatible migration"):
+                verify(usage)
             helper.return_value = prior["web_data"]
             approval.write_text(json.dumps(proof | {"layout": "audit"}))
             with self.assertRaisesRegex(ValueError, "incompatible migration"):
                 verify(macro)
+            with self.assertRaisesRegex(ValueError, "incompatible migration"):
+                verify(usage)
             for change in ({"backup": "0"*64}, {"target": OLD}, {"id": "0"*32}):
                 approval.write_text(json.dumps(proof | change))
                 with self.assertRaisesRegex(ValueError, "incompatible migration"):
@@ -1950,15 +1962,28 @@ db.close()
             self.assertIn("NOT EXISTS (SELECT FROM app.macro_evidence)", query)
             self.assertIn("NOT EXISTS (SELECT FROM app.subaccount_execution_audit)", query)
             self.assertIn("NOT (SELECT is_called FROM app.subaccount_execution_audit_audit_id_seq)", query)
+            with self.assertRaisesRegex(ValueError, "usage activity"):
+                runtime.web_data("usage")
+            dump.assert_not_called()
+            query = probe.call_args.args[0][-1]
+            self.assertIn("NOT EXISTS (SELECT FROM app.openai_daily_usage)", query)
+            self.assertIn("to_regclass('app.openai_usage_30d')", query)
+            self.assertIn("NOT EXISTS (SELECT FROM app.macro_evidence)", query)
+            self.assertIn("NOT EXISTS (SELECT FROM app.subaccount_execution_audit)", query)
+            self.assertIn("NOT (SELECT is_called FROM app.subaccount_execution_audit_audit_id_seq)", query)
             probe.return_value = b"t"
-            for layout in ("legacy", "audit", "macro"):
+            for layout in ("legacy", "audit", "macro", "usage"):
                 with self.subTest(layout=layout):
                     process = dump.return_value.__enter__.return_value
                     process.stdout = BytesIO(b"budget")
                     process.wait.return_value = 0
                     self.assertEqual(runtime.web_data(layout), hashlib.sha256(b"budget").hexdigest())
                     args = dump.call_args.args[0]
-                    self.assertEqual("--exclude-table=app.macro_evidence" in args, layout == "macro")
+                    if layout != "usage":
+                        self.assertIn("to_regclass('app.openai_daily_usage') IS NULL", probe.call_args.args[0][-1])
+                    self.assertEqual("--exclude-table=app.macro_evidence" in args, layout in ("macro", "usage"))
+                    self.assertEqual("--exclude-table=app.openai_daily_usage" in args, layout == "usage")
+                    self.assertNotIn("--exclude-table=app.market_calendar_external", args)
                     self.assertNotIn("--exclude-table=app.market_calendar_budget", args)
 
     def test_replay_rechecks_both_stopped_clusters_before_switching(self):
@@ -1978,6 +2003,19 @@ db.close()
                 [call.args for call in cold.call_args_list],
                 [(before, "legacy"), (after, "macro")],
             )
+            switch.assert_not_called()
+
+    def test_usage_rollback_rejects_a_late_write_before_switch(self):
+        old, new = "1" * 32, "2" * 32
+        before, after = runtime.snapshot(old), runtime.snapshot(new)
+        with (
+            patch.object(runtime, "verify_archive", side_effect=[before, after]),
+            patch.object(runtime, "cold_web_data", side_effect=["c" * 64, ValueError("usage activity")]) as cold,
+            patch.object(runtime, "guard_data") as switch,
+        ):
+            with self.assertRaisesRegex(ValueError, "usage activity"):
+                runtime.restore_postgres(old, "a" * 64, new, "b" * 64, "c" * 64, "usage")
+            self.assertEqual([c.args for c in cold.call_args_list], [(before, "legacy"), (after, "usage")])
             switch.assert_not_called()
 
     def test_incomplete_migration_and_runtime_mutation(self):

@@ -336,12 +336,25 @@ MACRO_MIGRATION = (
     "20261226010000",
     "6473ddc8d78124a511a1bc7e5f83bcd4c091e2708d746dc9416b686ea1e0ec7f9434905603ad557755cf6e991b3f6012",
 )
+USAGE_MIGRATION = (
+    "20261228000000",
+    "00fa021fbd0820c215cea227427ff87f86b46f5354be609fb75f32c9197179c09fe92b66a4155bfb37d6f968a630ceb9",
+)
+REPLAY_LAYOUTS = {
+    (AUDIT_MIGRATION,): "audit",
+    (AUDIT_MIGRATION, MACRO_MIGRATION): "macro",
+    (AUDIT_MIGRATION, MACRO_MIGRATION, USAGE_MIGRATION): "usage",
+}
 
 
 def replay_additions(rows):
-    """Keep the original audit-only path and pin every subsequent SQLx checksum."""
-    for suffix in ((AUDIT_MIGRATION, MACRO_MIGRATION), (AUDIT_MIGRATION,)):
-        if len(rows) > len(suffix) and tuple(rows[-len(suffix) :]) == suffix:
+    """Recognize only reviewed SQLx sequences directly following the v1.0.0 head."""
+    for suffix in REPLAY_LAYOUTS:
+        if (
+            len(rows) > len(suffix)
+            and rows[-len(suffix) - 1][0] == "20261213000000"
+            and tuple(rows[-len(suffix) :]) == suffix
+        ):
             return suffix
     return ()
 
@@ -381,7 +394,7 @@ def reviewed_snapshot(active, target, applied):
         and json.loads(approval.read_bytes()) == expected,
         blocked,
     )
-    layout = "macro" if MACRO_MIGRATION in additions else "audit"
+    layout = REPLAY_LAYOUTS[additions]
     require(host.helper("web-data", layout, capture=True) == prior["web_data"], blocked)
     host.helper("verify-archive", prior["id"], prior["backup"])
     # Derive the stopped-snapshot checks from the validated ledger, never the approval.
@@ -583,9 +596,12 @@ def apply(target, *, rollback=False):
                 # The dry run is not an authorization. Revalidate under both
                 # operation locks after stopping the application writers.
                 require(check_upgrade(previous, target, rollback) == migration, "restore changed")
-            elif previous == LEGACY and migration and replay_additions(schema(target)[1]):
-                additions = replay_additions(schema(target)[1])
-                change["migration_layout"] = "macro" if MACRO_MIGRATION in additions else "audit"
+            elif (
+                previous == LEGACY
+                and migration
+                and (additions := replay_additions(schema(target)[1]))
+            ):
+                change["migration_layout"] = REPLAY_LAYOUTS[additions]
                 change["web_data"] = host.helper("web-data", "legacy", capture=True)
                 require(DIGEST.fullmatch(change["web_data"]), "invalid Web data fingerprint")
             record(change, "stopping")
