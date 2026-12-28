@@ -90,7 +90,7 @@ v1 的固定文档与 v2 的角色模板都按同一套规范字节和摘要同�
 
 运行账户在 `$FERTILE_ROOT/secrets/ibkr.env` 填写以下设置。新文件存在时优先使用。纸面实例仍可用旧版 `secrets/ibkr-paper.env`，其中仅填写两项登录凭据。使用 `FERTILE_MARKET_SOURCE=ib` 的旧单通道配置每个实例只使用一个账户模式。准备 live 专用第二用户名、开通权限及回退步骤见 [Gateway 运维](../ops/ibgateway.md)。
 
-主机 `:8091` 双通道配置与旧单通道受管网关互斥。Paper 和 Live 必须分别登录。先探测只读连接，再按账户重验管理员身份并确认限时委托许可。回放环境只演练许可，实际委托仍须通过独立执行进程及送单前复核。页面保存配置、查看对象或同步策略都不发单。过期、断连、注销或重启后重新核验。
+[主机管理页](../ops/host-setup.md)的双通道配置与旧单通道受管网关互斥。Paper 和 Live 必须分别登录。先探测只读连接，再按账户重验管理员身份并确认限时委托许可。回放环境只演练许可，实际委托仍须通过独立执行进程及送单前复核。页面保存配置、查看对象或同步策略都不发单。过期、断连、注销或重启后重新核验。
 
 `stop-new-orders` 可选择全局、实体或子账户。主机与 Finance 通过 `private-subaccounts/subaccounts.sqlite3` 的同一持久围栏同步，在资金预留后、送单前再次复核。停单不撤在途单、不平仓，需在 `/portfolio` 和 `/portfolio/risk` 核对剩余风险。Paper 与 Live 的账户范围、凭据和许可分别验证。
 
@@ -314,11 +314,11 @@ scanner:
 
 生产机持有者可通过[研究调度管理页](managed-research.md)分别保存、预检、启用和停派。未显式设置服务开关时，已启用的管理配置可启动隔离单元。停派后保留回收。
 
-当前 `research.v4` 生产入口只核对计划与回收已有受管会话。新付费分配保持关闭。已有 `colab-task.v1` 代码包走独立协调器。在同一安装使用两种协议前按[研究任务准入与回退](research-acceptance.md)停机登记。
+`research.v4` 仅在本机已绑定受审程序、准入和计费授权均有效且通过主机健康检查时才允许申请新会话。未绑定程序时报告 `program_required`，已占用会话仍须回收。已有 `colab-task.v1` 代码包走独立协调器。在同一安装使用两种协议前按[研究任务准入与回退](research-acceptance.md)停机登记。
 
-主机 `:8091` 配置研究快照时，指定与配置、历史双副本、策略、收发队列完全独立的 `dev` 和 `holdout` 根。另行核对 Drive ACL 和目录树，保证根之间没有父子继承或快捷方式串联。每个源须有 `cross_device` 许可才可导出，托管计算还须有 `hosted_colab`。旧配置默认关闭这些开关。快照作业首次运行将开发截止点（默认当时前 30 天）写到私有的 `secrets/production/research-cutoff.json`。备份时保留该文件及发布水位，重启不能滚动开放历史留出集。不可将一次性导入数据套用 IBKR 许可。发现混合源未释放的行情行时会拒绝发布。
+在「采集与存储」配置研究快照时，指定与配置、历史双副本、策略、收发队列完全独立的 `dev` 和 `holdout` 根。另行核对 Drive ACL 和目录树，保证根之间没有父子继承或快捷方式串联。每个源须有 `cross_device` 许可才可导出，托管计算还须有 `hosted_colab`。旧配置默认关闭这些开关。快照作业首次运行将开发截止点（默认当时前 30 天）写到私有的 `secrets/production/research-cutoff.json`。备份时保留该文件及发布水位，重启不能滚动开放历史留出集。不可将一次性导入数据套用 IBKR 许可。发现混合源未释放的行情行时会拒绝发布。
 
-`FERTILE_ENABLE_RESEARCH_DISPATCHER` 默认关闭。只允许在支持专用 systemd 挂载隔离的生产机启用。按以下顺序准备，所有路径相对 `FERTILE_ROOT`。
+未配置时不自动申请计算。显式设置 `FERTILE_ENABLE_RESEARCH_DISPATCHER=0` 会禁止页面启动隔离服务。只允许在支持专用 systemd 挂载隔离的生产机启用。按以下顺序准备，所有路径相对 `FERTILE_ROOT`。
 
 1. 以服务用户准备 0700 的 `data/research-dispatcher`（独立 HOME）、`run/research-dispatcher` 和 `run/production`。在 `tools/colab` 下核对唯一的 `cli-*/bin/colab` 与 `rclone-*/rclone`。不得复用个人 Colab 登录。
 2. 按上表准备 0600 的三目录配置与 `production-research-dispatcher.v1` 配置，使用专用 `colab_account_email`，指定 `policy_grant_file` 为 `secrets/research-dispatcher-policy.json` 的绝对路径，或用 `manual_grants_dir` 指向专用的 `secrets/research-dispatcher-grants`。策略须绑定实际收发目录。计算单元限额 `cu_budget_limit` 使用十进制文本。快照发布凭据和持仓目录均不可加入该配置。

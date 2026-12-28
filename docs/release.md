@@ -93,13 +93,17 @@ scripts/release.sh --dry-run
 
 `scripts/check-submodules.sh` 核实各 gitlink 位于对应远端 main 的历史中，并检查嵌套 Nautilus 及各工作树。无需追到分支最新提交。公开仓库可直接用 HTTPS 取回。正式发布时，Web 的 Finance 来源和前端的 Web 来源都必须与总仓指针精确匹配。通过各消费仓的生成脚本更新来源，见[契约检查](../contracts/README.md)。
 
-研究工具的静态清单见 [release_identity.py](../scripts/release_identity.py) 的 `RESEARCH_MODULES` 与 `RESEARCH_V4_MODULES`。核对整包身份后，逐项比对同一检出的源码，包括日线和事件计算包、隔离入口、搜索代码、事件净收益模块 `domain/event_returns.py` 以及 v4 研究快照、策略授权、Colab 调度器与统一 Agent SDK 模块。检查器不执行候选中的 Python。在干净递归检出中运行 `python3 -I -B tests/research_launcher_test.py`，按 Finance 实际生成的日线及七个事件模板工作包复核清单和源码。另运行 `python3 -I -B tests/release_gate_test.py` 逐项验证缺失和异版均会阻断。若有不符，停用相关角色，按锁定来源重建同版整包，保留[历史、控制与账本](../deploy/research-service.md#专用冷备恢复和回退)，禁止从其他版本单独补文件。
+研究工具的静态清单见 [release_identity.py](../scripts/release_identity.py) 的 `LEGACY_RESEARCH_MODULES` 与 `RESEARCH_MODULES`。核对整包身份后，逐项比对同一检出的源码，包括日线和事件计算包、隔离入口、搜索代码、事件净收益模块 `domain/event_returns.py` 以及 v4 研究快照、策略授权、Colab 调度器与统一 Agent SDK 模块。检查器不执行候选中的 Python。在干净递归检出中运行 `python3 -I -B tests/research_launcher_test.py`，按 Finance 实际生成的日线及七个事件模板工作包复核清单和源码。另运行 `python3 -I -B tests/release_gate_test.py` 逐项验证缺失和异版均会阻断。若有不符，停用相关角色，按锁定来源重建同版整包，保留[历史、控制与账本](../deploy/research-service.md#专用冷备恢复和回退)，禁止从其他版本单独补文件。
 
 ## 告警与回测组件升级
 
 将 `finance-collector` 和同一制品内的 `python/fertile_finance/collector_store.py` 一起升级或回退。新版采集器以 `--managed` 启动目录写入进程。整组正常停机时，由采集器排空缓冲、接收写入确认并关闭管道。检查 `finance-state/collector/status.json` 中的 `state` 为 `stopped`、`buffered` 为零。异常断电后先核对目录和回补水位，待本次订阅的心跳发布成功，再核对采集器就绪和 Web 市场摘要。集成 CI 在九标的隔离回放与数据库恢复演练结束后，单独停止采集器，检查终态和缓冲，并从目录逐一核对每个标的从起点至最终写入水位的所有时间戳。
 
-锁定 Web 提交时同步核对 [部署清单](../deploy/service.yaml) 的 `migration_head`（当前终点 `20261226010000`）。集成 CI 在编译前用 `"$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/web-database.py --check-migrations` 比对锁定源码的正向迁移终点。制品启动演练还会用 PostgreSQL 验证实际迁移台账、旧库升级和恢复。
+锁定 Web 提交时同步核对 [部署清单](../deploy/service.yaml) 的 `migration_head`（当前终点 `20261228000000`）。集成 CI 在编译前用 `"$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/web-database.py --check-migrations` 比对锁定源码的正向迁移终点。制品启动演练还会用 PostgreSQL 验证实际迁移台账、旧库升级和恢复。
+
+从 Web `ca3c148` 升级至 `b8eb0fc` 时，新增[迁移 20261228000000](https://github.com/viramoon/web/blob/b8eb0fcd6b1f3f0d0294569d9dc9981ae025b72b/migrations/20261228000000_openai_usage.sql)。升级前暂停外部日历和宏观取证请求并保存数据库快照。迁移按 UTC 日期记录 API 用量，新增 `app.openai_daily_usage` 和 `app.openai_usage_30d`，保留旧月预算表但不折算历史用量。旧月限触发的日历等待会解除。恢复请求前先核对供应商额度、运行角色和用量视图。回退须保留新增用量和审计记录，按 [Web 回退说明](https://github.com/viramoon/web/blob/b8eb0fcd6b1f3f0d0294569d9dc9981ae025b72b/docs/macro-evidence.md#离线验证与回退)操作。
+
+三源升级前停止旧 IBKR 股票补录和分钟跟随。交易端先核对未决订单和持仓。原账本保留原来源，不能用新产品填补历史数据。启动后先以游客核对旧系统、行情和回测接口被拒绝，再由持有者核对公开范围、[采集许可与收数](../ops/market-sources.md)和双通道的目标账户。回退到仍有匿名接口的旧版本前先关闭公网入口。
 
 从 web `2f874dd` 升级至 `ca3c148` 新增迁移 `20261226010000`，用 `app.macro_evidence` 记录宏观取证尝试与候选。日历和取证共用既有 `app.market_calendar_budget`。升级前停止两类外部请求，备份并核对当月预留总额。
 
