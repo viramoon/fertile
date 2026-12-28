@@ -96,11 +96,13 @@
 
 **Agent 主导课题，一份 `research.v4` 计划只代表一次计算任务。** 一个课题可以不申请计算，也可以先算基线，读回结果后再发多次对照或反例计算。一次计算可拆成多个分片，分片可以重试。课题、计算、分片和执行尝试分别计数，单次完成不会自动结题。
 
-**正式计算只走 v4 的 Drive → Colab。** 总仓[研究快照与并行派单](docs/research-workflow.md#增量研究快照统一-agent-cli-与并行算力闭环)可用于定位入口，须按任务版本核实。旧文档将 `colab-task.v1` 称为“新任务”的段落已过时。该协议正在清理，不再为 ZIP、v1 清单或 `research-data` 数据池新增依赖。按具体协议名识别，v4 的授权和结果文件仍可有各自的 v1 版本号。
+**先用内部工具验证想法。** 从 [Agent 的研究入口](https://github.com/viramoon/agent/blob/main/workflows/research-ideas.md)读问题、数据和判据，按[开发研究和交接](docs/research-workflow.md#开发研究和交接)核对安装版本。只在获准、已清洗验收的开发数据上计算。外部浏览只用于找思路。小规模计算、简单对照、冻结模型复核在本机完成。优先组合现成函数和训练工具，缺少的中间步骤才写纯函数。每轮分别记录实际遇到的框架和数据问题、反例和下一步。阻断未消除时不得保留为候选。
 
-1. **立项时**，外部 Agent 为新课题[锁定 agent 已合入的提交](https://github.com/viramoon/agent/blob/main/deploy/task-loading.md)，续做沿用原锁。按该提交的 `workflows/research-workflow.md` 和 `workflows/research-journal.md` 查重、预注册、清洗和复核。生产机不读取研究笔记。
-2. **准备数据时**，从 `research-dev` 选择获准的开发快照，核对首次可见时间、版本、摘要及派生、跨机和托管许可。隔离留出集。
-3. **投递时**，获准发布者把[规范化 v4 计划](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/python/fertile_finance/core/study_v4.py)投到 `research-in/plans/<计划摘要>.json`，指定 `execution_venue=hosted_colab`。本地 SDK 返回 `published` 只证明本地登记，另查 Drive 投递。
+**大规模托管计算只走 v4 的 Drive → Colab。** 总仓[研究快照与并行派单](docs/research-workflow.md#增量研究快照统一-agent-cli-与并行算力闭环)可用于定位入口，须按任务版本核实。旧文档将 `colab-task.v1` 称为“新任务”的段落已过时。该协议正在清理，不再为 ZIP、v1 清单或 `research-data` 数据池新增依赖。按具体协议名识别，v4 的授权和结果文件仍可有各自的 v1 版本号。
+
+1. **立项时**，外部 Agent 为新课题[锁定 agent 已合入的提交](https://github.com/viramoon/agent/blob/main/deploy/task-loading.md)，续做沿用原锁。按该提交的 `workflows/research-ideas.md`、`workflows/research-workflow.md` 和 `workflows/research-journal.md` 查重、预注册、清洗和复核。生产机不读取研究笔记。
+2. **准备数据时**，从 `research/development/` 对应的专用开发端点选择获准的版本化对象，核对首次可见时间、版本、摘要及派生、跨机和托管许可。隔离留出集。
+3. **需要托管时**，获准发布者把[规范化 v4 计划](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/python/fertile_finance/core/study_v4.py)投到 `research-in/plans/<计划摘要>.json`，指定 `execution_venue=hosted_colab`。本地 SDK 返回 `published` 只证明本地登记，另查 Drive 投递。
 4. **派单前**核对[生产机隔离调度器](scripts/production_research_dispatcher.py)的开关、计划期限、授权、预算、主机健康和分片租约。条件不满足时报告阻断或等待。旧代码返回 `route_to_local_node_only` 时也不能改派研究机。
 5. **回读时**按计划摘要查 `research-out` 下的分片回执和 `results/<计划摘要>/research-v4-result.v1.json`，另查会话释放。8090 只允许持有者读取已接入的研究记录，不能假设所有 Drive 结果都会显示。Agent 决定追加计算或结题，结论以私有课题档案对应修订的 `record.json` 为准，研究结果不授予交易权限。
 

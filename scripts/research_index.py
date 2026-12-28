@@ -70,15 +70,19 @@ def evidence(db, attempt, row):
     confirmed = row.get("computation_verified", False)
     engine = row.get("engine")
     require(type(confirmed) is bool and (simulated is None or type(simulated) is bool), "bad_proof")
-    require(engine in (None, "remote_cpu", "remote_gpu"), "bad_engine")
-    program = row.get("program_sha256") if purpose == "column_sum" else None
+    require(
+        engine in (None, "remote_cpu", "remote_gpu")
+        or (engine == "local_cpu" and simulated is True and purpose == "neural_training"),
+        "bad_engine",
+    )
+    program = row.get("program_sha256") if purpose in ("column_sum", "neural_training") else None
     inputs = row.get("input_sha256")
     for key in (program, inputs):
         if key is not None:
             verified(key)
     if confirmed:
         require(
-            purpose == "column_sum"
+            purpose in ("column_sum", "neural_training")
             and simulated is False
             and engine
             and program
@@ -105,7 +109,8 @@ def evidence(db, attempt, row):
 def observe(db, row):
     require(
         row["schema"] == "research-execution.v1"
-        and row["compute_type"] in ("matrix_shard", "legacy", "validation", "column_sum")
+        and row["compute_type"]
+        in ("matrix_shard", "legacy", "validation", "column_sum", "neural_training")
         and row["node"] == "colab_dispatcher",
         "unsupported_receipt",
     )

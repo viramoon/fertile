@@ -1,4 +1,4 @@
-"""Admit one operator-bound v4 column program, without a legacy execution fallback."""
+"""Admit one operator-bound v4 computation, without a legacy execution fallback."""
 
 from hashlib import sha256
 from importlib import import_module
@@ -13,6 +13,39 @@ from research_routing import HeldPlan, hold_plan, managed
 
 def bind(plan, body, route):
     """Select an exact input in the reviewed plan. Never import code from a request."""
+    require(isinstance(body, dict), "program_mismatch")
+    if body.get("schema") == "approved-neural.v1":
+        require(
+            set(body)
+            == {
+                "schema",
+                "plan",
+                "input",
+                "worker_sha256",
+                "probe_sha256",
+                "manifest_sha256",
+                "route_sha256",
+                "metadata",
+            }
+            and plan.execution_venue == "hosted_colab"
+            and plan.task_type == "deep_learning_factor"
+            and body["route_sha256"] == route
+            and body["plan"] == plan.key
+            and len(plan.dataset_refs) == 1
+            and body["input"] == plan.dataset_refs[0].canonical_uri
+            and body["metadata"] == [],
+            "program_mismatch",
+        )
+        try:
+            neural = import_module("fertile_finance.runtime.research.neural_shard")
+        except ImportError:
+            raise Refused("program_required") from None
+        return neural.NeuralProgram(
+            plan,
+            verified(body["worker_sha256"]),
+            verified(body["manifest_sha256"]),
+            verified(body["probe_sha256"]),
+        )
     require(
         set(body)
         == {"schema", "plan", "input", "column", "worker_sha256", "route_sha256", "metadata"}
@@ -92,6 +125,9 @@ class GuardedCli:
         self.authorize(first=True)
         return self.cli.create_session(*args, **kwargs)
 
+    def confirm_neural_output(self):
+        self.authorize()
+
     def upload_file(self, *args, **kwargs):
         self.authorize()
         return self.cli.upload_file(*args, **kwargs)
@@ -105,6 +141,7 @@ def evidence(runtime, plan, outcome):
     """Check the read-back against the full report and each local proof of teardown."""
     program = runtime.program
     report = outcome.result_manifest
+    neural = getattr(program, "purpose", None) == "neural_training"
     require(
         not runtime.simulation
         and not runtime.validation_only
@@ -115,9 +152,9 @@ def evidence(runtime, plan, outcome):
         and report
         and report.plan_digest == plan.key
         and report.program == program.key
-        and report.purpose == "column_sum"
+        and report.purpose == ("neural_training" if neural else "column_sum")
         and report.observations > 0
-        and report.total_units is not None
+        and (report.total_units is None) == neural
         and 0
         < outcome.total_shards
         == outcome.completed_shards
@@ -146,6 +183,10 @@ def evidence(runtime, plan, outcome):
         verified(calc.output_sha256)
         runtime._check_computation(row)
         attempts.add(verified(calc.attempt))
+    if neural:
+        api = import_module("fertile_finance.runtime.research.neural_shard")
+        require(isinstance(program, api.NeuralProgram), "program_mismatch")
+        api.read_model(runtime, plan, outcome)
     return sha256(raw).hexdigest()
 
 
@@ -222,14 +263,22 @@ def route(dispatcher, root, plan, now, *, revision=None):
         envelopes = runtime._resolve_envelopes(plan, metadata(plan, approval["metadata"]))
         eligible, _ = runtime._check_licenses_and_route(plan, envelopes, now_ts=now)
         require(eligible, "hosted_license_required")
-        outcome = runtime.dispatch_plan(plan, catalog_envelopes=envelopes, now_ts=now)
-        if outcome.status != "computation_verified":
-            return HeldPlan(
-                plan.key, outcome.status, colab_sessions_allocated=outcome.colab_sessions_allocated
-            )
-        # An operator can pause while a shard is still running. Proving its release
-        # remains necessary, even when its result can no longer be accepted.
-        proof = evidence(runtime, plan, outcome)
+        try:
+            outcome = runtime.dispatch_plan(plan, catalog_envelopes=envelopes, now_ts=now)
+            if outcome.status != "computation_verified":
+                return HeldPlan(
+                    plan.key,
+                    outcome.status,
+                    colab_sessions_allocated=outcome.colab_sessions_allocated,
+                )
+            proof = evidence(runtime, plan, outcome)
+        except Exception:
+            # A failed neural run may still have incurred charges. Confirm
+            # all stops independently and retain the reservation for metering.
+            if cli.lease is not None and getattr(program, "purpose", None) == "neural_training":
+                failure = sha256(("failed-neural:" + program.key).encode("ascii")).hexdigest()
+                release(cli, runtime, failure)
+            raise
         release(cli, runtime, proof)
         check()
         current = int(time.time())

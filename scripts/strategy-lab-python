@@ -6,7 +6,7 @@ script=$(/usr/bin/realpath -e -- "$0")
 release=${script%/fertile/scripts/strategy-lab-python}
 [[ "$release" != "$script" && ${1-} == -I && ${2-} == -B && ${3-} == -m ]] || exit 64
 case ${4-} in
-  fertile_finance.runtime.strategy_lab|fertile_finance.runtime.strategy_lab_setup|fertile_finance.runtime.strategy_lab_execution) ;;
+  fertile_finance.runtime.unified|fertile_finance.runtime.strategy_lab|fertile_finance.runtime.strategy_lab_setup|fertile_finance.runtime.strategy_lab_execution) ;;
   *) exit 64 ;;
 esac
 shift 3
@@ -16,7 +16,8 @@ from pathlib import Path
 import runpy, sys
 source = Path(sys.argv[1], "finance/python")
 module = sys.argv[2]
-entry = source.joinpath(*module.split(".")).with_suffix(".py")
+entry = source.joinpath(*module.split("."))
+entry = entry / "__main__.py" if module == "fertile_finance.runtime.unified" else entry.with_suffix(".py")
 if not entry.is_file() or not entry.resolve().is_relative_to(source):
     sys.exit(69)
 sys.path.insert(0, str(source))
