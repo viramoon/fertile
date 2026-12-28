@@ -592,7 +592,7 @@ def _poll_plans(
     outcomes = []
     skipped = 0
     for name in sorted(dispatcher.research_in.list_files("plans")):
-        if not offline and not accepting(root):
+        if not offline and not accepting(root, revision):
             break
         if not name.endswith(".json"):
             continue
@@ -608,7 +608,7 @@ def _poll_plans(
             if offline:
                 outcomes.append(dispatcher.dispatch_plan(plan, now_ts=now))
             else:
-                outcomes.append(route(dispatcher, root, plan, now))
+                outcomes.append(route(dispatcher, root, plan, now, revision=revision))
         except (ValueError, grants.PolicyGrantError):
             # Never log a private path, identifier, or the plan body.
             skipped += 1

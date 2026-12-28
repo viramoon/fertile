@@ -138,6 +138,22 @@ class Managed(unittest.TestCase):
             self.owner.balance(now=int(time.time())).spent_micro_cu, 1_250_000
         )
 
+    def test_changed_console_revision_stops_new_work_but_allows_release(self):
+        from host_config import write
+
+        marker = self.root / "data/research-dispatcher/console-enabled"
+        write(marker, b"a" * 32)
+        self.cli.create_session.side_effect = lambda *_: write(marker, b"b" * 32)
+        outcome = m.route(
+            self.fake, self.root, self.plan, int(time.time()), revision="a" * 32
+        )
+        self.assertEqual(outcome.status, "paused")
+        self.cli.create_session.assert_called_once()
+        self.cli.upload_file.assert_not_called()
+        self.cli.exec_script.assert_not_called()
+        self.guard.stop_session("local")
+        self.cli.stop_session.assert_called_once()
+
     def test_revoke_after_start(self):
         self.cli.create_session.side_effect = lambda *_: self.owner.control(
             self.request, "revoke", now=int(time.time())

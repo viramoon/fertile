@@ -186,6 +186,29 @@ class ConsoleTest(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "reconcile"):
             m.save(payload())
 
+    def test_replaced_profile_during_listing_cannot_read_a_plan(self):
+        from production_research_dispatcher import _poll_plans
+
+        m = self.manager
+        m.save(payload())
+        m.apply("research-enable", {})
+        self.heartbeat()
+        fake = Mock()
+        fake.console_profile = dict(
+            cfg=m.profile(), status_json_path=m.run / "dispatcher-status.json"
+        )
+
+        def replace_profile(_):
+            write(m.enabled, b"f" * 32)
+            return ["plans/example.json"]
+
+        fake.research_in.list_files.side_effect = replace_profile
+        self.assertEqual(
+            _poll_plans(fake, root=self.root, now_ts=None, offline=False), ([], 0)
+        )
+        fake.research_in.get_bytes.assert_not_called()
+        self.assertFalse(m.status()["accepting"])
+
     def test_pause_does_not_poll_and_metering_is_not_release(self):
         from production_research_dispatcher import _poll_plans
 
