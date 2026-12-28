@@ -74,7 +74,7 @@ function panel(id) {
   }
   message("");
 }
-function lock() {
+function clearConsole() {
   polling?.abort();
   clearTimeout(expiry);
   session=""; state=null;
@@ -97,8 +97,52 @@ function lock() {
   if(viaWeb) {
     $("login").hidden=true;
     $("reconfirm").close();
-    location.replace("/");
   } else $("auth").elements.namedItem("key").focus();
+}
+function lock() {
+  clearConsole();
+  if(viaWeb) location.replace("/");
+}
+
+// Match the Web application's logout protocol. Never persist the session or
+// send its CSRF token to another tab. A lost DELETE needs an explicit retry.
+const interrupted="fertile.logout.pending";
+const logoutBus=viaWeb && window.BroadcastChannel ? new BroadcastChannel("fertile.admin.logout") : null;
+let closingAttempt, logoutDeadline;
+function signOutState(attempt,status,notify=false) {
+  if(status==="pending") {
+    closingAttempt=attempt;
+    clearTimeout(logoutDeadline);
+    clearConsole();
+    if(!notify) logoutDeadline=setTimeout(()=>signOutState(attempt,"failed"),10000);
+  } else {
+    if(attempt!==closingAttempt) return;
+    clearTimeout(logoutDeadline);
+  }
+  try {
+    if(status==="closed") sessionStorage.removeItem(interrupted);
+    else sessionStorage.setItem(interrupted,"1");
+  } catch { /* A blocked storage API must not prevent clearing the page. */ }
+  if(notify) logoutBus?.postMessage({attempt,status});
+  if(status!=="pending") location.replace("/");
+}
+if(logoutBus) logoutBus.onmessage=({data})=>{
+  if(typeof data?.attempt==="string" && ["pending","closed","failed"].includes(data.status))
+    signOutState(data.attempt,data.status);
+};
+async function webLogout() {
+  if(!session) return;
+  const token=session;
+  const attempt=crypto.getRandomValues(new Uint32Array(4)).join("-");
+  signOutState(attempt,"pending",true);
+  try {
+    const options={credentials:"same-origin",cache:"no-store",redirect:"error",signal:AbortSignal.timeout(10000)};
+    const res=await fetch("/api/v1/admin/session",{...options,method:"DELETE",headers:{"X-CSRF-Token":token}});
+    if(!res.ok && res.status!==401) throw new Error("network");
+    const check=await fetch("/api/v1/me/capabilities",options);
+    if(!check.ok || (await check.json()).subject!=="anonymous") throw new Error("network");
+    signOutState(attempt,"closed",true);
+  } catch { signOutState(attempt,"failed",true); }
 }
 function renderCollection(s) {
   const cfg=s.production;
@@ -361,12 +405,8 @@ submit("auth",async data=>{
   $("auto").checked=state.auto;
   if(state.drive && !state.signals) await request("list");
 });
-click("logout",async()=>{
-  if(!viaWeb) { try{await request("logout");}finally{lock();} return; }
-  const res=await fetch("/api/v1/admin/session",{method:"DELETE",headers:{"X-CSRF-Token":session},credentials:"same-origin",cache:"no-store",redirect:"error"});
-  if(!res.ok && res.status!==401) throw new Error("network");
-  lock();
-});
+if(viaWeb) $("logout").onclick=webLogout;
+else click("logout",async()=>{try{await request("logout");}finally{lock();}});
 $("refresh").onclick=()=>refresh(false);
 submit("connect",async data=>{
   await request("drive",{profile:await file(data,"profile")});
@@ -576,8 +616,10 @@ if (viaWeb) {
     for (const form of document.forms) form.reset();
   });
   run(async()=>{
+    try { if(sessionStorage.getItem(interrupted)) { lock(); return; } } catch { /* optional */ }
     const reply=await fetch("/api/v1/me/capabilities",{cache:"no-store",credentials:"same-origin",redirect:"error"});
     const identity=await reply.json();
+    if(closingAttempt) return;
     if(!reply.ok || identity.subject!=="admin" || !identity.csrf_token){lock();return;}
     session=identity.csrf_token;
     await request("status");
