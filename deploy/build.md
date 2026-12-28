@@ -24,13 +24,17 @@ FERTILE_PROFILE=stable BUILD_MODE=release HIGH_PRECISION=true scripts/fertile bu
 
 生产验收先核对总仓提交、递归 gitlink 和资源，在同一台临时宿主机按 `deploy/bootstrap.sha256` 和两仓 `toolchain.env` 准备审计工具，再在新建的空目录执行完整 `finance/scripts/nautilus-audit.sh`。上游查询和安全评估使用当次真实来源，包含稳定版和预发布观察、标签与 Git 对象、两个 Cargo 锁、撤回状态、RustSec 和冻结的 uv 依赖。上游限流、重定向、工具或脚本摘要漂移、报告缺失都中止验收。更换 Finance 审计脚本时须先复核调用、导入和凭据边界，同步更新 `tests/candidate_audit.py` 并在递归检出上运行 `python3 -ISB tests/candidate_audit_test.py`。
 
-审计步骤只把只读授权交给锁定的 Finance 上游脚本访问 NautilusTrader 的 GitHub Releases 最新版和最近 30 条记录。Git、下载器、扫描器及构建容器均不继承这项授权。宿主机检查两份报告的核查时间，将八个公开报告文件的摘要与当前提交、运行号、尝试号一并计算 SHA256，释放临时工具后再次核对 30 GiB 可用空间。Debian 构建容器只读挂载报告，在启动验收及打包前各复核一次摘要。打包仍独立核对实际锁文件、撤回覆盖和扫描结果。历史报告或另一次运行的结果不能替代本次验收。
+审计步骤只把只读授权交给锁定的 Finance 上游脚本访问 NautilusTrader 的 GitHub Releases 最新版和最近 30 条记录。Git、下载器、扫描器及构建容器均不继承这项授权。宿主机检查两份报告的核查时间，将八个公开报告文件的摘要与当前提交、运行号、尝试号一并计算 SHA256，释放临时工具后再次核对 30 GiB 可用空间。Ubuntu 24.04 构建容器只读挂载报告，在启动验收及打包前各复核一次摘要。打包仍独立核对实际锁文件、撤回覆盖和扫描结果。历史报告或另一次运行的结果不能替代本次验收。
 
 两次查询都必须成功并返回完整、格式正确的响应。近期列表为空或没有合格预发布时，Finance 原始报告省略 `preview`，候选 `manifest.json` 的 `review.upstream.preview` 明确写为 `null`。若有匹配则保留完整快照。打包不修改八份原始报告。缺少锁定版或稳定版、原始报告显式给出空值或畸形预发布、查询或扫描不完整时均停止验收。
 
 绑定和打包均按 Finance 的稳定版与预发布标签格式复核快照。选中的稳定版和预发布必须有合法的 RFC 3339 发布时间，含日期、时分秒和时区，保留原始字符串及小数精度。草稿和未选中的条目可以没有发布时间。锁定版本来自 Git 指针，无需发布时刻。
 
 Finance 的 `nautilus-wheel.yml` 从未改写的 vendor gitlink 出发，使用锁定的 Rust、LLVM、Python 和 uv，分别在 Debian 12 生成两份 Wheel、实际 rustc/clang 参数、冷暖测量与回放证据。维护细节见 [Nautilus 治理](https://github.com/viramoon/finance/blob/main/docs/nautilus.md) 和 [构建实测](https://github.com/viramoon/finance/blob/main/docs/build.md)。上游巡检报告只触发评估，不改生产 pin。优先配置和上游修复，不维护隐性 vendor 修改。
+
+总仓在 [Ubuntu 24.04 x86_64 构建器](../tests/production-host-builder.Dockerfile)编译服务和 PostgreSQL，构建前端并执行两种模式的业务比较。原生编译器使用 Debian 12 的头文件、启动对象和库作为 sysroot，避免引用高于 glibc 2.36 的符号。浏览器由前端锁定的 Playwright 提供。打包后核对服务和 PostgreSQL 的 ELF，离线依赖只接受通用或兼容该基线的 manylinux Wheel。同一包在 Ubuntu 24.04 和 Debian 12 上安装，两个系统都须通过。随后用原包在 [Ubuntu 24.04 观察整日](../docs/observation.md)。
+
+候选取用已经批准的 Wheel。消费前核对 Finance 提交、双模式报告、清单和文件摘要，调用 Finance 原验证器核对原件、编译记录、标签和扩展。生产者与构建机只允许发行版、系统版本、glibc、系统链接器和系统开发包存在预期差异。两端的源码、Python ABI、编译配置、Rust、LLVM 和锁文件必须匹配。清单的 `release.build_source.builder` 记录实际 Ubuntu 编译环境及 sysroot 的包版本，`release.target` 保留原生 Wheel 的 ABI 基线。重新使用候选目录还要匹配构建器。独立源码构建仍走 Finance 本机流程，不能用上述差异复用本地缓存。
 
 Finance 合入后取得同一提交在 main 上成功的运行号 `RUN`。总仓检出目标 Finance 提交后，在有 Actions 读取权限的终端执行提案命令。外部目录必须为空。
 
@@ -56,7 +60,7 @@ python3 -I -B scripts/approved_wheels.py propose --run "$RUN" --reuse-from "$PRO
 
 服务编译在隔离的子进程里固定两条 `--remap-path-prefix`，将 Cargo 注册表和输出目录映射为相对路径 `cargo` 和 `target`。清单以占位符记录规则，避免写入构建机路径。候选打包后再检查实际二进制中的路径残留。验收与提升运行器用 binutils 的 `readelf` 检查每个服务的 x86_64 解释器、glibc 符号版本（最高 2.36）、动态库、不可执行栈、RELRO 和立即绑定。拒绝私有搜索路径和未经双平台确认的库。目标机不需要 binutils 来复验打包流程。不得从外部注入 `RUSTFLAGS`、`CARGO_ENCODED_RUSTFLAGS` 或 profile 覆盖。该规则只作用于 Fertile 的 Rust 服务，不会重编已验收的 Nautilus Wheel。
 
-生产候选的 Debian 12 构建器启用 `FERTILE_PORTABLE_POSTGRES=1`。PostgreSQL 工具通过相对的 ELF RUNPATH `$ORIGIN/../lib` 加载随包的 libpq。bootstrap 对新建和复用目录都检查实际链接标记，并在清空环境后启动客户端。这样在没有系统 libpq、没有加载 env.sh 的隔离进程中也可运行。发现旧便携缓存不符合条件时换新的构建根重试，保留运行实例和旧工具目录。
+生产候选的 Ubuntu 24.04 构建器启用 `FERTILE_PORTABLE_POSTGRES=1`。PostgreSQL 工具通过相对的 ELF RUNPATH `$ORIGIN/../lib` 加载随包的 libpq。bootstrap 对新建和复用目录都检查实际链接标记，并在清空环境后启动客户端。这样在没有系统 libpq、没有加载 env.sh 的隔离进程中也可运行。发现旧便携缓存不符合条件时换新的构建根重试，保留运行实例和旧工具目录。
 
 finance 的源码 wheel 缓存键包含 `uv.lock` 与构建脚本。缓存键变化且无可用缓存时，为源码构建预留时间。fertile 使用盒子 bootstrap 提供的工具链，发布 venv 按冻结锁文件安装服务所需依赖。
 

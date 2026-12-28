@@ -5,13 +5,20 @@ from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import release_observe as observer
 from release_identity import fingerprint
+
+REPO = Path(__file__).resolve().parents[1]
+UBUNTU = {"os": "Linux", "distribution": "ubuntu", "release": "24.04", "arch": "x86_64"}
+DEBIAN = UBUNTU | {"distribution": "debian", "release": "12"}
 
 
 class Observation(unittest.TestCase):
@@ -45,6 +52,7 @@ class Observation(unittest.TestCase):
             "seconds": sequence * 60,
             "healthy": True,
             "candidate": self.bound,
+            "platform": UBUNTU.copy(),
             "business": self.metadata["acceptance"]["result_sha256"],
             "probe_ns": 1000,
             "process": {
@@ -78,7 +86,9 @@ class Observation(unittest.TestCase):
 
     def test_recompute_both_reports_and_bind_every_sample(self):
         self.write([self.sample(i) for i in range(1441)])
-        self.assertTrue(self.verify()["passed"])
+        result = self.verify()
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["platform"], UBUNTU)
         for key in ("github_run_id", "github_run_attempt"):
             source = self.metadata["release"]["build_source"]
             original = source[key]
@@ -123,6 +133,103 @@ class Observation(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "duplicate"):
             self.verify()
+
+    def test_local_platform_is_measured_and_debian_cannot_replace_ubuntu(self):
+        with (
+            patch.object(
+                observer.platform,
+                "freedesktop_os_release",
+                return_value={"ID": "debian", "VERSION_ID": "12"},
+            ),
+            patch.object(
+                observer.os,
+                "uname",
+                return_value=SimpleNamespace(sysname="Linux", machine="x86_64"),
+            ),
+        ):
+            local = observer.sample_platform()
+        self.assertEqual(local, DEBIAN)
+        rows = [self.sample(i) | {"platform": local} for i in range(1441)]
+        self.write(rows)
+        self.assertEqual(json.loads(self.summary.read_bytes())["platform"], DEBIAN)
+        with self.assertRaisesRegex(ValueError, "platform"):
+            self.verify()
+
+    def test_reject_one_changed_or_missing_platform_and_forged_summary(self):
+        rows = [self.sample(i) for i in range(1441)]
+        for other in (
+            DEBIAN,
+            UBUNTU | {"release": "22.04"},
+            UBUNTU | {"arch": "aarch64"},
+            None,
+        ):
+            row = self.sample(7)
+            if other is None:
+                del row["platform"]
+            else:
+                row["platform"] = other
+            with (
+                self.subTest(platform=other),
+                self.assertRaisesRegex(ValueError, "platform"),
+            ):
+                self.write([*rows[:7], row, *rows[8:]])
+                self.verify()
+        self.write(rows)
+        self.summary.write_text(
+            self.summary.read_text().replace('"ubuntu"', '"debian"')
+        )
+        with self.assertRaisesRegex(ValueError, "summary"):
+            self.verify()
+
+    def test_offline_runner_uses_ubuntu_and_exports_from_the_guest_output(self):
+        # PATH contains only our recorder and the two shell utilities. No Docker daemon.
+        for binary in ("dirname", "head"):
+            (self.path / binary).symlink_to("/usr/bin/" + binary)
+        recorder = self.path / "docker"
+        recorder.write_text(
+            "#!/bin/sh\n"
+            'echo "$*" >> "$CALLS"\n'
+            'if [ "$1" = run ]; then echo guest; fi\n'
+            'if [ "$5" = cat ]; then echo "$6"; fi\n'
+        )
+        recorder.chmod(0o700)
+        calls = self.path / "calls"
+        sha = self.metadata["release"]["fertile"]
+
+        def command(host, runner):
+            return subprocess.run(
+                [
+                    "/bin/bash",
+                    REPO / "tests/production-host.sh",
+                    host,
+                    "observe",
+                    self.path / "candidate",
+                    self.path,
+                ],
+                env={
+                    "PATH": str(self.path),
+                    "CALLS": str(calls),
+                    "GITHUB_SHA": sha,
+                    "RUNNER_ENVIRONMENT": runner,
+                },
+                timeout=10,
+            ).returncode
+
+        self.assertNotEqual(command("debian", "self-hosted"), 0)
+        self.assertNotEqual(command("ubuntu", "github-hosted"), 0)
+        self.assertFalse(calls.exists())
+        self.assertEqual(command("ubuntu", "self-hosted"), 0)
+        recorded = calls.read_text()
+        self.assertIn(
+            "tests/production-host.sh ubuntu observe",
+            (REPO / "scripts/observe_candidate.sh").read_text(),
+        )
+        self.assertRegex(recorded, r"base=ubuntu:24\.04@sha256:[0-9a-f]{64}")
+        self.assertIn("--network=none", recorded)
+        path = "/srv/fertile-replay/logs/observation"
+        self.assertIn(f"guest.sh observe {sha} {path}", recorded)
+        for file in (self.log, self.summary):
+            self.assertEqual(file.read_text().strip(), f"{path}/{file.name}")
 
     def test_reject_even_if_summary_regenerated(self):
         rows = [self.sample(i) for i in range(1441)]

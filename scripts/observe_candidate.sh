@@ -32,7 +32,7 @@ PY
 before=$(candidate_digest "$1")
 mkdir -m 700 -- "$2"
 # No checkout, runner file, credential or environment is mounted into the guest.
-bash tests/production-host.sh debian observe "$1" "$2"
+bash tests/production-host.sh ubuntu observe "$1" "$2"
 after=$(candidate_digest "$1")
 [[ $before == "$after" ]]
 python3 -IB - "$1" "$2" "$started" <<'PY'
@@ -46,5 +46,5 @@ from release_observe import verify_observation
 result = verify_observation(json.loads((Path(sys.argv[1]) / "manifest.json").read_bytes()),
                             Path(sys.argv[2]), started_at=sys.argv[3],
                             completed_at=datetime.now(UTC).isoformat())
-print("Verified", result["samples"], "samples over", result["seconds"], "seconds")
+print("Verified", result["samples"], "samples over", result["seconds"], "seconds on", result["platform"])
 PY

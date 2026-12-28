@@ -23,6 +23,7 @@ from release_identity import (
     handoff_digests,
     require,
     tree_digest,
+    verify_builder,
     verify_research_tools,
 )
 
@@ -62,15 +63,34 @@ SYSTEM_LIBRARIES = {
 }
 
 
+def compatible_glibc(listing):
+    versions = [
+        tuple(map(int, item.split("."))) for item in re.findall(r"Name: GLIBC_([0-9.]+)", listing)
+    ]
+    return bool(versions and max(versions) <= (2, 36) and "GLIBC_PRIVATE" not in listing)
+
+
+def postgres_linkage(path):
+    # Shared modules may import only backend symbols, with no libc dependency.
+    listing = subprocess.check_output(
+        ["readelf", "-hdWV", path], env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"}, text=True
+    )
+    require(
+        re.search(r"Class:\s+ELF64\b", listing)
+        and re.search(r"Machine:\s+Advanced Micro Devices X86-64\b", listing)
+        and ("GLIBC_" not in listing or compatible_glibc(listing))
+        and "(RPATH)" not in listing
+        and all("[$ORIGIN/../lib]" in line for line in listing.splitlines() if "(RUNPATH)" in line),
+        f"incompatible PostgreSQL ELF: {path.name}",
+    )
+
+
 def service_linkage(path):
     """Inspect, but never execute, programs from the candidate."""
     listing = subprocess.check_output(
         ["readelf", "-hldWV", path], env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"}, text=True
     )
     needed = set(re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", listing))
-    versions = [
-        tuple(map(int, item.split("."))) for item in re.findall(r"Name: GLIBC_([0-9.]+)", listing)
-    ]
     stacks = [line.split()[-2] for line in listing.splitlines() if "GNU_STACK" in line]
     require(
         re.search(r"Class:\s+ELF64\b", listing)
@@ -78,11 +98,9 @@ def service_linkage(path):
         and "[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]" in listing
         and "(RPATH)" not in listing
         and "(RUNPATH)" not in listing
-        and "GLIBC_PRIVATE" not in listing
         and "libc.so.6" in needed
         and needed <= SYSTEM_LIBRARIES
-        and versions
-        and max(versions) <= (2, 36)
+        and compatible_glibc(listing)
         and stacks == ["RW"]
         and "GNU_RELRO" in listing
         and "BIND_NOW" in listing,
@@ -163,6 +181,9 @@ def payload(directory, metadata):
         with file.open("rb") as binary:
             inspect_stream(binary, file.name, service=True)
         service_linkage(file)
+    for folder in ("bin", "lib"):
+        for file in (directory / "platform/postgres" / folder).iterdir():
+            postgres_linkage(file)
     csv = (
         root
         / "finance/vendor/nautilus_trader/examples/backtest/example_01_load_bars_from_custom_csv/6EH4.XCME_1min_bars.csv"
@@ -178,6 +199,8 @@ def payload(directory, metadata):
     proof = root / "runtime/nautilus.json"
     require(digest(proof) == identity["nautilus"]["manifest_sha256"], "unexpected native receipt")
     native = json.loads(proof.read_bytes())
+    require(identity["target"] == native["inputs"]["target"], "changed runtime target")
+    verify_builder(identity["build_source"].get("builder", {}), identity["target"])
     pin = json.loads((REPO / "deploy/nautilus-wheel.json").read_bytes())
     origin = approved_wheels.wheel_producer(pin, identity["finance_commit"])
     require(
@@ -300,6 +323,7 @@ if __name__ == "__main__":
     summary = {
         "commit": identity["fertile_commit"],
         "release_id": identity["release_id"],
+        "builder": identity["build_source"]["builder"],
         "mode": identity["build_mode"],
         "high_precision": identity["high_precision"],
         "files": len(report["files"]),

@@ -152,8 +152,23 @@ build_payload() {
   # The finance build checks its lock, upstream commit, wheel checksum and native extension.
   export FINANCE_BUILD_ROOT=${FINANCE_BUILD_ROOT:-$root/cache/finance}
   # The release builder already loaded the selected root's env.sh.
-  FINANCE_TOOLCHAIN_ENV=${FINANCE_TOOLCHAIN_ENV:-/dev/null} \
-    bash "$finance/scripts/build.sh" | tee "$scratch/finance-build.log"
+  if [[ ${FERTILE_UBUNTU_CANDIDATE:-0} == 1 ]]; then
+    # The approved Finance wheel is an input, never a local cache entry.
+    (
+      cd "$finance"
+      export PARALLEL_BUILD=false NAUTILUS_COMMIT
+      local build_python="$FINANCE_BUILD_ROOT/venv/bin/python"
+      wheel=$(python3 -IB "$script_dir/approved_wheels.py" consume --directory "${FINANCE_WHEEL_DIR:?}")
+      UV_PROJECT_ENVIRONMENT="$FINANCE_BUILD_ROOT/venv" UV_CACHE_DIR="$FINANCE_BUILD_ROOT/uv-cache" \
+        uv sync --locked --python "$PYTHON_VERSION" --group build --no-install-package nautilus-trader
+      uv pip install --python "$build_python" --no-index --no-deps --reinstall "$wheel"
+      "$build_python" -IB scripts/verify-source.py "$FINANCE_WHEEL_DIR/build.json"
+      echo BUILD_CACHE_HIT=approved
+    ) | tee "$scratch/finance-build.log"
+  else
+    FINANCE_TOOLCHAIN_ENV=${FINANCE_TOOLCHAIN_ENV:-/dev/null} \
+      bash "$finance/scripts/build.sh" | tee "$scratch/finance-build.log"
+  fi
   wheel=$("$FINANCE_BUILD_ROOT/venv/bin/python" "$script_dir/release-manifest.py" wheel "$vendor_sha")
   if [[ $format == 2 ]]; then
     cp -- "$(dirname "$wheel")/build.json" "$output/runtime/nautilus.json"
@@ -185,6 +200,10 @@ build_payload() {
         exit 1
       fi
       export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$cargo_home=cargo"$'\x1f'"--remap-path-prefix=$target=target"
+      if [[ ${FERTILE_UBUNTU_CANDIDATE:-0} == 1 ]]; then
+        export PATH="/opt/fertile-abi/bin:$PATH"
+        export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=/opt/fertile-abi/bin/cc
+      fi
       CARGO_INCREMENTAL=0 SQLX_OFFLINE=true cargo build --release --locked --bins --target-dir "$target"
     )
   done

@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-# Executed in a fresh Debian 12 builder. No release token, broker secrets or host sockets.
+# Ubuntu 24.04 builder. No release token, broker secrets or host sockets.
 set -Eeuo pipefail
 umask 027
 cd -- "$(dirname -- "$0")/.."
+# shellcheck disable=SC1091
+source /etc/os-release
+[[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]]
+[[ -s /opt/fertile-abi/packages.txt && -x /opt/fertile-abi/bin/cc ]]
 if (( EUID == 0 )); then
   uid=$(stat -c %u .)
   (( uid > 0 ))
@@ -12,13 +16,18 @@ if (( EUID == 0 )); then
   (("${#dependencies[@]}" >= 25))
   apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
     "${dependencies[@]}" openjdk-17-jdk-headless python3 zstd openssl patch time \
-    chromium tini procps iproute2
-  useradd -m -d /build -u "$uid" builder
+    tini procps iproute2 libatk-bridge2.0-0t64 libdrm2 libxshmfence1
+  # Noble preallocates uid 1000. Only remap the disposable image's default user.
+  if [[ $(id -u ubuntu 2>/dev/null || true) == "$uid" ]]; then
+    usermod -l builder -m -d /build ubuntu
+  else
+    useradd -m -d /build -u "$uid" builder
+  fi
   exec runuser -u builder -- bash scripts/validate-candidate.sh
 fi
 
 export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 FERTILE_PORTABLE_POSTGRES=1
-export HIGH_PRECISION=true FERTILE_ROOT="$HOME/candidate" CHROME_BIN=/usr/bin/chromium
+export HIGH_PRECISION=true FERTILE_ROOT="$HOME/candidate"
 export RUNNER_TEMP="$HOME/tmp" EVIDENCE="$HOME/evidence"
 mkdir "$RUNNER_TEMP" "$EVIDENCE"
 commit=$(git rev-parse HEAD)
@@ -30,12 +39,19 @@ python3 -B tests/release_delivery_test.py -v
 bash scripts/check-submodules.sh
 bash scripts/contract-diff.sh --check-pins
 bash scripts/contract-diff.sh --check-integration-pins
-bash scripts/bootstrap-box.sh
+# Compile portable PostgreSQL against the same ABI as the services.
+PATH="/opt/fertile-abi/bin:$PATH" bash scripts/bootstrap-box.sh
 # shellcheck source=/dev/null
 source "$FERTILE_ROOT/env.sh"
 rustup component add rustfmt
 bash scripts/setup-supervisor.sh
-(cd frontend && pnpm install --frozen-lockfile)
+# Ubuntu's chromium-browser package needs snapd. Use the browser revision
+# selected by the committed frontend lock for all Playwright entry points.
+(cd frontend && pnpm install --frozen-lockfile && pnpm exec playwright install --no-shell chromium)
+CHROME_BIN=$(cd frontend && node -p 'require("playwright").chromium.executablePath()')
+export CHROME_BIN
+"$CHROME_BIN" --version
+ln -s "$CHROME_BIN" "$FERTILE_ROOT/bin/chromium"
 for directory in finance web finance/vendor/nautilus_trader; do
   (cd "$directory" && cargo fetch --locked --target x86_64-unknown-linux-gnu)
 done
@@ -44,6 +60,7 @@ bash tests/contract-drift.sh
 bash tests/finance-f12.sh
 "$FERTILE_ROOT/tools/supervisor/bin/python" -B tests/f12_gitlink_test.py
 df -h .
+# shellcheck source=/dev/null
 source scripts/runtime-root.sh
 common=$FERTILE_ROOT
 compare="$HOME/comparison"
@@ -59,6 +76,7 @@ for mode in ci-pr release; do
       export FERTILE_PROFILE=stable
     fi
     export FINANCE_BUILD_ROOT="$FERTILE_ROOT/cache/finance" BUILD_MODE="$mode"
+    export FERTILE_UBUNTU_CANDIDATE=1
     export FINANCE_WHEEL_DIR="/native/nautilus-$mode" FINANCE_TOOLCHAIN_ENV=/dev/null
     export FINANCE_WHEEL_MANIFEST_SHA256
     FINANCE_WHEEL_MANIFEST_SHA256=$(python3 -I -B -c \
@@ -114,6 +132,6 @@ python3 -ISB tests/candidate_audit.py verify /audit
 mkdir "$HOME/standalone"
 tar --zstd -xf /output/candidate/nautilus-source.tar.zst -C "$HOME/standalone"
 FINANCE_BUILD_ROOT="$HOME/library-validation" bash "$HOME/standalone/scripts/rebuild-nautilus.sh" --check
-bash tests/build-legacy.sh /native/nautilus-release /drill/legacy.tar.zst
+PATH="/opt/fertile-abi/bin:$PATH" bash tests/build-legacy.sh /native/nautilus-release /drill/legacy.tar.zst
 git diff --exit-code HEAD --ignore-submodules=none
 df -h /output

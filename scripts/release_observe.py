@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, UTC
 import json
 import os
 from pathlib import Path
+import platform
 import pwd
 import sqlite3
 import subprocess
@@ -107,8 +108,26 @@ def summarize(rows, seconds, interval):
 DAY = 86400
 MINUTE = 60
 NANO = 10**9
+OBSERVATION_PLATFORM = {
+    "os": "Linux",
+    "distribution": "ubuntu",
+    "release": "24.04",
+    "arch": "x86_64",
+}
 # The isolated replay starts with no users, queued requests or active executions.
 IDLE = {"jobs": 0, "queued": 0, "running": 0, "leases": 0}
+
+
+def sample_platform():
+    """Read the guest independently of the build manifest and runner labels."""
+    release = platform.freedesktop_os_release()
+    system = os.uname()
+    return {
+        "os": system.sysname,
+        "distribution": release["ID"],
+        "release": release["VERSION_ID"],
+        "arch": system.machine,
+    }
 
 
 def queue_sample(data):
@@ -156,6 +175,7 @@ def binding(metadata):
 def report(metadata, rows, log, seconds, interval):
     return {
         **binding(metadata),
+        "platform": rows[0]["platform"],
         "samples_sha256": digest(log),
         "started_at": rows[0]["utc"],
         "finished_at": rows[-1]["utc"],
@@ -184,7 +204,9 @@ def validate_sample(row, sequence, previous, identity, origin, instant):
             "business",
             "candidate",
             "sequence",
+            "platform",
         }
+        and (not previous or row["platform"] == previous["platform"])
         and row["utc"] == instant.isoformat()
         and type(row["sequence"]) is int
         and row["sequence"] == sequence
@@ -264,6 +286,9 @@ def verify_observation(metadata, folder, *, started_at, completed_at):
             "invalid or duplicate sample fields",
         )
         instant = timestamp(row["utc"])
+        # Ordinary local observations may use either supported distribution.
+        # Only the release gate requires the production target on every row.
+        require(row.get("platform") == OBSERVATION_PLATFORM, "wrong observation platform")
         validate_sample(row, sequence, rows[-1] if rows else None, identity, origin, instant)
         rows.append(row)
     final = timestamp(rows[-1]["utc"])
@@ -322,6 +347,7 @@ def observe(args):
                 "sequence": len(rows),
                 "seconds": elapsed,
                 "candidate": selected["metadata_sha256"],
+                "platform": sample_platform(),
                 "healthy": False,
             }
             try:

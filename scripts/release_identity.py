@@ -10,6 +10,10 @@ import re
 import subprocess
 import sysconfig
 
+DEBIAN_ABI = {"distribution": "debian", "release": "12", "libc": "glibc 2.36"}
+UBUNTU_BUILDER = {"distribution": "ubuntu", "release": "24.04", "libc": "glibc 2.39"}
+NATIVE_PACKAGES = ("libc6", "libc6-dev", "libssl-dev", "zlib1g-dev")
+
 COMPONENT_LOCKS = (
     "finance/Cargo.lock",
     "finance/uv.lock",
@@ -160,6 +164,62 @@ def versions(root):
         for line in (root / "fertile/deploy/toolchain.env").read_text().splitlines()
         if line and not line.startswith("#")
     )
+
+
+def native_tools():
+    return {
+        "ld": output("ld", "--version").splitlines()[0],
+        "native_packages": output("dpkg-query", "-W", *NATIVE_PACKAGES).splitlines(),
+    }
+
+
+def verify_builder(builder, target):
+    """The compiler runs on Ubuntu, the ABI comes from the Debian sysroot."""
+    require(
+        all(builder.get(k) == v for k, v in UBUNTU_BUILDER.items())
+        and builder.get("arch") == target["arch"] == "x86_64"
+        and target["os"] == "Linux"
+        and all(target[k] == v for k, v in DEBIAN_ABI.items())
+        and builder.get("ld")
+        and builder.get("gcc"),
+        "expected Ubuntu 24.04 builder and Debian 12 runtime ABI",
+    )
+    for key, prefix in (("native_packages", "2.39-"), ("sysroot_packages", "2.36-")):
+        rows = builder[key]
+        packages = {name.split(":")[0]: ver for name, ver in (r.split() for r in rows)}
+        require(
+            len(rows) == len(NATIVE_PACKAGES)
+            and set(packages) == set(NATIVE_PACKAGES)
+            and packages["libc6"].startswith(prefix)
+            and packages["libc6"] == packages["libc6-dev"],
+            "unexpected native or sysroot packages",
+        )
+
+
+def candidate_builder(root, recipe):
+    # This path is only for a sealed Finance input. A local source build
+    # still has to reproduce the producer platform and native toolchain.
+    receipt = root / "runtime/nautilus.json"
+    pin = json.loads((root / "fertile/deploy/nautilus-wheel.json").read_bytes())
+    require(
+        digest(receipt)
+        == pin["wheels"][recipe["mode"]]["manifest_sha256"]
+        == os.environ.get("FINANCE_WHEEL_MANIFEST_SHA256"),
+        "candidate needs the approved native receipt",
+    )
+    abi = Path("/opt/fertile-abi")
+    system = platform.freedesktop_os_release()
+    builder = {
+        "distribution": system["ID"],
+        "release": system["VERSION_ID"],
+        "arch": platform.machine(),
+        "libc": os.confstr("CS_GNU_LIBC_VERSION"),
+        "gcc": output(str(abi / "bin/cc"), "-dumpfullversion"),
+        "sysroot_packages": (abi / "packages.txt").read_text().splitlines(),
+        **native_tools(),
+    }
+    verify_builder(builder, recipe["target"])
+    return builder
 
 
 def check_target(recipe, *, building):
@@ -351,7 +411,8 @@ def handoff_digests(root):
 def create(root, common, scratch, wheel):
     proof = json.loads((root / "runtime/nautilus.json").read_bytes())
     recipe = proof["inputs"]
-    check_target(recipe, building=True)
+    portable = os.getenv("FERTILE_UBUNTU_CANDIDATE") == "1"
+    check_target(recipe, building=not portable)
     require(
         recipe["mode"] == os.environ["BUILD_MODE"]
         and proof["wheel"] == wheel.name
@@ -378,6 +439,8 @@ def create(root, common, scratch, wheel):
         "dependency_sha256": lock_digests,
         "handoff": handoff_digests(root),
     }
+    if portable:
+        value["build_source"]["builder"] = candidate_builder(root, recipe)
     return value | {"release_id": fingerprint(value)}
 
 
@@ -400,7 +463,10 @@ def verify(root, common, manifest, *, reuse):
         require(locks["finance/" + name] == sha, f"recipe mismatch: {name}")
     for path in ("finance/toolchain.env", "finance/pyproject.toml", *DEPLOY_LOCKS):
         require(digest(root / path) == locks[path], f"changed toolchain: {path}")
-    check_target(recipe, building=reuse)
+    builder = manifest["build_source"].get("builder")
+    if builder is not None:
+        verify_builder(builder, recipe["target"])
+    check_target(recipe, building=reuse and builder is None)
     if reuse:
         require(
             os.environ["BUILD_MODE"] == manifest["build_mode"],
@@ -408,16 +474,22 @@ def verify(root, common, manifest, *, reuse):
         )
         require(os.environ["HIGH_PRECISION"] == "true", "precision downgrade")
         require(compiler(root, recipe) == manifest["toolchain"], "changed toolchain")
+        if builder is not None or os.getenv("FERTILE_UBUNTU_CANDIDATE") == "1":
+            require(
+                os.getenv("FERTILE_UBUNTU_CANDIDATE") == "1"
+                and builder == candidate_builder(root, recipe),
+                "candidate builder changed",
+            )
+        else:
+            require(
+                all(recipe["toolchain"][k] == v for k, v in native_tools().items()),
+                "native toolchain changed",
+            )
         require(
             output("cargo", "-V") == recipe["toolchain"]["cargo"]
             and output("uv", "--version").split()[1] == recipe["toolchain"]["uv"]
             and output("clang", "--version").splitlines()[0] == recipe["toolchain"]["clang"]
-            and output("ld.lld", "--version").splitlines()[0] == recipe["toolchain"]["lld"]
-            and output("ld", "--version").splitlines()[0] == recipe["toolchain"]["ld"]
-            and output(
-                "dpkg-query", "-W", "libc6", "libc6-dev", "libssl-dev", "zlib1g-dev"
-            ).splitlines()
-            == recipe["toolchain"]["native_packages"],
+            and output("ld.lld", "--version").splitlines()[0] == recipe["toolchain"]["lld"],
             "native toolchain changed",
         )
         if "FINANCE_WHEEL_MANIFEST_SHA256" in os.environ or "FINANCE_WHEEL_DIR" in os.environ:

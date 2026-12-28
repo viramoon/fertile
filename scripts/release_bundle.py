@@ -16,7 +16,7 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_control as protocol
-from release_identity import COMMIT, digest, require
+from release_identity import COMMIT, digest, require, verify_builder
 import release_notices
 import release_wheels
 
@@ -276,6 +276,7 @@ def build(args):
         and identity["high_precision"] is True,
         "expected activated release build",
     )
+    verify_builder(identity["build_source"].get("builder", {}), identity["target"])
     require_sources(identity)
     subprocess.run(
         [
@@ -330,6 +331,7 @@ def build(args):
         (out / "RELEASE-NOTES.md").write_text(
             f"# Fertile {version}\n\n"
             f"候选提交 {identity['fertile']}。以 SHA256SUMS、Sigstore 证明与 GitHub Release 标签核准正式发布。\n\n"
+            "在 Ubuntu 24.04 x86_64 构建。Ubuntu 24.04 与 Debian 12 使用同一份发布包。\n\n"
             f"交易核心 {identity['nautilus_commit']}，优化构建，128 位高精度。"
             f"Wheel SHA-256 为 {proof['sha256']}。\n\n"
             "本包使用 NautilusTrader，适用 LGPL-3.0-or-later。对应源码见同页 nautilus-source.tar.zst。"

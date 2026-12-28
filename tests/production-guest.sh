@@ -12,6 +12,11 @@ export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 source /etc/os-release
 root=/var/lib/fertile
 if [[ $ID == ubuntu ]]; then root=/srv/fertile-replay; fi
+if [[ $case == observe ]]; then
+  # Reject the wrong guest or export path before installing and starting the clock.
+  [[ $ID == ubuntu && $VERSION_ID == 24.04 && $(uname -m) == x86_64 ]]
+  [[ $3 == "$root/logs/observation" ]]
+fi
 research() {
   runuser -u fertile -- "$root/current/runtime/venv/bin/python" -I -B \
     /opt/drill/production_research.py "$root" "$commit" "$1"
@@ -94,7 +99,7 @@ else
     fertile version | grep -F "$commit release"
     fertile doctor
     exec runuser -u fertile -- python3 -IB "$root/current/fertile/scripts/release_observe.py" \
-      --root "$root" --seconds 86400 --interval 60 --output "$root/logs/observation"
+      --root "$root" --seconds 86400 --interval 60 --output "$3"
   fi
   if [[ $case == fresh ]]; then
     bash "$candidate/install.sh" --dry-run --root "$root"
