@@ -698,6 +698,38 @@ class RuntimePlan(unittest.TestCase):
         with patch.object(sys, "argv", ["fertile", "down"]), patch.object(ctl, "daemon_pid", return_value=0):
             ctl.main()
 
+    def test_host_management_requires_private_marker_regardless_of_radar(self):
+        rows = [
+            {"name": name, "directory": str(self.root), "command": ["/bin/true"]}
+            for name in ("web", "web-notifier", "finance-api")
+        ]
+        self.manifest.write_text(json.dumps({"services": rows}))
+        private = self.root / "secrets"
+        private.mkdir(mode=0o700)
+        key = "WEB_HOST_SETUP_DIR"
+        injected = private / "injected.env"
+        injected.write_text(f"{key}=/tmp/forbidden\n")
+        injected.chmod(0o600)
+        marker = private / "production.enabled"
+        for radar in ("0", "1"):
+            def plan():
+                return ctl.build_plan(settings_overrides={"FERTILE_ENABLE_MARKET_RADAR": radar})["services"]
+
+            self.assertNotIn(key, ctl.local_environment(dict(plan()["web"], env_file=injected.name)))
+            marker.write_bytes(b"production-v1\n")
+            marker.chmod(0o600)
+            active = plan()
+            for name, service in active.items():
+                env = ctl.local_environment(dict(service, env_file=injected.name))
+                if name == "web":
+                    self.assertEqual(env[key], str(self.root / "run/production"))
+                else:
+                    self.assertNotIn(key, env)
+            marker.write_bytes(b"test\n")
+            with self.assertRaisesRegex(ValueError, "production marker"):
+                ctl.local_environment(active["web"])
+            marker.unlink()
+
     def test_profile_mode_and_deterministic_render(self):
         self.write()
         config = self.root / "config/runtime.env"

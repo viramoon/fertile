@@ -1,4 +1,5 @@
 "use strict";
+const viaWeb = location.pathname === "/manage/production/";
 const $ = (id) => document.getElementById(id);
 const text = (id, value) => { $(id).textContent = value; };
 let session = "", state = null, busy = false, timer, expiry, polling;
@@ -76,7 +77,11 @@ function lock() {
   updateFenceFields();
   text("fenceReport","");
   panel("connections");
-  $("auth").elements.namedItem("key").focus();
+  if(viaWeb) {
+    $("login").hidden=true;
+    $("reconfirm").close();
+    location.replace("/");
+  } else $("auth").elements.namedItem("key").focus();
 }
 function renderCollection(s) {
   const cfg=s.production;
@@ -220,14 +225,35 @@ function render(s) {
   $("selectPlan").querySelector("button").disabled=running || !ib;
   $("broker").querySelector("button").disabled=running || managed;
 }
+function confirmSensitive() {
+  const dialog=$("reconfirm"), form=$("reconfirmForm");
+  return new Promise((resolve,reject)=>{
+    form.reset();
+    dialog.returnValue="";
+    dialog.onclose=()=>{
+      const key=form.elements.namedItem("key").value;
+      form.reset();
+      if (dialog.returnValue==="confirm" && key && session) resolve(key);
+      else reject(new Error("confirm"));
+    };
+    $("cancelConfirm").onclick=()=>dialog.close();
+    dialog.showModal();
+  });
+}
+const sensitive = new Set(["ibkr","ibkr-channel","databento","theta","production","drive","library","restore","remove-credential"]);
 async function request(action,args={},auth=session,signal) {
-  const result=await fetch("/api",{method:"POST",credentials:"omit",cache:"no-store",redirect:"error",signal,
-    headers:{"Content-Type":"application/json",Authorization:"Bearer "+auth},
-    body:JSON.stringify({action,args,revision:state?.revision ?? ""})});
+  const payload={action,args,revision:state?.revision ?? ""};
+  if(viaWeb) {
+    if(!session || auth!==session) throw new Error("auth");
+    if(sensitive.has(action)) payload.confirmation=await confirmSensitive();
+  }
+  const result=await fetch(viaWeb?"./action":"/api",{method:"POST",credentials:viaWeb?"same-origin":"omit",cache:"no-store",redirect:"error",signal,
+    headers:{"Content-Type":"application/json",...(viaWeb?{"X-CSRF-Token":auth}:{Authorization:"Bearer "+auth})},
+    body:JSON.stringify(payload)});
   const body=await result.json();
   if(signal?.aborted || (action!=="login" && auth!==session)) throw new Error("auth");
   if(!result.ok) {
-    if(result.status===401) lock();
+    if(result.status===401 || (viaWeb && result.status===403)) lock();
     throw new Error(body.error);
   }
   if(action==="status" && state && body.status.revision!==state.revision) {
@@ -294,7 +320,12 @@ submit("auth",async data=>{
   $("auto").checked=state.auto;
   if(state.drive && !state.signals) await request("list");
 });
-click("logout",async()=>{try{await request("logout");}finally{lock();}});
+click("logout",async()=>{
+  if(!viaWeb) { try{await request("logout");}finally{lock();} return; }
+  const res=await fetch("/api/v1/admin/session",{method:"DELETE",headers:{"X-CSRF-Token":session},credentials:"same-origin",cache:"no-store",redirect:"error"});
+  if(!res.ok && res.status!==401) throw new Error("network");
+  lock();
+});
 $("refresh").onclick=()=>refresh(false);
 submit("connect",async data=>{
   await request("drive",{profile:await file(data,"profile")});
@@ -448,3 +479,30 @@ $("stopFence").onsubmit=e=>{
     return "停单已生效。请核对未结委托和持仓";
   });
 };
+
+if (viaWeb) {
+  $("login").hidden=true;
+  $("backToWeb").hidden=false;
+  $("removeRow").hidden=false;
+  submit("removeCredential",async data=>{
+    await request("remove-credential",{source:data.get("source")});
+    return "已移除所选凭据";
+  });
+  window.addEventListener("pageshow",event=>{if(event.persisted) location.reload();});
+  window.addEventListener("pagehide",()=>{
+    polling?.abort();
+    session="";
+    state=null;
+    $("console").hidden=true;
+    for (const form of document.forms) form.reset();
+  });
+  run(async()=>{
+    const reply=await fetch("/api/v1/me/capabilities",{cache:"no-store",credentials:"same-origin",redirect:"error"});
+    const identity=await reply.json();
+    if(!reply.ok || identity.subject!=="admin" || !identity.csrf_token){lock();return;}
+    session=identity.csrf_token;
+    await request("status");
+    $("auto").checked=state.auto;
+    if(state.drive && !state.signals) await request("list");
+  });
+}
