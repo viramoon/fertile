@@ -179,6 +179,17 @@
 <div id="researchFolders"><label>研究开发目录（dev）<input name="research_dev" placeholder="独立 Google Drive 文件夹链接或 ID"></label>
 <label>独立留出目录（holdout）<input name="research_holdout" placeholder="另一个物理隔离文件夹链接或 ID"></label></div>
 <p id="researchSaved" hidden>已绑定物理隔离的 dev 与 holdout 研究目录。关闭快照会保留已发布分区。</p>
+<fieldset class="permissions"><legend>研究补采与反馈</legend>
+<p>复用已授权的开发区和采集器，独立于 Colab。补采只覆盖获准名录内、已确认免计量的 EQUS.SUMMARY 股票和 ETF 分钟线与日线。</p>
+<label class="check"><input type="checkbox" name="data_only_enabled">接收纯数据计划，优先补采缺少的交易日</label>
+<label class="check"><input type="checkbox" name="data_only_new_history">允许将事先登记且从未收录的历史缺口划入开发区</label>
+<p>保留真实到达时间。既有留出不变，迟收数据不能用于当时的交易模拟。</p>
+<label class="check"><input type="checkbox" name="data_only_feedback">将研究反馈与补采进度导入已配置的私有策略实验室</label>
+<div id="dataOnlyFolders"><label>请求目录（market-in）<input name="data_only_in" placeholder="专用 Drive 文件夹链接或 ID"></label>
+<label>回执目录（market-out）<input name="data_only_out" placeholder="另一独立文件夹链接或 ID"></label></div>
+<p id="dataOnlySaved" hidden>两个独立目录已绑定。关闭后保留已发布的回执和记录。</p>
+<p id="dataOnlyStatus" role="status"></p>
+</fieldset>
 <fieldset class="permissions"><legend>按数据源授权跨机研究与托管 Colab</legend>
 <label class="check"><input name="ib_cross_device" type="checkbox">IBKR 旧股票版跨机许可（新参考清单不导出）</label>
 <label class="check"><input name="ib_hosted_colab" type="checkbox">IBKR 旧股票版托管许可（新参考清单不导出）</label>

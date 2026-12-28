@@ -156,6 +156,10 @@ class Production:
             return {"manual": True}
         try:
             result: dict = policy.summary(self.config)
+            if policy.data_exchange(result):
+                from production_data_only import summary
+
+                result["data_only_status"] = summary(self.run)
             result["source_states"] = dict(self.source_states)
             if not self.config.production.exists():
                 for key, value in self.existing_licenses():
@@ -217,7 +221,7 @@ class Production:
                 and cfg.get("legacy") == previous.get("legacy"),
                 "drive_folder",
             )
-        for rkey in ("research_dev", "research_holdout"):
+        for rkey in ("research_dev", "research_holdout", *policy.DATA_FOLDERS):
             if previous.get(rkey):
                 check(cfg.get(rkey) == previous[rkey], "drive_folder")
         if not previous.get("research_dev"):
@@ -241,6 +245,7 @@ class Production:
                 "research_dev",
                 "research_holdout",
                 *policy.RESEARCH_FOLDERS,
+                *policy.DATA_FOLDERS,
             )
             if cfg.get(k)
         ]
@@ -424,6 +429,25 @@ class Production:
             return "starting"
         return state
 
+    def sample_backfill(self, cfg, cache, states):
+        self.backfill.sample(
+            self.ledger,
+            cache,
+            ibkr=(
+                cfg["archive_ib"]
+                and states["ibkr"] == states["gateway"] == "running"
+                and 0 <= time.monotonic() - self.gateway_observed < LIFETIME
+                and "ibkr" not in self.errors
+            ),
+            theta=(
+                cfg["archive_theta"]
+                # The history client uses Terminal HTTP. A Pro stream or
+                # shared radar restart must not gate independent history.
+                and states["terminal"] == states["options"] == "running"
+                and "options" not in self.errors
+            ),
+        )
+
     def research(self, cfg, cache, jobs, states):
         # This optional integration has its own failure boundary. A missing
         # release capability, CLI or private file must not stop market writers.
@@ -437,23 +461,8 @@ class Production:
                 return "attention"
             if not cfg["drive_colab_enabled"]:
                 return "disabled"
-            self.backfill.sample(
-                self.ledger,
-                cache,
-                ibkr=(
-                    cfg["archive_ib"]
-                    and states["ibkr"] == states["gateway"] == "running"
-                    and 0 <= time.monotonic() - self.gateway_observed < LIFETIME
-                    and "ibkr" not in self.errors
-                ),
-                theta=(
-                    cfg["archive_theta"]
-                    # The history client uses Terminal HTTP. A Pro stream or
-                    # shared radar restart must not gate independent history.
-                    and states["terminal"] == states["options"] == "running"
-                    and "options" not in self.errors
-                ),
-            )
+            if not cfg.get("data_only_enabled"):
+                self.sample_backfill(cfg, cache, states)
             if not has_coordinator(self.release):
                 return "waiting"
             try:
@@ -471,7 +480,8 @@ class Production:
         except Exception:
             self.required.discard("drive-colab")
             self.research_pending = True
-            self.backfill.reset()
+            if not cfg.get("data_only_enabled"):
+                self.backfill.reset()
             return "attention"
 
     def schedule(self, cfg, private, cache):
@@ -728,6 +738,9 @@ class Production:
             "theta": states["theta"],
             "databento": equities,
         }
+        if cfg.get("data_only_enabled"):
+            # No hosted account, controller or notebook is required to promote a gap.
+            self.sample_backfill(cfg, cache, states)
         states["research"] = self.research(cfg, cache, jobs, states)
         return states
 

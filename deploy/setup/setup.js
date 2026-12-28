@@ -11,6 +11,8 @@ const errors = {
   gateway: "请先停止原网关，核对端口、账户采集和未结订单。",
   drive_config: "需专用 Drive 配置，含 root_folder_id、token 和刷新令牌。",
   drive_folder: "配置盘、历史主目录、副本、策略库、研究 dev/holdout、研究交换目录及 Drive 任务的三个目录须分别使用不同的专用 Drive 文件夹。",
+  data_only_grant: "补采和反馈需要先启用研究快照并绑定独立目录。划入新历史还需开启纯数据计划。",
+  data_only_market: "请核对 EQUS.SUMMARY 分钟或日线、历史起始日、双副本、免计量和跨机许可。",
   research_grant: "研究调度需要明确授权明文保存和托管执行，至少一个行情源须获准双副本归档。",
   colab: "请填写专用研究账号的 64 位小写 SHA-256 摘要，以及隔离 CLI 环境的目录名。",
   production: "请检查生产机组件及采集设置。",
@@ -167,6 +169,13 @@ function renderCollection(s) {
     text("collectHelp","本机配置无法通过校验。请核对权限或从加密快照恢复。");
     return;
   }
+  const tick=cfg.data_only_status;
+  const messages={waiting:"等待持有机检查",version:"当前版本缺少补采组件",unavailable:"核对通道配置和采集授权"};
+  text("dataOnlyStatus",!tick?"":tick.state==="checked"?
+    "本次检查 · 就绪 "+tick.ready+" · 等待 "+tick.pending+" · 受阻 "+tick.blocked+
+    " · 待检查 "+tick.remaining+" · 导入反馈 "+tick.imported+
+    " · 异常 "+(tick.invalid+tick.unavailable+tick.projection_failed+tick.invalid_feedback):
+    (messages[tick.state]||"状态待核实"));
   const report=cfg.ib_report;
   const labels={not_entitled:"未授权",no_trade:"确认无成交",gap:"数据缺口",complete:"已齐备",pending:"待处理"};
   text("ibUsage",errors[cfg.ib_problem] || (cfg.ib ? "实时清单 "+cfg.ib_usage+" / "+(cfg.ib_lines-cfg.ib_reserve)+" 条（计划值）" : "未启用"));
@@ -198,6 +207,15 @@ function renderCollection(s) {
   $("historySaved").hidden=!cfg.remote;
   $("researchFolders").hidden=!!cfg.research_folders;
   $("researchSaved").hidden=!cfg.research_folders;
+  $("dataOnlyFolders").hidden=!!cfg.data_only_folders;
+  $("dataOnlySaved").hidden=!cfg.data_only_folders;
+  const needs=form.elements.namedItem("data_only_enabled");
+  const designate=form.elements.namedItem("data_only_new_history");
+  needs.onchange=()=>{
+    designate.disabled=!needs.checked;
+    if(!needs.checked) designate.checked=false;
+  };
+  needs.onchange();
   const enabled=form.elements.namedItem("drive_colab_enabled");
   enabled.onchange=()=>{
     const settings=$("researchSettings");
@@ -212,9 +230,11 @@ $("collectForm").onsubmit=event=>{
     const data=new FormData($("collectForm"));
     const value=Object.fromEntries(data);
     for(const key of ["ib","vx","archive_ib","archive_theta","news_text","research_snapshot",
+      "data_only_enabled","data_only_new_history","data_only_feedback",
       "ib_cross_device","ib_hosted_colab","theta_cross_device","theta_hosted_colab",
       "macro_cross_device","macro_hosted_colab","drive_colab_enabled","approved_research_data"]) value[key]=data.has(key);
     for(const key of ["research_in","research_data","research_out","colab_account_sha256","colab_env"]) value[key]=(value[key] || "").trim();
+    if((value.data_only_enabled||value.data_only_feedback)&&!value.research_snapshot) throw new Error("data_only_grant");
     if(value.drive_colab_enabled && !(value.archive_ib||value.archive_theta)) throw new Error("research_grant");
     for(const key of ["databento","eq_archive","eq_mini","eq_summary","eq_daily","eq_live","eq_l1","eq_unmetered","eq_cross_device","eq_hosted_colab"]) value[key]=data.has(key);
     value.references_only=true;
