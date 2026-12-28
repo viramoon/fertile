@@ -220,6 +220,8 @@ class Events(unittest.TestCase):
         } | {
             "scripts/release_control.py",
             "tests/production-host.sh",
+            "tests/production-host-builder.Dockerfile",
+            "scripts/build-release.sh",
             "tests/production-guest.sh",
             "scripts/candidate_flow.py",
             "deploy/service.yaml",

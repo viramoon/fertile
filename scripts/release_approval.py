@@ -14,6 +14,7 @@ from admin_transaction import CORE
 from release_bundle import RUST_LOCKS
 from release_control import REPOSITORY, VERSION, archive_name
 from release_identity import DIGEST, digest, fingerprint, require
+from release_observe import OBSERVATION_PLATFORM
 from verify_candidate import verify
 
 # Exact Actions display names for the standalone validation, independent of
@@ -52,7 +53,8 @@ def observation(metadata, summary):
     identity = metadata["release"]
     interval = summary["interval"]
     require(
-        summary["fertile"] == identity["fertile"]
+        summary.get("platform") == OBSERVATION_PLATFORM
+        and summary["fertile"] == identity["fertile"]
         and summary["release_id"] == identity["release_id"]
         and summary["archive_sha256"] == metadata["sha256"]
         and summary["wheel_sha256"] == identity["nautilus"]["sha256"]

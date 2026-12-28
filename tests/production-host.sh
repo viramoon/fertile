@@ -13,7 +13,7 @@ case $mode in
   source) network=bridge; cases=(source) ;;
   offline) network=none; cases=(fresh legacy research production); payload=$RUNNER_TEMP/output/candidate ;;
   observe)
-    [[ $host == debian && ${RUNNER_ENVIRONMENT:-} == self-hosted && $# == 4 ]]
+    [[ $host == ubuntu && ${RUNNER_ENVIRONMENT:-} == self-hosted && $# == 4 ]]
     network=none; cases=(observe); payload=$3 ;;
   *) exit 2 ;;
 esac
@@ -72,17 +72,19 @@ with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tar:
         tar.add(file)
 PY
   fi
-  docker exec "$guest" bash /opt/drill/guest.sh "$test" "$GITHUB_SHA"
   if [[ $test == observe ]]; then
+    reports=/srv/fertile-replay/logs/observation
+    docker exec "$guest" bash /opt/drill/guest.sh "$test" "$GITHUB_SHA" "$reports"
     for file in samples.jsonl summary.json; do
       # Copy only the two expected small regular reports as the service user.
-      docker exec --user fertile "$guest" cat "/var/lib/fertile/logs/observation/$file" \
+      docker exec --user fertile "$guest" cat "$reports/$file" \
         | head -c 16777217 >"$4/$file"
     done
     cleanup
     guest=
     continue
   fi
+  docker exec "$guest" bash /opt/drill/guest.sh "$test" "$GITHUB_SHA"
   docker restart --time 90 "$guest" >/dev/null
   wait_manager
   docker exec "$guest" touch /run/fertile-disposable-drill
