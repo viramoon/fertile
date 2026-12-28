@@ -32,14 +32,14 @@ FERTILE_PROFILE=stable BUILD_MODE=release HIGH_PRECISION=true scripts/fertile bu
 
 Finance 的 `nautilus-wheel.yml` 从未改写的 vendor gitlink 出发，使用锁定的 Rust、LLVM、Python 和 uv，分别在 Debian 12 生成两份 Wheel、实际 rustc/clang 参数、冷暖测量与回放证据。维护细节见 [Nautilus 治理](https://github.com/viramoon/finance/blob/main/docs/nautilus.md) 和 [构建实测](https://github.com/viramoon/finance/blob/main/docs/build.md)。上游巡检报告只触发评估，不改生产 pin。优先配置和上游修复，不维护隐性 vendor 修改。
 
-Finance 合入后取得同一提交在 main 上成功的运行号 `RUN`。总仓检出目标 finance gitlink 后，在有 Actions 读取权限的终端执行提案命令。外部目录必须为空。
+Finance 合入后取得同一提交在 main 上成功的运行号 `RUN`。总仓检出目标 Finance 提交后，在有 Actions 读取权限的终端执行提案命令。外部目录必须为空。
 
 ~~~sh
 review=$(mktemp -d)
 python3 -I -B scripts/approved_wheels.py propose --run "$RUN" --directory "$review"
 ~~~
 
-核对来源、run/attempt、五个 artifact ID 与归档摘要、两份 build_id、Wheel 和 manifest SHA256、独立预期与业务结果。经人工审查，将生成的 `nautilus-wheel.json` 随 gitlink 提交到 `deploy/`，不手改。提案只使用三个报告。提交后 `python3 -I -B scripts/approved_wheels.py fetch --directory "$review/actual"` 才会取回两份二进制并交叉核验。生产验收在宿主机下载，再在只读挂载上执行 `verify`。无权访问、过期、缺失或摘要漂移均停止。过期时在相同 main 提交重新验收、复审新摘要并走总仓 PR。即使 build_id 相同，也不把另一次编译的文件当成已验收字节。
+核对来源、run/attempt、五个 artifact ID 与归档摘要、两份 build_id、Wheel 和 manifest SHA256、独立预期与业务结果。经人工审查，仅在获准的 [bumpversion PR](../docs/release.md#普通集成与版本准备) 中提交生成的 `deploy/nautilus-wheel.json` 及对应的 gitlink 变更，不手改。提案只使用三个报告。提交后 `python3 -I -B scripts/approved_wheels.py fetch --directory "$review/actual"` 才会取回两份二进制并交叉核验。生产验收在宿主机下载，再在只读挂载上执行 `verify`。无权访问、过期、缺失或摘要漂移均停止。过期时在相同 main 提交重新验收、复审新摘要，更新锁同样须走版本 PR。即使 build_id 相同，也不把另一次编译的文件当成已验收字节。
 
 若 Finance 只改了已有的 Rust 服务实现或说明文档，允许显式申请复用。把 `RUN` 和 `PRODUCER` 分别设为原已验收运行号和该次 Finance main 的完整提交 SHA。检出新的 Finance main 提交，保留原提交及其祖先历史，在外部目录生成新提案。
 

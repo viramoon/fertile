@@ -156,7 +156,9 @@
 
 ## 总仓库专属规则
 
-- 更新 submodule 指针只能通过 PR；目标 commit 必须已推送且位于子模块 main 的历史中。先推子模块，再推总仓库。
+- 普通 PR 按总仓已锁定的 Finance、Web 和 Frontend 验证。禁止顺带更新子模块指针、总仓 OpenAPI 快照、双模式 Wheel 锁、`VERSION` 或 `RELEASES.md`。不能为了通过 CI 把子模块切到最新主线。
+- 需要新版子仓时，另用临时检出联测，在 PR 写明候选提交、依赖、验证结果和启用条件。保留原组合的检查。依赖未满足的功能保持关闭，无法兼容时等发版集成。
+- 只有明确获准准备版本的 `issue-<号>-bumpversion` → `main` PR 可以更新正式锁。先合入子仓，固定已验收且位于对应主线历史的提交。指针、配套制品记录和版本变更在同一个 PR 送审，禁止夹带业务代码。见[决策与验证](docs/adr/ADR-0182-bumpversion.md)。
 - 不许手改 RELEASES.md 的发版条目或 contracts/ 下的 OpenAPI 快照；只能通过发版脚本或代码导出流程更新。不得伪造条目或快照。
-- 只有 fertile 对外带版本号。先更新指针、核对双模式 Wheel 和集成结果，再提交 VERSION 和脚本生成的 RELEASES.md。准备版本、打标签、发布和生产部署分别核准。发布 PR 的 CI 通过并合入后，只对获准的合入提交打 vX.Y.Z。子仓由 gitlink 锁定。Maas · Ruler 按 fertile tag 部署和回滚。详见[发版规则](docs/release.md)。
+- 只有 fertile 对外带版本号。版本 PR 先按需更新指针、核对双模式 Wheel 和集成结果，再递增并提交 `VERSION`，最后提交脚本生成的 `RELEASES.md`。准备版本、打标签、发布和生产部署分别核准。发布 PR 的 CI 通过并合入后，只对获准的合入提交打 vX.Y.Z。子仓由 gitlink 锁定。Maas · Ruler 按 fertile tag 部署和回滚。详见[发版规则](docs/release.md)。
 - 服务部署以本仓库 deploy/ 为唯一准绳；不创建 deploy/versions.yaml。子模块检查、契约比对和发版脚本的用法见 [脚本说明](scripts/README.md)。

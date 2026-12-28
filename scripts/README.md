@@ -63,9 +63,11 @@
 | python3 scripts/backup_remote.py prune | 在有近期成功恢复凭据时按日、周和父链规则清理远端。详见 [异地备份](../ops/backup.md#私人-google-drive-加密备份)。 |
 | scripts/restore.sh SNAPSHOT --target-data-root PATH --target-database NAME | 校验快照并恢复到显式目标。`--dry-run` 只读校验，在指定目标时也检查占用。`--overwrite` 在正式恢复时允许覆盖，在 dry-run 时警告非空目标的处理方式。`--target-research-root` 单独指定研究 catalog。参见 [备份操作](../ops/backup.md)。 |
 | scripts/check-submodules.sh [--ref BRANCH] | 检查三个 gitlink、干净的递归工作树、远端分支上已推送的提交，默认 main。 |
+| `python3 -I -B scripts/check_bumpversion.py --event "$GITHUB_EVENT_PATH"` | 在 PR 的合并检出中核对基准与合并树。普通 PR 保留正式锁和版本记录。获准准备版本时，按 [bumpversion 规则](../docs/release.md#普通集成与版本准备)检查同仓分支、目标、版本递增、配套记录与改动范围。 |
+| scripts/contract-diff.sh --check-integration-pins / --check-pins | 前者核对集成来源和快照，须配合完整导出检查。版本 PR 还须通过后者的精确来源校验。 |
 | scripts/contract-diff.sh | 从两个生产者代码导出 OpenAPI，校验 finance 流契约，并重跑两端客户端生成检查。 |
 | scripts/release.sh --dry-run | 从 Git 和 GitHub 读取版本、包含的提交与 PR、关闭 issue，向标准输出写入预览。 |
-| scripts/release.sh --write | 从已提交的版本和组件 PR 历史原子生成 RELEASES.md，运行前须提交 gitlink 与 VERSION。 |
+| scripts/release.sh --write | 仅在获准的同一版本 PR 内使用。先提交必要的锁定变更并验证集成，再提交递增的 VERSION，最后运行此命令生成 RELEASES.md。 |
 | scripts/release.sh --check | 复核发布记录与 GitHub 合入记录、版本及精确契约来源，保持文件不变。 |
 
 服务使用 [部署清单](../deploy/service.yaml)。systemd 的安装和切换步骤见 [普通服务器部署指南](../deploy/linux-server.md)，压测盒子操作、备份与故障处理见 [Ruler 手册](../ops/ruler-runbook.md)，系统版本规则见 [发版文档](../docs/release.md)。

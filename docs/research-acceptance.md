@@ -112,7 +112,7 @@ python -I -B tests/e2e_closed_loop_acceptance.py
 
 精简研究节点没有部署目录和策略二进制，命令改用 `"$B/runtime/venv/bin/python" -I -B "$B/scripts/research_validation.py" --task read --release-id "$EXPECTED_RELEASE_ID"`，也可选 `matrix`。离线制品取独立批准的发布 ID。源码安装在验收时另行保存并批准节点清单的 `release_identity.fingerprint`，不得从待查主机反向取值作为批准。自检重算清单摘要、解释器与已安装依赖树，核对构建目标、Python ABI 和原生包证据。缺批准或证据不符返回 `unverified`。精简节点的策略入口始终关闭。
 
-[候选验收](../tests/research_candidate.py)只接受审阅过的本地 Finance 源码和该版本的合成夹具。运行 `python -I -B tests/research_candidate.py --finance "$CANDIDATE"`。若未传路径则使用 gitlink 检出的 Finance。缺少任何依赖时逐项报告 `unavailable` 并退出 2，不自行下载或切换分支。当前锁定的 Finance `45b776a0` 早于下列修复，候选通过后仍需独立更新指针。脚本同时在临时目录按实际研究节点清单筛选源码，用全新隔离解释器复核策略、组合、离线覆盖及报价等读取路径。缺少任何必需模块或夹带采集、协调入口均验收失败。该步骤需要获准的本地依赖，也不代表批准运行策略。
+[候选验收](../tests/research_candidate.py)只接受审阅过的本地 Finance 源码和该版本的合成夹具。运行 `python -I -B tests/research_candidate.py --finance "$CANDIDATE"`。若未传路径则使用 gitlink 检出的 Finance。缺少任何依赖时逐项报告 `unavailable` 并退出 2，不自行下载或切换分支。当前锁定的 Finance `45b776a0` 早于下列修复。独立检出联测后记录候选完整 SHA、依赖和启用条件，仅在获准的 [bumpversion PR](release.md#普通集成与版本准备) 中更新正式指针。脚本同时在临时目录按实际研究节点清单筛选源码，用全新隔离解释器复核策略、组合、离线覆盖及报价等读取路径。缺少任何必需模块或夹带采集、协调入口均验收失败。该步骤需要获准的本地依赖，也不代表批准运行策略。
 
 1. Finance #270 更改同一批迟到价格，比较同一决策点的全部因子面板。#271、#272 从采集器表结构读合约身份、时钟、双边量及报价来源。成交配对行保持不可执行。
 2. Finance #273、#245、#274 演练独立报价、质量回执、复读、撤权和隔离发布。24 张卖出订单按到达时可见 18 张买量模拟，剩余 6 张继续占用风险。按实收时钟没有合格报价时成交为零。
