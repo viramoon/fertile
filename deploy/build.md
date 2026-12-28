@@ -32,7 +32,7 @@ FERTILE_PROFILE=stable BUILD_MODE=release HIGH_PRECISION=true scripts/fertile bu
 
 Finance 的 `nautilus-wheel.yml` 从未改写的 vendor gitlink 出发，使用锁定的 Rust、LLVM、Python 和 uv，分别在 Debian 12 生成两份 Wheel、实际 rustc/clang 参数、冷暖测量与回放证据。维护细节见 [Nautilus 治理](https://github.com/viramoon/finance/blob/main/docs/nautilus.md) 和 [构建实测](https://github.com/viramoon/finance/blob/main/docs/build.md)。上游巡检报告只触发评估，不改生产 pin。优先配置和上游修复，不维护隐性 vendor 修改。
 
-总仓在 [Ubuntu 24.04 x86_64 构建器](../tests/production-host-builder.Dockerfile)编译服务和 PostgreSQL，构建前端并执行两种模式的业务比较。原生编译器使用 Debian 12 的头文件、启动对象和库作为 sysroot，避免引用高于 glibc 2.36 的符号。浏览器由前端锁定的 Playwright 提供。打包后核对服务和 PostgreSQL 的 ELF，离线依赖只接受通用或兼容该基线的 manylinux Wheel。同一包在 Ubuntu 24.04 和 Debian 12 上安装，两个系统都须通过。随后用原包在 [Ubuntu 24.04 观察整日](../docs/observation.md)。
+总仓在 [Ubuntu 24.04 x86_64 构建器](../tests/production-host-builder.Dockerfile)编译服务和 PostgreSQL，构建前端并执行两种模式的业务比较。原生编译器使用 Debian 12 的头文件、启动对象和库作为 sysroot，避免引用高于 glibc 2.36 的符号。浏览器由前端锁定的 Playwright 提供。打包后核对服务和 PostgreSQL 的 ELF，离线依赖只接受通用或兼容该基线的 manylinux Wheel。同一包在 Ubuntu 24.04 和 Debian 12 上安装，两个系统都须通过。随后用原包在 [Ubuntu 24.04 执行四小时加速回放压测](../docs/observation.md)。
 
 候选取用已经批准的 Wheel。消费前核对 Finance 提交、双模式报告、清单和文件摘要，调用 Finance 原验证器核对原件、编译记录、标签和扩展。生产者与构建机只允许发行版、系统版本、glibc、系统链接器和系统开发包存在预期差异。两端的源码、Python ABI、编译配置、Rust、LLVM 和锁文件必须匹配。清单的 `release.build_source.builder` 记录实际 Ubuntu 编译环境及 sysroot 的包版本，`release.target` 保留原生 Wheel 的 ABI 基线。重新使用候选目录还要匹配构建器。独立源码构建仍走 Finance 本机流程，不能用上述差异复用本地缓存。
 

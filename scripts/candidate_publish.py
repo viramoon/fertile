@@ -63,7 +63,15 @@ def jobs(run, report, *, preparing=False):
                 job["status"] == "completed" and job["conclusion"] == expected,
                 f"invalid production result for {name}",
             )
-    return by_name["observation"]
+    observation = by_name["observation"]
+    labels = observation.get("labels")
+    require(
+        isinstance(labels, list)
+        and "ubuntu-24.04" in labels
+        and all(isinstance(label, str) and label.casefold() != "self-hosted" for label in labels),
+        "expected the GitHub-hosted Ubuntu 24.04 observation job",
+    )
+    return observation
 
 
 def context(record, *, preparing=False):
@@ -113,6 +121,8 @@ def decision(comment_id):
         "expected an unedited owner decision",
     )
     record = json.loads(body[len(PREFIX) :])
+    approval.require_replay(record)
+    require("observation" not in record, "the observation must come from the validation run")
     run, obs, pr = context(record)
     require(
         comment["issue_url"] == f"https://api.github.com/repos/{REPOSITORY}/issues/{pr}"
@@ -176,8 +186,13 @@ def inspect(folder, record, obs):
         summary = verify_observation(
             metadata, directory, started_at=obs["started_at"], completed_at=obs["completed_at"]
         )
-    require(record["samples_sha256"] == summary["samples_sha256"], "different observation")
-    approval.decision(metadata, record["sha256sums"], record | {"observation": summary})
+    approval.decision(
+        metadata, record["sha256sums"], record | {"observation": summary}, candidate=True
+    )
+    require(
+        all(record.get(key) == summary[key] for key in ("samples_sha256", "seconds", "stress")),
+        "different observation or replay",
+    )
 
 
 def draft(folder, observation):
@@ -196,10 +211,12 @@ def draft(folder, observation):
     summary = verify_observation(
         metadata, observation, started_at=obs["started_at"], completed_at=obs["completed_at"]
     )
-    approval.observation(metadata, summary)
+    approval.observation(metadata, summary, candidate=True)
     require(not metadata["review"]["adverse"], "adverse audit")
     record.update(
         samples_sha256=summary["samples_sha256"],
+        seconds=summary["seconds"],
+        stress=summary["stress"],
         license_review="",
         security_review="",
         advisories={
@@ -209,6 +226,11 @@ def draft(folder, observation):
     )
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as log:
         print(f"## {record['publish']} 生产验收\n", file=log)
+        print(
+            f"GitHub 托管的 Ubuntu 24.04 实际运行 {summary['seconds']} 秒，"
+            "以 12 倍速回放 48 小时。请核对原始采样和回放摘要。\n",
+            file=log,
+        )
         print(
             f"核对同次制品、许可与安全报告。全部检查成功后由所有者填完空字段，复制代码块到"
             f"[版本 PR](https://github.com/{REPOSITORY}/pull/{pr}) 新评论。"

@@ -1,7 +1,7 @@
 """Observe an installed replay candidate without stopping, restarting or placing orders."""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timedelta, UTC
 import json
 import os
@@ -17,6 +17,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import admin_host as host
 import admin_transaction as trx
+import release_stress as stress
 from release_identity import DIGEST, digest, fingerprint, require
 
 
@@ -66,7 +67,7 @@ def replay(release):
         return fingerprint(business)
 
 
-def summarize(rows, seconds, interval):
+def summarize(rows, seconds, interval, *, accelerated=False):
     healthy = [row for row in rows if row["healthy"]]
     require(healthy, "no successful service samples, preserve the timeline and investigate")
     starts = {}
@@ -87,7 +88,20 @@ def summarize(rows, seconds, interval):
     delay = sorted(row["probe_ns"] for row in healthy)
     gap = max([rows[0]["seconds"], *gaps])
     duration = rows[-1]["seconds"] - rows[0]["seconds"]
-    completed = duration >= 86400 and seconds >= 86400 and gap <= interval * 2
+    if accelerated:
+        proof = rows[-1]["stress"]
+        completed = (
+            seconds == stress.SECONDS
+            and interval == MINUTE
+            and stress.SECONDS <= duration <= stress.SECONDS + 65
+            and gap <= 70
+            and len(rows) in (241, 242)
+            and proof["events"] == stress.EVENTS
+        )
+        coverage = {"completed_4h": completed, "stress": proof}
+    else:
+        completed = duration >= DAY and seconds >= DAY and gap <= interval * 2
+        coverage = {"completed_24h": completed}
     return {
         "seconds": round(duration, 3),
         "samples": len(rows),
@@ -100,7 +114,7 @@ def summarize(rows, seconds, interval):
         "ticks_per_second": os.sysconf("SC_CLK_TCK"),
         "cpu_ticks": cpu_ticks,
         "probe_ns": {f"p{p}": delay[(len(delay) * p + 99) // 100 - 1] for p in (50, 95, 99)},
-        "completed_24h": completed,
+        **coverage,
         "passed": completed and not errors and not any(starts.values()),
     }
 
@@ -172,14 +186,14 @@ def binding(metadata):
     }
 
 
-def report(metadata, rows, log, seconds, interval):
+def report(metadata, rows, log, seconds, interval, *, accelerated=False):
     return {
         **binding(metadata),
         "platform": rows[0]["platform"],
         "samples_sha256": digest(log),
         "started_at": rows[0]["utc"],
         "finished_at": rows[-1]["utc"],
-        **summarize(rows, seconds, interval),
+        **summarize(rows, seconds, interval, accelerated=accelerated),
     }
 
 
@@ -189,7 +203,7 @@ def timestamp(value):
     return instant
 
 
-def validate_sample(row, sequence, previous, identity, origin, instant):
+def validate_sample(row, sequence, previous, identity, origin, instant, *, accelerated=False):
     require(
         row.keys()
         == {
@@ -206,6 +220,7 @@ def validate_sample(row, sequence, previous, identity, origin, instant):
             "sequence",
             "platform",
         }
+        | ({"stress", "batch_ms"} if accelerated else set())
         and (not previous or row["platform"] == previous["platform"])
         and row["utc"] == instant.isoformat()
         and type(row["sequence"]) is int
@@ -229,6 +244,8 @@ def validate_sample(row, sequence, previous, identity, origin, instant):
         and abs(elapsed - sequence * MINUTE) <= 5,
         "clock drift, missing sample or invalid cadence",
     )
+    if accelerated:
+        stress.validate(row, previous, identity["metadata_sha256"])
     for name, process in row["process"].items():
         require(
             process.keys() == {"pid", "start_ticks", "cpu_ticks", "rss_kib"}
@@ -265,8 +282,9 @@ def verify_observation(metadata, folder, *, started_at, completed_at):
     """Recompute the evidence within an independent observation-job time window."""
     start, end = timestamp(started_at), timestamp(completed_at)
     require(
-        (end - start).total_seconds() >= DAY and end <= datetime.now(UTC) + timedelta(seconds=5),
-        "observation job has not completed a real day",
+        stress.SECONDS <= (end - start).total_seconds() <= 330 * 60
+        and end <= datetime.now(UTC) + timedelta(seconds=5),
+        "invalid four-hour stress job window",
     )
     log, summary = folder / "samples.jsonl", folder / "summary.json"
     for path, limit in ((log, 16 * 1024**2), (summary, 64 * 1024)):
@@ -275,7 +293,7 @@ def verify_observation(metadata, folder, *, started_at, completed_at):
             "missing or oversized observation evidence",
         )
     lines = log.read_bytes().splitlines(keepends=True)
-    require(len(lines) in (1441, 1442), "expected a full day of minute samples")
+    require(len(lines) in (241, 242), "expected four hours of minute samples")
     rows = []
     identity = binding(metadata)
     origin = timestamp(json.loads(lines[0])["utc"])
@@ -289,18 +307,20 @@ def verify_observation(metadata, folder, *, started_at, completed_at):
         # Ordinary local observations may use either supported distribution.
         # Only the release gate requires the production target on every row.
         require(row.get("platform") == OBSERVATION_PLATFORM, "wrong observation platform")
-        validate_sample(row, sequence, rows[-1] if rows else None, identity, origin, instant)
+        validate_sample(
+            row, sequence, rows[-1] if rows else None, identity, origin, instant, accelerated=True
+        )
         rows.append(row)
     final = timestamp(rows[-1]["utc"])
     require(
         start <= origin
         and final <= end
-        and (final - origin).total_seconds() >= DAY
+        and (final - origin).total_seconds() >= stress.SECONDS
         and rows[0]["seconds"] == 0
-        and rows[-1]["seconds"] >= DAY,
-        "samples do not cover a full day inside this job",
+        and rows[-1]["seconds"] >= stress.SECONDS,
+        "samples do not cover four real hours inside this job",
     )
-    expected = report(metadata, rows, log, DAY, MINUTE)
+    expected = report(metadata, rows, log, stress.SECONDS, MINUTE, accelerated=True)
     require(
         expected["passed"]
         and summary.read_bytes()
@@ -323,6 +343,11 @@ def observe(args):
     require(approval["release"] == identity, "observe the exact accepted binary distribution")
     expected = approval["acceptance"]["result_sha256"]
     require(1 <= args.interval <= 300 and args.seconds > 0, "invalid sampling plan")
+    if args.stress:
+        require(
+            args.seconds == stress.SECONDS and args.interval == MINUTE,
+            "candidate stress requires four hours with one-minute samples",
+        )
     path = args.output
     path.mkdir(mode=0o700)
     rows = []
@@ -331,8 +356,13 @@ def observe(args):
     if args.seconds >= DAY:
         require(args.interval == MINUTE, "a long observation requires one-minute samples")
     log = path / "samples.jsonl"
-    with log.open("x", buffering=1) as stream:
-        start = time.monotonic_ns()
+    workload = (
+        stress.worker(trx.release(sha), selected["metadata_sha256"])
+        if args.stress
+        else nullcontext(None)
+    )
+    with log.open("x", buffering=1) as stream, workload as worker:
+        start = worker[0] if worker else time.monotonic_ns()
         origin = datetime.now(UTC)
         while True:
             if not rows:
@@ -363,8 +393,12 @@ def observe(args):
                 row["probe_ns"] = time.monotonic_ns() - before
                 row["business"] = replay(trx.release(sha))
                 require(row["business"] == expected, "deterministic trading result changed")
+                if worker:
+                    row["stress"], row["batch_ms"] = worker[1](
+                        len(rows), rows[-1] if rows else None
+                    )
                 row["healthy"] = True
-                if args.seconds >= DAY:
+                if args.stress or args.seconds >= DAY:
                     validate_sample(
                         row,
                         len(rows),
@@ -372,6 +406,7 @@ def observe(args):
                         selected,
                         origin,
                         utc,
+                        accelerated=args.stress,
                     )
             except (
                 OSError,
@@ -402,14 +437,14 @@ def observe(args):
         "candidate changed",
     )
     trx.verify(sha)
-    summary = report(approval, rows, log, args.seconds, args.interval)
+    summary = report(approval, rows, log, args.seconds, args.interval, accelerated=args.stress)
     encoded = json.dumps(summary, indent=2, sort_keys=True) + "\n"
     (path / "summary.json").write_text(encoded)
     print(encoded)
     if (
         summary["errors"]
         or any(summary["restarts"].values())
-        or (args.seconds >= 86400 and not summary["passed"])
+        or ((args.stress or args.seconds >= DAY) and not summary["passed"])
     ):
         raise ValueError("unstable observation, retain evidence and investigate")
 
@@ -418,6 +453,7 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--root", type=Path, default=Path("/var/lib/fertile"))
     cli.add_argument("--output", type=Path, required=True)
+    cli.add_argument("--stress", action="store_true", help="pace 48h of simulated quotes over 4h")
     cli.add_argument("--seconds", type=int, default=86400)
     cli.add_argument("--interval", type=int, default=60)
     observe(cli.parse_args())

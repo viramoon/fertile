@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Run on an ephemeral self-hosted VM dedicated to a single validation job.
+# The hosted runner verifies the candidate and the guest's original reports.
 set -Eeuo pipefail
 umask 077
 cd -- "$(dirname -- "$0")/.."
 [[ $# == 2 && $1 == /* && $2 == /* && ! -e $2 && ! -L $2 ]]
-[[ ${RUNNER_ENVIRONMENT:-} == self-hosted && $(uname -sm) == "Linux x86_64" ]]
-export GITHUB_SHA=${CANDIDATE_SHA:-${GITHUB_SHA:?}}
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+[[ $(uname -sm) == "Linux x86_64" ]]
 [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $GITHUB_SHA == "$(git rev-parse HEAD)" ]]
-[[ $GITHUB_RUN_ID =~ ^[1-9][0-9]*$ && $GITHUB_RUN_ATTEMPT =~ ^[1-9][0-9]*$ ]]
+[[ $GITHUB_RUN_ID =~ ^[1-9][0-9]*$ && $GITHUB_RUN_ATTEMPT == 1 ]]
 started=$(date -u +%FT%TZ)
 candidate_digest() {
   python3 -IB - "$1" <<'PY'

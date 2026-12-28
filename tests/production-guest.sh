@@ -99,7 +99,7 @@ else
     fertile version | grep -F "$commit release"
     fertile doctor
     exec runuser -u fertile -- python3 -IB "$root/current/fertile/scripts/release_observe.py" \
-      --root "$root" --seconds 86400 --interval 60 --output "$3"
+      --root "$root" --seconds 14400 --interval 60 --stress --output "$3"
   fi
   if [[ $case == fresh ]]; then
     bash "$candidate/install.sh" --dry-run --root "$root"
