@@ -12,7 +12,7 @@
 
 [期权研究与雷达](option-history.md)的 `market-radar` 私有目录不进入本机或远端普通备份。遇到旧数据根嵌在备份候选树内时，备份和就地恢复会拒绝覆盖私有目录。需按原授权在独立路径恢复或重新获取数据。加密诊断日志只保留受控状态，不包含逐笔库。
 
-`private-strategies` 与 `private-accounts`、`private-diagnostics` 同属私有运行目录，不能作为常规备份或回填路径。已核验策略从[独立云盘目录](../docs/configuration.md#私有分钟策略同步)恢复，未上传的版本须先在发布端核对。固定计划、授权、OAuth 配置和执行凭据分别保管。决策库随原有 `finance-state` 规则处理，可能含逐分钟因子值、投票和持仓明细，不应作为可分享日志。
+`private-strategies`、`private-accounts`、`private-subaccounts` 与 `private-diagnostics` 同属私有运行目录，不能作为常规备份或回填路径。按[双通道说明](host-setup.md#双通道与执行账本的许可核对)单独保护子账本与合约映射。重新上线前先核对持仓与委托回执，恢复不授予交易许可。已核验策略从[独立云盘目录](../docs/configuration.md#私有分钟策略同步)恢复，未上传的版本须先在发布端核对。固定计划、授权、OAuth 配置和执行凭据分别保管。决策库随原有 `finance-state` 规则处理，可能含逐分钟因子值、投票和持仓明细，不应作为可分享日志。
 
 [研究服务专用冷备与对账](../deploy/research-service.md#专用冷备恢复和回退)在角色停机后分别保存收件箱、审计、揭示及见证，独立保管最新检查点。恢复保持禁用直到显式启动。
 

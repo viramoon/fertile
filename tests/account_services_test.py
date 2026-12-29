@@ -172,6 +172,10 @@ class Services(unittest.TestCase):
         for name, mode in (("finance-accounts", "rw"), ("finance-api", "ro")):
             self.assertEqual(enabled[name]["volumes"][str(self.data / "private-accounts")], mode)
         self.assertNotIn(str(self.data / "private-accounts"), enabled["web"]["volumes"])
+        ledger = str(self.data / "private-subaccounts")
+        self.assertFalse(any(ledger in row["volumes"] for row in off.values()))
+        self.assertEqual({name: row["volumes"][ledger] for name, row in enabled.items()
+                          if ledger in row["volumes"]}, {"finance-api": "rw", "host-setup": "rw"})
         self.assertEqual(self.plan(FERTILE_ENABLE_ACCOUNTS="1")["diagnostics"]["skip"], "disabled")
         self.assertFalse(self.plan(FERTILE_LOG_REMOTE="private:logs")["diagnostics"]["skip"])
         self.assertRaises(ValueError, self.plan, FERTILE_ENABLE_ACCOUNTS="true")

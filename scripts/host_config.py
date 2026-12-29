@@ -196,6 +196,7 @@ class Config:
             "production": self.production,
         }
         self.paths = {**self.market_paths, "smtp": self.smtp}
+        self.execution_files: tuple[Path, ...] = ()
         self.journal = self.directory / ".setup-rollback"
 
     def available(self):
@@ -281,6 +282,7 @@ class Config:
         versions = []
         for path in [
             *self.paths.values(),
+            *self.execution_files,
             self.directory / "web-smtp-primary.env",
             *(self.directory / name for name in CHANNEL_SECRETS.values()),
             self.directory / "research-dispatcher.json",

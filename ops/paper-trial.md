@@ -1,6 +1,6 @@
 # IBKR Paper 首月试跑与验收
 
-主生产机的[配置页与执行控制](host-setup.md)可启动已验证的分钟信号并单独授权 Paper。下文仅说明 Paper 演练。独立 Live 通道不会从 Paper 自动切换或继承授权。
+配套版本的 Paper 与 Live 均从[双通道与停单](host-setup.md#双通道与执行账本的许可核对)按账户绑定选择实际策略和标的，各自授权。下文仅保留旧版独立 Paper 试跑的核对方法。三源版已停用旧 IB 股票分钟采集。已有子账户绑定的通道不得并行启动旧委托，旧账本保留用于对账。
 
 [巡检](monitoring.md) · [市场雷达](../docs/configuration.md#市场雷达) · [受管 Gateway](ibgateway.md) · [决策输入](https://github.com/viramoon/finance/blob/main/docs/decision-process.md) · [委托与对账](https://github.com/viramoon/finance/blob/main/docs/target-execution.md)
 

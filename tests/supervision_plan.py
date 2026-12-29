@@ -176,6 +176,36 @@ class FinanceReleaseArtifacts(unittest.TestCase):
                 else:
                     (scripts / name).write_bytes(manifest.with_name(name).read_bytes())
             missing("host_drive.py")
+            for name in ("host_drive.py", "host_config.py", "host_smtp.py", "host_strategy.py",
+                         "host_gateway.py", "ibkr_config.py", "ibgateway.py", "ibgateway.sh",
+                         "ibgateway-java", "install-ibgateway.sh"):
+                (scripts / name).write_bytes(manifest.with_name(name).read_bytes())
+            missing("host_subaccounts.py")
+            (scripts / "host_subaccounts.py").write_bytes(manifest.with_name("host_subaccounts.py").read_bytes())
+            missing("host_account_workers.py")
+            (scripts / "host_account_workers.py").touch()
+            for name in ("index.html", "setup.css", "setup.js", "requirements-sdk.txt"):
+                (deploy / "setup" / name).touch()
+            commands = release / "finance/scripts"
+            commands.mkdir(parents=True)
+            for name in ("finance-execute", "finance-execute-live", "finance-decision", "finance-paper-feed"):
+                (commands / name).touch(mode=0o700)
+            runtime = release / "finance/python/fertile_finance/runtime"
+            runtime.mkdir(parents=True)
+            (runtime / "live_execution.py").touch()
+            # Both original commands are a complete legacy pair.
+            result = subprocess.run(
+                [sys.executable, manifest, "verify", release, "ref", "finance", "web", "frontend"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertIn("bin/finance-api", result.stderr)
+            (commands / "finance-execute").write_text("--subaccounts")
+            missing("finance-execute-live")
+            (commands / "finance-execute-live").write_text("--subaccounts")
+            for name in ("account_execution.py", "account_authority.py", "account_gateway.py",
+                         "account_signals.py", "account_strategies.py"):
+                missing(name)
+                (runtime / name).touch()
 
     def test_optional_finance_binaries_come_from_selected_cargo_targets(self):
         manifest = Path(__file__).resolve().parents[1] / "scripts/release-manifest.py"

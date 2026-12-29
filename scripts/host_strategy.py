@@ -444,6 +444,11 @@ class Strategy:
         # Also guard auto-resume of a pre-migration binding. Keep the original
         # data root and pending-order reconciliation available for that binding.
         check(not self.legacy_feed_retired(), "ib_retired")
+        check(
+            not self.subaccounts.workers.children
+            and not any(self.subaccounts.armed_channels.values()),
+            "busy",
+        )
         cfg = self.ready()
         item, folder = self.selection()
         self.binding = self.stamp()
@@ -505,6 +510,14 @@ class Strategy:
 
     def orders(self, action, args):
         fields(args, "mode", "account", "confirm")
+        if action != "reconcile":
+            check(
+                not self.subaccounts.workers.children
+                and not any(self.subaccounts.armed_channels.values()),
+                "busy",
+            )
+        else:
+            check(not self.subaccounts.workers.executing, "busy")
         cfg = self.ready()
         check(
             args["mode"] == cfg.mode
@@ -580,6 +593,8 @@ class Strategy:
     def stop(self, *, orders_only=False, shutdown=False):
         self.permit = None
         self.live_deadline = None
+        for channel in self.subaccounts.workers.executing:
+            self.subaccounts.workers.revoke(channel)
         if not orders_only and not shutdown:
             self.auto.unlink(missing_ok=True)
         for name in ("orders",) if orders_only else ("orders", "signals", "feed", "collector"):
