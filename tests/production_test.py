@@ -1433,6 +1433,59 @@ def main(argv):
         (self.owner.ledger / "options-v1.sqlite").symlink_to(self.cfg.directory / "web.env")
         self.assertIn("options", observe(self.owner.ledger, cache, 32)[1])
 
+    def test_legacy_manual_options_use_v1_without_starting_collectors(self):
+        strategy = self.app.strategy
+        strategy.release = self.root / "legacy-release"
+        strategy.settings.update(FERTILE_ENABLE_MARKET_RADAR="1", FERTILE_ENABLE_OPTION_HISTORY="1")
+        replay = service.Production(self.app)
+        with patch.object(replay.thread, "start") as start:
+            replay.start()
+            start.assert_not_called()
+
+        strategy.settings["FERTILE_MARKET_SOURCE"] = "ib"
+        strategy.data = self.root / "private-data"
+        ledger = strategy.data / "market-radar"
+        ledger.mkdir(parents=True)
+        owner = service.Production(self.app)
+        self.addCleanup(owner.close)
+        path = owner.backfill.path
+        with (
+            patch.object(owner.thread, "start") as start,
+            patch.object(owner, "job") as job,
+            patch.object(health, "option_pressure") as pressure,
+            patch.object(health, "cpu_ticks", side_effect=[(n,) * 8 for n in range(7)]),
+            patch.object(health, "measure", return_value={"cpu_bps": 500}) as measure,
+        ):
+            owner.start()
+            start.assert_called_once()
+            pressure.return_value = (False, False)
+            owner.manual_sample()
+            self.assertFalse(path.exists())
+            for current, backlog, failure, ready in (
+                (True, False, "", True),
+                (True, True, "", False),
+                (True, False, "", True),
+                (True, False, "expired", False),
+                (True, False, "", True),
+                (False, False, "", False),
+            ):
+                with self.subTest(current=current, backlog=backlog, failure=failure):
+                    pressure.return_value = (current, backlog)
+                    strategy.failure = failure
+                    owner.manual_sample()
+                    pressure.assert_called_with(ledger)
+                    self.assertEqual(measure.call_args.args[:2], (ledger, self.root / "cache"))
+                    signal = json.loads(read(path))
+                    self.assertEqual(signal["schema"], "production-backfill.v1")
+                    self.assertFalse(signal["ibkr_ready"])
+                    self.assertIs(signal["theta_ready"], ready)
+                    self.assertNotIn("databento_ready", signal)
+            with patch.object(owner.shutdown, "wait", side_effect=lambda _: owner.request_shutdown()) as wait:
+                owner.loop()
+                wait.assert_called_once_with(health.INTERVAL)
+            self.assertFalse(path.exists())
+            job.assert_not_called()
+
     def test_manual_writers_keep_the_original_market_owner(self):
         self.app.strategy.release = self.root / "legacy-release"
         self.accounts()
