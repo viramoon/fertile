@@ -21,6 +21,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts"))
 import diagnostic_events
 import healthwatch
+import production_backfill as health
 import supervision as ctl
 import systemd_units as units
 
@@ -464,25 +465,57 @@ class Options(unittest.TestCase):
                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         dates = ["--start", "2025-11-28", "--end", "2025-11-28"]
 
+        # No production supervisor runs in this fixture. Exercise the real
+        # admission file and worker with synthetic host capacity and source state.
+        sampler = health.Backfill(self.root / "run/production")
+        self.assertEqual(launch["env"]["FINANCE_BACKFILL_HEALTH"], str(sampler.path))
+
+        def refresh():
+            metrics = dict(
+                cpu_bps=100, load_bps=200, memory=2**32, swap=0,
+                disk=2**33, cache_disk=2**33, io_ms=1, clock_error=0,
+            )
+            with (
+                patch.object(health, "cpu_ticks", side_effect=[(1,) * 8, (2,) * 8]),
+                patch.object(health, "measure", return_value=metrics),
+            ):
+                sampler.reset()
+                for _ in range(2):
+                    sampler.next = 0
+                    sampler.sample(
+                        self.data, self.root / "cache", ibkr=False, theta=True,
+                        databento=False if health.supported(Path(RELEASE)) else None,
+                    )
+            self.assertTrue(sampler.path.is_file())
+
         def command(*args, expected=0):
             response = subprocess.run(writer["command"][:-2] + list(args), timeout=30, **launch)
             self.assertEqual(response.returncode, expected, response.stderr)
             return json.loads(response.stdout.splitlines()[-1])
 
-        command("plan", "--daily-only", *dates)
+        def sync(expected=0):
+            refresh()
+            result = command("sync", "--limit", "1", expected=expected)
+            self.assertEqual(result["attempted"], 1)
+            return result
+
+        self.assertEqual(command("plan", "--daily-only", *dates)["queued"], 1)
         self.assertFalse(received.is_set())
-        failed = command("sync", "--limit", "1", expected=2)
+        paused = command("sync", "--limit", "1")
+        self.assertEqual(paused["attempted"], 0)
+        self.assertFalse(received.is_set())
+        failed = sync(expected=2)
         self.assertEqual(failed["failures"], {"denied": 1})
         self.assertTrue(received.is_set())
         allowed.set()
         self.assertEqual(command("retry", "--all-denied", *dates)["requeued"], 1)
-        self.assertFalse(command("sync", "--limit", "1")["failures"])
+        self.assertFalse(sync()["failures"])
         self.assertEqual(command("status", *dates)["work"][0]["records"], 1)
         command("plan", "--daily-only", "--start", "2025-12-01", "--end", "2025-12-01")
-        self.assertFalse(command("sync", "--limit", "1")["failures"])
+        self.assertFalse(sync()["failures"])
         received.clear()
         command("plan", *dates)
-        self.assertFalse(command("sync", "--limit", "1")["failures"])
+        self.assertFalse(sync()["failures"])
         self.assertTrue(received.is_set())
         received.clear()
         self.check_published_views(Path(RELEASE).resolve())
@@ -509,6 +542,7 @@ class Options(unittest.TestCase):
         plan = ctl.build_plan(release=Path(RELEASE).resolve(), names={RADAR, WRITER})
         ctl.render(plan)
         argv = shlex.split(plan["supervisor_config"]["commands"][WRITER])
+        refresh()
         with subprocess.Popen(argv, env={"PATH": os.defpath, "FERTILE_ROOT": str(self.root),
             "PYTHONDONTWRITEBYTECODE":"1"}, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
