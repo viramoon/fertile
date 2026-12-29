@@ -108,6 +108,34 @@ def market_data(root, settings):
     return source, data
 
 
+def isolated_lab(root: Path, data: Path, lab: Path) -> bool:
+    """Keep the writable lab separate for Web, account listeners and feedback imports."""
+    if not lab.is_absolute() or lab.resolve() != lab:
+        return False
+    reserved = [
+        root / name
+        for name in ("releases", "backups", "secrets", "config", "run", "strategy-session")
+    ]
+    for base in {data, root / "data"}:
+        reserved.extend(
+            base / name
+            for name in (
+                "private-accounts",
+                "private-subaccounts",
+                "private-strategies",
+                "catalog",
+                "finance-state",
+                "market-radar",
+                "research",
+                "research-dispatcher",
+            )
+        )
+    return all(
+        not lab.is_relative_to(path) and not path.is_relative_to(lab)
+        for path in (p.resolve() for p in reserved)
+    )
+
+
 def restored_strategy_data(root, settings):
     return bool(
         re.fullmatch(r"web_rollback_[0-9a-f]{40}", settings.get("FERTILE_WEB_DATABASE", "web"))

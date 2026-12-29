@@ -261,6 +261,19 @@ class Owner(unittest.TestCase):
         self.assertEqual(self.desk.resume(ticket)["code"], "permission")
         self.assertFalse(self.inputs.interests())
 
+    def test_unsafe_feedback_directory_does_not_interrupt_the_data_job(self):
+        external = self.root / "data-store"
+        ledger = Volume(external / "private-subaccounts").root
+        write(self.root / "config/runtime.env", (
+            f"FERTILE_DATA_ROOT={external}\nFERTILE_LAB_ROOT={ledger}\n"
+            "WEB_STRATEGY_LAB_PYTHON=/opt/isolated/bin/python\n"
+        ).encode())
+        ticket = self.desk.ensure("separate", **stock.line())["ticket"]
+        status = self.tick()
+        self.assertEqual((status["projection_failed"], status["pending"]), (1, 1))
+        self.assertEqual(self.desk.resume(ticket)["code"], "missing")
+        self.assertFalse(list(ledger.iterdir()))
+
 
 if __name__ == "__main__":
     unittest.main()

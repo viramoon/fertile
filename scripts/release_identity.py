@@ -97,6 +97,26 @@ RESEARCH_MODULES = LEGACY_RESEARCH_MODULES + (
     "runtime/research/policy_grant.py",
     "runtime/research/vram_scheduler.py",
 )
+# These features can ship independently. Older releases must remain verifiable,
+# while a partially copied publisher or lab must fail before service activation.
+RESEARCH_VIEW_MODULES = (
+    "core/read_projection.py",
+    "domain/hosted_neural.py",
+    "runtime/research/dispatch_views.py",
+    "runtime/research/factor_views.py",
+    "runtime/research/plan_views.py",
+    "runtime/research/publication_access.py",
+    "runtime/research/study_observations.py",
+    "runtime/research/study_reviews.py",
+)
+LAB_VIEW_MODULES = (
+    "runtime/strategy_lab.py",
+    "runtime/unified/curves.py",
+    "runtime/unified/exchange.py",
+    "runtime/unified/presentation.py",
+    "runtime/unified/replay.py",
+    "runtime/unified/search.py",
+)
 RESEARCH_WHEELS = frozenset(
     {"apsw", "exchange-calendars", "pyarrow", "scipy", "statsmodels", "tzdata"}
 )
@@ -121,6 +141,20 @@ def verify_research_tools(root, *, checkout=None):
         for service in declared.get("services", [])
     )
     inventory = RESEARCH_MODULES if has_dispatcher else LEGACY_RESEARCH_MODULES
+    package = root / "finance/python/fertile_finance/runtime"
+
+    def uses(module, marker):
+        path = package / module
+        return path.is_file() and not path.is_symlink() and marker in path.read_bytes()
+
+    if (
+        uses("research/colab_dispatcher.py", b"dispatch_views")
+        or os.path.lexists(package / "research/plan_views.py")
+        or os.path.lexists(package / "research/dispatch_views.py")
+    ):
+        inventory += RESEARCH_VIEW_MODULES
+    if uses("strategy_lab.py", b"study-curve") or os.path.lexists(package / "unified/curves.py"):
+        inventory += LAB_VIEW_MODULES
     modules = (f"finance/python/fertile_finance/{name}" for name in inventory)
     for name in (*RESEARCH_TOOLS.values(), *modules):
         path = root / name

@@ -604,6 +604,18 @@ assert sys.stdin.buffer.read() == b""
         self.app.strategy.resume()
         self.assertEqual(self.call("status")["live"]["worker"]["mode"], "watch")
 
+    def test_restart_cannot_use_dispatcher_state_as_the_account_lab(self):
+        self.app.strategy.stop(shutdown=True)
+        reserved = private_dir(self.root / "data/research-dispatcher")
+        self.runtime.write_text(self.runtime.read_text().replace(str(self.lab), str(reserved)))
+        restarted = Console(self.root, self.release)
+        self.addCleanup(restarted.strategy.stop, shutdown=True)
+        restarted.strategy.resume()
+        workers = restarted.strategy.subaccounts.workers
+        self.assertFalse(workers.children)
+        self.assertTrue(all(workers.status(ch)["reason"] == "lab" for ch in self.cfg))
+        self.assertFalse(list(reserved.iterdir()))
+
     def test_replaced_route_invalidates_probe_and_revoke_only_stops_bound_channel(self):
         self.probe("paper")
         path = self.pool.routes["paper"]

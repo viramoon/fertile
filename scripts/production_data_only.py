@@ -7,7 +7,7 @@ import time
 from host_config import check, decode, fields, private_dir, read, write
 from production_market import definitions, visible_definitions
 from production_policy import encode
-from runtime_root import read_settings
+from runtime_root import isolated_lab, market_data, read_settings
 
 
 COUNTS = (
@@ -47,9 +47,8 @@ def lab_root(root):
     executable = Path(settings["WEB_STRATEGY_LAB_PYTHON"])
     _private(lab, directory=True)
     check(executable.is_absolute() and not executable.resolve().is_relative_to(lab))
-    for key in ("secrets", "config", "run", "data/market-radar"):
-        other = (root / key).resolve()
-        check(not lab.is_relative_to(other) and not other.is_relative_to(lab))
+    _, data = market_data(root, settings)
+    check(isolated_lab(root, data, lab))
     return lab
 
 

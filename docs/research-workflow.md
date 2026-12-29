@@ -48,7 +48,19 @@ LAB="$FERTILE_ROOT/current/fertile/scripts/strategy-lab-python"
 2. 用 `Idea` 声明主次源和假设，`indicator` 或 `expression` 组合因子，纯 Python `Step` 仅本机使用。`Evaluation.horizons` 可选 2、7、13、37 等观察期限，`holding_bars` 单独定义持仓长度，可逐策略覆盖。若安装版本支持 `Search`，先固定方法、种子、目标与预算，只用训练段选参数，单独报告验证期、成本和反例。
 3. 第 21 行可以保留。121 行附表的阅读预览最多 120 行、10 列，完整结果在私有工作区重新打开 `ws.study(id).result()`，用 `result.appendix(0, offset=120, limit=1)` 查第 121 行。核对 `metrics["presentation"]` 中的裁剪、遗漏和失败。预览范围与曲线点数分别核对。
 4. 复盘后按 `export-round` 的交接摘要审核，接收端把该对象放入 `study-inbox/<摘要>.json`，用 `receive-round --approved-sha256` 独立复验。`plan_digests` 和 `transfer_requests` 只关联已有计算和补数。多策略超出单页预算时，可对含 `curve_digest` 的试验单独用 `ws.export_curve(id, number, trial)` 导出，经独立批准后在目标机用 `ws.receive_curve(sha256)` 核验。`trial` 从零计。未收到该项时只能读该轮已批准的摘要。
-5. 保留方案后，兼容的单源日线策略沿用 `include-recipe` 与绑定审批。多源或自定义持仓的声明式候选使用 `research-replay.v1`，经批准将固定输入及 `compiled/<摘要>.json` 交给另一私有工作区，用 `ws.replay_candidate` 独立复算。目录 `include-replay` 仅登记研究引用。不可将回调、复算文件或计算状态直接转为活动策略。
+5. 保留方案后，兼容的单源日线策略沿用 `include-recipe` 与绑定审批。多源或自定义持仓的声明式候选使用 `research-replay.v1`，经批准将固定输入及 `compiled/<摘要>.json` 交给另一私有工作区，用 `ws.replay_candidate` 独立复算。目录 `include-replay` 仅登记研究引用。不可将回调、复算文件或计算状态直接转为活动策略。满足条件的声明可另行申请[账户审批](#从复算到可绑定版本)。
+
+## 从复算到可绑定版本
+
+只有配套账户模式提供以下路径。先在目标机核对 `compiled/<摘要>.json` 的真实字节、所有获准输入和回测证明。支持 `replay-candidate` 的发行版可在私有工作区运行以下命令。`CANDIDATE_SHA` 为操作者已审核的完整小写 SHA-256。
+
+~~~sh
+"$LAB" -I -B -m fertile_finance.runtime.unified --root "$FERTILE_LAB_ROOT" replay-candidate --approved-sha256 "$CANDIDATE_SHA"
+~~~
+
+复算成功后核对 `replayed/<摘要>.json` 回执，分别查看 `eligible_for_approval` 和 `reason`。公开时钟的假设可单独研究，生产审批要求真实收录时钟。缺少验证成交、验证指标、来源许可或合格接入时，保留研究材料并说明阻断。不得把多源、多日或分钟声明压成旧单日参数。
+
+操作者按 [Finance 的批准与撤销说明](https://github.com/viramoon/finance/blob/main/docs/subaccount-execution.md#从账户绑定运行)独立核准。持有者到[账户管理](../ops/host-setup.md#双通道与执行账本的许可核对)选择精确摘要。Paper 与 Live 使用同一目录和信号逻辑，分别核验账户开关、交易合约、行情用途、风控和通道许可。生产监听以账户绑定为准，不自动开通行情。复算、批准和绑定各自留痕，均不自动发单。
 
 ## 按需补采与恢复
 

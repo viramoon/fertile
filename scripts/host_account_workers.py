@@ -14,7 +14,7 @@ from typing import Any
 
 from host_config import Refused, check, decode, fields, private_dir, read, sync, write
 from ibkr_config import PORTS
-from runtime_root import read_settings, restored_strategy_data
+from runtime_root import isolated_lab, read_settings, restored_strategy_data
 
 
 COMMAND = {"paper": "finance-execute", "live": "finance-execute-live"}
@@ -93,7 +93,7 @@ class AccountWorkers:
         lab = self.lab
         python = Path(self.s.settings.get("WEB_STRATEGY_LAB_PYTHON", ""))
         check(
-            lab.is_absolute()
+            isolated_lab(self.s.root, self.s.base[1], lab)
             and lab.is_dir()
             and python.is_absolute()
             and python.is_file()
@@ -103,22 +103,11 @@ class AccountWorkers:
             "lab",
         )
         private_dir(lab)
-        for path in (
-            self.s.root / "releases",
-            self.s.root / "backups",
-            self.s.config.directory,
-            self.s.root / "config",
-            self.s.root / "run",
-            self.s.session,
-            self.ledger.parent,
-            self.s.base[1] / "private-accounts",
-            self.s.base[1] / "catalog",
-            self.s.base[1] / "finance-state",
-            self.s.base[1] / "market-radar",
-            self.s.base[1] / "research",
-            self.s.root / "data/research",
-        ):
-            check(not lab.is_relative_to(path) and not path.is_relative_to(lab), "lab")
+        check(
+            not lab.is_relative_to(self.ledger.parent)
+            and not self.ledger.parent.is_relative_to(lab),
+            "lab",
+        )
         check(self.booted and not self.s.children, "busy")
 
     def _quote(self):

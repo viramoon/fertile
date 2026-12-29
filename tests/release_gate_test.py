@@ -569,6 +569,36 @@ class Transport(unittest.TestCase):
                 path.write_text("fixture")
                 if path == macro:
                     macro.chmod(0o755)
+        # A new reader cannot silently fall back to an earlier deployment
+        # when a complete set of optional files was lost during packaging.
+        package = Path("finance/python/fertile_finance")
+        for entry, marker, extras in (
+            ("runtime/strategy_lab.py", "study-curve", identity.LAB_VIEW_MODULES),
+            ("runtime/research/colab_dispatcher.py", "dispatch_views", identity.RESEARCH_VIEW_MODULES),
+        ):
+            for target in (release, checkout):
+                (target / package / entry).write_text(marker)
+            with self.assertRaisesRegex(ValueError, "missing research component"):
+                identity.verify_research_tools(release)
+            for name in extras:
+                if name != entry:
+                    for target in (release, checkout):
+                        path = target / package / name
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text("fixture")
+            identity.verify_research_tools(release, checkout=checkout)
+            for name in extras:
+                if name == entry:
+                    continue
+                with self.subTest(component=name):
+                    path = release / package / name
+                    path.write_text("mismatched")
+                    with self.assertRaisesRegex(ValueError, "component mismatch"):
+                        identity.verify_research_tools(release, checkout=checkout)
+                    path.unlink()
+                    with self.assertRaisesRegex(ValueError, "missing research component"):
+                        identity.verify_research_tools(release)
+                    path.write_text("fixture")
         (release / declared).write_text('{"research_tools": {}}')
         with self.assertRaisesRegex(ValueError, "inventory"):
             identity.verify_research_tools(release)

@@ -924,7 +924,7 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         except GatewayError as error:
             ib_error = str(error)
     research_base = ROOT / "data/research"
-    from runtime_root import RESEARCH_VIEWS_VOLUME, research_root, service_volumes
+    from runtime_root import RESEARCH_VIEWS_VOLUME, isolated_lab, research_root, service_volumes
 
     research = research_root(ROOT, data, settings)
     web_db = settings.get("FERTILE_WEB_DATABASE", "web")
@@ -973,6 +973,8 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         interpreter = Path(web_settings["WEB_STRATEGY_LAB_PYTHON"])
         if any(not p.is_absolute() or ".." in p.parts or not p.name for p in (lab, interpreter)):
             raise ValueError("strategy lab requires absolute paths")
+        if not isolated_lab(ROOT, data, lab):
+            raise ValueError("strategy lab requires a separate private directory")
         if interpreter.resolve().is_relative_to(lab.resolve()) or interpreter.is_relative_to(lab):
             raise ValueError("strategy lab interpreter must be separate from writable state")
     common.update(

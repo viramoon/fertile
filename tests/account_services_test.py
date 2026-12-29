@@ -181,6 +181,49 @@ class Services(unittest.TestCase):
         self.assertRaises(ValueError, self.plan, FERTILE_ENABLE_ACCOUNTS="true")
         self.assertRaises(ValueError, self.plan, FERTILE_RUN_MODE="verbose")
 
+    def test_views_lab_smtp_and_account_ledger_use_separate_roles(self):
+        reader = self.release / "finance/python/fertile_finance/runtime/research/plan_views.py"
+        reader.parent.mkdir(parents=True)
+        reader.touch()
+        self.secret(
+            "web-smtp-primary.env",
+            "WEB_SMTP_HOST=mail.example.test\nWEB_SMTP_FROM=draft@example.test\n"
+            "WEB_SMTP_TO=notice@example.test\nWEB_SMTP_PORT=465\nWEB_SMTP_TLS=implicit\n"
+            "WEB_SMTP_CREDENTIAL_FILE=/private/fixture\n",
+        )
+        self.secret(
+            "web-database.env",
+            "FINANCE_RESEARCH_VIEWS_ROOT=/wrong\nFERTILE_LAB_ROOT=/other\n"
+            "FERTILE_ENABLE_ACCOUNTS=1\nFINANCE_ACCOUNTS_FILE=/wrong\n",
+        )
+        lab = str(self.root / "lab")
+        views = str(self.root / "run/research-dispatcher/views")
+        ledger = str(self.data / "private-subaccounts")
+        selected = dict(
+            FERTILE_ENABLE_WEB_NOTIFIER="1",
+            FERTILE_LAB_ROOT=lab,
+            WEB_STRATEGY_LAB_PYTHON=str(self.release / "fertile/scripts/strategy-lab-python"),
+        )
+        for accounts in ("0", "1"):
+            plan = self.plan(**selected, FERTILE_ENABLE_ACCOUNTS=accounts)
+            self.assertFalse(plan["web-notifier"]["skip"])
+            self.assertNotIn("mail.example.test", json.dumps(plan))
+            for name, row in plan.items():
+                with self.subTest(accounts=accounts, service=name):
+                    env = ctl.local_environment(row) if not row["skip"] else row["env"]
+                    self.assertEqual(env.get("FERTILE_LAB_ROOT"), lab if name == "web" else None)
+                    self.assertEqual(env.get("FINANCE_RESEARCH_VIEWS_ROOT"), views if name == "finance-api" else None)
+                    self.assertEqual(row["volumes"].get(views), "ro" if name == "finance-api" else None)
+                    self.assertEqual(env.get("WEB_SMTP_HOST"), "mail.example.test" if name == "web-notifier" else None)
+                    self.assertEqual("FERTILE_ENABLE_ACCOUNTS" in env, accounts == "1" and name in ("finance-api", "web"))
+                    self.assertEqual(
+                        row["volumes"].get(ledger),
+                        "rw" if accounts == "1" and name in ("finance-api", "host-setup") else None,
+                    )
+        for path in (ledger, views, self.root / "strategy-session", self.data / "private-accounts"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "strategy lab"):
+                self.plan(**{**selected, "FERTILE_LAB_ROOT": str(path)})
+
     def test_strategy_sync_is_private_pull_only_until_explicit_publication(self):
         name = "finance-strategy-sync"
         setting = {"FERTILE_ENABLE_STRATEGY_SYNC": "1"}
