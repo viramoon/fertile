@@ -1045,6 +1045,82 @@ class ProbeTests(unittest.TestCase):
     def read(self):
         return trial.radar_checks(self.service, self.f.conf, self.at, self.last, self.fetch)
 
+    def test_auto_scanner_threshold_preserves_legacy_trial_identity(self):
+        with trial.readers(self.f.data) as (orders, decisions):
+            def key(scanners):
+                return trial.identity(orders, decisions, dict(self.f.conf, paper_scanners=scanners))[0]
+            self.assertEqual(key("auto"), key(10))
+            self.assertNotEqual(key("auto"), key(0))
+
+    def test_static_reference_budget_skips_retired_checks_but_verifies_live_lines(self):
+        self.f.conf["paper_scanners"] = "auto"
+        self.radar.update(
+            positions="disabled",
+            history="disabled",
+            budget=dict(
+                lines=8,
+                reserve=5,
+                core=3,
+                locked=0,
+                premarket=0,
+                expiring=0,
+                flow=0,
+                hold_minutes=0,
+                replacement_margin=0,
+            ),
+        )
+        self.radar["totals"].update(live=3, selected=3, ready=0)
+        del self.radar["scanner"], self.radar["motion"]
+        result = self.read()
+        self.assertTrue(result["radar"]["references_only"])
+        self.assertEqual(result["lines"]["state"], "ok")
+        for name in ("factors", "scanners"):
+            self.assertEqual(result[name]["state"], "skipped")
+        self.radar["totals"]["live"] = 2
+        self.assertEqual(self.read()["lines"]["state"], "failed")
+        self.f.conf["paper_scanners"] = 1
+        self.assertIn("incompatible", self.read()["scanners"]["detail"])
+
+    def test_static_reference_report_distinguishes_inactive_and_missing_evidence(self):
+        f = self.f
+        f.conf["paper_scanners"] = "auto"
+        f.evidence.update(references_only=True, history=False, boards=[])
+        for session_row in f.evidence["sessions"]:
+            session_row.update(references_only=True)
+            data = session_row["evidence"]
+            n = data["minutes"]["observed"]
+            data.update(review=None, rules={})
+            data["minutes"].update(
+                live_core_slots=2 * n,
+                core_slots=2 * n,
+                live_slots=3 * n,
+                selected_slots=3 * n,
+                ready=0,
+                ready_slots=0,
+                boards={},
+                motion=dict(measured=0, up=0, down=0),
+            )
+
+        def static_sample(_index, row):
+            row["checks"]["paper:radar"]["references_only"] = True
+            for key in ("paper:factors", "paper:scanners"):
+                row["checks"][key] = trial.skipped("static references only")
+
+        with trial.readers(f.data) as (orders, decisions):
+            f.key = trial.identity(orders, decisions, f.conf)[0]
+        f.samples(static_sample)
+        value = f.build()
+        self.assertEqual(value["failed"], [])
+        self.assertEqual(value["stability"], "passed", value["insufficient"])
+        self.assertIn("未验证", str(list(report.panels(value))))
+        f.conf["paper_scanners"] = 1
+        self.assertIn("radar_configuration", f.build()["failed"])
+        f.conf["paper_scanners"] = "auto"
+        f.evidence["sessions"][-1]["evidence"]["minutes"]["live_core_slots"] = 0
+        self.assertIn("line_coverage", f.build()["failed"])
+        f.evidence["sessions"][-1]["evidence"] = None
+        self.assertIn("missing_session", f.build()["insufficient"])
+
     def test_loopback_only_fresh_independent_direction_probes(self):
         self.assertTrue(all(v["state"] == "ok" for v in self.read().values()))
         self.coverage["coverage"]["last_ms"] -= 91_000

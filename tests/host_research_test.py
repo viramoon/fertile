@@ -209,6 +209,25 @@ class ConsoleTest(unittest.TestCase):
         fake.research_in.get_bytes.assert_not_called()
         self.assertFalse(m.status()["accepting"])
 
+    def test_only_unstarted_expired_leases_stop_blocking(self):
+        path = self.root / "admission-v1/research-admission-v1.sqlite3"
+        path.parent.mkdir()
+        db = sqlite3.connect(path)
+        try:
+            with db:
+                db.execute("CREATE TABLE account(watermark)")
+                db.execute("INSERT INTO account VALUES (?)", (99,))
+                db.execute("CREATE TABLE attempts(state,deadline)")
+                db.executemany(
+                    "INSERT INTO attempts VALUES (?, ?)",
+                    [("leased", 100), ("started", 99), ("released", 99)],
+                )
+        finally:
+            db.close()
+        for now, expected in ((99,3), (100,2), (101,2)):
+            with patch("time.time", return_value=now):
+                self.assertEqual(console.counters(self.root)["unsettled"], expected)
+
     def test_pause_does_not_poll_and_metering_is_not_release(self):
         from production_research_dispatcher import _poll_plans
 

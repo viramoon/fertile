@@ -96,6 +96,20 @@ def save(path, value):
         write(path, value)
 
 
+PROJECTIONS = {
+    "macro": ("macro/projection.sqlite", "events.json"),
+    "snapshot": ("research-snapshots/publish_watermarks.sqlite3", "research-snapshot-status.json"),
+}
+
+
+def clear_projection(root, kind):
+    """Retire only derived radar evidence when a source is disabled or replaced."""
+    projection, status = PROJECTIONS[kind]
+    for path in (root / "data/finance-state" / projection, root / "run/production" / status):
+        check(path.parent.resolve() == path.parent, "unsafe")
+        path.unlink(missing_ok=True)
+
+
 def remote_enabled(cfg):
     return bool(
         cfg.get("databento") or cfg["archive_ib"] or cfg["archive_theta"] or cfg["macro_source"]
@@ -533,6 +547,8 @@ def materialize(config, raw_cfg, *, with_research=True):
     options = private / "options.json"
     research_conf = private / "research-snapshot.conf"
     research_spec = private / "research-snapshot.json"
+    tracked = {"macro": macro, "snapshot": research_spec}
+    old = {key: read(path) if path.exists() else None for key, path in tracked.items()}
     if remote_enabled(cfg):
         save(drive, drive_profile(config, cfg))
     else:
@@ -698,6 +714,9 @@ def materialize(config, raw_cfg, *, with_research=True):
     else:
         research_conf.unlink(missing_ok=True)
         research_spec.unlink(missing_ok=True)
+    for key, path in tracked.items():
+        if not path.exists() or old[key] != read(path):
+            clear_projection(config.directory.parent, key)
     if with_research:
         materialize_research(config, cfg)
     return private

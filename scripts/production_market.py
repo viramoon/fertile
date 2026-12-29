@@ -70,10 +70,10 @@ def definitions(text):
             and re.fullmatch("[0-9]{1,19}", stamp)
             and 0 < int(stamp) <= time.time_ns()
             and re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.@-]{0,159}", version)
-            and (symbol, since, stamp) not in seen,
+            and (symbol, since, int(stamp)) not in seen,
             "market_range",
         )
-        seen.add((symbol, since, stamp))
+        seen.add((symbol, since, int(stamp)))
         result.append(fields)
     return result
 
@@ -105,9 +105,22 @@ def market_day():
     return datetime.now(NY).date()
 
 
+def visible_definitions(rows, as_of_ns=None):
+    """Resolve each listing's revision before testing the requested date or venue."""
+    cutoff = time.time_ns() if as_of_ns is None else as_of_ns
+    latest = {}
+    for row in rows:
+        key = row[0], row[3]
+        if int(row[5]) <= cutoff and (key not in latest or int(row[5]) > int(latest[key][5])):
+            latest[key] = row
+    return list(latest.values())
+
+
 def live_symbols(rows):
     today = str(market_day())
-    return sorted({r[0] for r in rows if r[3] <= today and (not r[4] or today <= r[4])})
+    return sorted(
+        {r[0] for r in visible_definitions(rows) if r[3] <= today and (not r[4] or today <= r[4])}
+    )
 
 
 def series(cfg, alias):
@@ -230,6 +243,7 @@ def schedule(owner, cfg, private):
 def evidence(ledger, cfg, kind, symbol, start, end):
     """A day containing rows is evidence of receipt, never proof of full range coverage."""
     from production_status import _connect_readonly
+    from production_references import settlement, sparse_fields
 
     if kind in PRODUCTS:
         path = ledger / "databento-v1.sqlite"
@@ -241,12 +255,15 @@ def evidence(ledger, cfg, kind, symbol, start, end):
         args = (symbol, start, end)
     else:
         path = ledger / "minutes-v1.sqlite"
-        query = "SELECT day,actual,expected,cause FROM jobs WHERE source='ibkr' AND symbol=? AND day BETWEEN ? AND ? ORDER BY day DESC"
+        query = None
         args = (symbol, start, end)
     if not path.exists():
         return "no_ledger", None
     try:
         with closing(_connect_readonly(path)) as db:
+            if query is None:
+                query = f"""SELECT day,actual,expected,cause,{sparse_fields(db)} FROM jobs
+                    WHERE source='ibkr' AND symbol=? AND day BETWEEN ? AND ? ORDER BY day DESC"""
             rows = db.execute(query, args).fetchall()
     except (OSError, sqlite3.Error, ValueError):
         return "unknown", None
@@ -256,14 +273,23 @@ def evidence(ledger, cfg, kind, symbol, start, end):
     ):
         return "not_entitled", latest
     if kind == "reference":
-        quiet = [r for r in rows if r[3] == "no_trade_confirmed"]
-        if any(r[1] != 0 for r in quiet):
-            return "unknown", latest
-        if quiet:
-            # An explicit quiet day says nothing about the rest of a range.
-            if len(quiet) == len(rows):
-                return ("no_trade" if start == end else "quiet_days"), None
-            rows = [r for r in rows if r[3] != "no_trade_confirmed"]
+        partial = False
+        remaining = []
+        for row in rows:
+            status = settlement(symbol, *row[4:])
+            if status == "settled_sparse":
+                partial = True
+            elif status != "no_trade":
+                if row[3] == "no_trade_confirmed" and row[1] != 0:
+                    return "unknown", latest
+                remaining.append(row)
+        if remaining and any(row[1] != row[2] for row in remaining):
+            return "missing", latest
+        if partial:
+            return "settled_sparse", latest
+        if rows and not remaining:
+            return ("no_trade" if start == end else "quiet_days"), None
+        rows = remaining
     if kind == "chain":
         complete = all(r[1] and r[2] for r in rows)
     else:
@@ -291,7 +317,7 @@ def availability(owner, symbol, start, end, asset, use):
     cfg = current(owner.config)
     today = str(market_day())
     states = getattr(owner, "source_states", {})
-    rows = definitions(cfg["eq_definitions"])
+    rows = visible_definitions(definitions(cfg["eq_definitions"]))
     items = []
 
     def assess(key, kind, label, source, credential, permitted, in_scope, usable=True):
@@ -436,7 +462,7 @@ def publish_minutes(private, ledger, state, policy, now, binding, publish):
     projection = import_module(base + "ingest_projection")
     history = import_module(base + "history_archive").History(private / "history.json")
     asset_kind = import_module("fertile_finance.core.market_protocol").AssetKind
-    scope = definitions(read(private / "definitions.csv").decode())
+    scope = visible_definitions(definitions(read(private / "definitions.csv").decode()), now)
     feeds = {}
     for alias, feed in (("mini", source.MINI), ("summary", source.SUMMARY)):
         if alias in history.series:
@@ -489,9 +515,23 @@ def publish_minutes(private, ledger, state, policy, now, binding, publish):
         key = symbol + "." + venue
         when = day(session)
         (part,) = history.window(alias, key, when, when)
-        history.verify_copies(part, marker)
-        with history.lease(part, as_of=now):
-            pass
+        gap = state / ("retry-" + stamp.name)
+        try:
+            history.verify_copies(part, marker)
+            with history.lease(part, as_of=now):
+                pass
+        except (ValueError, FileNotFoundError) as exc:
+            # Retry on the next cursor cycle. Never turn a failed check into a receipt.
+            # Permission, publisher and shared storage failures still abort the pass.
+            write(
+                gap,
+                json.dumps(
+                    dict(
+                        partition=after, binding=binding, checked_ns=now, reason=type(exc).__name__
+                    )
+                ).encode(),
+            )
+            continue
         access = [source.Access(feed, policy, True)]
         request = source.Request(
             key, asset_kind(asset), when, when, now, feed=feed, basis="raw_unadjusted"
@@ -510,7 +550,11 @@ def publish_minutes(private, ledger, state, policy, now, binding, publish):
             topics=("minute_history", item.series.basis),
             frequency="1m",
         )
+        gap.unlink(missing_ok=True)
         count += 1
         if count == 16:
             break
+    else:
+        if len(batch) < 64:
+            after = ["", "", ""]
     write(cursor, json.dumps({"after": after}).encode())

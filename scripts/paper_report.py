@@ -32,6 +32,7 @@ from paper_trial import (
     ledger_checks,
     location,
     restart_age,
+    scanner_requirement,
     storage_check,
     BACKFILL_CAP,
 )
@@ -321,7 +322,9 @@ class ObservationCoverage:
         )
 
 
-def sample_summary(root, conf, context, trial, calendar, start, end, failed, unknown):
+def sample_summary(
+    root, conf, context, trial, calendar, start, end, failed, unknown, references_only=False
+):
     path = check_file(root / "logs/healthwatch/samples.jsonl")
     errors = Counter()
     missing = Counter()
@@ -436,11 +439,13 @@ def sample_summary(root, conf, context, trial, calendar, start, end, failed, unk
                     keys += ["paper:lines", "market:fresh", "service:finance-collector:ready"]
                     if checks.get("market:fresh", {}).get("source") != "ib-realtime":
                         failed.add("identity")
-                    if elapsed >= 21:
+                    if radar.get("references_only", False) is not references_only:
+                        failed.add("configuration_changed")
+                    if elapsed >= 21 and not references_only:
                         keys.append("paper:factors")
                     if conf["paper_input"] == "minute":
                         keys.append("paper:input")
-                    if conf["paper_scanners"]:
+                    if scanner_requirement(conf, references_only):
                         keys.append("paper:scanners")
                     if conf["paper_theta"]:
                         keys.append("paper:theta")
@@ -566,7 +571,16 @@ def build(root, conf, days, end=None):
         unknown.add("ledger_unavailable")
     try:
         samples = sample_summary(
-            root, conf, (profile, "ib", release), trial, calendar, start, end, failed, unknown
+            root,
+            conf,
+            (profile, "ib", release),
+            trial,
+            calendar,
+            start,
+            end,
+            failed,
+            unknown,
+            radar.get("references_only", False),
         )
     except ERRORS:
         unknown.add("samples_unavailable")
@@ -577,9 +591,11 @@ def build(root, conf, days, end=None):
         if expected is None or coverage["confirmed"] != expected:
             unknown.add("no_account_receipts")
     if radar:
-        quiet = [name for name, v in radar["rules"].items() if not v["emitted"]]
-        if not radar["totals"]["up"] or not radar["totals"]["down"]:
-            quiet.append("rapid")
+        quiet = []
+        if not radar["references_only"]:
+            quiet = [name for name, v in radar["rules"].items() if not v["emitted"]]
+            if not radar["totals"]["up"] or not radar["totals"]["down"]:
+                quiet.append("rapid")
         if radar["theta"]:
             quiet.extend(
                 name for name in ("block", "sweep", "cluster") if not radar["prints"][name]
@@ -773,6 +789,13 @@ def panels(report):
         )
     if not r:
         return
+    static = r.get("references_only", False)
+    if static:
+        yield (
+            "静态参考合约",
+            ["停用项目", "验收状态"],
+            [("扫描榜、盘中指标和盘后复盘", "未启用，未验证")],
+        )
     t = r["totals"]
     yield (
         "数据覆盖",
@@ -784,8 +807,14 @@ def panels(report):
                 ("IB 连接分钟", "ib", "expected"),
                 ("行情池标的分钟", "live_slots", "selected_slots"),
                 ("核心标的分钟", "live_core_slots", "core_slots"),
-                ("实时池分钟 RSI 就绪", "ready_slots", "live_slots"),
-                ("具备完整日内数据的标的日", "complete", "universe"),
+                *(
+                    []
+                    if static
+                    else [
+                        ("实时池分钟 RSI 就绪", "ready_slots", "live_slots"),
+                        ("具备完整日内数据的标的日", "complete", "universe"),
+                    ]
+                ),
             ]
             + (
                 [
@@ -807,46 +836,47 @@ def panels(report):
             )
         ],
     )
-    yield (
-        "现货信号",
-        [
-            "规则",
-            "实时可计算",
-            "实发",
-            "复盘可计算",
-            "复盘命中",
-            "捕获",
-            "漏捕",
-            "捕获占比",
-            "修订消失",
-            "未复盘",
-            "证据",
-        ],
-        [
-            (
-                RULES[k],
-                v["live_checks"],
-                v["emitted"],
-                v["replay_checks"],
-                v["detected"],
-                v["captured"],
-                v["missed"],
-                pct(v["captured"], v["detected"]),
-                v["revised"],
-                v["unchecked_replay"],
-                LABELS[status(v["live_checks"], v["emitted"])],
-            )
-            for k, v in r["rules"].items()
-        ],
-    )
-    yield (
-        "三分钟异动",
-        ["方向", "可计算标的分钟", "达到阈值的标的分钟", "证据"],
-        [
-            (label, t["measured"], t[key], LABELS[status(t["measured"], t[key])])
-            for key, label in (("up", "上涨至少 1%"), ("down", "下跌至少 1%"))
-        ],
-    )
+    if not static:
+        yield (
+            "现货信号",
+            [
+                "规则",
+                "实时可计算",
+                "实发",
+                "复盘可计算",
+                "复盘命中",
+                "捕获",
+                "漏捕",
+                "捕获占比",
+                "修订消失",
+                "未复盘",
+                "证据",
+            ],
+            [
+                (
+                    RULES[k],
+                    v["live_checks"],
+                    v["emitted"],
+                    v["replay_checks"],
+                    v["detected"],
+                    v["captured"],
+                    v["missed"],
+                    pct(v["captured"], v["detected"]),
+                    v["revised"],
+                    v["unchecked_replay"],
+                    LABELS[status(v["live_checks"], v["emitted"])],
+                )
+                for k, v in r["rules"].items()
+            ],
+        )
+        yield (
+            "三分钟异动",
+            ["方向", "可计算标的分钟", "达到阈值的标的分钟", "证据"],
+            [
+                (label, t["measured"], t[key], LABELS[status(t["measured"], t[key])])
+                for key, label in (("up", "上涨至少 1%"), ("down", "下跌至少 1%"))
+            ],
+        )
     if r["boards"]:
         yield (
             "IBKR 扫描榜",
@@ -917,7 +947,13 @@ def panels(report):
                 day["emitted"],
                 day["missed"],
                 day["orders"],
-                "缺失" if not day["reviewed"] else "待补录" if day["provisional"] else "已记录",
+                "停用"
+                if static
+                else "缺失"
+                if not day["reviewed"]
+                else "待补录"
+                if day["provisional"]
+                else "已记录",
             )
             for day in r["days"]
         ],

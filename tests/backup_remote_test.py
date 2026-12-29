@@ -943,6 +943,22 @@ class EncryptedRecovery(unittest.TestCase):
         required = capacity.call_args.args[1]
         self.assertEqual(required, sum(path.stat().st_size for path in self.store.rglob("*") if path.is_file()))
 
+    def test_retention_expires_hour_without_invalidating_new_full(self):
+        now = datetime.now(UTC)
+        with patch.dict(os.environ, {"FERTILE_BACKUP_DAYS": "1", "FERTILE_BACKUP_WEEKS": "0"}):
+            old = self.success("full", cut=(now - timedelta(hours=26)).strftime(backup.STAMP))["point"]
+            self.success("hourly", cut=(now - timedelta(hours=25)).strftime(backup.STAMP))
+            proof = {"remote_id": remote_backup.reference_id(self.remote_name),
+                     "restored_at": backup.utc_stamp(),
+                     "point": self.read_inventory().points[old].reference()}
+            backup.atomic_json(remote_backup.receipt_file(self.box), proof)
+            current = self.success("full")["point"]
+            cache = remote_backup.read_state(self.box, self.remote_name)
+            self.assertEqual(cache["coverage"]["full"], current)
+            self.assertFalse(cache.get("hourly"))
+            self.assertNotIn("hourly_parents", cache["coverage"])
+            self.assertEqual(self.success("status")["coverage_status"], "verified")
+
     def test_prune_guards_recent_restore_and_preserves_chain(self):
         now = datetime.now(UTC)
         week = now - timedelta(days=35 + now.weekday())

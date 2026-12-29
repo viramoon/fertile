@@ -195,7 +195,7 @@ function renderCollection(s) {
     " · 异常 "+(tick.invalid+tick.unavailable+tick.projection_failed+tick.invalid_feedback):
     (messages[tick.state]||"状态待核实"));
   const report=cfg.ib_report;
-  const labels={not_entitled:"未授权",no_trade:"确认无成交",gap:"数据缺口",complete:"已齐备",pending:"待处理"};
+  const labels={not_entitled:"未授权",no_trade:"确认无成交",settled_sparse:"已复核部分分钟无成交",gap:"数据缺口",complete:"已齐备",pending:"待处理"};
   text("ibUsage",errors[cfg.ib_problem] || (cfg.ib ? "实时清单 "+cfg.ib_usage+" / "+(cfg.ib_lines-cfg.ib_reserve)+" 条（计划值）" : "未启用"));
   text("ibReport",report ? [report.start+" 至 "+report.end+" · 仅历史分钟账本",
     ...Object.entries(report.days).map(([symbol,days])=>symbol+" · "+(
@@ -381,6 +381,7 @@ async function request(action,args={},auth=session,signal) {
   }
   if(action==="status" && state && body.status.revision!==state.revision) {
     for(const form of document.forms) form.reset();
+    updateFenceFields();
     $("snapshots").replaceChildren(new Option("配置已更改，请重新查找快照",""));
     render(body.status);
     throw new Error("changed");
@@ -466,7 +467,7 @@ $("marketQuery").onsubmit=event=>{
     const reasons={unsupported:"不支持该用途",unconfigured:"未配置凭据",not_entitled:"未授权或未启用产品",outside_scope:"未选择该范围",
       unpublished:"尚未发布",version:"当前版本未接入",scope_changed:"原名录超出许可范围",offline:"采集服务离线",
       published:"已有开发区发布记录，未证明全区间齐备",no_ledger:"暂无收数记录",missing:"区间缺失或不完整",observed:"已有收数证据，未证明全区间齐备",
-      observed_only:"仅有历史证据，实时新鲜度未确认",no_trade:"已确认无成交",quiet_days:"部分日期确认无成交，未证明全区间齐备",unknown:"暂时无法核对"};
+      observed_only:"仅有历史证据，实时新鲜度未确认",no_trade:"已确认无成交",settled_sparse:"已复核部分分钟无成交",quiet_days:"部分日期确认无成交，未证明全区间齐备",unknown:"暂时无法核对"};
     $("marketResult").replaceChildren(...response.availability.map(item=>{
       const row=document.createElement("p");
       row.textContent=query.symbol+" · "+item.kind+" · "+item.source+" · "+reasons[item.reason]+

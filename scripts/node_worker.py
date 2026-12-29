@@ -212,8 +212,13 @@ def state(role, *, run_selfcheck=False, probe=True):
     result: dict[str, object] = report(role)
     if not role.drive.exists():
         result = {"role": "worker", "status": "waiting_drive"}
-    elif not role.access_keys(role.transport()):
-        result = {"role": "worker", "status": "waiting_grant"}
+    elif not connected(role):
+        try:
+            valid_grants(role, role.transport())
+        except Blocked as reason:
+            if str(reason) not in ("grant_expired", "missing_grant"):
+                raise
+            result = {"role": "worker", "status": "waiting_grant"}
     if probe:
         caps = probe_capabilities(role, run_selfcheck=run_selfcheck)
         if caps is not None:
@@ -239,7 +244,13 @@ def run(role):
         if connected(role):
             execute(options("run"))
         elif not (HOME / "enabled.json").exists():
-            valid_grants(role, role.transport())
+            try:
+                valid_grants(role, role.transport())
+            except Blocked as reason:
+                if str(reason) not in ("grant_expired", "missing_grant"):
+                    raise
+                interrupted.wait(15)
+                continue
             execute(options("start", "--foreground"))
         else:
             interrupted.wait(15)

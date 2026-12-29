@@ -23,6 +23,7 @@ from urllib.request import (
 )
 
 MAX_RESPONSE = 256 * 1024
+MAX_ACCOUNT_RESPONSE = 12 * 1024 * 1024  # 24 views of <=480,000 bytes plus envelope
 WORKER = Path(__file__).resolve()
 
 
@@ -33,15 +34,15 @@ def remaining(deadline):
     return seconds
 
 
-def read_response(response):
+def read_response(response, limit=MAX_RESPONSE):
     if not 200 <= response.status < 300:
         return response.status, b""
     length = getattr(response, "length", None)
-    if length is not None and length > MAX_RESPONSE:
+    if length is not None and length > limit:
         raise ValueError("oversized HTTP response")
-    body = response.read(MAX_RESPONSE + 1)
+    body = response.read(limit + 1)
     # read(size) may return a valid-looking prefix on premature EOF.
-    if len(body) > MAX_RESPONSE or getattr(response, "length", None):
+    if len(body) > limit or getattr(response, "length", None):
         raise ValueError("oversized or incomplete HTTP response")
     return response.status, body
 
@@ -163,6 +164,7 @@ class DeadlineOpener(AbstractHTTPHandler):
         deadline = time.monotonic() + timeout
         if not request.host or request.type not in {"http", "https"}:
             raise ValueError("expected HTTP or HTTPS")
+        limit = MAX_RESPONSE
         if (
             self.local
             and request.type == "http"
@@ -171,6 +173,8 @@ class DeadlineOpener(AbstractHTTPHandler):
         ):
             # The service manifest uses literal loopback addresses. No DNS,
             # proxies, redirects or extra processes on this high-frequency path.
+            if request.selector == "/api/v1/accounts":
+                limit = MAX_ACCOUNT_RESPONSE
             connection = partial(LoopbackConnection, deadline=deadline)
         else:
             connection = partial(
@@ -180,7 +184,7 @@ class DeadlineOpener(AbstractHTTPHandler):
         # do_open uses only the host/timeout constructor and a single exchange.
         # Its type stub also requires unrelated HTTPConnection constructor options.
         with self.do_open(cast(type[HTTPConnection], connection), request) as response:
-            status, body = read_response(response)
+            status, body = read_response(response, limit)
         remaining(deadline)
         if not 200 <= status < 300:
             raise HTTPError("", status, "HTTP request failed", Message(), BytesIO())

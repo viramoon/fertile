@@ -86,11 +86,17 @@ class SupervisorProcess(unittest.TestCase):
                                   stderr=subprocess.DEVNULL) as supervisor:
                 log = logs / "supervisord.log"
 
-                def running(number):
+                def running(number, previous=None):
                     deadline = time.monotonic() + 10
                     while time.monotonic() < deadline and supervisor.poll() is None:
                         if log.exists() and log.read_text().count("fixture-collector entered RUNNING state") >= number:
-                            return json.loads((root / "collector.json").read_text())
+                            try:
+                                state = json.loads((root / "collector.json").read_text())
+                            except FileNotFoundError:
+                                pass
+                            else:
+                                if state[0] != previous:
+                                    return state
                         time.sleep(0.05)
                     self.fail(log.read_text() if log.exists() else "supervisord exited before logging")
 
@@ -98,7 +104,7 @@ class SupervisorProcess(unittest.TestCase):
                     first, limit, source = running(1)
                     self.assertEqual((limit, source), (512, "replay"))
                     os.kill(first, signal.SIGKILL)
-                    second, limit, source = running(2)
+                    second, limit, source = running(2, first)
                     self.assertNotEqual(first, second)
                     self.assertEqual((limit, source), (512, "replay"))
                     supervisor.terminate()

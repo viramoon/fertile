@@ -633,6 +633,19 @@ else:
         write(priv / "research-snapshot.json", policy.encode(spec))
         production_jobs.research_snapshot(root)
 
+        radar_db = root / "data/finance-state/research-snapshots/publish_watermarks.sqlite3"
+        with closing(sqlite3.connect(radar_db)) as projection:
+            self.assertEqual(
+                projection.execute(
+                    "SELECT object_id,visibility_partition FROM publish_watermarks"
+                ).fetchall(),
+                [("ibkr/us_equities_1m", "dev")],
+            )
+            if projection.execute("SELECT count(*) FROM published_sessions").fetchone()[0]:
+                self.assertEqual(
+                    projection.execute("SELECT DISTINCT day FROM published_sessions").fetchall(),
+                    [("2025-01-06",)],
+                )
         dev_tr = snap_mod.LocalDirectoryTransport(dev_vault)
         hold_tr = snap_mod.LocalDirectoryTransport(holdout_vault)
         dev_files = dev_tr.list_files("")
@@ -650,6 +663,8 @@ else:
             execution_venue="hosted_colab",
             at_ns=now_ns,
         )
+        self.assertEqual(dev_manifest.frequency, "1m")
+        self.assertEqual(pulled.frequency, "1m")
         self.assertEqual(len(pulled.rows), 4)
         self.assertIsInstance(pulled.rows[0]["close_px"], Decimal)
 
@@ -660,6 +675,7 @@ else:
         hold_manifest = snap_mod.PublishedSnapshotManifest.decode_and_verify(
             hold_tr.get_bytes(hold_manifest_rel)
         )
+        self.assertEqual(hold_manifest.frequency, "1m")
         with self.assertRaises(ds_mod.HoldoutContaminationError):
             snap_mod.pull_research_partitions(
                 hold_tr,

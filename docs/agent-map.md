@@ -64,3 +64,5 @@
 ## 怎样判断改完了
 
 先按[任务清单](research-operations.md#改动和交接清单)检查实际版本。`.github/workflows/docs-check.yml`、`data-policy.yml`、`python-static.yml` 分别覆盖文档、上传范围和脚本。`bootstrap-box.yml`、`supervisor.yml`、`healthwatch.yml`、`ibgateway.yml`、`recovery.yml` 验证环境、进程、巡检、网关和备份。`integration.yml` 负责[按版本阶段调度与汇总](ci.md)，日常执行轻量检查，版本 PR 和手动全量才执行跨仓集成。`release-validation.yml` 另走双模式与真实系统启动。`release.yml` 在获得独立授权后才处理签名和发布。CI 使用合成输入，不申请真实账户、私有 Drive、外部日历费用或交易权限。
+
+进程重启回归同时核对 Supervisor 状态和新进程实际写出的 PID。热更恢复还需等到目标版本写入启动事件。两项检查都设有超时，避免旧一代状态导致误判。

@@ -150,11 +150,14 @@ def ports(settings):
     return values
 
 
-def free_ports(values):
+def free_ports(values, *, reuse=True):
     for port in values:
         with socket.socket() as sock:
             try:
+                if reuse:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind(("127.0.0.1", port))
+                sock.listen(1)
             except OSError as reason:
                 raise ValueError(f"请先释放端口 127.0.0.1:{port} 或调整 runtime.env") from reason
 

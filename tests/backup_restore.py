@@ -204,6 +204,18 @@ class Snapshots(unittest.TestCase):
                 targets = target, "restored_web", None
                 meta = backup.verify_restore(box, snapshot, targets)
                 backup.restore(box, snapshot, meta, False, targets)
+        from install_runtime import snapshot_index
+        for relative in ("data", "data/replay"):
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                copied = base / relative / "catalog"
+                shutil.copytree(target / "catalog", copied, symlinks=True)
+                self.assertTrue(snapshot_index(base, ("data",)))
+                pointer = copied / series_rel / "current"
+                pointer.unlink()
+                pointer.symlink_to("generation-" + "f"*32)
+                with self.assertRaises(ValueError):
+                    snapshot_index(base, ("data",))
         restored = target / "catalog" / series_rel
         self.assertEqual(os.readlink(restored / "current"), current)
         self.assertTrue((restored / ".lock").is_file())

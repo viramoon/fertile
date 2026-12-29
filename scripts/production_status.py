@@ -11,7 +11,7 @@ import stat
 import time
 
 from host_config import Refused, check, decode, read
-from production_references import expiration
+from production_references import expiration, settlement, sparse_fields
 
 MIB = 1024**2
 MIN_EPOCH_S = 946_684_800
@@ -148,113 +148,247 @@ def query(path, sql):
         return row
 
 
-def _enrich_ledger_coverage(product: str, path: Path, row: dict, now_s: float) -> None:
+def _columns(db, table):
+    return {column[1] for column in db.execute(f"PRAGMA table_info({table})")}
+
+
+def _clock(row, now, latest=None, archive=None, retry=None):
+    for field, ts in (
+        ("latest_data_at", latest),
+        ("verified_archive_at", archive),
+        ("next_retry_at", retry),
+    ):
+        retrying = field == "next_retry_at"
+        value = _format_observed_ns(ts, now, allow_future_days=366 if retrying else 0)
+        if value:
+            row[field] = (min if retrying else max)(row.get(field, value), value)
+
+
+def _samples(row, candidates):
+    selected = row.get("sample_gap_symbols", [])
+    for (symbol,) in candidates:
+        symbol = str(symbol).strip().upper()
+        if len(selected) >= 16:
+            break
+        if symbol not in selected and valid_gap_symbol(symbol, ibkr=row["product"] == "ibkr"):
+            selected.append(symbol)
+    if selected:
+        row["sample_gap_symbols"] = selected
+
+
+def _daily(path, row, now, license_id):
+    if not path.exists():
+        return
     with closing(_connect_readonly(path)) as db:
-        table = {"ibkr": "jobs", "theta": "work", "flow": "tape_series"}.get(product)
-        if not table:
-            return
-        cols = {str(r[1]) for r in db.execute(f"PRAGMA table_info({table})").fetchall()}
-        where_src = " WHERE source='ibkr'" if product == "ibkr" and "source" in cols else ""
-
-        ts_col = next((c for c in ("updated_ns", "completed_ns", "recorded_ns") if c in cols), None)
-        if ts_col:
-            available = where_src
-            if product == "ibkr" and "actual" in cols:
-                available += " AND actual>0 AND state IN ('complete','sparse')"
-            elif product == "theta":
-                available = " WHERE state='done'"
-            (latest_val,) = db.execute(f"SELECT max({ts_col}) FROM {table}{available}").fetchone()
-            ts_str = _format_observed_ns(latest_val, now_s)
-            if ts_str:
-                row["latest_data_at"] = ts_str
-            if "archive" in cols:
-                arch_where = (
-                    f"{where_src} AND archive IS NOT NULL"
-                    if where_src
-                    else " WHERE archive IS NOT NULL"
-                )
-                (arch_val,) = db.execute(
-                    f"SELECT max({ts_col}) FROM {table}{arch_where}"
-                ).fetchone()
-                arch_str = _format_observed_ns(arch_val, now_s)
-                if arch_str:
-                    row["verified_archive_at"] = arch_str
-
-        retry_col = next(
-            (c for c in ("retry_ns", "next_ns", "due_ms", "retry_at") if c in cols), None
-        )
-        if retry_col and "state" in cols:
-            retry_where = (
-                f"{where_src} AND state='retry' AND {retry_col}>0"
-                if where_src
-                else f" WHERE state='retry' AND {retry_col}>0"
-            )
-            (next_val,) = db.execute(
-                f"SELECT min({retry_col}) FROM {table}{retry_where}"
+        db.execute("BEGIN")
+        if license_id and (
+            not _columns(db, "owner")
+            or not db.execute(
+                "SELECT 1 FROM owner WHERE id=1 AND license=?", (license_id,)
             ).fetchone()
-            if retry_col == "due_ms" and isinstance(next_val, int):
-                next_val *= 1_000_000
-            retry_str = _format_observed_ns(next_val, now_s, allow_future_days=365)
-            if retry_str:
-                row["next_retry_at"] = retry_str
-
-        cause_col = next((c for c in ("cause", "reason") if c in cols), None)
-        if cause_col and "state" in cols:
-            cause_where = (
-                f"{where_src} AND state IN ('retry','sparse','blocked','empty') AND {cause_col} IS NOT NULL"
-                if where_src
-                else f" WHERE state IN ('retry','sparse','blocked','empty') AND {cause_col} IS NOT NULL"
+        ):
+            return
+        if _columns(db, "snapshots"):
+            first, last, done, pending, archived, latest, stamp, retry = db.execute(
+                """SELECT min(day),max(day),sum(state IN ('ready','not_reported')),
+                sum(state='pending'),sum(chain_receipt IS NOT NULL OR oi_receipt IS NOT NULL),
+                max(coalesce(oi_ns,chain_ns)),
+                max(CASE WHEN oi_receipt IS NOT NULL THEN oi_ns WHEN chain_receipt IS NOT NULL THEN chain_ns END),
+                min(CASE WHEN state='pending' AND next_ns>0 THEN next_ns END)
+                FROM snapshots"""
+            ).fetchone()
+            if first:
+                row["first_day"] = min(row["first_day"] or first, first)
+                row["last_day"] = max(row["last_day"] or last, last)
+                row["completed"] += done
+                row["pending"] += pending
+                row["archived"] += archived
+                _clock(row, now, latest, stamp, retry)
+                _samples(
+                    row,
+                    db.execute(
+                        "SELECT root FROM snapshots WHERE state='pending' ORDER BY day DESC,root LIMIT 64"
+                    ),
+                )
+        if _columns(db, "directory_retry"):
+            _clock(
+                row,
+                now,
+                retry=db.execute(
+                    "SELECT min(next_ns) FROM directory_retry WHERE next_ns>0"
+                ).fetchone()[0],
             )
-            causes: dict[str, int] = {}
-            for raw_cause, cnt in db.execute(
-                f"SELECT {cause_col}, count(*) FROM {table}{cause_where} GROUP BY {cause_col} ORDER BY count(*) DESC, {cause_col} ASC LIMIT 32"
-            ).fetchall():
-                slug = str(raw_cause).strip().lower()
-                if valid_cause_slug(slug) and isinstance(cnt, int) and 0 < cnt <= MAX_EXACT:
-                    causes[slug] = cnt
-            if causes:
-                row["backlog_by_cause"] = causes
 
-        sym_col = next((c for c in ("symbol", "root") if c in cols), None)
-        if sym_col and "state" in cols:
-            gap_where = (
-                f"{where_src} AND state IN ('retry','sparse','empty') AND {sym_col} IS NOT NULL"
-                if where_src
-                else f" WHERE state IN ('retry','sparse','empty') AND {sym_col} IS NOT NULL"
+
+def _enrich_ledger_coverage(db, row, now):
+    product = row["product"]
+    if product == "macro":
+        if "recorded" in _columns(db, "events"):
+            _clock(
+                row, now, *db.execute("SELECT max(available),max(recorded) FROM events").fetchone()
             )
-            samples: list[str] = []
-            seen: set[str] = set()
-            for (raw_sym,) in db.execute(
-                f"SELECT DISTINCT {sym_col} FROM {table}{gap_where} ORDER BY {sym_col} ASC LIMIT 32"
-            ).fetchall():
-                sym = str(raw_sym).strip().upper()
-                if valid_gap_symbol(sym, ibkr=product == "ibkr") and sym not in seen:
-                    seen.add(sym)
-                    samples.append(sym)
-                if len(samples) >= 16:
-                    break
-            if samples:
-                row["sample_gap_symbols"] = samples
+        if _columns(db, "quarantine_receipts"):
+            row["gaps"] = db.execute("SELECT count(*) FROM quarantine_receipts").fetchone()[0]
+            if row["gaps"]:
+                row["backlog_by_cause"] = {"quarantined": row["gaps"]}
+        return
+    if product == "flow":
+        if "last_ns" in _columns(db, "tape_days"):
+            latest = db.execute("SELECT max(last_ns) FROM tape_days").fetchone()[0]
+            stamp = db.execute(
+                "SELECT max(d.last_ns) FROM tape_days d JOIN tape_series s USING(day) WHERE s.archive IS NOT NULL"
+            ).fetchone()[0]
+            _clock(row, now, latest, stamp)
+        counts = db.execute(
+            "SELECT sum(interruptions>0),sum(conflicts>0),sum(invalid>0) FROM tape_days"
+        ).fetchone()
+        causes = {
+            k: v
+            for k, v in zip(
+                ("interrupted", "print_conflict", "stream_invalid", "unarchived"),
+                (*counts, row["pending"]),
+                strict=True,
+            )
+            if v
+        }
+        if causes:
+            row["backlog_by_cause"] = causes
+        if "symbol" in _columns(db, "print_conflicts"):
+            _samples(
+                row,
+                db.execute(
+                    "SELECT DISTINCT symbol FROM print_conflicts ORDER BY day DESC,symbol LIMIT 64"
+                ),
+            )
+        if "symbol" in _columns(db, "tape_series"):
+            _samples(
+                row,
+                db.execute("""SELECT DISTINCT s.symbol FROM tape_series s JOIN tape_days d USING(day)
+                WHERE s.archive IS NULL OR d.interruptions>0 ORDER BY s.day DESC,s.symbol LIMIT 64"""),
+            )
+        return
+
+    ib = product == "ibkr"
+    table = "jobs" if ib else "work"
+    columns = _columns(db, table)
+    source = "source='ibkr' AND " if ib else ""
+    cause = "cause" if ib else "reason"
+    if cause in columns:
+        active = (
+            "state!='complete'"
+            if ib
+            else "state IN ('waiting','running','retry','blocked','paused')"
+        )
+        causes = {}
+        for raw, count in db.execute(f"""SELECT coalesce({cause},state),count(*) FROM {table}
+            WHERE {source}{active} GROUP BY coalesce({cause},state) ORDER BY count(*) DESC,1 LIMIT 32"""):
+            raw = str(raw).strip().lower()
+            slug = {"throttled": "pacing", "denied": "not_entitled"}.get(raw, raw)
+            if valid_cause_slug(slug):
+                causes[slug] = causes.get(slug, 0) + count
+        if causes:
+            row["backlog_by_cause"] = causes
+
+    if ib:
+        if "updated_ns" in columns:
+            condition = "actual>0"
+            if "cause" in columns:
+                condition += (
+                    " OR (state='sparse' AND cause IN ('settled_sparse','no_trade_confirmed'))"
+                )
+            _clock(
+                row,
+                now,
+                *db.execute(f"""SELECT max(CASE WHEN {condition} THEN updated_ns END),
+                  max(CASE WHEN archive IS NOT NULL THEN updated_ns END)
+                  FROM jobs WHERE source='ibkr'""").fetchone(),
+            )
+        if "symbol" in columns:
+            db.create_function("settlement", 7, settlement, deterministic=True)
+            _samples(
+                row,
+                db.execute(f"""SELECT symbol FROM jobs WHERE source='ibkr' AND
+                (state IN ('blocked','retry') OR (state='sparse' AND settlement(symbol,{sparse_fields(db)}) IS NULL))
+                ORDER BY CASE state WHEN 'blocked' THEN 0 WHEN 'retry' THEN 1 ELSE 2 END,
+                  day DESC,symbol LIMIT 128"""),
+            )
+    else:
+        if "completed_ns" in columns:
+            _clock(
+                row,
+                now,
+                db.execute(
+                    "SELECT max(completed_ns) FROM work WHERE state IN ('done','empty')"
+                ).fetchone()[0],
+            )
+        if "available_ns" in _columns(db, "option_bars"):
+            _clock(row, now, db.execute("SELECT max(available_ns) FROM option_bars").fetchone()[0])
+        if "root" in columns:
+            _samples(
+                row,
+                db.execute("""SELECT root FROM work WHERE state IN ('blocked','retry','paused') AND root!='*'
+                ORDER BY CASE state WHEN 'blocked' THEN 0 WHEN 'retry' THEN 1 ELSE 2 END, day DESC,root LIMIT 128"""),
+            )
+        cold = _columns(db, "cold_study")
+        if cold:
+            valid = (
+                "WHERE length(digest)=64 AND digest NOT GLOB '*[^a-f0-9]*'"
+                if "digest" in cold
+                else ""
+            )
+            row["archived"] = db.execute(f"SELECT count(*) FROM cold_study {valid}").fetchone()[0]
+
+    retry_col = next(
+        (c for c in ("due_ms", "next_ns", "retry_ns", "retry_at") if c in columns), None
+    )
+    if retry_col:
+        pending = "state IN ('waiting','running','retry')" if ib else "state IN ('waiting','retry')"
+        extra = "" if ib else f" AND {retry_col}>0"
+        retry = db.execute(
+            f"SELECT min({retry_col}) FROM {table} WHERE {source}{pending}{extra}"
+        ).fetchone()[0]
+        if isinstance(retry, int):
+            if retry_col == "due_ms":
+                retry *= 1_000_000
+            if ib and "pause_until" in _columns(db, "handoff"):
+                pause = db.execute("SELECT pause_until FROM handoff WHERE id=1").fetchone()
+                if pause and isinstance(pause[0], int):
+                    retry = max(retry, pause[0] * 1_000_000)
+            _clock(row, now, retry=retry)
 
 
 def coverage(product, path, sql, *, snapshot_watermarks=None, now_s=None):
-    current_s = time.time() if now_s is None else float(now_s)
-    first, last, *values = query(path, sql)
-    result = dict(
+    now = time.time() if now_s is None else float(now_s)
+    result: dict[str, object] = dict(
         product=product,
-        first_day=first,
-        last_day=last,
-        **dict(
-            zip(
-                ("completed", "pending", "gaps", "blocked", "archived"),
-                (n or 0 for n in values),
-                strict=True,
-            )
-        ),
+        first_day=None,
+        last_day=None,
+        completed=0,
+        pending=0,
+        gaps=0,
+        blocked=0,
+        archived=0,
     )
-    _enrich_ledger_coverage(product, path, result, current_s)
+    owner = None
+    if path.exists() or product != "theta":
+        with closing(_connect_readonly(path)) as db:
+            db.execute("BEGIN")
+            first, last, *values = db.execute(sql).fetchone()
+            result.update(first_day=first, last_day=last)
+            result.update(
+                zip(
+                    ("completed", "pending", "gaps", "blocked", "archived"),
+                    (n or 0 for n in values),
+                    strict=True,
+                )
+            )
+            _enrich_ledger_coverage(db, result, now)
+            if product == "theta" and "license" in _columns(db, "option_owner"):
+                owner = db.execute("SELECT license FROM option_owner WHERE id=1").fetchone()
+    if product == "theta":
+        _daily(path.with_name("option-days-v1.sqlite"), result, now, owner[0] if owner else None)
     if isinstance(snapshot_watermarks, dict):
-        snap_ts = _parse_valid_rfc3339(snapshot_watermarks.get(product), current_s)
+        snap_ts = _parse_valid_rfc3339(snapshot_watermarks.get(product), now)
         if snap_ts:
             result["research_snapshot_at"] = snap_ts
     return result
@@ -360,11 +494,13 @@ def observe(
     ):
         try:
             path = ledger / name
-            if path.exists():
+            if path.exists() or (key == "theta" and (ledger / "option-days-v1.sqlite").exists()):
                 if key == "ibkr":
-                    symbols = query(path, "SELECT count(*) FROM listings WHERE until_day IS NULL")[
-                        0
-                    ]
+                    with closing(_connect_readonly(path)) as db:
+                        if "until_day" in _columns(db, "listings"):
+                            symbols = db.execute(
+                                "SELECT count(*) FROM listings WHERE until_day IS NULL"
+                            ).fetchone()[0]
                 rows.append(
                     coverage(
                         key,

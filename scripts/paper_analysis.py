@@ -8,7 +8,17 @@ import json
 import re
 import subprocess
 
-from paper_trial import NS, NY, OPEN, IDLE_GRACE, halt_category, identity, one, readers
+from paper_trial import (
+    NS,
+    NY,
+    OPEN,
+    IDLE_GRACE,
+    halt_category,
+    identity,
+    one,
+    readers,
+    scanner_requirement,
+)
 
 RULES = {
     "rsi1m": "1 分钟 RSI",
@@ -130,6 +140,12 @@ def status(checked, fired):
 
 def radar_summary(report, start, end, conf, failed, unknown):
     boards = report["boards"]
+    static = report.get("references_only", False)
+    require(type(static) is bool)
+    if report.get("mixed_modes", False) is not False:
+        failed.add("configuration_changed")
+    if static and (boards or report["history"] or report["positions"]):
+        failed.add("radar_configuration")
     require(
         isinstance(boards, list)
         and len(set(boards)) == len(boards) <= 10
@@ -139,7 +155,7 @@ def radar_summary(report, start, end, conf, failed, unknown):
         require(type(report[key]) is bool)
     if (
         not report["ib"]
-        or len(boards) < conf["paper_scanners"]
+        or len(boards) < scanner_requirement(conf, static)
         or (conf["paper_theta"] and not report["theta"])
     ):
         failed.add("radar_configuration")
@@ -196,7 +212,7 @@ def radar_summary(report, start, end, conf, failed, unknown):
         if data is None:
             unknown.add("missing_session")
             continue
-        if item["same_config"] is not True:
+        if item["same_config"] is not True or (item.get("references_only") is True) != static:
             failed.add("configuration_changed")
             continue
         minutes = data["minutes"]
@@ -259,7 +275,7 @@ def radar_summary(report, start, end, conf, failed, unknown):
         for whole, part in (("selected_slots", "live_slots"), ("core_slots", "live_core_slots")):
             if m[part] * 100 < conf["paper_min_live_pct"] * m[whole]:
                 failed.add("line_coverage")
-        if (
+        if not static and (
             m["ready"] < max(1, expected - 20)
             or m["ready_slots"] * 100 < conf["paper_min_ready_pct"] * m["live_slots"]
         ):
@@ -282,7 +298,7 @@ def radar_summary(report, start, end, conf, failed, unknown):
             failed.add("holdings")
         if data["backfill_errors"] and not row["provisional"]:
             unknown.add("backfill")
-        if row["provisional"]:
+        if not static and row["provisional"]:
             unknown.add("provisional_review")
         for name in boards:
             b = minutes["boards"].get(name)
@@ -297,7 +313,8 @@ def radar_summary(report, start, end, conf, failed, unknown):
         require(set(item["prints"]) <= PRINTS.keys() and set(data["rules"]) <= RULES.keys())
         prints.update(counts(item["prints"], item["prints"].keys()))
         if data["review"] is None:
-            unknown.add("missing_review")
+            if not static:
+                unknown.add("missing_review")
         else:
             row["reviewed"] = True
             r = counts(data["review"], REVIEW)
@@ -326,9 +343,11 @@ def radar_summary(report, start, end, conf, failed, unknown):
         v["missed"] = v["detected"] - v["captured"]
         v["unchecked_replay"] += 0
         v["revised"] = v["emitted"] - v["unchecked_replay"] - v["captured"]
-    if any(not v["live_checks"] for v in rules.values()) or not totals["measured"]:
+    if not static and (any(not v["live_checks"] for v in rules.values()) or not totals["measured"]):
         unknown.add("rule_input")
-    if any(not v["replay_checks"] or (v["emitted"] and not v["captured"]) for v in rules.values()):
+    if not static and any(
+        not v["replay_checks"] or (v["emitted"] and not v["captured"]) for v in rules.values()
+    ):
         unknown.add("replay_unconfirmed")
     if any(b["nonempty"] and not b["live"] for b in board_counts.values()):
         unknown.add("scanner_no_live")
@@ -337,6 +356,7 @@ def radar_summary(report, start, end, conf, failed, unknown):
     if report["theta"] and not totals["zero_volume"]:
         unknown.add("zero_dte")
     result = {
+        "references_only": static,
         "totals": dict(totals),
         "days": days,
         "boards": board_counts,

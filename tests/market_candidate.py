@@ -104,6 +104,83 @@ class Projection(unittest.TestCase):
             3 if self.development else 2,
         )
 
+    def test_isolated_copy_failure_retries_only_failed_receipt(self):
+        from fertile_finance.data_layer.history_archive import History
+        from fertile_finance.data_layer import databento
+        from fertile_finance.data_layer.history_partitions import sessions, MINUTE
+
+        self.remote()
+        self.invoke("databento", value="fixture-api-key")
+        roster = fixture.ROSTER + "\n" + fixture.ROSTER.replace("EXAMPLE", "VALID")
+        self.policy(
+            **dict(fixture.GRANT, eq_definitions=roster),
+            eq_cross_device=True,
+            research_snapshot=True,
+            research_dev="fixture-dev",
+            research_holdout="fixture-holdout",
+        )
+        private = policy.materialize(self.cfg, policy.current(self.cfg))
+        hp = private / "history.json"
+        hist = json.loads(read(hp))
+        hist["storage"] = {
+            name: str(self.root / name) for name in ("primary", "backup")
+        }
+        for directory in hist["storage"].values():
+            Path(directory).mkdir(mode=0o700)
+        write(hp, policy.encode(hist))
+        settings = private / "equities.json"
+        ledger = self.owner.ledger
+        with patch("fertile_finance.data_layer.databento_feed.sdk"):
+            opts, *_ = databento._settings(ledger, settings, databento._Guard())
+        opts.pop("live")
+        opts.pop("credential")
+        d = date(2025, 7, 3)
+        (session,) = sessions(d, d)
+        file = private / "synthetic.csv"
+        lines = ["dataset,symbol,instrument_id,ts_event,open,high,low,close,volume"]
+        for j, symbol in enumerate(("EXAMPLE", "VALID")):
+            for i in range(210):
+                ts = session.opens + i * MINUTE
+                lines.append(
+                    f"EQUS.MINI,{symbol},{42 + j},{ts},12000000001,12000000004,12000000000,12000000003,7"
+                )
+        write(file, "\n".join(lines).encode())
+        opts["files"] = [{"path": str(file), "series": "mini"}]
+        write(settings, policy.encode(opts))
+        self.assertEqual(databento.run(ledger, settings)["published"], 2)
+        spec = private / "research-snapshot.json"
+        target = json.loads(read(spec))
+        target.update(
+            local_dev_dir=str(self.root / "dev"),
+            local_holdout_dir=str(self.root / "holdout"),
+            dev_cutoff_ns=time.time_ns(),
+        )
+        write(spec, policy.encode(target))
+        verify = History.verify_copies
+
+        def selective(history, part, marker):
+            if part.instrument.startswith("EXAMPLE."):
+                raise ValueError("offline")
+            return verify(history, part, marker)
+
+        with patch.object(History, "verify_copies", selective):
+            for _ in range(3):
+                jobs.research_snapshot(self.root)
+        self.assertEqual(self.query(use="snapshot")[0]["reason"], "unpublished")
+        self.assertEqual(
+            self.query(use="snapshot", symbol="VALID")[0]["reason"], "published"
+        )
+        state = Path(target["state_dir"])
+        self.assertEqual(len(list(state.glob("retry-*.json"))), 1)
+        jobs.research_snapshot(self.root)
+        self.assertFalse(list(state.glob("retry-*.json")))
+        self.assertEqual(self.query(use="snapshot")[0]["reason"], "published")
+        self.assertEqual(len(list((self.root / "dev").rglob("*.parquet"))), 2)
+        target["sources"]["databento"]["cross_device"] = False
+        write(spec, policy.encode(target))
+        with self.assertRaises(market.Refused):
+            jobs.research_snapshot(self.root)
+
     development = True
 
 

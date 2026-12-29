@@ -510,7 +510,7 @@ def preflight(args, selected):
         require(8091 not in values, "8091 留给主机配置页")
         values.append(8091)
     if not trx.current() and not trx.PENDING.exists():
-        host.free_ports(values)
+        host.free_ports(values, reuse=False)
     missing = host.packages(from_source)
     if getattr(args, "setup", False):
         require(

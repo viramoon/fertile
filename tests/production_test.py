@@ -64,6 +64,40 @@ class MacroInbox(unittest.TestCase):
             paths.extend(str(arg) for arg in args if str(arg).startswith("setup:"))
         return paths
 
+    def test_radar_projection_follows_current_checkpoint_and_retires(self):
+        from contextlib import closing
+
+        (self.root / "data").mkdir()
+        self.archive.source.return_value = "example"
+        self.drive.return_value.stdout = b""
+        repo = self.archive._open.return_value
+        source = repo.root / "current.sqlite"
+        repo.active.return_value = "verified"
+        repo.index.return_value = source
+        target = self.root / "data/finance-state/macro/projection.sqlite"
+        with closing(sqlite3.connect(source)) as db, db:
+            db.executescript(
+                "CREATE TABLE events(available,recorded,frame);"
+                "INSERT INTO events VALUES(1764340200000000000,1764340300000000000,'private');"
+                "CREATE TABLE quarantine_receipts(digest); INSERT INTO quarantine_receipts VALUES('private');"
+            )
+        jobs.macro(self.root)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(b"private", target.read_bytes())
+        with closing(sqlite3.connect(target)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 1)
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM quarantine_receipts").fetchone()[0], 1
+            )
+        with closing(sqlite3.connect(source)) as db, db:
+            db.execute("DELETE FROM events")
+        jobs.macro(self.root)
+        with closing(sqlite3.connect(target)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 0)
+        repo.active.return_value = None
+        jobs.macro(self.root)
+        self.assertFalse(target.exists())
+
     def test_exact_names_and_empty_primary_do_not_probe_siblings(self):
         moved = {
             "earnings_archive_analyst_counts",
@@ -174,6 +208,17 @@ class Production(unittest.TestCase):
         self.owner = self.app.production
         self.cfg = self.app.config
         self.addCleanup(self.owner.close)
+
+    def test_dispatch_backlog_counts_only_claimable_jobs(self):
+        from production_service import dispatch_backlog
+        cfg = dict(ib=False, theta="value")
+        db = sqlite3.connect(self.root / "options-v1.sqlite")
+        db.execute("CREATE TABLE work(state, next_ns)")
+        db.executemany("INSERT INTO work VALUES ('waiting',?)", [(i,) for i in range(391)])
+        db.commit()
+        db.close()
+        for n in (0,50,51):
+            self.assertEqual(dispatch_backlog(self.root, cfg, self.root, n - 1), n)
 
     def invoke(self, name, **args):
         return self.app.dispatch(name, args, self.cfg.revision(), self.session)["status"]

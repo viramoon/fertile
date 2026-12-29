@@ -20,6 +20,10 @@
 | Drive 研究快照与七类目录，Finance `data_layer/research_drive_snapshot.py`、`drive_library_migration.py` | 目录索引覆盖七大逻辑类别（行情、期权衍生品、宏观与财报事件、研究资料、因子、研究计划与结果、策略），强制精确 `Decimal` 与 PIT `first_available_ts_ns`，按时点与许可将 `dev` 与 `holdout` 分发至两个物理隔离 Drive 文件夹 | 生产机 `production_jobs.py research-snapshot` 独占增量发布，绝不写入 `catalog_key`；研究端仅持 `dev` 只读凭据按需拉取并逐分区校验 SHA-256。旧批次通过 `rehearse-migration` 在隔离目录验证后原子切换指针 |
 | `research.v4` 矩阵计划、策略授权与节点能力，Finance `core/study_v4.py`、`runtime/research/{policy_grant,gpu_capabilities,colab_dispatcher,colab_reaper}.py` | `research.v4` 声明四类矩阵任务、显存与 CU 预算和校验容差。`study-policy-grant.v1` 由 `PolicyGrantLedger` 持久扣减滚动额度并支持即时撤销。`gpu-capability-manifest.v1` 区分真实硬件探针 `hardware_verified` 与模拟/CPU 环境 `simulated_verification` | `finance-research-dispatcher` 与 24h 节点的 `shard-lease.v1` 接管通过本地替身验证。生产托管入口只核对与回收，按 `colab_sessions.sqlite`、账户及会话绑定限制停止目标。缺少归属证据时禁止仅凭名字前缀停机 |
 
+持有者可在生产管理页查看各来源水位，并在雷达按标的与日期检查回执。生产作业将当前授权的开发快照摘要及交易日证据原子写入 `data/finance-state/research-snapshots/publish_watermarks.sqlite3`，将有效宏观检查点的时间和隔离计数写入 `data/finance-state/macro/projection.sqlite`。这些只读投影不包含原始记录、密钥、留出数据或独立 feeds 产品。切换或停用来源时清除旧投影。原配置发布失败时，仍以最后一次成功提交的快照为准，主机显示作业异常。恢复或更换缓存后由下一轮成功作业重建。
+
+管理页的可处理缺口样例优先列出阻塞和重试。IB 分钟账本中经至少两轮确认、数量与逐分钟标记一致的稀疏会话仍计入原始稀疏总数，详情区分整日无成交和部分分钟无成交。IB 重试取任务到期和全局限流结束两者中较晚的时刻。期权链与持仓量每天每根合并计一次，逐笔断流和宏观隔离各按自己的账本统计。
+
 阅读快照上限 6 MiB、100 篇、100 表，每表最多 48 列、20,000 行，全库共 240,000 个数据单元格。导读、重复视图、空行与实际观测分别计数。按区域去重，超限时分选获准材料或留在研究存储。不得扩大上限或悄悄截断。
 
 跨接口的 UTC 纳秒采用十进制字符串，用整数比较与排序。精确交易数值及成本保留十进制文本，成本单位为基点。可见性和交易日分开核对，交易时段由锁定的 `exchange_calendars` 按 XNYS 处理，另查提前收市和夏令时。预测形成、首次可见、未来目标期和实际公布分别记录。缺失价、未结算、排除和真实零值不能互换。

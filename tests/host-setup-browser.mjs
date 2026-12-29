@@ -17,6 +17,7 @@ try {
   const failures = [];
   const sample = randomBytes(24).toString('hex');
   const allowed = new Set(['login', 'status', 'ibkr', 'theta', 'logout']);
+  let revision;
   let pauseRefresh = false;
   let resumeRefresh;
   const pause = new Promise(resolve => { resumeRefresh = resolve; });
@@ -33,6 +34,12 @@ try {
     if (req.method() === 'POST' && req.postDataJSON().action === 'status' && pauseRefresh) {
       await pause;
       return route.abort();
+    }
+    if (revision && req.method() === 'POST' && req.postDataJSON().action === 'status') {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.status.revision = revision;
+      return route.fulfill({response, json});
     }
     return route.continue();
   });
@@ -77,6 +84,28 @@ try {
   await page.locator('#planInfo').waitFor({state: 'hidden'});
   assert.ok(await page.isDisabled('#start') && await page.isDisabled('#arm'));
   assert.equal(await page.evaluate(() => localStorage.length + sessionStorage.length), 0);
+  const form = page.locator('#stopFence');
+  const fields = () => form.evaluate(f => [f.checkValidity(), Object.fromEntries(new FormData(f))]);
+  await page.click('[data-tab="channels"]');
+  for (const scope of ['entity', 'sub_account']) {
+    await page.selectOption('#scope', scope);
+    const args = {scope, account_id: 'entity-1'};
+    await page.fill('#entityTarget input', args.account_id);
+    if (scope === 'sub_account') {
+      args.sub_account_id = 'child-1';
+      await page.fill('#subTarget input', args.sub_account_id);
+    }
+    await submit('#refresh', 'status');
+    await page.waitForFunction(() => document.querySelector('#message').textContent.includes('状态已更新'));
+    assert.deepEqual(await fields(), [true, args]);
+    revision = 'changed-' + scope;
+    await submit('#refresh', 'status');
+    await page.waitForFunction(() => document.querySelector('#scope').value === 'global');
+    assert.deepEqual(await fields(), [true, {scope: 'global'}]);
+    assert.ok(await page.isHidden('#entityTarget') && await page.isHidden('#subTarget'));
+  }
+  revision = undefined;
+  await submit('#refresh', 'status');
   // Hold a refresh in flight. It must never swallow the next operator click.
   pauseRefresh = true;
   await Promise.all([
