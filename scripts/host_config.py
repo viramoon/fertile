@@ -187,13 +187,16 @@ class Config:
         self.ib = self.directory / "ibkr.env"
         self.theta = private_dir(self.directory / "thetadata") / ".env"
         self.databento = self.directory / "databento-key"
+        self.smtp = self.directory / "web-smtp.json"
         self.production = self.directory / "production.json"
-        self.paths = {
+        self.market_paths = {
             "databento": self.databento,
             "ibkr": self.ib,
             "theta": self.theta,
             "production": self.production,
         }
+        self.paths = {**self.market_paths, "smtp": self.smtp}
+        self.execution_files: tuple[Path, ...] = ()
         self.journal = self.directory / ".setup-rollback"
 
     def available(self):
@@ -217,6 +220,8 @@ class Config:
             values["theta"] = key
         if os.path.lexists(self.databento):
             values["databento"] = read(self.databento, 4096).decode()
+        if os.path.lexists(self.smtp):
+            values["smtp"] = decode(read(self.smtp, 8192))
         if self.production.exists():
             values["production"] = decode(read(self.production))
         self.validate(values)
@@ -225,9 +230,14 @@ class Config:
     def validate(self, values):
         check(type(values) is dict and values and values.keys() <= self.paths.keys(), "snapshot")
         from production_policy import validate
+        from host_smtp import serialize as smtp_value
 
         serializers = dict(
-            databento=databento_value, ibkr=ibkr_values, theta=theta_value, production=validate
+            databento=databento_value,
+            ibkr=ibkr_values,
+            theta=theta_value,
+            production=validate,
+            smtp=smtp_value,
         )
         return {k: serializers[k](v) for k, v in values.items()}
 
@@ -272,6 +282,8 @@ class Config:
         versions = []
         for path in [
             *self.paths.values(),
+            *self.execution_files,
+            self.directory / "web-smtp-primary.env",
             *(self.directory / name for name in CHANNEL_SECRETS.values()),
             self.directory / "research-dispatcher.json",
             self.directory / "research-dispatcher-rclone.conf",

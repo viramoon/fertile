@@ -53,6 +53,7 @@ RESEARCH_CONTROLS = {"research-v2", "drive-colab"}
 PRIVATE_RUNTIME_DIRS = {
     *RESEARCH_CONTROLS,
     "private-accounts",
+    "private-subaccounts",
     "private-diagnostics",
     "market-radar",
     "private-strategies",

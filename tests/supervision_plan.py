@@ -176,6 +176,36 @@ class FinanceReleaseArtifacts(unittest.TestCase):
                 else:
                     (scripts / name).write_bytes(manifest.with_name(name).read_bytes())
             missing("host_drive.py")
+            for name in ("host_drive.py", "host_config.py", "host_smtp.py", "host_strategy.py",
+                         "host_gateway.py", "ibkr_config.py", "ibgateway.py", "ibgateway.sh",
+                         "ibgateway-java", "install-ibgateway.sh"):
+                (scripts / name).write_bytes(manifest.with_name(name).read_bytes())
+            missing("host_subaccounts.py")
+            (scripts / "host_subaccounts.py").write_bytes(manifest.with_name("host_subaccounts.py").read_bytes())
+            missing("host_account_workers.py")
+            (scripts / "host_account_workers.py").touch()
+            for name in ("index.html", "setup.css", "setup.js", "requirements-sdk.txt"):
+                (deploy / "setup" / name).touch()
+            commands = release / "finance/scripts"
+            commands.mkdir(parents=True)
+            for name in ("finance-execute", "finance-execute-live", "finance-decision", "finance-paper-feed"):
+                (commands / name).touch(mode=0o700)
+            runtime = release / "finance/python/fertile_finance/runtime"
+            runtime.mkdir(parents=True)
+            (runtime / "live_execution.py").touch()
+            # Both original commands are a complete legacy pair.
+            result = subprocess.run(
+                [sys.executable, manifest, "verify", release, "ref", "finance", "web", "frontend"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertIn("bin/finance-api", result.stderr)
+            (commands / "finance-execute").write_text("--subaccounts")
+            missing("finance-execute-live")
+            (commands / "finance-execute-live").write_text("--subaccounts")
+            for name in ("account_execution.py", "account_authority.py", "account_gateway.py",
+                         "account_signals.py", "account_strategies.py"):
+                missing(name)
+                (runtime / name).touch()
 
     def test_optional_finance_binaries_come_from_selected_cargo_targets(self):
         manifest = Path(__file__).resolve().parents[1] / "scripts/release-manifest.py"
@@ -512,6 +542,49 @@ class RuntimePlan(unittest.TestCase):
                     ctl.prepare_notifier(enabled)
         self.assertFalse(any(b"relay.example.invalid" in path.read_bytes()
                              for path in self.run.rglob("*") if path.is_file()))
+
+    def test_managed_smtp_account_is_private_and_preserves_operator_delivery_limits(self):
+        from host_config import Config, write
+        from host_smtp import MailSetup
+
+        self.releases()
+        account = {"host":"smtp.example.test", "port":465, "tls":"implicit",
+                   "from":"sender@example.test", "to":"owner@example.test",
+                   "username":"fixture-login", "password":"fixture-password"}
+        mail = MailSetup(Config(self.root))
+        mail.apply({"operation": "save", "account": account})
+        enabled = {"FERTILE_ENABLE_WEB_NOTIFIER":"1"}
+        with (patch.dict(os.environ, {"PATH":os.defpath, "FERTILE_MARKET_SOURCE":"replay"}, clear=True),
+              patch.object(ctl.shutil,"which",return_value="/bin/true"),
+              patch("host_smtp.send_test",return_value="accepted")):
+            def notifier():
+                plan = ctl.build_plan(settings_overrides=enabled)
+                for value in (account["host"],account["username"],account["password"],account["to"]):
+                    self.assertNotIn(value,json.dumps(plan))
+                self.assertNotIn("WEB_SMTP_HOST",ctl.local_environment(plan["services"]["web"]))
+                return plan["services"]["web-notifier"]
+            self.assertEqual(notifier()["skip"],"needs_credentials")
+            mail.apply({"operation":"test"})
+            mail.worker.join(3)
+            mail.apply({"operation":"apply"})
+            self.assertEqual(ctl.build_plan()["services"]["web-notifier"]["skip"],"disabled")
+            service=notifier()
+            self.assertFalse(service["skip"])
+            env=ctl.local_environment(service)
+            self.assertEqual(env["WEB_SMTP_HOST"],account["host"])
+            self.assertEqual(env["WEB_SMTP_TO"],account["to"])
+            self.assertNotIn(account["password"],str(env))
+            self.assertEqual(json.loads(Path(env["WEB_SMTP_CREDENTIAL_FILE"]).read_text())["username"],account["username"])
+            manual=self.root/"secrets/web-notifier.env"
+            previous=(b"WEB_SMTP_HOST=legacy.example.test\nWEB_SMTP_FROM=before@example.test\n"
+                      b"WEB_SMTP_TO=other@example.test\nWEB_NOTIFIER_COOLDOWN_SECONDS=120\n")
+            write(manual,previous)
+            env=ctl.local_environment(notifier())
+            self.assertEqual(env["WEB_NOTIFIER_COOLDOWN_SECONDS"],"120")
+            self.assertEqual(env["WEB_SMTP_HOST"],account["host"])
+            mail.remove()
+            self.assertEqual(manual.read_bytes(),previous)
+            self.assertEqual(ctl.local_environment(notifier())["WEB_SMTP_HOST"],"legacy.example.test")
 
     def test_hyperliquid_requires_opt_in_artifacts_and_instance_config(self):
         release, _ = self.releases()

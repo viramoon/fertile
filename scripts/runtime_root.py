@@ -231,6 +231,14 @@ def service_volumes(row, settings, *, release=None):
             raise ValueError("invalid research views volume")
         if release is not None and (release / PLAN_VIEWS_MODULE).is_file():
             volumes[views] = "ro"
+    ledger = row.get("subaccounts_volume")
+    if ledger and settings.get("FERTILE_ENABLE_ACCOUNTS") == "1":
+        if (
+            row["name"] not in {"finance-api", "host-setup"}
+            or ledger != "${data}/private-subaccounts"
+        ):
+            raise ValueError("invalid subaccounts volume")
+        volumes[ledger] = "rw"
     return volumes
 
 

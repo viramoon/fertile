@@ -65,6 +65,9 @@ def remove_credential(app, args):
     fields(args, "source")
     target = args["source"]
     cfg = app.config
+    if target == "smtp":
+        app.mail.remove()
+        return
     strategy = app.strategy
     check(not strategy.children, "busy")
     from production_policy import current, remote_enabled, research_snapshot_enabled

@@ -154,6 +154,7 @@ def main():
             *(["host_holder.py"] if b"holder_service" in console else []),
             "host_drive.py",
             "host_config.py",
+            *(["host_smtp.py"] if b"host_smtp" in console else []),
             "host_strategy.py",
             "host_gateway.py",
             "ibkr_config.py",
@@ -164,6 +165,15 @@ def main():
         ):
             if not (root / "fertile/scripts" / name).is_file():
                 raise ValueError(f"missing host console component: {name}")
+        channels = scripts / "host_subaccounts.py"
+        if (
+            b"host_subaccounts" in (scripts / "host_strategy.py").read_bytes()
+            and not channels.is_file()
+        ):
+            raise ValueError("missing host console component: host_subaccounts.py")
+        if channels.is_file() and b"host_account_workers" in channels.read_bytes():
+            if not (scripts / "host_account_workers.py").is_file():
+                raise ValueError("missing host console component: host_account_workers.py")
         for name in ("index.html", "setup.css", "setup.js", "requirements-sdk.txt"):
             if not (root / "fertile/deploy/setup" / name).is_file():
                 raise ValueError(f"missing host console resource: {name}")
@@ -175,8 +185,30 @@ def main():
         ):
             if not os.access(root / "finance/scripts" / name, os.X_OK):
                 raise ValueError(f"missing host console executable: {name}")
-        if not (root / "finance/python/fertile_finance/runtime/live_execution.py").is_file():
+        runtime = root / "finance/python/fertile_finance/runtime"
+        if not (runtime / "live_execution.py").is_file():
             raise ValueError("missing dedicated execution module")
+        # The older pair of commands remains valid on rollback. A partial
+        # account-mode update cannot be mistaken for a complete deployment.
+        commands = ("finance-execute", "finance-execute-live")
+        supported = {
+            name
+            for name in commands
+            if b"--subaccounts" in (root / "finance/scripts" / name).read_bytes()
+        }
+        if supported or (runtime / "account_execution.py").is_file():
+            for name in commands:
+                if name not in supported:
+                    raise ValueError(f"missing host console account mode: {name}")
+            for name in (
+                "account_execution.py",
+                "account_authority.py",
+                "account_gateway.py",
+                "account_signals.py",
+                "account_strategies.py",
+            ):
+                if not (runtime / name).is_file():
+                    raise ValueError(f"missing host console account component: {name}")
     if b"finance-research-dispatcher" in declared:
         for name in (
             "fertile/scripts/production_research_dispatcher.py",

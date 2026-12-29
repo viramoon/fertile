@@ -465,5 +465,304 @@ time.sleep(120)
         self.assertFalse(self.app.status()["channels"]["live"]["armed"])
 
 
+class AccountProcesses(unittest.TestCase):
+    """Exercise the production host's supervision protocol with no Finance upgrade."""
+
+    def setUp(self):
+        original = HostChannels()
+        self.addCleanup(original.doCleanups)
+        original.setUp()
+        self.root, self.cfg, self.key = original.root, original.cfg, original.key
+        self.release = self.root / "releases/test"
+        self.lab = private_dir(self.root / "lab")
+        self.quote = self.lab / "execution-grant.json"
+        write(self.quote, json.dumps(dict(
+            directory=str(self.root / "data"), non_display_execution=True,
+            schema="mbp-1", license="synthetic", version="v1",
+        )).encode())
+        self.runtime = original.runtime
+        self.runtime.write_text(
+            "FERTILE_MARKET_SOURCE=ib\nFERTILE_ENABLE_ACCOUNTS=1\n"
+            f"FERTILE_LAB_ROOT={self.lab}\nWEB_STRATEGY_LAB_PYTHON={sys.executable}\n"
+        )
+        self.module = self.release / "finance/python/fertile_finance/runtime/account_execution.py"
+        self.module.parent.mkdir(parents=True)
+        self.module.touch()
+        (self.root / "current").symlink_to(self.release)
+        for suffix in ("", "-live"):
+            cmd = self.release / "finance/scripts" / ("finance-execute" + suffix)
+            cmd.parent.mkdir(parents=True, exist_ok=True)
+            cmd.write_text("""#!/usr/bin/env python3
+import hashlib, json, os, stat, sys
+from pathlib import Path
+root = Path(os.environ["FERTILE_ROOT"])
+channel = "live" if sys.argv[0].endswith("-live") else "paper"
+assert sys.argv[1] == "--subaccounts" and len(sys.argv) == 3
+assert stat.S_ISFIFO(os.fstat(0).st_mode)
+assert os.environ["FERTILE_LAB_ROOT"] == str(root / "lab")
+assert os.environ["FERTILE_DATA_ROOT"] == str(root / "data")
+assert os.environ["FERTILE_ENABLE_ACCOUNTS"] == "1"
+assert not any(k.startswith(("IB_", "IBKR_", "WEB_")) for k in os.environ)
+if sys.argv[2] == "--execute":
+    assert "FINANCE_EXECUTION_PYTHON" in os.environ
+    envelope = json.loads(sys.stdin.buffer.readline())
+    assert envelope["schema"] == "account-worker.v1"
+    assert envelope["channel"] == channel and envelope["account_id"] == channel + "_desk"
+    assert envelope["account"] == ("DU" if channel == "paper" else "U") + "123456"
+    routes = root / "data/private-subaccounts" / ("routes-" + channel + ".json")
+    assert hashlib.sha256(routes.read_bytes()).hexdigest() == envelope["route_sha256"]
+    assert len(envelope["target_sha256"]) == 64
+    if channel == "live":
+        assert int(envelope["live_grant"]["issuedNs"]) == envelope["issued_ns"]
+    else:
+        assert envelope["live_grant"] is None
+    print("denied" if (root / "deny").exists() else "ready", flush=True)
+else:
+    assert sys.argv[2] == "--watch" and "FINANCE_EXECUTION_PYTHON" not in os.environ
+assert sys.stdin.buffer.read() == b""
+(root / (channel + ".closed")).touch()
+""")
+            cmd.chmod(0o700)
+        self.app = Console(self.root, self.release)
+        self.addCleanup(self.app.strategy.stop, shutdown=True)
+        self.session = self.app.authenticate("login", self.key)
+        self.deps = self.app.strategy.subaccounts
+        self.pool = self.deps.workers
+        self.enterContext(patch.object(self.app.gateway, "probe_channel", autospec=True))
+        self.app.strategy.sdk.parent.mkdir(parents=True)
+        self.app.strategy.sdk.touch()
+        c = self.deps._coordinator()
+        for channel in self.cfg:
+            alias = channel + "_desk"
+            c.register_entity_account(alias, environment=channel, currency="USD", verified_capital="100000")
+            risk = RiskProfile(
+                risk_profile_id=channel, version=1, max_order_notional="5000",
+                max_gross_exposure="10000", max_daily_buy_notional="10000",
+                max_symbol_notional="6000", max_daily_orders=20, max_daily_loss="1000",
+                max_drawdown_bps="900", max_quote_age_ns=5_000_000_000, max_signal_age_ns=60_000_000_000,
+            )
+            c.register_sub_account(alias, "alpha", allocated_capital="10000", strategy_id="pair",
+                                   strategy_version="1", strategy_digest="c" * 64)
+            c.bind_entity_risk_profile(alias, risk)
+            c.bind_subaccount_risk_profile(alias, "alpha", risk)
+            c.record_preflight_check(alias, passed=True, preflight_digest="a" * 64)
+        self.app.strategy.resume()
+
+    def call(self, action, **args):
+        result = self.app.dispatch(action, args, self.app.config.revision(), self.session)
+        state = result["status"]["channels"]
+        for item in self.cfg.values():
+            for name in ("account", "username", "password"):
+                self.assertNotIn(item[name], json.dumps(result))
+        return state
+
+    def routes(self, channel, **overrides):
+        value = dict(operation="save", account_id=channel + "_desk", non_display_execution=True,
+                     contracts='{"ALT.XNAS":37,"MORE.XNYS":38}')
+        value.update(overrides)
+        return self.call("ibkr-channel", channel=channel, key=self.key, routes=value)
+
+    def probe(self, channel):
+        self.routes(channel)
+        self.call("probe-channel", channel=channel, target=channel + "_desk")
+
+    def arm(self, channel):
+        return self.call("arm-channel-orders", channel=channel, key=self.key,
+                         account=self.cfg[channel]["account"], confirm=channel.upper(),
+                         target=channel + "_desk")
+
+    def test_only_one_reader_per_channel_and_no_execution_on_reboot_or_rollback(self):
+        started = self.pool.children.copy()
+        self.app.monitor()
+        self.assertEqual(self.pool.children, started)
+        self.assertEqual(set(started), set(self.cfg))
+        for channel in self.cfg:
+            self.probe(channel)
+            state = self.arm(channel)
+            self.assertEqual(state[channel]["worker"]["mode"], "execute")
+            self.assertFalse(state[channel]["entities"][0]["enabled"])
+            self.assertIsNotNone(started[channel].poll())
+        with self.assertRaisesRegex(Refused, "busy"):
+            self.app.strategy.orders("probe", dict(mode="live", account="", confirm=""))
+        state = self.call("stop-channel-orders", channel="paper")
+        self.assertFalse(state["paper"]["armed"])
+        self.assertTrue((self.root / "paper.closed").exists())
+        self.assertTrue(state["live"]["armed"])
+        self.assertEqual(state["paper"]["worker"]["mode"], "watch")
+        self.app.strategy.resume()
+        for ch in self.call("status").values():
+            self.assertFalse(ch["armed"])
+            self.assertNotIn("liveGrant", ch)
+            self.assertEqual(ch["worker"]["mode"], "watch")
+        self.module.unlink()
+        self.app.strategy.resume()
+        self.assertFalse(self.pool.children)
+        self.assertEqual(self.call("status")["live"]["worker"]["reason"], "worker_version")
+        with self.assertRaisesRegex(Refused, "worker_version"):
+            self.call("probe-channel", channel="live", target="live_desk")
+        self.module.touch()
+        self.app.strategy.resume()
+        self.assertEqual(self.call("status")["live"]["worker"]["mode"], "watch")
+
+    def test_replaced_route_invalidates_probe_and_revoke_only_stops_bound_channel(self):
+        self.probe("paper")
+        path = self.pool.routes["paper"]
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        revision = self.app.config.revision()
+        write(path, path.read_bytes())
+        self.assertNotEqual(self.app.config.revision(), revision)
+        with self.assertRaisesRegex(Refused, "probe"):
+            self.arm("paper")
+        for ch in self.cfg:
+            self.probe(ch)
+            self.arm(ch)
+        old = self.pool.children["live"]
+        state = self.call("ibkr-channel", channel="paper", key=self.key, routes={"operation":"remove"})
+        self.assertFalse(path.exists())
+        self.assertFalse(state["paper"]["armed"])
+        self.assertIs(old, self.pool.children["live"])
+        self.assertTrue(state["live"]["armed"])
+        write(self.quote, self.quote.read_bytes())
+        self.app.monitor()
+        self.assertIsNotNone(old.poll())
+        self.assertNotIn("liveGrant", self.call("status")["live"])
+
+    def test_same_version_switch_back_still_invalidates_the_original_probe(self):
+        coord = self.deps._coordinator()
+
+        def switch(digest):
+            coord.begin_strategy_switch(
+                "live_desk", "alpha", new_strategy_id="pair", new_strategy_version="1",
+                new_strategy_digest=digest, operator="host_test",
+            )
+            coord.complete_strategy_switch(
+                "live_desk", "alpha", handoff_mode="retain_legacy", operator="host_test",
+            )
+
+        self.probe("live")
+        first = self.call("status")["live"]["entities"][0]["children"][0]
+        self.assertEqual((first["digest"], first["bindingRevision"]), ("c" * 64, 1))
+        switch("d" * 64)
+        switch("c" * 64)
+        with self.assertRaisesRegex(Refused, "probe"):
+            self.arm("live")
+        row = self.call("status")["live"]
+        child = row["entities"][0]["children"][0]
+        self.assertEqual((child["digest"], child["bindingRevision"]), ("c" * 64, 3))
+        self.assertFalse(row["probed"] or row["armed"])
+        self.probe("live")
+        self.arm("live")
+        switch("e" * 64)
+        row = self.call("status")["live"]
+        self.assertNotIn("liveGrant", row)
+        self.assertFalse(row["armed"])
+        self.assertEqual(row["worker"]["mode"], "watch")
+
+    def test_bad_handshake_or_dead_child_cannot_rearm(self):
+        self.probe("live")
+        (self.root / "deny").touch()
+        with self.assertRaisesRegex(Refused,"worker_start"):
+            self.arm("live")
+        state = self.call("status")["live"]
+        self.assertFalse(state["armed"])
+        self.assertNotIn("liveGrant",state)
+        self.assertFalse(state["probed"])
+        (self.root / "deny").unlink()
+        self.probe("live")
+        self.arm("live")
+        child = self.pool.children["live"]
+        child.kill()
+        child.wait(timeout=5)
+        self.app.monitor()
+        for _ in range(2):
+            state = self.call("status")["live"]
+            self.assertNotIn("liveGrant",state)
+            self.assertEqual(state["worker"]["mode"],"watch")
+            self.assertEqual(state["worker"]["reason"],"worker_exit")
+        with self.assertRaisesRegex(Refused, "probe"):
+            self.arm("live")
+
+    def test_routes_require_reauthentication_unique_contracts_and_private_grant(self):
+        from host_holder import invoke
+        args = dict(channel="live", routes=dict(
+            operation="save", account_id="live_desk", contracts='{"OTHER.XNYS":7}',
+            non_display_execution=True))
+        with self.assertRaisesRegex(Refused, "auth"):
+            self.call("ibkr-channel", **args)
+        req = dict(action="ibkr-channel", args=args, binding="d"*64,
+                   revision=self.app.config.revision(), confirmation=None)
+        with self.assertRaisesRegex(Refused, "auth"):
+            invoke(self.app, req)
+        for bad in ('{}','{"OTHER.XNYS":true}','{"OTHER.XNYS":0}',
+                    '{"BAD":3}', '{"OTHER.XNYS":4,"OTHER.XNYS":5}',
+                    '{"OTHER.XNYS":5,"XYZ.XNAS":5}', '{"OTHER.XNYS":3.5}'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(Refused, "route"):
+                self.routes("live",contracts=bad)
+        with self.assertRaisesRegex(Refused, "target"):
+            self.routes("live",account_id="paper_desk")
+        with self.assertRaisesRegex(Refused, "route"):
+            self.routes("live",non_display_execution=False)
+        with self.assertRaises(Refused):
+            self.routes("live",directory="unapproved")
+        self.quote.chmod(0o644)
+        with self.assertRaisesRegex(Refused, "quote_grant"):
+            self.routes("live")
+        self.assertFalse(self.pool.routes["live"].exists())
+        self.quote.chmod(0o600)
+        state = invoke(self.app,dict(req,confirmation=self.key,revision=self.app.config.revision()))["status"]
+        self.assertEqual(state["channels"]["live"]["worker"]["route"]["contracts"],{"OTHER.XNYS":7})
+        self.assertNotIn(str(self.lab),json.dumps(state))
+
+    def test_key_rotation_and_release_changes_revoke_both_without_resuming(self):
+        for ch in self.cfg:
+            self.probe(ch)
+            self.arm(ch)
+        self.assertEqual(self.pool.executing, set(self.cfg))
+        with self.assertRaisesRegex(Refused, "busy"):
+            self.call("restore", name="unused", password="unused", ticket="unused")
+        children = tuple(self.pool.children.values())
+        current = self.root / "current"
+        current.unlink()
+        self.app.monitor()
+        self.assertTrue(all(child.poll() is not None for child in children))
+        self.assertFalse(self.pool.children)
+        self.assertFalse(any(self.deps.armed_channels.values()))
+        current.symlink_to(self.release)
+        self.app.monitor()
+        self.assertTrue(all(self.pool.status(ch)["mode"] == "watch" for ch in self.cfg))
+        for ch in self.cfg:
+            self.probe(ch)
+            self.arm(ch)
+        tty = StringIO()
+        tty.isatty = lambda: True
+        initialize(self.root / "secrets", "rotate", tty)
+        self.app.monitor()
+        self.assertFalse(self.app.sessions)
+        self.assertFalse(self.pool.children)
+        self.assertFalse(any(self.deps.armed_channels.values()))
+        self.assertIsNone(self.deps.grant)
+        self.app.monitor()
+        self.assertFalse(self.pool.children)
+
+    def test_credential_change_and_live_timeout_never_change_other_channel(self):
+        for channel in self.cfg:
+            self.probe(channel)
+            self.arm(channel)
+        paper = self.pool.children["paper"]
+        with patch("host_subaccounts.time.monotonic", return_value=time.monotonic()+3601):
+            self.app.monitor()
+        self.assertTrue(self.deps.armed_channels["paper"])
+        self.assertIs(paper,self.pool.children["paper"])
+        self.assertFalse(self.deps.armed_channels["live"])
+        self.assertTrue((self.root / "live.closed").exists())
+        path = self.root / "secrets" / CHANNEL_SECRETS["paper"]
+        write(path,path.read_bytes())
+        self.app.monitor()
+        self.assertIsNotNone(paper.poll())
+        self.assertFalse(self.pool.executing)
+        self.assertFalse(any(self.deps.armed_channels.values()))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

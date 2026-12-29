@@ -33,6 +33,7 @@ from host_drive import Drive, profile, folder_id
 from host_strategy import Strategy
 from host_gateway import ManagedGateway
 from host_holder import holder_service, remove_credential
+from host_smtp import MailSetup
 from ibkr_config import load_ibkr
 from runtime_root import read_settings
 
@@ -91,6 +92,7 @@ def digest(value):
 class Console:
     def __init__(self, root, release):
         self.config = Config(root)
+        self.mail = MailSetup(self.config)
         self.root = root
         self.drive = Drive(self.config)
         self.strategy = Strategy(self.config, release)
@@ -158,6 +160,7 @@ class Console:
                 status["probeTargetAccountId"] = None
         return {
             **files,
+            "mail": self.mail.status() if self.production else None,
             "researchV4": self.research_manager.status() if self.production else None,
             "production": self.production.summary() if self.production else None,
             "mode": mode,
@@ -173,6 +176,8 @@ class Console:
 
     def save(self, values):
         self.config.validate(values)
+        if "smtp" in values:
+            check(not self.mail.busy(), "busy")
         if "production" in values:
             if self.production is None:
                 raise Refused("production")
@@ -200,7 +205,7 @@ class Console:
             self.strategy.permit = None
         else:
             self.config.save(values)
-        if self.production:
+        if self.production and values.keys() & self.config.market_paths.keys():
             self.production.changed()
 
     def dispatch(self, action, args, revision, session, *, holder=False):
@@ -250,6 +255,12 @@ class Console:
             return {"availability": availability(self.production, **args)}
         if action == "status":
             fields(args)
+        elif action == "production" and "smtp" in args:
+            # A separate, strict production settings variant. Never mix mail and market changes.
+            check(self.production is not None and session.startswith("web:"), "auth")
+            fields(args, "smtp")
+            check(type(args["smtp"]) is dict)
+            self.mail.apply(args["smtp"])
         elif action == "remove-credential":
             check(session.startswith("web:"), "auth")
             remove_credential(self, args)
@@ -307,6 +318,17 @@ class Console:
                     target=args.get("target", ""),
                 )
             }
+        elif action == "ibkr-channel" and "routes" in args:
+            # Same sensitive holder RPC as the channel credentials. Local maintenance
+            # sessions re-enter the admin token here, as on arm-channel-orders.
+            if not session.startswith("web:"):
+                key = args.pop("key", None)
+                check(isinstance(key, str), "auth")
+                with self.auth_lock:
+                    self.verify_key(digest(key), time.monotonic())
+            fields(args, "channel", "routes")
+            s.subaccounts.configure_routes(args["channel"], args["routes"])
+            self.channel_probes.pop(args["channel"], None)
         elif action == "ibkr-channel":
             fields(args, "channel", "value")
             ch = args["channel"]
@@ -397,6 +419,7 @@ class Console:
                 if action == "preview":
                     fields(args, "name", "password")
                 else:
+                    check(not any(s.subaccounts.armed_channels.values()), "busy")
                     fields(args, "name", "password", "ticket")
                 name = args["name"]
                 values, checksum = self.drive.preview(name, args["password"])
@@ -410,6 +433,7 @@ class Console:
                             "mode": values.get("ibkr", {}).get("mode"),
                             "theta": "theta" in values,
                             "databento": "databento" in values,
+                            "smtp": "smtp" in values,
                             "production": "production" in values,
                         }
                     }
@@ -443,6 +467,7 @@ class Console:
         if self.production and not shutdown:
             self.production.request_shutdown()
         try:
+            self.strategy.subaccounts.workers.close()
             self.strategy.stop(shutdown=shutdown)
             self.gateway.stop()
         finally:
@@ -527,7 +552,8 @@ class Handler(BaseHTTPRequestHandler):
         check(type(action) is str)
         session = app.authenticate(action, token)
         if action == "login":
-            return {"session": session, "status": app.status(session)}
+            # Status also supervises children. Serialize first login with monitor and grants.
+            return {"session": session, **app.dispatch("status", {}, "", session)}
         if action == "logout":
             return {}
         return app.dispatch(action, body["args"], body["revision"], token)

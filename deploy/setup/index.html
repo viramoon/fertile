@@ -37,13 +37,14 @@
 <div>策略信号<strong id="signals">—</strong></div>
 <div>委托通道<strong id="orders">—</strong></div>
 </div>
-<nav aria-label="配置分区"><button data-tab="connections" aria-pressed="true">连接与凭据</button><button id="collectionTab" data-tab="collection" aria-pressed="false" hidden>采集与存储</button><button id="v4Tab" data-tab="v4" aria-pressed="false" hidden>研究调度</button><button data-tab="history" aria-pressed="false">备份与恢复</button><button data-tab="strategy" aria-pressed="false">策略执行</button><button data-tab="channels" aria-pressed="false">双通道与停单</button></nav>
+<nav aria-label="配置分区"><button data-tab="connections" aria-pressed="true">连接与凭据</button><button id="collectionTab" data-tab="collection" aria-pressed="false" hidden>采集与存储</button><button id="v4Tab" data-tab="v4" aria-pressed="false" hidden>研究调度</button><button data-tab="history" aria-pressed="false">备份与恢复</button><button data-tab="channels" aria-pressed="false">双通道与停单</button><button id="strategyTab" data-tab="strategy" aria-pressed="false">策略执行</button></nav>
 <section id="connections" class="panel">
 <div id="removeRow" hidden><h2>移除凭据</h2>
 <p>先停用相关采集、委托和网关。仅移除所选连接的本机凭据，历史备份和账本保留。</p>
 <form id="removeCredential" method="post"><label>选择连接<select name="source" required>
 <option value="">请选择</option><option value="drive">配置盘</option><option value="library">策略库</option>
 <option value="databento">Databento</option><option value="theta">ThetaData</option><option value="ibkr">IBKR 行情</option>
+<option value="smtp">SMTP 草稿与本页设置的邮件主账号</option>
 <option value="paper">Paper</option><option value="live">Live</option>
 </select></label><button class="danger">移除所选凭据</button></form></div>
 <div class="row"><div><h2>rclone · Google Drive <span id="drive" class="state"></span></h2>
@@ -64,6 +65,23 @@
 <div class="row"><div><h2>ThetaData <span id="theta" class="state"></span></h2>
 <p>供本机 Theta Terminal 使用。已启用采集时，更新后自动重启受管 Terminal。页面不会显示已保存的密钥。</p></div>
 <form id="thetaForm" method="post" autocomplete="off"><label>API Key<input type="password" name="key" autocomplete="new-password" required></label><button class="primary">保存 API Key</button></form></div>
+<div class="row" id="smtpRow" hidden>
+<div><h2>SMTP 邮件 <span id="smtpState" class="state"></span></h2>
+<p>先保存账号，再向这里填写的收件邮箱发送一封测试邮件。更换账号时请重新填写全部字段。已保存的内容不会回显。</p>
+<p role="status" id="smtpResult"></p>
+<div class="actions"><button type="button" id="smtpTest" disabled>发送测试邮件</button>
+<button type="button" id="smtpApply" disabled>设为通知主账号</button></div>
+<p>保存和测试不会开启业务通知。设为主账号后，邮件进程下次启动时读取配置。已启用的集成版本仍使用原快照。</p></div>
+<form id="smtpForm" method="post" autocomplete="off">
+<label>SMTP 服务器<input name="host" placeholder="smtp.example.com" maxlength="253" required spellcheck="false"></label>
+<label>加密方式与端口<select name="tls">
+<option value="implicit">TLS · 465</option><option value="starttls">STARTTLS · 587</option>
+</select></label>
+<div class="pair"><label>登录用户名<input name="username" autocomplete="off" maxlength="512" required></label>
+<label>密码或授权码<input type="password" name="password" autocomplete="new-password" maxlength="2048" required></label></div>
+<label>发件邮箱<input name="from" type="email" maxlength="254" required></label>
+<label>本人收件邮箱<input name="to" type="email" maxlength="254" required></label>
+<button class="primary">保存 SMTP 草稿</button></form></div>
 </section>
 <section id="collection" class="panel" hidden>
 <div id="historyStatus" hidden><h2>历史补数</h2>
@@ -237,7 +255,7 @@
 <label>独立恢复口令<input name="password" type="password" autocomplete="off" minlength="16" required></label>
 <button class="primary">预览并确认恢复</button></form></div>
 <div class="row"><div><h2>创建加密快照</h2>
-<p>备份已保存的 IBKR 凭据、账户类型、Databento 和 ThetaData 密钥，以及本机采集设置和历史归档密钥。管理员密钥、云盘授权、策略、委托权限与账本均留在本机。</p><p>请单独保管恢复口令，遗失后无法解密。</p></div>
+<p>备份已保存的 IBKR 凭据、账户类型、Databento 和 ThetaData 密钥、SMTP 草稿，以及本机采集设置和历史归档密钥。恢复 SMTP 草稿后须重新测试并设为主账号。管理员密钥、云盘授权、策略、委托权限与账本均留在本机。</p><p>请单独保管恢复口令，遗失后无法解密。</p></div>
 <form id="backup" method="post" autocomplete="off">
 <label>新恢复口令<input type="password" name="password" placeholder="至少 16 位，请勿复用管理员密钥" minlength="16" autocomplete="new-password" required></label>
 <label>重复恢复口令<input type="password" name="repeat" minlength="16" autocomplete="new-password" required></label>
@@ -255,13 +273,25 @@
 <div class="pair"><label>登录用户名<input type="password" name="username" required autocomplete="off"></label>
 <label>登录密码<input type="password" name="password" required autocomplete="new-password"></label></div>
 <button id="channelSave">保存所选通道</button></form></div></div>
+<div class="row"><div><h2>账户绑定</h2>
+<p>先在账户管理绑定已审核的策略版本和参数。按绑定监听目标与依赖，不会扩大订阅范围。切换计划后需重新检查与授权。</p>
+</div><div><label>绑定该通道的实体别名<select id="channelTarget" name="target" form="channelGrant"></select></label>
+<p id="channelBindings" aria-live="polite"></p></div></div>
+<div class="row" id="routeRow" hidden><div><h2>交易合约</h2>
+<p id="routeInfo" aria-live="polite"></p>
+<p>导入已核对的标的与 IBKR conId 对照表。只填交易标的，不填参考输入。必须具备独立的本机 EQUS.MINI 一档非展示用途许可。</p>
+<button id="routeSdk">安装锁定版执行 SDK</button></div>
+<form id="routeForm" method="post" autocomplete="off">
+<label>合约对照表 · JSON<input name="contracts" type="file" accept=".json" required></label>
+<p>格式示例 <code>{"SYN.XNYS":37}</code>。保存会替换当前通道的整份对照表。</p>
+<label class="check"><input name="approved" type="checkbox" required>已核对所选实体、合约及本机非展示交易用途许可</label>
+<div class="actions"><button id="routeSave">保存合约</button><button id="routeRemove" type="button">撤销合约并停用对应许可</button></div>
+</form></div>
 <div class="row"><div><h2 id="channelTitle">本机许可</h2>
 <p>只读检查通过后，90 秒内重新验证管理员身份。Live 许可一小时有效。更换凭据、停止网关或重启后须重新验证。</p>
-<p>许可本身不会下单。实体账户和子账户还需单独配置执行模式、风险限制与审批。</p>
+<p id="permissionHelp">许可不会更改实体及子账户的执行开关。</p>
 <div class="actions"><button id="channelLogin">登录只读网关</button><button id="channelLogout">停止网关</button></div></div>
 <form id="channelGrant" method="post" autocomplete="off">
-<label>绑定该通道的实体别名<select id="channelTarget" name="target"></select></label>
-<p id="channelBindings" aria-live="polite"></p>
 <button type="button" id="channelProbe">只读检查</button>
 <label>再次输入允许的唯一账号<input type="password" name="account" required autocomplete="off"></label>
 <label>确认通道<input name="confirm" required autocomplete="off" placeholder="输入 PAPER 或 LIVE"></label>
@@ -285,7 +315,7 @@
 <div class="row"><div><h2>只读 Gateway <span id="gatewayState" class="state"></span></h2>
 <p id="gatewayHelp">登录后请在手机确认二次验证。只管理本页启动的网关，端口固定为 Paper 4002、Live 4001。</p></div>
 <div class="actions" id="gatewayControl"><button id="gatewayLogin">登录只读网关</button><button id="gatewayStop">停止网关</button></div></div>
-<div class="row"><div><h2>策略库与计划 <span id="selected" class="state"></span></h2><p>使用独立策略文件夹。先拉取已发布策略，再导入与历史回测匹配的 v2 绑定和行情授权。只运行信号可以不提供委托限额。</p>
+<div class="row" id="legacyPlan"><div><h2>策略库与计划 <span id="selected" class="state"></span></h2><p id="legacyHelp">使用独立策略文件夹。先拉取已发布策略，再导入与历史回测匹配的 v2 绑定和行情授权。只运行信号可以不提供委托限额。</p>
 <p>更换计划要先完成对账和窗口切换。已有行情流不能直接切换计划。</p>
 <p id="syncMode" hidden></p>
 <div id="planInfo" hidden><strong id="target"></strong><p>计划 SHA-256</p><code id="planDigest"></code><p id="risk"></p></div></div>
@@ -295,17 +325,17 @@
 <label>行情授权 · grant.json<input type="file" name="grant" required></label>
 <label>委托限额 · policy.json（可选）<input type="file" name="policy"></label>
 <button>核验并固定计划</button></form></div></div>
-<div class="row"><div><h2>策略信号</h2><p>读取实时收盘分钟柱，生成目标仓位。停止信号会先停委托，不会撤销已发送订单或自动平仓。</p></div>
+<div class="row" id="legacySignals"><div><h2>策略信号</h2><p>读取实时收盘分钟柱，生成目标仓位。停止信号会先停委托，不会撤销已发送订单或自动平仓。</p></div>
 <div><label class="check"><input type="checkbox" id="auto">主机重启后恢复信号计算</label>
 <div class="actions"><button id="start" class="primary">开启信号</button><button id="stop">停止全部策略进程</button></div></div></div>
-<div class="row"><div><h2 id="orderTitle">委托授权</h2>
-<p>需独立网关和单账户对账。只读检查通过后 90 秒内可确认启用。Live 仅执行新信号，授权最长 8 小时。重启不会恢复任何委托授权。</p>
+<div class="row" id="legacyOrders"><div><h2 id="orderTitle">委托授权</h2>
+<p id="legacyOrderHelp">需独立网关和单账户对账。只读检查通过后 90 秒内可确认启用。Live 仅执行新信号，授权最长 8 小时。重启不会恢复任何委托授权。</p>
 <button id="sdk">安装锁定版执行 SDK</button></div>
 <form id="orderForm" method="post" autocomplete="off">
 <label>再次输入允许的唯一账号<input name="account" type="password" required autocomplete="off"></label>
 <div class="actions"><button id="probe" type="button">只读检查账户与报价</button><button id="reconcile" type="button">仅对账</button></div>
 <label id="confirmLabel">确认委托通道<input name="confirm" id="confirm" autocomplete="off" required></label>
-<label>重新验证管理员密钥<input name="key" type="password" required autocomplete="off"></label>
+<label id="legacyKey">重新验证管理员密钥<input name="key" type="password" required autocomplete="off"></label>
 <div class="actions"><button class="danger" id="arm">授权委托</button><button type="button" id="stopOrders">停止委托</button></div></form></div>
 </section>
 </div>
