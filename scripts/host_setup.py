@@ -61,6 +61,8 @@ AUDITED = frozenset(
         "stop-channel-gateway",
         "stop-new-orders",
         "production",
+        "market-intent",
+        "market-permission",
         "theta",
         "remove-credential",
         "drive",
@@ -246,6 +248,31 @@ class Console:
 
     def apply(self, action, args, session):
         s = self.strategy
+        if action == "market-permission":
+            from production_approvals import apply
+
+            if self.production is None or self.production.manual or self.production.intent is None:
+                raise Refused("ib_version")
+            check(session.startswith("web:"), "auth")
+            apply(self.config, args)
+            # Re-evaluate these two independent publishers. No order,
+            # historical or real-time collection grants are modified.
+            for key in ("listing-directory", "research-snapshot"):
+                task = self.production.jobs.get(key)
+                if task:
+                    task.next = 0
+            return {}
+        if action == "market-intent":
+            fields(args, "operation", "generation")
+            if self.production is None or self.production.manual or self.production.intent is None:
+                raise Refused("ib_version")
+            if args["operation"] == "activate":
+                from production_policy import current
+
+                cfg = current(self.config)
+                check(not cfg["ib"] or cfg["references_only"], "ib_migrate")
+            self.production.intent.command(args["operation"], args["generation"])
+            return {}
         if action == "market-availability":
             from production_market import availability
 
@@ -382,7 +409,37 @@ class Console:
                 if self.production is None:
                     raise Refused("production")
                 check(not self.production.manual, "manual_collection")
-                from production_policy import prepare
+                from production_policy import prepare, current
+
+                if self.production.intent:
+                    previous = current(self.config)
+                    check(type(args["value"]) is dict)
+                    incoming = args["value"]
+                    fields_locked = ["ib_futures"]
+                    if self.production.intent.status()["active"] or previous["ib_futures"]:
+                        fields_locked.extend(("indexes", "vx"))
+                    elif incoming.get("indexes") != previous["indexes"]:
+                        # The pre-migration compatibility form cannot add breadth.
+                        # XSP can only be read from a legacy file, and is filtered
+                        # from the actual owner even during the shadow period.
+                        from production_references import INDEXES
+
+                        allowed = set(INDEXES)
+                        if incoming.get("references_only"):
+                            allowed.discard("XSP")
+                        check(
+                            isinstance(incoming.get("indexes", []), list)
+                            and all(
+                                isinstance(x, str) and x in allowed
+                                for x in incoming.get("indexes", [])
+                            ),
+                            "ib_contract",
+                        )
+                    for field in fields_locked:
+                        check(
+                            not incoming.get(field) or incoming[field] == previous[field],
+                            "ib_contract",
+                        )
 
                 self.save(
                     {

@@ -43,6 +43,7 @@ fertile 以 git submodule 引入 finance、web、frontend；agent 是独立仓�
 ## 本仓库文档索引
 
 - [系统架构](architecture.md)
+- [稳定根、实际合约、清单迁移与逐笔核对](../ops/market-contracts.md)
 - [分布式研究、Paper 回放与周报验收](distributed-research.md)
 - [双机自动研究的部署、授权与恢复](../deploy/research-service.md)
 - [研究任务认领、回退与四仓验收](research-acceptance.md)

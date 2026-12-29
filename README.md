@@ -6,7 +6,7 @@ fertile 将 finance 的行情与回测、web 的 HTTP 网关和前端看板部�
 
 在受管生产机上，游客默认进入[公开看板](docs/configuration.md#生产游客看板)，只能查看持有者选择公开的匿名收益、公开研究内容、通用事件和博客。首次安装不公开账户或策略。系统、行情、回测、私人研究和交易配置需要管理会话。
 
-持有者可在[市场雷达](docs/configuration.md#市场雷达)、[期权热力图](ops/option-history.md)和[分钟覆盖](ops/minute-coverage.md)查看获准的行情。生产采集按[三源分工](ops/market-sources.md)分别授权。股票与 ETF 使用 Databento，期权使用 ThetaData，IBKR 仅采集获准的参考合约和市场宽度。合成回放与真实接收分开核对，修改自选不改变采集范围。
+持有者可在[市场雷达](docs/configuration.md#市场雷达)、[期权热力图](ops/option-history.md)和[分钟覆盖](ops/minute-coverage.md)查看获准的行情。生产采集按[三源分工](ops/market-sources.md)分别授权。股票与 ETF 使用 Databento，期权使用 ThetaData，IBKR 只采集获准的期货和指数。市场宽度用当时可见的闭合成分数据计算。持有者按[品种清单与合约核对](ops/market-contracts.md)检查迁移、行情换月与交易限制。合成回放与真实接收分开核对，修改自选不改变采集范围。
 
 [Paper 分钟策略](ops/paper-trial.md#固定计划)支持固定版与角色模板。管理员可登记规范文档、核验回读、查看研究记录并导出绑定草稿。旧 IB 股票分钟跟随已停用。交易前报价、[双通道与单账户授权](ops/host-setup.md#双通道与执行账本的许可核对)须另行确认。
 

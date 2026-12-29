@@ -3,6 +3,7 @@
 from contextlib import closing
 from datetime import date, datetime
 from hashlib import sha256
+from pathlib import Path
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from host_config import Refused, check, read
+from production_references import cash_candidate
 
 DEFAULTS = dict(
     databento=False,
@@ -24,6 +26,7 @@ DEFAULTS = dict(
     eq_unmetered=False,
     eq_start="",
     eq_definitions="",
+    eq_official=False,
     eq_cross_device=False,
     eq_hosted_colab=False,
     references_only=False,
@@ -48,8 +51,11 @@ def day(value):
         raise Refused("market_range") from None
 
 
-def definitions(text):
-    check(isinstance(text, str) and len(text) <= 32768, "market_range")
+def definitions(text, *, verified=False):
+    check(
+        isinstance(text, str) and len(text) <= (64 * 1024 * 1024 if verified else 32768),
+        "market_range",
+    )
     result = []
     seen = set()
     for line in text.splitlines():
@@ -60,10 +66,7 @@ def definitions(text):
         symbol, venue, asset, since, until, stamp, version = fields
         check(
             SYMBOL.fullmatch(symbol)
-            and not re.fullmatch(r"D?U[0-9]+", symbol)
-            and symbol not in ("SPX", "XSP", "NDX", "RUT", "VIX", "VVIX", "INDU")
-            and not re.fullmatch(r"(?:TICK|TRIN|AD|VOL)-(?:NYSE|NASD)", symbol)
-            and not re.fullmatch(r"(?:VX|VXM|ES|NQ|RTY|SOFR|YM|ZN|ZB|GC|CL)-.*", symbol)
+            and cash_candidate(symbol)
             and re.fullmatch("[A-Z][A-Z0-9]{0,15}", venue)
             and asset in ("stock", "etf")
             and day(since) <= (day(until) if until else date.max)
@@ -91,7 +94,7 @@ def validate(cfg):
     check(not cfg["eq_cross_device"] or cfg["databento"], "license")
     if cfg["databento"]:
         check(cfg["eq_archive"] and selected(cfg), "market_grant")
-        check(rows, "market_range")
+        check(rows or cfg.get("eq_official"), "market_range")
         if cfg["eq_start"] or cfg["eq_summary"] or cfg["eq_daily"] or not cfg["eq_live"]:
             check(cfg["eq_unmetered"] and cfg["eq_start"], "market_grant")
             first = day(cfg["eq_start"])
@@ -151,8 +154,18 @@ def materialize(cfg, private, key, save):
         settings.unlink(missing_ok=True)
         roster.unlink(missing_ok=True)
         return
-    rows = definitions(cfg["eq_definitions"])
-    save(roster, (HEADER + "\n" + "".join(",".join(row) + "\n" for row in rows)).encode())
+    if cfg.get("eq_official"):
+        from production_listings import published
+
+        try:
+            roster, text, _ = published(private.parents[1], cfg)
+            rows = definitions(text, verified=True)
+        except (ValueError, KeyError, OSError):
+            settings.unlink(missing_ok=True)
+            return
+    else:
+        rows = definitions(cfg["eq_definitions"])
+        save(roster, (HEADER + "\n" + "".join(",".join(row) + "\n" for row in rows)).encode())
     data: dict = dict(
         version=1,
         history=str(private / "history.json"),
@@ -184,11 +197,44 @@ def schedule(owner, cfg, private):
         return "version"
     try:
         read(owner.config.databento, 4096)
-        if (
-            cfg["eq_live"]
-            and not live_symbols(definitions(cfg["eq_definitions"]))
-            and not cfg["eq_start"]
-        ):
+        if cfg.get("eq_official"):
+            from production_listings import published
+            from production_policy import save
+
+            if not (
+                owner.release / "finance/python/fertile_finance/data_layer/listing_directory.py"
+            ).is_file():
+                return "version"
+            owner.job(
+                "listing-directory",
+                [
+                    owner.env["FINANCE_PYTHON"],
+                    "-I",
+                    "-B",
+                    owner.scripts / "production_listings.py",
+                    owner.root,
+                ],
+                21600,
+            )
+            info = (owner.data / "universe/head.json").stat()
+            grant = (owner.config.directory / "universe-policy.json").stat()
+            signature = (info.st_ctime_ns, grant.st_ctime_ns)
+            if (
+                getattr(owner, "equity_signature", None) != signature
+                or not (private / "equities.json").exists()
+            ):
+                _, text, head = published(owner.root, cfg)
+                owner.stop("equities")
+                materialize(cfg, private, owner.config.databento, save)
+                owner.official_definitions = definitions(text, verified=True)
+                owner.equity_signature = signature
+            from production_listings import permission
+
+            permission(owner.config, cfg)
+            scope = owner.official_definitions
+        else:
+            scope = definitions(cfg["eq_definitions"])
+        if cfg["eq_live"] and not live_symbols(scope) and not cfg["eq_start"]:
             return "scope_changed"
         # Finance history uses all prior approved definitions. Never reuse a
         # broader roster silently after the holder narrows or changes scope.
@@ -196,8 +242,7 @@ def schedule(owner, cfg, private):
             from production_status import _connect_readonly
 
             allowed = {
-                (r[0], r[1], r[2], r[3], r[4] or "9999-12-31", int(r[5]), r[6])
-                for r in definitions(cfg["eq_definitions"])
+                (r[0], r[1], r[2], r[3], r[4] or "9999-12-31", int(r[5]), r[6]) for r in scope
             }
             with closing(_connect_readonly(owner.ledger / "databento-v1.sqlite")) as db:
                 if any(
@@ -240,7 +285,7 @@ def schedule(owner, cfg, private):
         return "attention"
 
 
-def evidence(ledger, cfg, kind, symbol, start, end):
+def evidence(ledger, cfg, kind, symbol, start, end, *, contract_id=None):
     """A day containing rows is evidence of receipt, never proof of full range coverage."""
     from production_status import _connect_readonly
     from production_references import settlement, sparse_fields
@@ -264,6 +309,13 @@ def evidence(ledger, cfg, kind, symbol, start, end):
             if query is None:
                 query = f"""SELECT day,actual,expected,cause,{sparse_fields(db)} FROM jobs
                     WHERE source='ibkr' AND symbol=? AND day BETWEEN ? AND ? ORDER BY day DESC"""
+            if contract_id is not None:
+                if db.execute(
+                    """SELECT 1 FROM jobs WHERE source='ibkr' AND symbol=? AND day BETWEEN ? AND ?
+                       AND (con_id IS NULL OR con_id<>?) LIMIT 1""",
+                    (*args, contract_id),
+                ).fetchone():
+                    return "unknown", None
             rows = db.execute(query, args).fetchall()
     except (OSError, sqlite3.Error, ValueError):
         return "unknown", None
@@ -302,7 +354,7 @@ def evidence(ledger, cfg, kind, symbol, start, end):
 def availability(owner, symbol, start, end, asset, use):
     check(
         isinstance(symbol, str)
-        and (SYMBOL.fullmatch(symbol) or re.fullmatch(r"6E-[0-9]{8}", symbol))
+        and (SYMBOL.fullmatch(symbol) or re.fullmatch(r"[0-9][A-Z0-9]{1,5}-[0-9]{8}", symbol))
         and not re.fullmatch("D?U[0-9]+", symbol),
         "market_range",
     )
@@ -317,7 +369,11 @@ def availability(owner, symbol, start, end, asset, use):
     cfg = current(owner.config)
     today = str(market_day())
     states = getattr(owner, "source_states", {})
-    rows = visible_definitions(definitions(cfg["eq_definitions"]))
+    rows = visible_definitions(
+        getattr(owner, "official_definitions", [])
+        if cfg.get("eq_official")
+        else definitions(cfg["eq_definitions"])
+    )
     items = []
 
     def assess(key, kind, label, source, credential, permitted, in_scope, usable=True):
@@ -339,8 +395,22 @@ def availability(owner, symbol, start, end, asset, use):
             reason = "unpublished"
         elif use == "live" and state != "running":
             reason = "unknown" if state == "unknown" else "offline"
+        elif use == "snapshot" and kind not in PRODUCTS:
+            from production_contracts import receipt
+
+            reason, last = receipt(owner, cfg, kind, symbol, start, end)
+        elif kind == "reference" and isinstance(reference, str):
+            reason = reference
         else:
-            reason, last = evidence(owner.ledger, cfg, kind, symbol, start, end)
+            reason, last = evidence(
+                owner.ledger,
+                cfg,
+                kind,
+                symbol,
+                start,
+                end,
+                contract_id=reference if kind == "reference" else None,
+            )
             if reason in ("no_ledger", "missing") and state != "running":
                 reason = "offline"
             elif use == "snapshot" and reason == "observed":
@@ -385,7 +455,31 @@ def availability(owner, symbol, start, end, asset, use):
                 in_scope,
                 (use != "live" or mini) and (use != "snapshot" or alias != "daily"),
             )
-    if asset in ("equity", "option"):
+    contract_snapshot = bool(
+        getattr(owner, "intent", None)
+        and (owner.config.directory / "contract-archive.json").is_file()
+    )
+    if asset in ("equity", "option") and use == "snapshot" and contract_snapshot:
+        for dataset, label in (
+            ("options_chain", "日链"),
+            ("options_oi", "持仓量"),
+            ("options_prints", "逐笔"),
+            ("options_paired_quotes", "成交配对报价"),
+            ("options_1m", "分钟"),
+        ):
+            assess(
+                "theta",
+                dataset,
+                label,
+                "ThetaData Options Pro",
+                "ThetaData API Key",
+                cfg["theta"] == "pro"
+                and cfg["archive_theta"]
+                and cfg["theta_cross_device"]
+                and cfg["research_snapshot"],
+                True,
+            )
+    elif asset in ("equity", "option"):
         assess(
             "theta",
             "chain",
@@ -403,19 +497,37 @@ def availability(owner, symbol, start, end, asset, use):
             from host_config import decode
 
             names.update(decode(read(owner.run / "vx.json")))
-        if use == "live" and re.search("-[0-9]{8}$", symbol):
+        from production_references import dated_record, managed_evidence
+
+        reference = None
+        if use == "snapshot" and contract_snapshot:
+            names = {symbol}
+        elif getattr(owner, "managed_references", False):
+            names = {symbol}
+            reference = managed_evidence(owner, symbol, use, start, end, time.time_ns())
+        elif use == "live" and re.search("-[0-9]{8}$", symbol):
             if symbol[-8:] <= today.replace("-", ""):
                 names.discard(symbol)
         assess(
             "ib",
-            "reference",
+            ("futures_1m" if dated_record(symbol) else "indexes_1m")
+            if use == "snapshot"
+            else "reference",
             "参考合约",
             "IBKR L1",
             "IBKR 只读网关",
             cfg["ib"]
-            and (use != "snapshot" or (cfg["research_snapshot"] and cfg["ib_cross_device"])),
+            and (
+                use != "snapshot"
+                or (
+                    cfg["references_only"]
+                    and cfg["archive_ib"]
+                    and cfg["research_snapshot"]
+                    and cfg["ib_cross_device"]
+                )
+            ),
             symbol in names,
-            use != "snapshot"
+            (use != "snapshot" or contract_snapshot)
             and not (use != "live" and symbol.startswith(("AD-", "VOL-", "TICK-", "TRIN-"))),
         )
     return items
@@ -462,7 +574,15 @@ def publish_minutes(private, ledger, state, policy, now, binding, publish):
     projection = import_module(base + "ingest_projection")
     history = import_module(base + "history_archive").History(private / "history.json")
     asset_kind = import_module("fertile_finance.core.market_protocol").AssetKind
-    scope = visible_definitions(definitions(read(private / "definitions.csv").decode()), now)
+    data = (
+        decode(read(private / "equities.json", 1024 * 1024))
+        if (private / "equities.json").is_file()
+        else {}
+    )
+    roster = Path(data.get("definitions", private / "definitions.csv"))
+    scope = visible_definitions(
+        definitions(read(roster, 64 * 1024 * 1024).decode(), verified=True), now
+    )
     feeds = {}
     for alias, feed in (("mini", source.MINI), ("summary", source.SUMMARY)):
         if alias in history.series:

@@ -1,5 +1,7 @@
 # 单机安装、升级与回滚
 
+使用动态参考合约前按[配套版本与迁移步骤](../ops/market-contracts.md)核验发布。仅合入源码不变更生产锁。缺少对应的 Finance 目录、Web 操作和前端时，先保持该功能关闭。
+
 适用于普通 systemd 主机。开发机、非 root 研究目录和云盒子继续使用 [dev.sh](../docs/dev-environment.md)、[bootstrap](bootstrap.md) 及原有 [scripts/fertile](../scripts/README.md)。每台机器只安装一个角色，旧实例先读[升级与接管](#升级故障恢复和回滚)。源码中的版本号和[发布记录](../RELEASES.md)可能先于安装包更新。请在 [GitHub Releases](https://github.com/viramoon/fertile/releases) 确认目标正式版已发布，再按[首次信任](#首次信任和取得单个安装器)核实独立安装脚本，再在生产机执行安装。未发布时只在隔离机验收。
 
 ~~~bash

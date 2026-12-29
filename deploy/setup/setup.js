@@ -22,7 +22,28 @@ const errors = {
   ib_contract: "请检查期货根、实际到期日和 ROOT-YYYYMMDD 格式。",
   ib_capacity: "实时清单超出行情线总额减预留，或总额与预留不合法。请减少合约或核对额度。",
   ib_history: "历史参考清单超过 100 条，请核对自动 VX 与手工合约。",
-  ib_version: "当前发布尚不支持扩展参考清单。IBKR 暂停，需安装含三源采集的版本。",
+  ib_version: "此发布缺少配套的参考行情组件，动态清单不可用。",
+  ib_migrate: "先保存三源采集设置，确认 IBKR 仅用于参考合约。",
+  market_permission: "文件不符合许可范围。请核对来源、版本、有效期和独立目标。",
+  intent_pending: "等待后台读取配置盘。",
+  intent_format: "清单必须为 UTF-8、首行 root，之后每行一个代码。",
+  intent_revision: "无法核对修订信息。",
+  intent_empty: "清单意外为空或缺行，保留上次有效版本。",
+  intent_duplicate: "存在同名文件、重复文件 ID 或重复代码。",
+  intent_missing: "请检查配置盘内三份 CSV 的文件名。",
+  intent_changed: "编辑期间清单已变化，请重新检查。",
+  intent_type: "清单必须是单列 CSV 文件。",
+  intent_binding: "配置目录或文件已被替换，保留原绑定。",
+  intent_digest: "清单摘要不匹配。",
+  intent_size: "文件或目录清单超出大小限制。",
+  intent_category: "未发现受支持的品种，请核对类别。",
+  intent_quarantine: "部分品种待核验，其他有效项已应用。",
+  intent_removed: "检测到删行，等待确认。旧版仍在使用。",
+  intent_preview: "核对差异后可以应用。",
+  intent_paused: "已回退并暂停自动切换。",
+  intent_disabled: "品种清单已停用。",
+  intent_evidence: "等待当期许可、合约或运行回执。",
+  intent_rollback: "没有同策略版本的历史清单可回退。",
   ib_pending: "等待确认自动 VX 清单，完成额度复核后才启动。",
   license: "请核对已启用的来源、档位及许可标识。已有账本必须使用原许可。",
   password: "请使用至少 16 位的独立恢复口令。",
@@ -96,6 +117,10 @@ function clearConsole() {
   delete $("collectForm").dataset.revision;
   text("ibReport","");
   text("ibUsage","");
+  for (const id of ["permissionStatus","intentReceipts","intentDiff","intentStatus","intentCoverage",
+    "contractStatus","workerVersion","oldScope","directoryStatus"]) text(id,"");
+  $("initialIndexes").replaceChildren();
+  delete $("initialIndexes").dataset.options;
   for (const form of document.forms) form.reset();
   $("snapshots").replaceChildren(new Option("请先连接配置盘",""));
   for(const id of ["target","planDigest","risk"]) text(id,"");
@@ -175,12 +200,118 @@ function renderHistory(history) {
     return li;
   }));
 }
+function renderIntent(s,cfg) {
+  const info=cfg.market_intent;
+  const status=cfg.reference_status;
+  const label={futures:"期货",indexes:"指数",focus:"期权底层"};
+  const format=ns=>ns?new Date(ns/1e6).toLocaleString("zh-CN"):"暂无";
+  $("permissionsPanel").hidden=!viaWeb || !cfg.market_permissions || !!cfg.manual || !!cfg.invalid;
+  const purpose={directory:"官方名录许可",archive:"合约归档许可",publication:"名录专盘",
+    reference:"参考合约证据",options:"期权定义",definitions:"证券定义",notices:"官方公告"};
+  const available={missing:"缺少文件",stored:"格式已核对",present:"文件已到位，等待核验",invalid:"无效或已过期"};
+  text("permissionStatus",Object.entries(cfg.market_permissions||{}).map(([key,value])=>purpose[key]+" · "+available[value]).join("\n"));
+  $("intentPanel").hidden=!info || !!cfg.manual || !!cfg.invalid;
+  text("oldScope",[...(cfg.indexes||[]),...(cfg.ib_futures||[]),...(cfg.vx?["VX 自动目录"]:[])].join(" · ")||"未设置");
+  if(!info) return;
+  const initial=cfg.initial_indexes||[];
+  $("initialReferences").hidden=!initial.length;
+  const group=$("initialIndexes");
+  if(group.dataset.options!==initial.join(" ")){
+    group.dataset.options=initial.join(" ");
+    group.replaceChildren(...initial.map(name=>{
+      const item=document.createElement("label"),input=document.createElement("input");
+      input.type="checkbox"; input.name="indexes"; input.value=name;
+      input.checked=cfg.indexes?.includes(name);
+      item.append(input," "+name);
+      return item;
+    }));
+  }
+  const active=info.mode==="active";
+  text("workerVersion",errors[cfg.worker_version]||"账户执行模块存在，委托仍需独立核验。");
+  const proof=cfg.contract_status;
+  text("contractStatus",proof && !proof.reason?
+    ["合约快照本轮回读 "+format(proof.at),...Object.entries(proof.datasets).map(([key,row])=>
+      key+" · 已核验 "+row.committed+" · 受阻 "+row.blocked+(row.blocked?" · "+row.reason:""))].join("\n")
+    :"合约快照暂无有效回读。需单独核验双份归档、跨设备许可和研究目录。");
+  text("intentStatus",[(info.reason==="ok"?"自动同步中":errors[info.reason]||"等待核验"),
+    "上次应用 "+format(info.applied),"最近检查 "+format(info.checked)].join(" · "));
+  const rows=Object.keys(info.diff||info.roots||{}).flatMap(key=>{
+    const diff=info.diff?.[key];
+    return [
+      label[key]+(info.mode==="disabled"?" · 停用前 ":" · 当前 ")+(info.roots[key]?.join(" ")||"无"),
+      diff?.add.length?"新增 "+diff.add.join(" "):"",
+      diff?.remove.length?"移除 "+diff.remove.join(" "):"",
+      info.quarantine?.[key]?.length?"隔离 "+info.quarantine[key].join(" "):""
+    ];
+  }).filter(Boolean);
+  if(info.focus) rows.push("候选优先系列 "+info.focus.join(" "));
+  text("intentDiff",rows.join("\n"));
+  $("intentPreview").disabled=!s.drive || info.mode==="unsupported";
+  $("intentActivate").disabled=!s.drive || !info.preview || !info.checked || (active && info.preview===info.active);
+  $("intentRollback").disabled=!info.can_rollback;
+  $("intentDisable").disabled=!info.active || info.mode==="disabled";
+  const verified=cfg.ib && cfg.references_only && info.active && info.mode!=="disabled" &&
+    status && !status.stale && status.generation===info.active;
+  text("intentCoverage",verified?
+    "配置 "+status.configured+" 个根 · 已解析 "+status.resolved+" · 有许可 "+status.licensed+" · 实时 "+status.counts.realtime+" · 缺口 "+status.gaps:
+    info.mode==="disabled"?errors.intent_disabled:
+    info.active?(errors[cfg.ib_problem]||errors.intent_evidence):"尚未应用动态清单");
+  if(!verified) {text("intentReceipts","暂无有效回执"); return;}
+  const r=status.counts, h=status.history, a=status.allocation;
+  const limits={unsupported_family:"未支持类别",ambiguous_identity:"身份冲突",awaiting_retry:"等待重试",
+    unlicensed:"缺少许可",incomplete_spec:"规格缺失",wrong_month:"期限不合格",missing_liquidity:"缺少流动性证据",
+    risk_monitor_unavailable:"无法监控",monitor_capacity:"监控占线受限",capacity:"额度不足"};
+  const shortage=[], other=new Map();
+  for(const [key,why] of Object.entries(status.constraints||{})){
+    if(/^depth:\d+\/\d+$/.test(why)) shortage.push(key+" "+why.slice(6));
+    else other.set(why,(other.get(why)||0)+1);
+  }
+  text("intentReceipts",["截至 "+format(status.asof),
+    "计划期货 "+a.futures+" · 指数 "+a.indexes+" · 宽度 "+a.breadth+" · 剩余 "+a.free,
+    "申请 "+r.requested+" · 确认 "+r.confirmed+" · 实时 "+r.realtime,
+    "实收期货 "+r.realtime_futures+" · "+(status.target_futures_met?"达到 80 条目标":"低于 80 条目标")+" · 实收指数 "+r.realtime_indexes,
+    ...shortage.map(v=>"档位不足 "+v),
+    ...Array.from(other,([why,count])=>(limits[why]||"待核对")+" "+count),
+    "延迟 "+r.delayed+" · 拒绝 "+r.denied+" · 无回执 "+r.silent+" · 释放中 "+r.releasing,
+    "历史请求余量 "+status.history_slots+" · 历史窗口 "+h.window+" · 排队 "+h.queued+" · 受阻 "+h.blocked+" · 冲突 "+h.conflicts,
+    status.monitoring_evidence?"风险监控 "+status.monitors+" · 无法监控 "+status.unavailable_monitors:"未核验持仓和委托范围",
+    "衍生品委托关闭",...Object.entries(status.review).map(([k,v])=>k+" · "+(v==="waiting_details"?"等待合约详情":"合约证据待核对")),
+    status.target_names.join(" ")].join("\n"));
+}
+for(const operation of ["preview","activate","rollback","disable"]){
+  $("intent"+operation[0].toUpperCase()+operation.slice(1)).onclick=()=>run(async()=>{
+    const info=state.production.market_intent;
+    const generation=operation==="preview"?"":operation==="activate"?info.preview:info.active;
+    await request("market-intent",{operation,generation});
+    return "操作已记录，请核对后台同步和回执。";
+  });
+}
+$("permissionForm").onsubmit=event=>{
+  event.preventDefault();
+  const form=event.currentTarget;
+  const data=new FormData(form);
+  const operation=event.submitter?.value;
+  form.reset();
+  run(async()=>{
+    if(!operation || !viaWeb) throw new Error("invalid");
+    if(operation==="revoke" && !confirm("撤销所选用途的许可或连接？")) return "保留原设置。";
+    const value=operation==="import"?await file(data,"proof",49152):"";
+    await request("market-permission",{purpose:data.get("purpose"),operation,value});
+    return operation==="import"?"已保存。实际发布还需当前授权、数据和回读证据。":"已撤销，历史回执保留。";
+  });
+};
 function renderCollection(s) {
   const cfg=s.production;
   $("collectionTab").hidden=!cfg;
   $("eqConnection").hidden=!cfg;
   if(!cfg) return;
   renderHistory(cfg.history);
+  renderIntent(s,cfg);
+  const directory=cfg.listing_status;
+  text("directoryStatus",directory?directory.day+" · 待核验 "+directory.unresolved+" · 冲突 "+directory.conflicts+
+    " · 缺行观察 "+directory.missing+" · 公开证据待复核 "+directory.pending+
+    (directory.cloud==="verified"?" · 名录已回读":" · 云端未获授权或未回读"):
+    "等待官方目录和已授权的证券定义。只有核验通过的变更会生效。");
   const today=new Intl.DateTimeFormat("sv-SE",{timeZone:"America/New_York"}).format(new Date());
   for(const input of $("marketQuery").querySelectorAll('input[type=date]')) if(!input.value) input.value=today;
   text("eqKey",s.databento?"凭据已保存":"未配置");
@@ -266,13 +397,15 @@ $("collectForm").onsubmit=event=>{
     for(const key of ["research_in","research_data","research_out","colab_account_sha256","colab_env"]) value[key]=(value[key] || "").trim();
     if((value.data_only_enabled||value.data_only_feedback)&&!value.research_snapshot) throw new Error("data_only_grant");
     if(value.drive_colab_enabled && !(value.archive_ib||value.archive_theta)) throw new Error("research_grant");
-    for(const key of ["databento","eq_archive","eq_mini","eq_summary","eq_daily","eq_live","eq_l1","eq_unmetered","eq_cross_device","eq_hosted_colab"]) value[key]=data.has(key);
+    for(const key of ["databento","eq_official","eq_archive","eq_mini","eq_summary","eq_daily","eq_live","eq_l1","eq_unmetered","eq_cross_device","eq_hosted_colab"]) value[key]=data.has(key);
     value.references_only=true;
     value.budget_gib=Number(value.budget_gib);
-    value.indexes=data.getAll("indexes");
+    const initial=state.production.initial_indexes?.length;
+    value.indexes=value.ib?(initial?data.getAll("indexes"):state.production.indexes):[];
+    value.vx=value.ib && (initial?data.has("vx"):state.production.vx);
     value.ib_lines=Number(value.ib_lines);
     value.ib_reserve=Number(value.ib_reserve);
-    value.ib_futures=value.ib_futures.trim().split(/[,，\s]+/).filter(Boolean);
+    value.ib_futures=value.ib?state.production.ib_futures:[];
     value.cache=value.location==="mount"?value.cache.trim():value.location;
     delete value.location;
     if((value.databento||value.archive_ib||value.archive_theta||value.macro_source||value.research_snapshot)&&!state.drive) throw new Error("drive_config");
@@ -413,7 +546,7 @@ function confirmSensitive() {
     dialog.showModal();
   });
 }
-const sensitive = new Set(["ibkr","ibkr-channel","databento","theta","production","drive","library","restore","remove-credential"]);
+const sensitive = new Set(["ibkr","ibkr-channel","databento","theta","production","market-intent","market-permission","drive","library","restore","remove-credential"]);
 async function request(action,args={},auth=session,signal) {
   const payload={action,args,revision:state?.revision ?? ""};
   if(viaWeb) {
@@ -530,6 +663,8 @@ $("marketQuery").onsubmit=event=>{
     const response=await request("market-availability",query);
     const reasons={unsupported:"不支持该用途",unconfigured:"未配置凭据",not_entitled:"未授权或未启用产品",outside_scope:"未选择该范围",
       unpublished:"尚未发布",version:"当前版本未接入",scope_changed:"原名录超出许可范围",offline:"采集服务离线",
+      confirmed_live:"已核实当前会话实时回执",delayed:"仅有延迟行情",pending:"等待当前合约实时回执",
+      archived:"已有该日开发区归档回读凭证，未证明全区间齐备",
       published:"已有开发区发布记录，未证明全区间齐备",no_ledger:"暂无收数记录",missing:"区间缺失或不完整",observed:"已有收数证据，未证明全区间齐备",
       observed_only:"仅有历史证据，实时新鲜度未确认",no_trade:"已确认无成交",settled_sparse:"已复核部分分钟无成交",quiet_days:"部分日期确认无成交，未证明全区间齐备",unknown:"暂时无法核对"};
     $("marketResult").replaceChildren(...response.availability.map(item=>{

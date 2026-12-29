@@ -248,6 +248,8 @@ publisher=("$bundle/runtime/venv/bin/python" -I -B "$bundle/web/scripts/research
 
 ## 市场雷达
 
+受管生产机使用[品种清单、自动换月与权限](../ops/market-contracts.md)。三份意向从配置盘只读导入。雷达读取私有目录和短时有效计划，子进程无权写用户清单。上市异常检索借用 Web 日历预算账，必须另行开启。动态范围由发布组合与实际回执决定。下列手工说明保留给独立部署和旧记录复核。
+
 默认关闭。只打开合成看板时无需更改部署。用 `/market/radar?market=replay` 检查候选、0DTE、大单、信号、盘后复盘和两日公布值。用 `/options/interest?market=replay` 验证 IBKR OPRA 接收时间轴。两个页面的回放均在浏览器内生成。
 
 ### 启用前

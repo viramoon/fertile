@@ -22,6 +22,8 @@ SENSITIVE = {
     "theta",
     "databento",
     "production",
+    "market-intent",
+    "market-permission",
     "drive",
     "library",
     "restore",
