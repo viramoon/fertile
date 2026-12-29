@@ -148,6 +148,9 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8091:127.0.0.1:8091 "$HOST"
 
 配套版本沿用已审批的本地 EQUS.MINI 一档行情。按 [Finance 账户执行手册](https://github.com/viramoon/finance/blob/main/docs/subaccount-execution.md)核对 `$FERTILE_LAB_ROOT/execution-grant.json` 中的绝对行情目录、许可、版本、`schema=mbp-1` 和 `non_display_execution=true`。必须另行确认授权范围。缺许可、合约不符、输入过期或没有合格报价时，查看账户回执中的原因，禁止扩大订阅或替换来源。当前委托适配器仅支持经批准的美元股票和 ETF 整股 SMART 路由。
 
+- 受管三源采集器在 `$FERTILE_ROOT/data/market-radar` 发布 `databento-l1.sock`。报价许可的 `directory` 指向实际套接字所在目录。单独部署采集器或更改 `FERTILE_DATA_ROOT` 时，分别核实报价目录和子账本路径。停用子账户后停止计算新目标。其他子账户需要全实体持仓估值时，仍可按原许可读取剩余持仓的报价。缺必要估值时阻断委托。
+- 送单前若出现 `quote_changed` 或 `quote_changed_before_send`，即使价格相同，也要核对报价时间和来源。已消费的信号不会重发。先确认主机许可和两层开关，再等待新信号。观察期间产生的入场目标不能在启用后补发。
+- 支持费用预留的版本按策略估算、每笔 1 美元及每股 0.01 美元三者中的最大值为买入预留。可在本机私有 `$FERTILE_LAB_ROOT/account-fee-reserve.json`（0600）设置后两项，例如 `{"minimum_usd":"1.00","per_share_usd":"0.01"}`。两项均须为正十进制字符串。配置无效时暂停买入，保护性卖出仍按原规则核验。遇到 `commission_over_reserve`，先核对实际成交、费用、持仓及可用现金，完成对账后再重新授权。重启不能消除待核对状态。
 - 主机配置进程随原有子账本启动 `finance-execute` 和 `finance-execute-live` 各一份 `--subaccounts --watch`。观察进程不连券商。只有所选通道通过本机授权时才替换为 `--subaccounts --execute`。账户和一次性授权通过保持打开的匿名管道传入。管道关闭后禁止新增委托，执行进程退出后只能恢复监听。送单后失去连接时，保留原订单和预留，重新授权后先按原父单引用对账，禁止重复发送。不要手工补启命令，也不要并行启动旧的单日实验室委托。
 - `private-subaccounts/subaccounts.sqlite3` 记录资金、持仓、委托、成交、风险和停发状态。同目录的 `routes-paper.json` 与 `routes-live.json` 固定通道、实体、合约和报价许可摘要。目录 0700，文件 0600。它们不随主机配置快照迁移，普通数据备份排除私有子账本。账户密钥与一次性授权信封不得写进配置响应、研究资料或日志。
 - 离线联测见[主机双通道测试](../tests/host_channels_test.py)和[配套发布演练](../tests/host_account_bridge.py)。后者由 `tests/release-business.sh` 在具备配套模块时运行，使用合成时钟、行情、只读网关和券商适配器替身。真实账户不得用作验收数据。

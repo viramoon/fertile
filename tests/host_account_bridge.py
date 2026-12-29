@@ -329,6 +329,12 @@ def main(release, sdk, *, declaration):
             arm(ch)
             assert not orders(ch)
             enable(ch)
+        # The ready handshake precedes the first binding read. Wait for any
+        # observation-only cycle in progress to finish without an opening quote.
+        clock(DAY.opens - SECOND // 2)
+        for ch in aliases:
+            receipt(ch, at_ns=str(fixture.now), status="blocked", reason="local_quote_unavailable")
+            assert not orders(ch)
         clock(DAY.opens + SECOND)
         fixture.publish()
         if declaration:

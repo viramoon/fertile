@@ -224,6 +224,41 @@ class Services(unittest.TestCase):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "strategy lab"):
                 self.plan(**{**selected, "FERTILE_LAB_ROOT": str(path)})
 
+    def test_managed_accounts_share_the_selected_ledger_but_keep_both_market_roots_private(self):
+        self.secret("host-setup.enabled", "primary-v1\n")
+        self.secret("production.enabled", "production-v1\n")
+        self.secret("web.env", "WEB_ADMIN_TOKEN=fixture\n")
+        (self.release / "fertile/scripts/host_setup.py").touch()
+        data = self.root / "other-data"
+        data.mkdir(mode=0o700)
+        settings = dict(
+            FERTILE_MARKET_SOURCE="ib",
+            FERTILE_ENABLE_ACCOUNTS="1",
+            FERTILE_DATA_ROOT=str(data),
+            FERTILE_LAB_ROOT=str(self.root / "lab"),
+            WEB_STRATEGY_LAB_PYTHON=str(self.release / "fertile/scripts/strategy-lab-python"),
+        )
+        services = self.plan(**settings)
+        for name in ("host-setup", "finance-api", "finance-accounts", "web"):
+            row = services[name]
+            self.assertFalse(row["skip"], name)
+            env = ctl.local_environment(row)
+            self.assertEqual(env["FERTILE_DATA_ROOT"], str(data))
+            self.assertEqual("FINANCE_ACCOUNTS_FILE" in env, name == "finance-accounts")
+            self.assertEqual("FERTILE_LAB_ROOT" in env, name == "web")
+            self.assertEqual(
+                env.get("WEB_HOST_SETUP_DIR"), str(self.root / "run/production") if name == "web" else None
+            )
+            self.assertEqual(
+                row["volumes"].get(str(data / "private-subaccounts")),
+                "rw" if name in ("finance-api", "host-setup") else None,
+            )
+            self.assertNotIn(str(self.data / "private-subaccounts"), row["volumes"])
+        for base in (self.data, data):
+            for area in ("market-radar", "private-accounts", "private-subaccounts"):
+                with self.subTest(base=base, area=area), self.assertRaisesRegex(ValueError, "strategy lab"):
+                    self.plan(**{**settings, "FERTILE_LAB_ROOT": str(base / area / "lab")})
+
     def test_strategy_sync_is_private_pull_only_until_explicit_publication(self):
         name = "finance-strategy-sync"
         setting = {"FERTILE_ENABLE_STRATEGY_SYNC": "1"}
