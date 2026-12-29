@@ -24,7 +24,7 @@ DEFAULTS = {
     "paper_trial": False,
     "paper_input": "minute",
     "paper_theta": True,
-    "paper_scanners": 10,
+    "paper_scanners": "auto",
     "paper_min_live_pct": 80,
     "paper_min_daily_pct": 50,
     "paper_min_ready_pct": 50,
@@ -58,6 +58,8 @@ def validate(conf):
         ("paper_min_ready_pct", 1, 100),
         ("paper_probe_max_age_seconds", 90, 3900),
     ):
+        if key == "paper_scanners" and conf[key] == "auto":
+            continue
         if type(conf[key]) is not int or not low <= conf[key] <= high:
             raise ValueError("invalid paper trial threshold")
     if conf["paper_trial"] and conf["interval_seconds"] > 60:
@@ -251,7 +253,12 @@ def identity(orders, decisions, conf):
                 *origin,
                 plan,
                 conf.get("_paper_restart_utc", "23:45"),
-                *[conf[k] for k in DEFAULTS],
+                # Preserve the original ten-board default for historical ledgers.
+                # Static mode is independently checked against every sample and day.
+                *[
+                    scanner_requirement(conf, False) if k == "paper_scanners" else conf[k]
+                    for k in DEFAULTS
+                ],
             ],
             separators=(",", ":"),
         ).encode()
@@ -388,6 +395,34 @@ def _get(fetch, base, path, timeout):
     return body
 
 
+def scanner_requirement(conf, references_only):
+    expected = conf["paper_scanners"]
+    return (0 if references_only else 10) if expected == "auto" else expected
+
+
+def reference_mode(radar):
+    # Existing Finance snapshots encode static ownership in the effective
+    # budget. An absent scanner, an empty board or zero ready lines is not proof.
+    budget = radar.get("budget") or {}
+    return (
+        radar.get("scanner") is None
+        and radar.get("positions") == radar.get("history") == "disabled"
+        and budget.get("scanner") is None
+        and all(
+            type(budget.get(k)) is int and budget[k] == 0
+            for k in (
+                "locked",
+                "premarket",
+                "expiring",
+                "flow",
+                "hold_minutes",
+                "replacement_margin",
+            )
+        )
+        and _count(budget["core"]) == _count(budget["lines"]) - _count(budget["reserve"]) > 0
+    )
+
+
 def radar_checks(report, conf, instant, last, fetch):
     service = report["services"]["finance-api"]
     url = urlsplit(service["ready_url"])
@@ -418,9 +453,17 @@ def radar_checks(report, conf, instant, last, fetch):
     ):
         raise ValueError("stale or inconsistent exchange clock")
     regular = radar["regular"]
+    static = reference_mode(radar)
+    scanners = scanner_requirement(conf, static)
     checks = {key: skipped("outside RTH") for key in RADAR}
     checks["radar"] = check(
-        True, "session clock", "", regular=regular, close=end, asof=int(generated.timestamp())
+        True,
+        "session clock",
+        "",
+        regular=regular,
+        close=end,
+        asof=int(generated.timestamp()),
+        references_only=static,
     )
     elapsed = minute - OPEN
     active = regular and elapsed >= 5
@@ -445,7 +488,9 @@ def radar_checks(report, conf, instant, last, fetch):
             blocked=blocked,
             protected_overflow=overflow,
         )
-        if elapsed >= 20:
+        if static:
+            checks["factors"] = skipped("static references only")
+        elif elapsed >= 20:
             measured = _count(radar["motion"]["measured"])
             checks["factors"] = check(
                 0 < ready <= live
@@ -458,10 +503,14 @@ def radar_checks(report, conf, instant, last, fetch):
             )
         else:
             checks["factors"] = skipped("indicator warmup")
-        boards = radar.get("scanner", {}).get("boards", [])
+        boards = (radar.get("scanner") or {}).get("boards", [])
         if not isinstance(boards, list) or len(boards) > 10:
             raise ValueError("invalid scanner response")
-        if conf["paper_scanners"] or boards:
+        if static and scanners:
+            checks["scanners"] = check(
+                False, "", "scanner requirement incompatible with static references"
+            )
+        elif scanners or boards:
             active_boards = len(
                 {
                     b["code"]
@@ -470,7 +519,7 @@ def radar_checks(report, conf, instant, last, fetch):
                 }
             )
             checks["scanners"] = check(
-                active_boards == len(boards) and active_boards >= conf["paper_scanners"],
+                active_boards == len(boards) and active_boards >= scanners,
                 "boards active",
                 "missing, stale or refused boards",
                 active=active_boards,

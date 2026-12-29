@@ -1331,6 +1331,26 @@ def prune_remote(remote, root, name, work, settings, *, automatic=False):
                 remote.purge(payload_path(point.id))
             confirm_removal()
             (journal_dir(root, remote) / (key + ".json")).unlink()
+    if obsolete:
+        # Only an intentional removal can retire a cached observation. Do not
+        # suppress an alert for a point that vanished before this retention pass.
+        retained = Inventory({k: found.points[k] for k in keep}, set(), set())
+        with locked(root / "run/backup-remote-state.lock"):
+            state = read_state(root, name)
+            if state.get("profile") == journal_dir(root, remote).name:
+                heads = verified_heads(remote, retained, set(keep))
+                for kind in ("full", "hourly"):
+                    if state.get(kind) in obsolete:
+                        state[kind] = heads.get(kind)
+                state["last_point"] = (
+                    max(state.get("full") or "", state.get("hourly") or "") or None
+                )
+                active = state.get("coverage", {})
+                if active.get("instance_id") == instance_id and (
+                    active.get("hourly") in obsolete or active.get("full") in obsolete
+                ):
+                    state["coverage"] = observed_coverage(remote, retained, set(keep), instance_id)
+                atomic_json(state_path(root), state)
     print(json.dumps({"pruned": len(obsolete), "retained": len(keep)}))
 
 

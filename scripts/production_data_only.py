@@ -5,7 +5,7 @@ from pathlib import Path
 import time
 
 from host_config import check, decode, fields, private_dir, read, write
-from production_market import definitions
+from production_market import definitions, visible_definitions
 from production_policy import encode
 from runtime_root import read_settings
 
@@ -77,11 +77,10 @@ def preparer(private, work, sources, publisher, cutoff, policy, reserve):
             day = str(part.day)
             allowed = {
                 r[6]
-                for r in scope
+                for r in visible_definitions(scope, as_of_ns)
                 if r[:3] == [part.asset.symbol, part.asset.venue, part.asset.kind]
                 and r[3] <= day
                 and (not r[4] or day <= r[4])
-                and int(r[5]) <= as_of_ns
             }
             if not allowed:
                 raise Blocked("unlisted")

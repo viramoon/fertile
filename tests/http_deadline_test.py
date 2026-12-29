@@ -63,6 +63,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.dumps(
                 {"state": "ready", "instruments": [{"age_seconds": 1, "stale": False}]}
             ).encode()
+            if mode == "api/v1/accounts":
+                body = json.dumps(self.server.account_response).encode()
             if mode == "oversized":
                 body += b" " * http_deadline.MAX_RESPONSE
             if mode == "chunked":
@@ -138,6 +140,43 @@ class Deadlines(unittest.TestCase):
             for mode in ("short", "oversized"):
                 self.assertEqual(watch.http_json(f"{server.url}/{mode}", 1, local=True), (0, None))
             self.assertEqual(ctl.http_status("http://127.0.0.1:88888/invalid", "probe"), 0)
+
+    def test_account_probe_has_an_independent_bounded_loopback_budget(self):
+        with serving() as server:
+            row = dict(
+                id="private-alias",
+                mode="paper",
+                state="ready",
+                issues=[],
+                differences=[],
+                reconciliation=dict(orders=1, confirmed=1, position_differences=0),
+                positions=[{"symbol": "private-contract", "value": "400"}],
+            )
+            server.account_response = dict(state="available", accounts=[row] * 3)
+            for size in (1, 2200):
+                row["positions"] = row["positions"][:1] * size
+                self.assertEqual(
+                    len(json.dumps(server.account_response)) > http_deadline.MAX_RESPONSE,
+                    size > 1,
+                )
+                result = watch.account_checks(server.server_port, 2)
+                self.assertEqual({v["state"] for v in result.values()}, {"ok"})
+                self.assertNotIn("private", json.dumps(result))
+            for changed, key in (
+                ({"state": "stale"}, "accounts:fresh"),
+                ({"differences": [{"symbol": "private-contract"}]}, "accounts:reconciliation"),
+                (
+                    {"reconciliation": dict(orders=1, confirmed=0, position_differences=0)},
+                    "accounts:reconciliation",
+                ),
+            ):
+                server.account_response["accounts"] = [row, {**row, **changed}, row]
+                result = watch.account_checks(server.server_port, 2)
+                self.assertEqual(result[key]["state"], "failed")
+                self.assertNotIn("private", json.dumps(result))
+            with patch.object(http_deadline, "MAX_ACCOUNT_RESPONSE", 300000):
+                result = watch.account_checks(server.server_port, 2)
+                self.assertEqual({v["state"] for v in result.values()}, {"failed"})
 
     def test_handoff_cannot_confirm_a_late_response(self):
         with serving() as server:

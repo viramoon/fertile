@@ -21,8 +21,8 @@ sys.path.insert(0, str(HERE.parent))
 if __name__ == "__main__":
     base = HERE.parents[1] if (HERE.parents[1] / ".git").exists() else HERE.parents[2]
     sys.path.insert(0, str(base / "finance/python"))
-from host_config import Config, check, private_dir, read, write
-from production_policy import current, encode
+from host_config import Config, check, private_dir, read, sync, write
+from production_policy import PROJECTIONS, clear_projection, current, encode
 
 COORDINATOR = "fertile_finance.runtime.research.drive_colab"
 # Only these sources moved. Do not infer a folder from prefixes or Drive listings.
@@ -153,7 +153,85 @@ def contracts(root):
     write(root / "run/production/vx.json", encode(values))
 
 
+def project_watermarks(root, kind, path, products=None):
+    """One SQLite read transaction, one atomic replacement, no raw data or cache keys."""
+    from production_status import _connect_readonly
+
+    base = root / "data/finance-state"
+    check(base.resolve() == base, "unsafe")
+    base.mkdir(mode=0o700, exist_ok=True)
+    check(base.stat().st_uid == os.getuid() and not base.stat().st_mode & 0o022, "unsafe")
+    target = base / PROJECTIONS[kind][0]
+    directory = private_dir(target.parent)
+    with TemporaryDirectory(dir=directory) as tmp, closing(_connect_readonly(path)) as source:
+        source.set_progress_handler(None, 0)
+        source.execute("BEGIN")
+        tables = {
+            row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        stage = Path(tmp) / "projection"
+        stage.touch(mode=0o600)
+        with closing(sqlite3.connect(stage)) as db, db:
+            if kind == "macro":
+                check("events" in tables)
+                db.execute("CREATE TABLE events(available INTEGER,recorded INTEGER)")
+                db.executemany(
+                    "INSERT INTO events VALUES(?,?)",
+                    source.execute("SELECT available,recorded FROM events"),
+                )
+                db.execute("CREATE TABLE quarantine_receipts(present INTEGER)")
+                if "quarantine_receipts" in tables:
+                    db.executemany(
+                        "INSERT INTO quarantine_receipts VALUES(?)",
+                        source.execute("SELECT 1 FROM quarantine_receipts"),
+                    )
+            else:
+                check("publish_watermarks" in tables)
+                db.execute("""CREATE TABLE publish_watermarks(
+                    kind TEXT,object_id TEXT,visibility_partition TEXT,manifest_digest TEXT,
+                    updated_at_ns INTEGER,max_first_available_ts_ns INTEGER,
+                    PRIMARY KEY(kind,object_id)) WITHOUT ROWID""")
+                db.execute("""CREATE TABLE published_sessions(
+                    kind TEXT,object_id TEXT,manifest_digest TEXT,symbol TEXT,day TEXT,
+                    PRIMARY KEY(kind,object_id,symbol,day)) WITHOUT ROWID""")
+                if products is None:
+                    raise ValueError("Missing snapshot products")
+                for product, object_id in products.items():
+                    row = source.execute(
+                        """SELECT kind,object_id,visibility_partition,manifest_digest,
+                           updated_at_ns,max_first_available_ts_ns FROM publish_watermarks
+                           WHERE kind=? AND object_id=? AND visibility_partition='dev'
+                           AND object_id NOT LIKE 'feeds/%'""",
+                        (product, object_id),
+                    ).fetchone()
+                    if not row:
+                        continue
+                    db.execute("INSERT INTO publish_watermarks VALUES(?,?,?,?,?,?)", row)
+                    if "published_sessions" in tables:
+                        db.executemany(
+                            "INSERT INTO published_sessions VALUES(?,?,?,?,?)",
+                            source.execute(
+                                """SELECT kind,object_id,manifest_digest,symbol,day
+                                FROM published_sessions WHERE kind=? AND object_id=? AND manifest_digest=?""",
+                                (product, object_id, row[3]),
+                            ),
+                        )
+        with stage.open("rb") as file:
+            os.fsync(file.fileno())
+        os.replace(stage, target)
+        sync(directory)
+
+
 def macro(root):
+    try:
+        _macro_checkpoint(root)
+    except Exception:
+        # Failed or pending recovery must not leave an unconfirmed head visible.
+        clear_projection(root, "macro")
+        raise
+
+
+def _macro_checkpoint(root):
     MacroArchive = import_module("fertile_finance.data_layer.macro_archive").MacroArchive
     from production_status import coverage, EVENTS
 
@@ -237,12 +315,179 @@ def macro(root):
             write(marker, b"published")
         break
     head = repo.active()
-    if head:
-        write(work / "events.json", encode(coverage("macro", repo.index(head), EVENTS)))
+    if not head:
+        clear_projection(root, "macro")
+        return
+    path = repo.index(head)
+    summary = coverage("macro", path, EVENTS)
+    project_watermarks(root, "macro", path)
+    write(work / "events.json", encode(summary))
 
 
 def _rfc3339_utc_now() -> str:
     return datetime.now(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def ledger_rows(path, product, private, policy, now, extract, diagnostics, **options):
+    """Reconstruct released inputs in a private projection, never in the recorder."""
+    from production_status import _connect_readonly
+
+    minute = product == "ibkr"
+    alias, channel = ("ib-bars", "bars.1m") if minute else ("theta-tape", "option.trade_quote")
+    tables = (
+        ("jobs", "handoff")
+        if minute
+        else ("prints", "print_conflicts", "tape_days", "tape_minutes", "tape_series")
+    )
+    with TemporaryDirectory(dir=private) as temp, closing(_connect_readonly(path)) as source:
+        target = Path(temp) / "projection.sqlite"
+        source.set_progress_handler(None, 0)  # Batch job, not a four-second UI query.
+        source.execute("BEGIN")
+        existing = {
+            r[0] for r in source.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        owner = ("handoff", "ib_license") if minute else ("tape_owner", "license")
+        if owner[0] in existing and any(
+            c[1] == owner[1] for c in source.execute(f"PRAGMA table_info({owner[0]})")
+        ):
+            grant = source.execute(f"SELECT {owner[1]} FROM {owner[0]} WHERE id=1").fetchone()
+            if not grant or grant[0] != policy.license_id:
+                diagnostics.append(dict(reason="owner_license"))
+                return []
+        with closing(sqlite3.connect(target)) as db, db:
+            # Pin hot rows, seal state, and the release markers to one SQLite snapshot.
+            for table in tables:
+                if table not in existing:
+                    continue
+                rows = source.execute(f"SELECT * FROM {table}")
+                fields = [c[0] for c in rows.description]
+                check(all(re.fullmatch("[a-zA-Z_][a-zA-Z_0-9]*", f) for f in fields))
+                db.execute(f"CREATE TABLE {table} ({','.join(fields)})")
+                db.executemany(
+                    f"INSERT INTO {table} VALUES ({','.join('?' for f in fields)})", rows
+                )
+            source.rollback()
+            if minute:
+                check(
+                    not db.execute("SELECT 1 FROM jobs WHERE source!='ibkr' LIMIT 1").fetchone(),
+                    "license",
+                )
+                fields = {c[1] for c in db.execute("PRAGMA table_info(jobs)")}
+                if "asset" in fields:
+                    db.execute(
+                        "DELETE FROM jobs WHERE asset IS NULL OR asset NOT IN ('stock','etf')"
+                    )
+                released = (
+                    db.execute(
+                        """SELECT day,symbol,venue,archive,actual FROM jobs WHERE bars IS NULL AND
+                    (state='complete' OR (state='sparse' AND cause IN ('settled_sparse','no_trade_confirmed')))"""
+                    ).fetchall()
+                    if "archive" in fields
+                    else []
+                )
+            else:
+                db.execute("CREATE INDEX lookup ON prints(day,symbol)")
+                db.execute("CREATE INDEX conflicts ON print_conflicts(day,symbol)")
+                if "tape_minutes" in existing:
+                    db.execute("CREATE INDEX minutes ON tape_minutes(day,root,minute)")
+                released = (
+                    db.execute(
+                        """SELECT day,symbol,NULL,archive,trades FROM tape_series s JOIN tape_days USING(day)
+                    WHERE active=0 AND trades>0 AND NOT EXISTS
+                    (SELECT 1 FROM prints p WHERE p.day=s.day AND p.symbol=s.symbol)"""
+                    ).fetchall()
+                    if "tape_series" in existing
+                    else []
+                )
+            if released:
+                cfg = private / "history.json"
+                if not cfg.is_file():
+                    diagnostics.append(dict(reason="missing_history"))
+                    return []
+                module = import_module("fertile_finance.data_layer.history_archive")
+                history = module.History(cfg)
+                entry = history.series.get(alias)
+                if not entry or (entry.license, entry.channel, entry.source, entry.basis) != (
+                    policy.license_id,
+                    channel,
+                    product,
+                    "split_adjusted" if minute else "native",
+                ):
+                    diagnostics.append(dict(reason="archive_license"))
+                    return []
+                for day, symbol, venue, marker, expected in released:
+                    try:
+                        when = date.fromisoformat(day)
+                        key = symbol + "." + venue if minute else symbol
+                        (part,) = history.window(alias, key, when, when)
+                        history.verify_copies(part, marker)
+                        with history.lease(part, as_of=now) as (file, receipt):
+                            if marker != f"{part.key}:{receipt.sha256}":
+                                raise ValueError("receipt mismatch")
+                            frames = module.frames(file, receipt.rows)
+                            if minute:
+                                archive = import_module("fertile_finance.data_layer.ingest_archive")
+                                bars, _ = archive.decode_session_frames(frames)
+                                if len(bars) != expected:
+                                    raise ValueError("incomplete minute partition")
+                                db.execute(
+                                    "UPDATE jobs SET bars=? WHERE day=? AND symbol=?",
+                                    (json.dumps(bars), day, symbol),
+                                )
+                            else:
+                                if receipt.rows != expected:
+                                    raise ValueError("incomplete tape partition")
+                                for raw in frames:
+                                    restore_print(db, json.loads(raw), day, symbol)
+                    except (ValueError, FileNotFoundError, KeyError, TypeError) as exc:
+                        # Each legacy object is cumulative. Never replace it with a partial version.
+                        diagnostics.append(
+                            dict(
+                                reason="archive_gap",
+                                day=day,
+                                symbol=symbol,
+                                error=type(exc).__name__,
+                            )
+                        )
+                        return []
+        return extract(target, **options)
+
+
+def restore_print(db, frame, day, symbol):
+    """Invert the raw tape archive representation, preserving stream and quote clocks."""
+    payload = frame["payload"]
+    if frame["instrument_id"] != symbol:
+        raise ValueError("unexpected archive instrument")
+    payload["size"] = int(payload["size"])
+    ms = payload["ms_of_day"]
+    quote = None
+    if payload["quote_status"] in ("paired", "incomplete"):
+        delta = int(frame["exchange_ts"]) - int(payload["quote_ts"])
+        if delta < 0 or delta % 1_000_000:
+            raise ValueError("invalid quote time")
+        quote = {k: v for k, v in payload.items() if k.startswith(("bid", "ask", "quote_order"))}
+        quote["ms_of_day"] = ms - delta // 1_000_000
+        for key in ("bid_size", "ask_size"):
+            if quote.get(key) is not None:
+                quote[key] = int(quote[key])
+    elif payload["quote_status"] != "missing":
+        raise ValueError("invalid quote status")
+    payload["quote"] = quote
+    db.execute(
+        """INSERT INTO prints(day,symbol,ms,contract,seq,exchange,condition,received_ns,payload)
+        VALUES (?,?,?,?,?,?,?,?,?)""",
+        (
+            day,
+            symbol,
+            ms,
+            frame["contract"],
+            payload["sequence"],
+            payload["exchange"],
+            payload["condition"],
+            int(payload["received_ns"]),
+            json.dumps(payload),
+        ),
+    )
 
 
 def research_snapshot(root: Path) -> None:
@@ -302,6 +547,7 @@ def research_snapshot(root: Path) -> None:
     state_dir = private_dir(Path(spec["state_dir"]))
     watermarks_path = work / "research-snapshot-status.json"
     watermarks: dict[str, str] = {}
+    products: dict[str, str] = {}
 
     def license_for(product):
         entry = sources[product]
@@ -335,6 +581,7 @@ def research_snapshot(root: Path) -> None:
                 [
                     kind,
                     object_id,
+                    *([options["frequency"]] if product == "ibkr" else []),
                     entry,
                     cutoff,
                     dev_transport.target_identity(),
@@ -372,30 +619,51 @@ def research_snapshot(root: Path) -> None:
         published_at = previous.get("published_at")
         if isinstance(published_at, str):
             watermarks[product] = published_at
+            if product in ("ibkr", "thetadata", "macro"):
+                products[kind] = object_id
 
-    if "ibkr" in sources and (ledger_dir / "minutes-v1.sqlite").is_file():
-        minutes = ledger_dir / "minutes-v1.sqlite"
-        # The Finance extractor accepts complete rows from ANY broker.
-        # Do not publish one-off seed imports under an IBKR entitlement.
-        with closing(sqlite3.connect(f"{minutes.as_uri()}?mode=ro", uri=True)) as db:
-            check(
-                not db.execute(
-                    "SELECT 1 FROM jobs WHERE source!='ibkr' AND bars IS NOT NULL LIMIT 1"
-                ).fetchone(),
-                "license",
-            )
-        publish(
+    for product, name, kind, object_id, extract in (
+        (
             "ibkr",
+            "minutes-v1.sqlite",
             "dataset_bars",
             "ibkr/us_equities_1m",
-            snap_mod.extract_minutes_ledger_bars(minutes),
-        )
+            snap_mod.extract_minutes_ledger_bars,
+        ),
+        (
+            "thetadata",
+            "tape-v1.sqlite",
+            "dataset_options",
+            "thetadata/options_prints",
+            snap_mod.extract_options_ledger_rows,
+        ),
+    ):
+        path = ledger_dir / name
+        if product not in sources or not path.is_file():
+            continue
+        audit = []
+        policy = license_for(product)
+        options = {}
+        if product == "thetadata":
+            settings = spec_path.parent / "options.json"
+            cfg = decode(read(settings)) if settings.exists() else {}
+            check(cfg.get("license", policy.license_id) == policy.license_id, "license")
+            # The pinned extractor predates per-root settings. Never discard an explicit grant.
+            import inspect
 
-    if "thetadata" in sources and (ledger_dir / "tape-v1.sqlite").is_file():
-        rows = snap_mod.extract_options_ledger_rows(ledger_dir / "tape-v1.sqlite")
-        publish("thetadata", "dataset_options", "thetadata/options_prints", rows)
-        if "thetadata" in watermarks:
-            watermarks["flow"] = watermarks["theta"] = watermarks.pop("thetadata")
+            if "multipliers" in inspect.signature(extract).parameters:
+                options.update(multipliers=cfg.get("multipliers", {}), audit=audit)
+            else:
+                check(not cfg.get("multipliers"), "version")
+        rows = ledger_rows(
+            path, product, spec_path.parent, policy, now_ns, extract, audit, **options
+        )
+        write(state_dir / f"{product}-audit.json", encode(audit))
+        publish(
+            product, kind, object_id, rows, **({"frequency": "1m"} if product == "ibkr" else {})
+        )
+        if product == "thetadata" and product in watermarks:
+            watermarks["flow"] = watermarks["theta"] = watermarks.pop(product)
 
     macro_cfg_path = root / "secrets/production/macro.json"
     if "macro" in sources and macro_cfg_path.is_file():
@@ -404,11 +672,14 @@ def research_snapshot(root: Path) -> None:
         )
         if archive.resume("events").get("status") != "pending" and archive._open("events").active():
             events = archive.read("events", cutoff_ns=str(now_ns), visibility="recorded")
+            audit = []
+            records = snap_mod.extract_macro_archive_records(events, audit=audit)
+            write(state_dir / "macro-audit.json", encode(audit))
             publish(
                 "macro",
                 "dataset_macro",
                 f"macro/{sources['macro']['source']}",
-                snap_mod.extract_macro_archive_records(events),
+                records,
             )
 
     if "databento" in sources:
@@ -441,6 +712,7 @@ def research_snapshot(root: Path) -> None:
             if prior["binding"] == binding:
                 watermarks["databento"] = prior["time"]
 
+    project_watermarks(root, "snapshot", state_dir / "publish_watermarks.sqlite3", products)
     write(
         watermarks_path,
         encode({"products": watermarks, "updated_at": _rfc3339_utc_now()}),

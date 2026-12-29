@@ -105,6 +105,9 @@ class ResearchInstall(unittest.TestCase):
             self.assertEqual(role.approvals(), [])
         worker.configure(role, {"drive": None, "grants": {KEY: json.dumps(grant)}})
         self.assertEqual(role.approve(KEY, role.transport())[1], grant)
+        for delta in (-1, 0, 1):
+            with patch("time.time", return_value=grant["expires_at"] + delta):
+                self.assertEqual(worker.state(role, probe=False)["status"] == "waiting_grant", delta >= 0)
         self.assertNotIn("synthetic", json.dumps(worker.state(role)))
         with patch.object(worker, "execute") as execute:
             with patch.object(worker.signal, "signal"):

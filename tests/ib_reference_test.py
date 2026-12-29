@@ -138,6 +138,101 @@ class ReferenceTest(unittest.TestCase):
             del old[k]
         policy.validate(old)
 
+    def test_confirmed_sparse_is_distinct_from_missing_and_blocked(self):
+        from contextlib import closing
+        import json
+        from production_market import evidence
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp)
+            path = ledger / "minutes-v1.sqlite"
+            day = "2025-11-28"
+            with closing(sqlite3.connect(path)) as db, db:
+                db.executescript("""CREATE TABLE jobs(day,symbol,state,cause,source,actual,
+                        expected,daily,due_ms,updated_ns,archive);
+                    CREATE TABLE handoff(id,pause_until);""")
+                db.execute("INSERT INTO handoff VALUES (?,?)", (1,1764353700000))
+                for symbol, actual, state, reason, checks in (
+                    ("SPX", 0, "sparse", "no_trade_confirmed", 2),
+                    ("RUT", 209, "sparse", "settled_sparse", 2),
+                    ("VIX", 2, "retry", "partial", 0),
+                    ("NDX", 0, "blocked", "not_entitled", 0),
+                    ("XSP", 0, "sparse", "no_trade_confirmed", 1),
+                ):
+                    proof = json.dumps(
+                        dict(
+                            schema="settled-sparse.v1",
+                            expected=210,
+                            observed=actual,
+                            presence="b" * actual + "n" * (210 - actual),
+                            confirmations=checks,
+                        )
+                    )
+                    db.execute(
+                        "INSERT INTO jobs VALUES(?,?,?,?,'ibkr',?,210,?,?,?,NULL)",
+                        (
+                            day,
+                            symbol,
+                            state,
+                            reason,
+                            actual,
+                            proof,
+                            1764352860000,
+                            1764352740000000000,
+                        ),
+                    )
+            report = refs.report(path, ["SPX", "RUT", "VIX", "NDX", "XSP"], date.fromisoformat(day))
+            for symbol, expected in (
+                ("SPX", "no_trade"),
+                ("RUT", "settled_sparse"),
+                ("NDX", "not_entitled"),
+            ):
+                self.assertEqual(report["days"][symbol][day], expected)
+                self.assertEqual(evidence(ledger, {}, "reference", symbol, day, day)[0], expected)
+            self.assertEqual(report["days"]["XSP"][day], "gap")
+            self.assertEqual(evidence(ledger, {}, "reference", "XSP", day, day)[0], "missing")
+            result = status.coverage("ibkr", path, status.IB, now_s=1764352800)
+            self.assertEqual(result["sample_gap_symbols"], ["NDX", "VIX", "XSP"])
+            self.assertEqual(result["next_retry_at"], "2025-11-28T18:15:00Z")
+            self.assertEqual(result["latest_data_at"], "2025-11-28T17:59:00Z")
+
+    def test_independent_chain_stream_and_macro_clocks(self):
+        from contextlib import closing
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp)
+            day = "2025-11-28"
+            at = 1764352740000000000
+            with closing(sqlite3.connect(ledger / "option-days-v1.sqlite")) as db, db:
+                db.execute("CREATE TABLE snapshots(day,root,state,chain_ns,oi_ns,chain_receipt,oi_receipt,next_ns)")
+                db.execute("INSERT INTO snapshots VALUES(?,?,?,?,?,?,?,?)",
+                           (day,"SPY","pending",at,None,"archive",None,1764353160000000000))
+            with closing(sqlite3.connect(ledger / "tape-v1.sqlite")) as db, db:
+                db.execute("CREATE TABLE tape_days(day,last_ns,interruptions,invalid,conflicts)")
+                db.execute("CREATE TABLE tape_series(day,symbol,archive)")
+                db.execute("INSERT INTO tape_days VALUES(?,?,?,?,?)", (day,at,1,0,0))
+                db.execute("INSERT INTO tape_series VALUES(?,?,?)", (day,"SPY","archive"))
+            with closing(sqlite3.connect(ledger / "macro.sqlite")) as db, db:
+                db.execute("CREATE TABLE events(available,recorded)")
+                db.execute("INSERT INTO events VALUES(?,?)", (at,at))
+                db.execute("CREATE TABLE quarantine_receipts(id)")
+                db.execute("INSERT INTO quarantine_receipts VALUES(?)",(1,))
+            with patch.object(status.time, "time", return_value=1764352800):
+                data, errors = status.observe(ledger, ledger, 32)
+            self.assertFalse(errors)
+            options, tape = data["coverage"]
+            self.assertEqual((options["pending"], options["archived"]), (1, 1))
+            self.assertEqual(options["next_retry_at"], "2025-11-28T18:06:00Z")
+            self.assertEqual(tape["backlog_by_cause"], {"interrupted": 1})
+            macro = status.coverage(
+                "macro", ledger / "macro.sqlite", status.EVENTS, now_s=1764352800
+            )
+            self.assertEqual(macro["gaps"], 1)
+            self.assertEqual(macro["backlog_by_cause"], {"quarantined": 1})
+            for row in (options, tape, macro):
+                self.assertEqual(row["latest_data_at"], "2025-11-28T17:59:00Z")
+                self.assertEqual(row["verified_archive_at"], "2025-11-28T17:59:00Z")
+
     def test_report_never_infers_no_trades_from_zero_or_exposes_unselected(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "ledger.sqlite"

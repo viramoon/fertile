@@ -46,6 +46,24 @@ class Sources(unittest.TestCase):
             "market-availability", {**WINDOW, **kw}, self.cfg.revision(), self.session
         )["availability"]
 
+    @patch("production_market.market_day", return_value=market.date(2025, 7, 3))
+    def test_delisting_precedes_membership_check(self, _):
+        self.remote()
+        revision = "EXAMPLE,XNYS,etf,2025-01-01,2025-06-30,1751328000000000000,d2"
+        relist = "EXAMPLE,XNAS,stock,2025-07-03,,1751414400000000000,d3"
+        rows = market.definitions("\n".join([revision, ROSTER, relist]))
+        self.assertEqual(market.visible_definitions(rows, 1751327999999999999), [ROSTER.split(",")])
+        self.assertEqual(market.visible_definitions(rows, 1751328000000000000), [revision.split(",")])
+        self.assertEqual(market.live_symbols(rows), ["EXAMPLE"])
+        self.invoke("databento", value="fixture-api-key")
+        cfg = dict(GRANT, eq_definitions=ROSTER + "\n" + revision)
+        with self.assertRaises(Refused):
+            self.policy(**cfg)
+        cfg["eq_definitions"] += "\n" + ROSTER.replace("EXAMPLE", "VALID")
+        self.policy(**cfg)
+        self.assertEqual(self.query(use="live")[0]["reason"], "outside_scope")
+        self.assertEqual(market.live_symbols(market.definitions(cfg["eq_definitions"])), ["VALID"])
+
     def test_without_connections_read_only_and_holder_only(self):
         before = self.cfg.revision()
         with patch("production_service.subprocess.Popen") as spawn:

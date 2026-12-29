@@ -400,6 +400,25 @@ class Setup(unittest.TestCase):
             with self.assertRaisesRegex(Refused, "changed"):
                 self.invoke("restore", ticket=ticket, **args)
 
+    def test_setup_rebind_after_serving_page(self):
+        self.console()
+        with Server(self.app, 0) as server:
+            port = server.server_port
+            with self.assertRaises(ValueError):
+                fertile_admin.host.free_ports([port])
+            worker = threading.Thread(target=server.handle_request, daemon=True)
+            worker.start()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+            conn.request("GET", "/")
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            response.read()
+            conn.close()
+            worker.join(4)
+        fertile_admin.host.free_ports([port])
+        with Server(self.app, port):
+            self.assertRaises(ValueError, fertile_admin.host.free_ports, [port])
+
     def test_local_http_auth_csrf_no_cache_no_reflection(self):
         self.console()
         with Server(self.app, 0) as server:

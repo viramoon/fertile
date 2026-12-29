@@ -10,6 +10,7 @@ import secrets
 import sqlite3
 import subprocess
 import tempfile
+import time
 
 from host_config import check, decode, fields, private_dir, read, write, sync, Refused
 from host_drive import profile
@@ -111,7 +112,18 @@ def counters(state: Path):
         check(path.resolve() == path and path.is_file(), "unsafe")
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
             db.execute("PRAGMA trusted_schema=OFF")
-            result[key] = db.execute(sql).fetchone()[0]
+            if key == "unsettled" and "deadline" in {
+                c[1] for c in db.execute("PRAGMA table_info(attempts)")
+            }:
+                now = int(time.time())
+                result[key] = db.execute(
+                    """SELECT count(*) FROM attempts WHERE state IN ('started','released')
+                    OR (state='leased' AND (deadline IS NULL OR deadline>? OR
+                    EXISTS(SELECT 1 FROM account WHERE watermark>?)))""",
+                    (now, now),
+                ).fetchone()[0]
+            else:
+                result[key] = db.execute(sql).fetchone()[0]
     return result
 
 

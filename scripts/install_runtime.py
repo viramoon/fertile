@@ -398,6 +398,20 @@ def tool_files(folder):
     return {str(p.relative_to(folder)): digest(p) for p in tree(folder) if p.is_file()}
 
 
+def historical_pointer(folder, path):
+    if folder.name != "data" or path.name != "current":
+        return False
+    parts = path.relative_to(folder).parts
+    if parts[:1] == ("replay",):
+        parts = parts[1:]
+    if len(parts) != 5 or parts[:2] != ("catalog", "historical"):
+        return False
+    from backup import historical_generation
+
+    historical_generation(path.parent, os.readlink(path))
+    return True
+
+
 def tree(folder):
     require(folder.resolve() == folder and folder.is_dir(), f"unsafe directory {folder}")
     for base, dirs, files in os.walk(folder, onerror=raise_error):
@@ -405,7 +419,9 @@ def tree(folder):
             path = Path(base) / name
             info = path.lstat()
             require(
-                stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode),
+                stat.S_ISREG(info.st_mode)
+                or stat.S_ISDIR(info.st_mode)
+                or (stat.S_ISLNK(info.st_mode) and historical_pointer(folder, path)),
                 f"unsupported link or device in {folder}",
             )
             require(
@@ -456,10 +472,12 @@ def snapshot_index(base, names, *, checked_inbox=False):
                 continue
             if path in journals:
                 continue
-            info = path.stat()
+            info = path.lstat()
             items[str(path.relative_to(base))] = [
                 stat.S_IMODE(info.st_mode),
-                durable_jobs(path)
+                "generation:" + os.readlink(path)
+                if stat.S_ISLNK(info.st_mode)
+                else durable_jobs(path)
                 if path in queues
                 else snapshot_file(path)
                 if path.is_file()
@@ -1571,7 +1589,7 @@ def main():
     elif action == "restore-postgres":
         restore_postgres(*args)
     elif action == "snapshot-size":
-        print(sum(p.stat().st_size for d in ("data", "config", "secrets") for p in tree(ROOT / d)))
+        print(sum(p.lstat().st_size for d in ("data", "config", "secrets") for p in tree(ROOT / d)))
     elif action == "restore":
         restore(*args)
     else:

@@ -1,12 +1,12 @@
 # 单机安装、升级与回滚
 
-适用于普通 systemd 主机。开发机、非 root 研究目录和云盒子继续使用 [dev.sh](../docs/dev-environment.md)、[bootstrap](bootstrap.md) 及原有 [scripts/fertile](../scripts/README.md)。每台机器只安装一个角色，旧实例先读[升级与接管](#升级故障恢复和回滚)。正式版发布后，先按[首次信任](#首次信任和取得单个安装器)核实独立安装脚本，再在生产机执行安装。未发布时只在隔离机验收。
+适用于普通 systemd 主机。开发机、非 root 研究目录和云盒子继续使用 [dev.sh](../docs/dev-environment.md)、[bootstrap](bootstrap.md) 及原有 [scripts/fertile](../scripts/README.md)。每台机器只安装一个角色，旧实例先读[升级与接管](#升级故障恢复和回滚)。源码中的版本号和[发布记录](../RELEASES.md)可能先于安装包更新。请在 [GitHub Releases](https://github.com/viramoon/fertile/releases) 确认目标正式版已发布，再按[首次信任](#首次信任和取得单个安装器)核实独立安装脚本，再在生产机执行安装。未发布时只在隔离机验收。
 
 ~~~bash
 sudo bash install.sh production
 ~~~
 
-**生产机**只部署一台。安装器启用数据库、Web、Finance、配置服务及开机自启。管理密钥只在受信终端初次生成时显示，非交互安装可用 `sudo fertile setup --rotate` 在本机终端重新生成。在已配置域名、证书和 `WEB_PUBLIC_ORIGIN` 的配套版本中，访问统一 HTTPS 入口，登录后从「接口设置」进入[生产机配置](../ops/host-setup.md#通过同站-https-操作)， 连接账户、许可和历史盘，或恢复加密快照。随后在 8090 的「系统运维 → 接口设置」查看进度。无需下载证券目录、购买历史种子或逐个启动进程。网关需要人工确认时按提示完成 2FA。
+**生产机**只部署一台。安装器启用数据库、Web、Finance、配置服务及开机自启。管理密钥只在受信终端初次生成时显示，非交互安装可用 `sudo fertile setup --rotate` 在本机终端重新生成。在已配置域名、证书和 `WEB_PUBLIC_ORIGIN` 的配套版本中，访问统一 HTTPS 入口，点击「管理」并登录，按「数据链路与运维 → 接口设置 → 管理生产机」进入[生产机配置](../ops/host-setup.md#通过同站-https-操作)。在这里连接账户、配置许可和历史盘，或恢复加密快照。重新打开页面即可核对配置和进度。无需下载证券目录、购买历史种子或逐个启动进程。网关需要人工确认时按提示完成 2FA。
 
 **旧常驻研究机**的安装命令为 `sudo ./install.sh research`，会启动服务。新课题按[研究任务入口](../docs/research-workflow.md#研究任务入口)核对版本，不安装此角色。安装器校验相同发布凭证，只展开离线运行时和研究依赖。无需 Web、数据库服务、券商和行情密钥。旧实例的 `sudo fertile setup` 用于导入研究专用 Drive 配置和本机已批准的任务目录。缺少其中一项时服务保持等待。每次只执行一项本机获准的任务。见[授权与接收结果](research-service.md)。
 

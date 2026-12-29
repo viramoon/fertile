@@ -1,6 +1,6 @@
 """Small process owner for a production console. All durable work lives in Finance."""
 
-from contextlib import suppress
+from contextlib import closing, suppress
 import os
 import signal
 import sqlite3
@@ -20,7 +20,40 @@ import production_market as market
 import production_policy as policy
 import production_macro
 import production_references as references
-from production_status import observe, query
+from production_status import _connect_readonly, observe, query
+
+
+def dispatch_backlog(ledger, cfg, run, now_ns):
+    """Count only due work in the enabled acquisition scope."""
+    count = 0
+    if cfg["theta"] != "off" and (ledger / "options-v1.sqlite").is_file():
+        with closing(_connect_readonly(ledger / "options-v1.sqlite")) as db:
+            count += db.execute(
+                "SELECT count(*) FROM work WHERE state IN ('waiting','retry') AND next_ns<=?",
+                (now_ns,),
+            ).fetchone()[0]
+    if cfg["ib"] and (ledger / "minutes-v1.sqlite").is_file():
+        with closing(_connect_readonly(ledger / "minutes-v1.sqlite")) as db:
+            cols = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
+            timer, tick = (
+                ("due_ms", now_ns // 1_000_000) if "due_ms" in cols else ("retry_ns", now_ns)
+            )
+            query = f"SELECT count(*) FROM jobs WHERE source='ibkr' AND state IN ('waiting','retry') AND {timer}<=?"
+            params = [tick]
+            if cfg["references_only"]:
+                contracts = decode(read(run / "vx.json")) if cfg["vx"] else {}
+                _, scope = references.plan(cfg, contracts)
+                if not scope:
+                    return count
+                query += (
+                    " AND asset IN ('index','future') AND symbol IN ("
+                    + ",".join("?" for _ in scope)
+                    + ")"
+                )
+                params.extend(scope)
+            count += db.execute(query, params).fetchone()[0]
+    return count
+
 
 RETRY = 60
 # Allow Finance to reconcile and release a hosted runtime after SIGTERM.
@@ -867,11 +900,15 @@ class Production:
                 states["research"] = status
         services = [dict(component=name, state=value) for name, value in states.items()]
         write(self.run / "status.json", policy.encode(dict(self.detail, services=services)))
-        pending_total = sum(int(row.get("pending", 0)) for row in self.detail.get("coverage", []))
+        try:
+            pending_total = dispatch_backlog(self.ledger, self.cfg, self.run, time.time_ns())
+            unreadable = False
+        except (OSError, sqlite3.Error, Refused, ValueError):
+            pending_total, unreadable = 0, True
         trading_alert = bool(self.app.strategy.failure) or any(
             states.get(k) == "attention" for k in ("gateway", "ibkr", "radar")
         )
-        backlog_tripped = pending_total > 50 or bool(self.errors)
+        backlog_tripped = unreadable or pending_total > 50 or bool(self.errors)
         write(
             self.run / "research-health.json",
             policy.encode(

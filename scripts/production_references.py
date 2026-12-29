@@ -3,6 +3,7 @@
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
+import json
 import re
 import sqlite3
 from zoneinfo import ZoneInfo
@@ -73,6 +74,50 @@ def requires_new_owner(cfg):
     return bool(cfg["ib_futures"] or set(cfg["indexes"]).difference(INDEXES))
 
 
+def sparse_fields(db):
+    columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+    # Only schemas predating the presence bitmap can use the legacy explicit marker.
+    return (
+        ",".join(
+            name if name in columns else "NULL"
+            for name in ("state", "cause", "actual", "expected", "daily")
+        )
+        + f",{int('daily' not in columns)}"
+    )
+
+
+def settlement(symbol, state, cause, actual, expected, daily, legacy):
+    if state not in ("sparse", None) or cause not in ("no_trade_confirmed", "settled_sparse"):
+        return None
+    if legacy:
+        return "no_trade" if cause == "no_trade_confirmed" and actual in (None, 0) else None
+    if not isinstance(daily, str) or len(daily) > 65536:
+        return None
+    try:
+        meta = json.loads(daily)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(meta, dict) or meta.get("schema") != "settled-sparse.v1":
+        return None
+    presence = meta.get("presence")
+    if not (
+        type(actual) is int
+        and type(expected) is int
+        and 0 <= actual < expected <= (1380 if FUTURES.fullmatch(symbol) else 390)
+        and meta.get("observed") == actual
+        and meta.get("expected") == expected
+        and type(meta.get("confirmations")) is int
+        and meta["confirmations"] >= 2
+        and isinstance(presence, str)
+        and len(presence) == expected
+        and presence.count("b") == actual
+        and presence.count("n") == expected - actual
+        and (cause == "no_trade_confirmed") == (actual == 0)
+    ):
+        return None
+    return "settled_sparse" if actual else "no_trade"
+
+
 def report(path: Path, symbols: list[str], today: date) -> dict:
     """Only return selected symbols and classified evidence, never raw broker messages."""
     from production_status import _connect_readonly
@@ -86,15 +131,15 @@ def report(path: Path, symbols: list[str], today: date) -> dict:
             with closing(_connect_readonly(path)) as db:
                 params = ",".join("?" for _ in symbols)
                 rows = db.execute(
-                    f"SELECT symbol, day, state, cause FROM jobs WHERE source='ibkr' "
+                    f"SELECT symbol, day, {sparse_fields(db)} FROM jobs WHERE source='ibkr' "
                     f"AND day BETWEEN ? AND ? AND symbol IN ({params}) ORDER BY day DESC",
                     (str(start), str(today), *symbols),
                 )
-                for symbol, day, state, cause in rows:
-                    if cause in ("not_entitled", "NotEntitled"):
+                for symbol, day, state, cause, *proof in rows:
+                    if cause in ("not_entitled", "NotEntitled", "permission", "denied"):
                         kind = "not_entitled"
-                    elif cause == "no_trade_confirmed":
-                        kind = "no_trade"
+                    elif confirmed := settlement(symbol, state, cause, *proof):
+                        kind = confirmed
                     elif state == "complete":
                         kind = "complete"
                     elif state in ("waiting", "running"):

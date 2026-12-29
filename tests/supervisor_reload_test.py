@@ -397,6 +397,9 @@ class Reload(unittest.TestCase):
         self.assertEqual(status["supervisor"], "RUNNING")
         self.assertIsNone(status["deployment"]["release"])
         self.assertEqual(status["services"]["web"]["release"], str(self.new))
+        deadline = time.monotonic() + 10
+        while len(self.events()) < 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
         self.assertEqual(self.events()[-1], f"run {self.new.name}")
         self.assertEqual(len(self.events()), 3)
 
