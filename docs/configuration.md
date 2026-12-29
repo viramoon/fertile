@@ -324,7 +324,7 @@ scanner:
 1. 启用研究快照，分别绑定开发区与留出区。为「研究补采与反馈」另备两个私有 Drive 目录 `fertile/research/market-in` 与 `fertile/research/market-out`，填写各自链接或 ID。两个目录不能共享同一 ID，也要与历史、配置、研究计算队列、策略、开发区和留出区隔离。用独立同级目录并核实实际授权，避免父目录的继承权限泄露其他数据。
 2. 接收纯数据计划前，核实当前有效的 Databento 名录、EQUS.SUMMARY 股票或 ETF 综合量分钟线或日线、历史起始日、双副本、免计量范围及跨机研究许可。只授予确有权使用的范围。若获准将**从未收录的历史缺口**用作开发数据，再勾选事前登记。既有留出、部分入库、来源冲突或失效许可不允许重分类。保留真实收录时间，不能把迟到记录当作历史交易信号。
 3. 如需汇总反馈，单独勾选导入。生产服务用已配置的 `FERTILE_LAB_ROOT` 和 `WEB_STRATEGY_LAB_PYTHON` 核实私有实验室设置。研究端也需明确允许发送筛选后的意见。可单独导入反馈，无须启用行情请求。不开启托管执行、旧协调器或交易授权。
-4. 保存后主机将设置写入私有采集配置，在 `secrets/production` 生成 `research-snapshot.json` 与专用的 `research-snapshot.conf`。不得分发给 Agent。仅给研究端提供[独立三通道](https://github.com/viramoon/agent/blob/main/docs/strategy-drive.md#纯数据通道)或受限同步镜像。Agent 只能向请求区投递、从回执和开发区读取。不要授予留出、历史、主机配置或凭证访问权。
+4. 保存后主机将设置写入私有采集配置，在 `secrets/production` 生成 `research-snapshot.json` 与专用的 `research-snapshot.conf`。不得分发给 Agent。仅给研究端提供[独立三通道](https://github.com/viramoon/agent/blob/f222064b30ee6367807247cf5b46f2fcb357de17/docs/strategy-drive.md#纯数据通道)或受限同步镜像。Agent 只能向请求区投递、从回执和开发区读取。不要授予留出、历史、主机配置或凭证访问权。
 5. 原 `research-snapshot` 作业约每两分钟检查。按系统负载和采集健康让行。每次最多推进 16 个请求、导入 32 条反馈，下一次轮转继续。「研究补采与反馈」显示本次计数，超过十分钟未更新时显示等待检查。逐项结果到「策略实验室 → 研究反馈」按请求编号核对，最终以研究端按原编号复验的结果为准。
 
 关闭接收会停止新一轮处理，不撤销已收录分区。已登记的优先级按原时限失效。关闭反馈会停止导入，已有记录保留。恢复配置后须重新核对并主动开启。保留 `secrets/production/data-only-journal` 和原始分界记录，普通发布和重启均需据此保持开发与留出的隔离。不要通过清空登记、改时钟或更换目录来解除阻断。故障参见[研究排错](research-operations.md#故障处理)。
