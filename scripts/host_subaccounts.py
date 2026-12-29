@@ -11,7 +11,8 @@ import sys
 import time
 from typing import Any
 
-from host_config import Refused, check, ibkr_values, private_dir, write
+from host_account_workers import AccountWorkers
+from host_config import Refused, check, fields, ibkr_values, private_dir, write
 from ibkr_config import (
     CHANNEL_SECRETS,
     DEDICATED_PORTS,
@@ -23,7 +24,7 @@ from ibkr_config import (
 
 
 class DualChannelSubAccountSupervisor:
-    """The host permit never enables an entity, binds a strategy or submits an order."""
+    """Pin existing account bindings without turning on any execution switch."""
 
     def __init__(self, strategy) -> None:
         self.s = strategy
@@ -33,6 +34,10 @@ class DualChannelSubAccountSupervisor:
         self.data: Path = strategy.base[1]
         self.simulated = strategy.base[0] == "replay"
         self.path = self.data / "private-subaccounts/subaccounts.sqlite3"
+        self.workers = AccountWorkers(strategy, self.path)
+        self.pins: dict[str, tuple] = {}
+        if self.workers.requested and self.workers.lab.is_absolute():
+            strategy.config.execution_files = (*self.workers.routes.values(), self.workers.grant)
         self.coordinator: Any = None
         self.probe_targets: dict[str, tuple[str, tuple]] = {}
         self.targets: dict[str, tuple[str, tuple]] = {}
@@ -74,11 +79,13 @@ class DualChannelSubAccountSupervisor:
         return self.coordinator
 
     def close(self) -> None:
+        self.workers.close()
         if self.coordinator is not None:
             self.coordinator.close()
             self.coordinator = None
 
     def on_boot_reset(self) -> None:
+        self.pins.clear()
         self.probe_targets.clear()
         self.targets.clear()
         self.grant = None
@@ -89,6 +96,30 @@ class DualChannelSubAccountSupervisor:
         self.close()
         if self.path.exists():
             self._coordinator(startup=True)
+        self.workers.booted = True
+        self.workers.watch()
+
+    def configure_routes(self, channel, routes) -> None:
+        check(channel in PORTS and self.workers.requested, "account")
+        check(type(routes) is dict)
+        if routes.get("operation") == "remove":
+            fields(routes, "operation")
+            if channel in self.targets:
+                self._disarm(channel, account_id=self.targets[channel][0])
+            else:
+                self._forget_probe(channel)
+            self.workers.remove(channel)
+        else:
+            fields(routes, "operation", "account_id", "contracts", "non_display_execution")
+            check(
+                routes["operation"] == "save" and routes["non_display_execution"] is True, "route"
+            )
+            check(not self.armed_channels[channel], "busy")
+            alias = routes["account_id"]
+            check(self._target(channel, alias)[0][0] == "USD", "route")
+            self.workers.save(channel, alias, routes["contracts"])
+            self._forget_probe(channel)
+        self.workers.failures.pop(channel, None)
 
     def save_channel_profile(self, channel: str, value: dict[str, Any]) -> None:
         payload = ibkr_values(value)
@@ -172,6 +203,7 @@ class DualChannelSubAccountSupervisor:
             )
 
     def _forget_probe(self, channel: str) -> None:
+        self.pins.pop(channel, None)
         self.permits.pop(channel, None)
         self.probe_targets.pop(channel, None)
         self.versions.pop(channel, None)
@@ -188,7 +220,11 @@ class DualChannelSubAccountSupervisor:
                 cfg.secret_version == gateway.channel_credentials(channel).secret_version, "changed"
             )
         if target:
-            self.probe_targets[channel] = (target, self._target(channel, target))
+            identity = self._target(channel, target)
+            if self.workers.requested:
+                self.pins[channel] = self.workers.pin(channel, target)
+                self.workers.failures.pop(channel, None)
+            self.probe_targets[channel] = (target, identity)
         self.versions[channel] = cfg.secret_version
         self.permits[channel] = time.monotonic() + 90
 
@@ -212,6 +248,11 @@ class DualChannelSubAccountSupervisor:
         check(isinstance(target, str), "target")
         bound = self.probe_targets.get(channel)
         check((bound[0] if bound else "") == target, "target")
+        pin = self.pins.get(channel)
+        if self.workers.requested:
+            check(bound and pin, "target")
+            check(pin == self.workers.pin(channel, target), "changed")
+        check("orders" not in self.s.children, "busy")
         self._forget_probe(channel)
         if bound:
             check(bound[1] == self._target(channel, target), "changed")
@@ -233,6 +274,26 @@ class DualChannelSubAccountSupervisor:
                         expiresNs=str(grant.expires_ns),
                     )
                 check(self._verify_target(channel), "target")
+                if pin:
+                    self.workers.execute(
+                        channel,
+                        target,
+                        bound[1],
+                        account,
+                        pin,
+                        self.grant if channel == "live" else None,
+                    )
+                    self.pins[channel] = pin
+                    check(
+                        self._verify_target(channel)
+                        and pin == self.workers.pin(channel, target)
+                        and dual[channel].secret_version
+                        == load_dual_channels(self.root, read=False)[channel].secret_version,
+                        "changed",
+                    )
+            except Refused:
+                self._disarm(channel, account_id=target)
+                raise
             except Exception:
                 self._disarm(channel, account_id=target)
                 raise Refused("target") from None
@@ -254,6 +315,8 @@ class DualChannelSubAccountSupervisor:
 
     def _disarm(self, channel: str, *, account_id: str | None) -> None:
         check(channel in PORTS, "account")
+        if channel in self.workers.executing:
+            self.workers.stop(channel)
         self._forget_probe(channel)
         self.targets.pop(channel, None)
         self.armed_channels[channel] = False
@@ -323,10 +386,12 @@ class DualChannelSubAccountSupervisor:
         if self.live_grant_deadline is not None and time.monotonic() >= self.live_grant_deadline:
             bound = self.targets.get("live")
             self._disarm("live", account_id=bound[0] if bound else None)
+            self.workers.failures["live"] = "expired"
         for ch, expires in tuple(self.permits.items()):
             if time.monotonic() >= expires:
                 self._forget_probe(ch)
         if not self.versions:
+            self.workers.watch()
             return
         try:
             dual = load_dual_channels(self.root, read=False)
@@ -337,6 +402,7 @@ class DualChannelSubAccountSupervisor:
         for ch, version in tuple(self.versions.items()):
             if ch not in dual or dual[ch].secret_version != version:
                 self.disarm_channel(ch)
+                self.workers.failures[ch] = "changed"
                 continue
             probe = self.probe_targets.get(ch)
             try:
@@ -344,14 +410,25 @@ class DualChannelSubAccountSupervisor:
                     valid = probe[1] == self._target(ch, probe[0])
                 else:
                     valid = ch not in self.targets or self._verify_target(ch)
+                if ch in self.pins:
+                    selected = probe or self.targets[ch]
+                    valid = valid and self.pins[ch] == self.workers.pin(ch, selected[0])
+                    if not probe:
+                        valid = valid and self.workers.running(ch)
             except (OSError, ValueError, sqlite3.Error):
                 valid = False
             if not valid:
+                self.workers.failures[ch] = (
+                    "worker_exit"
+                    if ch in self.workers.executing and not self.workers.running(ch)
+                    else "changed"
+                )
                 if probe:
                     # A stale read-only probe has no execution authority to revoke.
                     self._forget_probe(ch)
                 else:
                     self._disarm(ch, account_id=self.targets[ch][0])
+        self.workers.watch()
 
     def summary(self) -> dict[str, Any]:
         self.poll()
@@ -385,14 +462,17 @@ class DualChannelSubAccountSupervisor:
                                 id=sub,
                                 plan=plan,
                                 version=version,
+                                digest=digest,
+                                bindingRevision=revision,
                                 capital=capital,
                                 risk=risk,
                                 mode=mode,
                                 enabled=bool(active),
                                 switch=switch,
                             )
-                            for sub, plan, version, capital, risk, mode, active, switch in db.execute(
-                                """SELECT s.sub_account_id,b.strategy_id,b.strategy_version,s.allocated_capital,
+                            for sub, plan, version, digest, revision, capital, risk, mode, active, switch in db.execute(
+                                """SELECT s.sub_account_id,b.strategy_id,b.strategy_version,b.strategy_digest,
+                                   b.binding_revision,s.allocated_capital,
                                    s.risk_profile_id,b.execution_mode,s.execution_enabled,b.switch_state
                                    FROM virtual_sub_accounts s LEFT JOIN subaccount_strategy_bindings b
                                    USING(account_id,sub_account_id) WHERE s.account_id=? ORDER BY s.sub_account_id""",
@@ -402,6 +482,7 @@ class DualChannelSubAccountSupervisor:
                         entities.append(dict(id=alias, enabled=bool(enabled), children=children))
             result[ch] = {
                 "entities": entities,
+                "worker": self.workers.status(ch),
                 "probeTargetAccountId": self.probe_targets[ch][0]
                 if ch in self.probe_targets
                 else None,

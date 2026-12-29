@@ -19,6 +19,7 @@
       "directory": "${release}/finance", "command": ["${release}/bin/finance-api"],
       "market_radar_volume": "${data}/market-radar",
       "accounts_volume": "${data}/private-accounts",
+      "subaccounts_volume": "${data}/private-subaccounts",
       "volumes": {
         "${data}/private-strategies": "rw",
         "${data}/finance-state/backtests": "rw",
@@ -171,6 +172,7 @@
     },
     {
       "name": "host-setup", "systemd": true, "role": "auxiliary", "after": ["web"],
+      "subaccounts_volume": "${data}/private-subaccounts",
       "availability": "host-setup", "availability_artifact": "${release}/fertile/scripts/host_setup.py",
       "command": ["/usr/bin/python3", "-I", "-B", "${release}/fertile/scripts/host_setup.py", "serve"],
       "requires_files": ["${release}/fertile/scripts/host_setup.py", "${root}/secrets/web.env"],

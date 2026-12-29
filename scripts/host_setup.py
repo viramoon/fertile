@@ -318,6 +318,17 @@ class Console:
                     target=args.get("target", ""),
                 )
             }
+        elif action == "ibkr-channel" and "routes" in args:
+            # Same sensitive holder RPC as the channel credentials. Local maintenance
+            # sessions re-enter the admin token here, as on arm-channel-orders.
+            if not session.startswith("web:"):
+                key = args.pop("key", None)
+                check(isinstance(key, str), "auth")
+                with self.auth_lock:
+                    self.verify_key(digest(key), time.monotonic())
+            fields(args, "channel", "routes")
+            s.subaccounts.configure_routes(args["channel"], args["routes"])
+            self.channel_probes.pop(args["channel"], None)
         elif action == "ibkr-channel":
             fields(args, "channel", "value")
             ch = args["channel"]
@@ -408,6 +419,7 @@ class Console:
                 if action == "preview":
                     fields(args, "name", "password")
                 else:
+                    check(not any(s.subaccounts.armed_channels.values()), "busy")
                     fields(args, "name", "password", "ticket")
                 name = args["name"]
                 values, checksum = self.drive.preview(name, args["password"])
@@ -455,6 +467,7 @@ class Console:
         if self.production and not shutdown:
             self.production.request_shutdown()
         try:
+            self.strategy.subaccounts.workers.close()
             self.strategy.stop(shutdown=shutdown)
             self.gateway.stop()
         finally:
@@ -539,7 +552,8 @@ class Handler(BaseHTTPRequestHandler):
         check(type(action) is str)
         session = app.authenticate(action, token)
         if action == "login":
-            return {"session": session, "status": app.status(session)}
+            # Status also supervises children. Serialize first login with monitor and grants.
+            return {"session": session, **app.dispatch("status", {}, "", session)}
         if action == "logout":
             return {}
         return app.dispatch(action, body["args"], body["revision"], token)

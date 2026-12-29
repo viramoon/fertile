@@ -219,6 +219,14 @@ def service_volumes(row, settings):
         if row["name"] != "finance-api" or accounts != "${data}/private-accounts":
             raise ValueError("invalid accounts volume")
         volumes[accounts] = "ro"
+    ledger = row.get("subaccounts_volume")
+    if ledger and settings.get("FERTILE_ENABLE_ACCOUNTS") == "1":
+        if (
+            row["name"] not in {"finance-api", "host-setup"}
+            or ledger != "${data}/private-subaccounts"
+        ):
+            raise ValueError("invalid subaccounts volume")
+        volumes[ledger] = "rw"
     return volumes
 
 
