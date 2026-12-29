@@ -40,4 +40,6 @@ bash scripts/observe_candidate.sh "$RUNNER_TEMP/output/candidate" "$RUNNER_TEMP/
 
 [系统验收](../tests/production-host.sh)在 Debian 12 和 Ubuntu 24.04 的独立离线访客上调用[访问测试](../tests/production_access.py)。首次安装核对仅本机访问，再用现有 HTTPS 代理检查不受信证书会触发回退、受信后能同站登录并保存和回读合成存储预算。重复安装和同版升级应保留入口。随后通过专用 Caddy 服务为隔离域名自动签发证书，重启访客后再次登录回读并切回仅本机。全程核对游客拒绝访问管理页、会话与 CSRF 校验、退出撤权、内部端口仅监听环回地址，以及切换入口时采集进程不变且水位继续前进。
 
-访客使用发行版的 Caddy 二进制、仅在访客内信任的 CA 和回环地址上的 `.internal` 域名。测试覆盖真实 TLS 连接与系统服务，不验证公网 DNS、外部防火墙或公共 CA 的 ACME 签发和续期。真实域名启用前仍须由持有者按[安装手册](../deploy/installation.md#选择生产机访问方式)验证。
+离线访客使用发行版提供的 Caddy。Debian 12 和 Ubuntu 24.04 的 Caddy 2.6.2 会为 `.internal` 尝试公网签发。测试用 `seed.local` 初始化仅在访客内信任的根证书，再让受管服务为 `managed.local` 自动签发证书。已有代理 `relay.internal` 使用显式提供的测试证书。两个入口都只在隔离访客的回环接口上解析。
+
+测试覆盖真实 TLS 连接与系统服务，不验证公网 DNS、外部防火墙或公共 CA 的 ACME 签发和续期。真实域名启用前仍须由持有者按[安装手册](../deploy/installation.md#选择生产机访问方式)验证。

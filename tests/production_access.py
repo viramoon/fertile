@@ -12,7 +12,10 @@ import sys
 import time
 from urllib.parse import urlsplit
 
-MANAGED = "managed.internal"
+# Caddy 2.6.2 in both guests treats .internal as a public ACME name.
+# Only the managed names rely on automatic issuance from the guest's local CA.
+SEED = "seed.local"
+MANAGED = "managed.local"
 RELAY = "https://relay.internal:8443"
 SESSION = "/api/v1/admin/session"
 PAGE = "/manage/production/"
@@ -213,7 +216,7 @@ https://relay.internal:8443 {
 
 def auto_gateway(root):
     # Pre-stage the distro binary while offline. Use the actual installed systemd
-    # unit and its persistent Caddy CA, then request a new .internal domain.
+    # unit and its persistent Caddy CA, then request a second local name.
     run("fertile", "access", "--dry-run", "--domain", MANAGED)
     origin(root, "")
     launcher = Path("/usr/local/bin/fertile").read_text().splitlines()[-1]
@@ -227,7 +230,7 @@ def auto_gateway(root):
 
     shutil.copy("package/usr/bin/caddy", access.BINARY)
     access.prepare()
-    access.publish(access.site("seed.internal", 8090))
+    access.publish(access.site(SEED, 8090))
     roots = []
     for _ in range(60):
         roots = list(
