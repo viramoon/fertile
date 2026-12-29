@@ -154,14 +154,21 @@ class FinanceReleaseArtifacts(unittest.TestCase):
             entry = scripts / "host_setup.py"
             entry.touch()
 
-            def missing(name):
+            def manifest_error():
                 result = subprocess.run(
                     [sys.executable, manifest, "verify", release, "ref", "finance", "web", "frontend"],
                     capture_output=True, text=True, check=False,
                 )
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("missing host console", result.stderr)
-                self.assertIn(": " + name, result.stderr)
+                return result.stderr
+
+            def missing(name):
+                error = manifest_error()
+                self.assertIn("missing host console", error)
+                self.assertIn(": " + name, error)
+
+            def host_complete():
+                self.assertIn("missing deployment executable: bin/finance-api", manifest_error())
 
             missing("host_drive.py")
             entry.write_bytes(manifest.with_name("host_setup.py").read_bytes())
@@ -193,12 +200,9 @@ class FinanceReleaseArtifacts(unittest.TestCase):
             runtime = release / "finance/python/fertile_finance/runtime"
             runtime.mkdir(parents=True)
             (runtime / "live_execution.py").touch()
+
             # Both original commands are a complete legacy pair.
-            result = subprocess.run(
-                [sys.executable, manifest, "verify", release, "ref", "finance", "web", "frontend"],
-                capture_output=True, text=True, check=False,
-            )
-            self.assertIn("bin/finance-api", result.stderr)
+            host_complete()
             (commands / "finance-execute").write_text("--subaccounts")
             missing("finance-execute-live")
             (commands / "finance-execute-live").write_text("--subaccounts")
@@ -206,6 +210,28 @@ class FinanceReleaseArtifacts(unittest.TestCase):
                          "account_signals.py", "account_strategies.py"):
                 missing(name)
                 (runtime / name).touch()
+            host_complete()
+            (runtime / "accounts").mkdir()
+            reports = runtime / "ibkr_reports.py"
+            for name, statement in (
+                ("accounts/ibkr.py", "from ..ibkr_reports import identity"),
+                ("paper_gateway.py", "from .ibkr_reports import Reports"),
+                ("account_gateway.py", "from .ibkr_reports import milliseconds"),
+            ):
+                consumer = runtime / name
+                consumer.write_text(statement + "\n")
+                missing(reports.name)
+                consumer.write_text("")
+            host_complete()
+            (runtime / "account_gateway.py").write_text("from .ibkr_reports import milliseconds\n")
+            reports.touch()
+            missing(reports.name)
+            reports.unlink()
+            reports.symlink_to(runtime / "account_gateway.py")
+            missing(reports.name)
+            reports.unlink()
+            reports.write_text("def milliseconds(raw): return 0\n")
+            host_complete()
 
     def test_optional_finance_binaries_come_from_selected_cargo_targets(self):
         manifest = Path(__file__).resolve().parents[1] / "scripts/release-manifest.py"

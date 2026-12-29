@@ -188,6 +188,19 @@ def main():
         runtime = root / "finance/python/fertile_finance/runtime"
         if not (runtime / "live_execution.py").is_file():
             raise ValueError("missing dedicated execution module")
+        # Check the packaged imports, not the controller's Finance revision.
+        # Older gateways handled their own reports and remain valid on rollback.
+        consumers = (
+            runtime / name
+            for name in ("accounts/ibkr.py", "paper_gateway.py", "account_gateway.py")
+        )
+        if any(
+            not path.is_symlink() and path.is_file() and b"ibkr_reports" in path.read_bytes()
+            for path in consumers
+        ):
+            reports = runtime / "ibkr_reports.py"
+            if reports.is_symlink() or not reports.is_file() or not reports.stat().st_size:
+                raise ValueError("missing host console account component: ibkr_reports.py")
         # The older pair of commands remains valid on rollback. A partial
         # account-mode update cannot be mistaken for a complete deployment.
         commands = ("finance-execute", "finance-execute-live")
