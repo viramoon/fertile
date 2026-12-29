@@ -31,7 +31,7 @@ LAB="$FERTILE_ROOT/current/fertile/scripts/strategy-lab-python"
 
 小规模开发优先在本机执行。超过资源预算时先评估缩小范围，再确认跨机与托管许可。需要实际托管时走下一节。授权本机代跑用[模拟流程](hosted-neural.md)，与托管回执明确分开。不要用模拟结果申请真实交易。
 
-联测用 `"$FERTILE_ROOT/current/runtime/venv/bin/python" -I -B tests/research_unified.py --release "$FERTILE_ROOT/current"`。当前检出和已安装的 Finance 版本须匹配，使用临时合成数据。检查发布版的导入、一次试算、按摘要重试、管理员读回与默认禁用信号。
+联测用 `"$FERTILE_ROOT/current/runtime/venv/bin/python" -I -B tests/research_unified.py --release "$FERTILE_ROOT/current"`。当前检出和已安装的 Finance 版本须匹配，使用临时合成数据。检查发布版的导入、一次试算、按摘要重试、管理员读回与默认禁用信号。配套版本还核对[基准展示许可与输入失效](research-operations.md#策略净值可读买入持有基准缺失)。只给合成正例的主源授予展示许可，禁止为通过验收修改真实数据的许可。
 
 ## 目录与开发试验
 

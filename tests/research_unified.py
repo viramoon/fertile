@@ -2,6 +2,8 @@
 
 import argparse
 from decimal import Decimal
+from hashlib import sha256
+from inspect import signature
 import json
 import os
 from pathlib import Path
@@ -21,7 +23,25 @@ REVIEW = dict(
 )
 
 
-def exercise_open(work, invoke):
+def verify_restricted(shown, original):
+    """Only the read copy loses the benchmark. All strategy points and references survive."""
+
+    def without_benchmark(value):
+        if isinstance(value, list):
+            return [without_benchmark(item) for item in value]
+        if isinstance(value, dict):
+            return {k: without_benchmark(v) for k, v in value.items() if k != "benchmark_return"}
+        return value
+
+    expected = without_benchmark(original)
+    assert expected != original
+    text = json.dumps(
+        expected, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    )
+    assert shown == {**expected, "projection_digest": sha256((text + "\n").encode()).hexdigest()}
+
+
+def exercise_open(work, invoke, *, restricted=False):
     """Verify the optional open research SDK through the same isolated release launcher."""
     from fertile_finance.runtime.unified import (
         Evaluation, Workspace, exhibit, expression, indicator, strategy,
@@ -29,6 +49,7 @@ def exercise_open(work, invoke):
     from fertile_finance.runtime.unified.cleaning import publish_cleaning
     from unified_fixture import catalog, idea, seed
 
+    supports_display = "display_allowed" in signature(seed).parameters
     research, host = work / "custom", work / "reader"
     for path in research, host:
         path.mkdir(mode=0o700)
@@ -37,7 +58,12 @@ def exercise_open(work, invoke):
     data = {}
     for label in ("asset", "peer"):
         domain, symbol = "synthetic/" + label, label.upper()
-        manifest = seed(research, domain=domain, instrument=symbol, n=1532).dev_manifest
+        options = {}
+        if supports_display and not restricted and label == "asset":
+            options["display_allowed"] = True
+        manifest = seed(research, domain=domain, instrument=symbol, n=1532, **options).dev_manifest
+        if supports_display:
+            assert manifest.envelope.license.display_allowed is bool(options)
         publish_cleaning(
             ws.transport, manifest, input_rows=sum(p.row_count for p in manifest.partitions),
             excluded={}, checks=["synthetic daily grid"], input_sha256="a" * 64,
@@ -90,9 +116,15 @@ def exercise_open(work, invoke):
     study, = summary["studies"]
     assert study["object_ref"]["kind"] == "study_run"
     item, = study["rounds"]
+    original = json.loads((inbox / (out["sha256"] + ".json")).read_bytes())["round"]
+    if restricted:
+        verify_restricted(item, original)
+    else:
+        assert item == original
     assert item["plan_digests"] == ["a" * 64] and item["transfer_requests"] == ["b" * 64]
     assert [len(x["rows"]) for x in item["exhibits"][:2]] == [21, 120]
     assert len(item["trials"]) == 3 + len(holds)
+    enhancement = None
     for i, trial in enumerate(item["trials"]):
         full = result.series["equity_curves"][i]
         assert len(full) > 1500
@@ -104,23 +136,63 @@ def exercise_open(work, invoke):
                 research / "study-outbox" / approved["name"], inbox / (approved["sha256"] + ".json")
             )
             assert reader.receive_curve(approved["sha256"]) == trial["curve_digest"]
-            detail = invoke(host, "study-curve", web=True, body=dict(
+            request = dict(
                 study=study["id"], number=item["number"], digest=item["digest"], trial=i,
-            ))
+            )
+            detail = invoke(host, "study-curve", web=True, body=request)
+            enhancement = request, detail
+            payload = json.loads((inbox / (approved["sha256"] + ".json")).read_bytes())
+            if restricted:
+                verify_restricted(detail, payload)
+            else:
+                assert detail == payload
             assert detail["schema"] == "strategy-curve.v1"
             assert detail["curve_digest"] == trial["curve_digest"]
             assert detail["original_points"] == len(full)
             curve = detail["curve"]
         assert len(curve) == 1500
-        assert curve[0] == full[0] and curve[-1] == full[-1]
-        assert curve[0]["benchmark_return"] == "0"
+        if restricted:
+            assert all("benchmark_return" not in point for point in curve)
+        else:
+            assert curve[0] == full[0] and curve[-1] == full[-1]
+            assert curve[0]["benchmark_return"] == "0"
+            assert all("benchmark_return" in point for point in curve)
         assert trial["result"]["validation_start"] in {p["date"] for p in curve}
         if i >= 2:
             hold = (3, *holds)[i - 2]
             assert trial["horizon_days"] == 7 and trial["holding_bars"] == hold
             assert trial["funnel"]["funded"] == trial["funnel"]["periods"] // hold
     assert not (host / "binding.json").exists()
-    print("Installed release passed two-source study, private appendices and 1500-point readback")
+    if supports_display and not restricted:
+        from fertile_finance.runtime.unified.data import INDEX
+
+        # Withdraw only the synthetic reader's local index. Both approved inputs stay intact.
+        assert enhancement is not None
+        request, detail = enhancement
+        feedback = invoke(host, "feedback", web=True)
+        index = host / "dev" / INDEX
+        removed = index.rename(work / "withdrawn-index")
+        try:
+            archived = invoke(host, "studies", web=True)["studies"][0]
+            assert archived["object_ref"] == study["object_ref"]
+            verify_restricted(archived["rounds"][0], original)
+            assert invoke(host, "feedback", web=True) == feedback
+            try:
+                invoke(host, "study-curve", web=True, body=request)
+            except subprocess.CalledProcessError as error:
+                assert error.returncode == 2
+                assert json.loads(error.output) == {"error": "invalid_request"}
+            else:
+                raise AssertionError("enhanced curve survived loss of its verified source")
+        finally:
+            removed.rename(index)
+        assert invoke(host, "studies", web=True) == summary
+        assert invoke(host, "study-curve", web=True, body=request) == detail
+        print("Installed release preserved archived reviews and blocked curves after loss of inputs")
+    print(
+        "Installed release passed two-source study, private appendices and 1500-point readback",
+        "without benchmark" if restricted else "with benchmark",
+    )
 
 
 def exercise(release, fixtures, work):
@@ -187,6 +259,10 @@ def exercise(release, fixtures, work):
     print("Installed release passed private development import, study, delivery, and Web readback")
     if hasattr(Evaluation, "holding_bars"):
         exercise_open(work, invoke)
+        if "display_allowed" in signature(seed).parameters:
+            private = work / "no-display"
+            private.mkdir(mode=0o700)
+            exercise_open(private, invoke, restricted=True)
 
 
 if __name__ == "__main__":

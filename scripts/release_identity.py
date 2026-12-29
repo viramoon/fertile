@@ -109,13 +109,50 @@ RESEARCH_VIEW_MODULES = (
     "runtime/research/study_observations.py",
     "runtime/research/study_reviews.py",
 )
+# The isolated CLI and the Web reader share the original ledger, data grants,
+# bindings and reading projections. Check their imports without loading the SDK.
 LAB_VIEW_MODULES = (
+    "domain/__init__.py",
+    "domain/discrete_search.py",
+    "domain/forecast_evaluation.py",
+    "domain/hosted_neural.py",
+    "domain/hosted_neural_kernel.py",
+    "domain/indicators.py",
+    "domain/minute_strategy.py",
+    "domain/research_diagnostics.py",
+    "domain/research_execution.py",
+    "domain/research_expression.py",
+    "domain/research_targets.py",
+    "domain/strategy_evaluation.py",
+    "domain/strategy_lab.py",
+    "domain/volume_anchor_panel.py",
+    "runtime/__init__.py",
+    "runtime/lab_files.py",
     "runtime/strategy_lab.py",
+    "runtime/strategy_library.py",
+    "runtime/unified/__init__.py",
+    "runtime/unified/__main__.py",
+    "runtime/unified/bindings.py",
+    "runtime/unified/blobs.py",
+    "runtime/unified/cleaning.py",
     "runtime/unified/curves.py",
+    "runtime/unified/data.py",
+    "runtime/unified/evidence.py",
     "runtime/unified/exchange.py",
+    "runtime/unified/factor_search.py",
+    "runtime/unified/feedback.py",
+    "runtime/unified/forms.py",
+    "runtime/unified/ideas.py",
+    "runtime/unified/ledger.py",
+    "runtime/unified/model_evidence.py",
+    "runtime/unified/models.py",
+    "runtime/unified/predictions.py",
     "runtime/unified/presentation.py",
+    "runtime/unified/recipes.py",
     "runtime/unified/replay.py",
+    "runtime/unified/requests.py",
     "runtime/unified/search.py",
+    "runtime/unified/workspace.py",
 )
 RESEARCH_WHEELS = frozenset(
     {"apsw", "exchange-calendars", "pyarrow", "scipy", "statsmodels", "tzdata"}
@@ -153,7 +190,11 @@ def verify_research_tools(root, *, checkout=None):
         or os.path.lexists(package / "research/dispatch_views.py")
     ):
         inventory += RESEARCH_VIEW_MODULES
-    if uses("strategy_lab.py", b"study-curve") or os.path.lexists(package / "unified/curves.py"):
+    if (
+        uses("strategy_lab.py", b"study-curve")
+        or os.path.lexists(package / "unified/curves.py")
+        or uses("unified/ledger.py", b"reading_projection")
+    ):
         inventory += LAB_VIEW_MODULES
     modules = (f"finance/python/fertile_finance/{name}" for name in inventory)
     for name in (*RESEARCH_TOOLS.values(), *modules):

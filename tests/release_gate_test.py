@@ -572,6 +572,12 @@ class Transport(unittest.TestCase):
         # A new reader cannot silently fall back to an earlier deployment
         # when a complete set of optional files was lost during packaging.
         package = Path("finance/python/fertile_finance")
+        ledger = release / package / "runtime/unified/ledger.py"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text("reading_projection")
+        with self.assertRaisesRegex(ValueError, "missing research component"):
+            identity.verify_research_tools(release)
+        ledger.unlink()
         for entry, marker, extras in (
             ("runtime/strategy_lab.py", "study-curve", identity.LAB_VIEW_MODULES),
             ("runtime/research/colab_dispatcher.py", "dispatch_views", identity.RESEARCH_VIEW_MODULES),
