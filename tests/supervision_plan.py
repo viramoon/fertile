@@ -290,6 +290,38 @@ class RuntimePlan(unittest.TestCase):
             str(state / "collector"): "rw",
         })
 
+    def test_research_views_follow_selected_finance_release_and_never_reach_web(self):
+        current, previous = self.releases()
+        reader = current / "finance/python/fertile_finance/runtime/research/plan_views.py"
+        reader.parent.mkdir(parents=True)
+        reader.touch()
+        path = str(self.root / "run/research-dispatcher/views")
+        key = "FINANCE_RESEARCH_VIEWS_ROOT"
+        (self.root / "secrets").mkdir()
+        shared = self.root / "secrets/web-database.env"
+        shared.write_text(f"{key}=/other\n")
+        shared.chmod(0o600)
+        with (patch.dict(os.environ, {"PATH": os.defpath, "FERTILE_MARKET_SOURCE": "replay",
+                                      key: "/ambient"}, clear=True),
+              patch.object(ctl.shutil, "which", return_value="/bin/true")):
+            services = ctl.build_plan()["services"]
+            for name, service in services.items():
+                with self.subTest(name=name):
+                    if name == "finance-api":
+                        self.assertEqual(ctl.local_environment(service)[key], path)
+                        self.assertEqual(service["volumes"][path], "ro")
+                        self.assertNotIn(str(self.root / "data/research-dispatcher"), service["volumes"])
+                    else:
+                        self.assertNotIn(path, service["volumes"])
+                        self.assertNotIn(key, service["env"])
+                        if name == "web":
+                            self.assertNotIn(key, ctl.local_environment(service))
+            self.assertEqual(services["finance-research-dispatcher"]["skip"], "disabled")
+            service_releases.select(self.root, current, "finance-api", previous)
+            prior = ctl.build_plan()["services"]["finance-api"]
+            self.assertNotIn(key, prior["env"])
+            self.assertNotIn(path, prior["volumes"])
+
     def test_radar_is_private_opt_in_and_has_exactly_one_owner_during_handoff(self):
         self.releases()
         data = self.root / "fixture-data"

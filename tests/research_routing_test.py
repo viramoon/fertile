@@ -529,6 +529,59 @@ class Routing(unittest.TestCase):
         self.assertEqual(self.owner.balance(now=api.clock()).held_micro_cu, 0)
         dis.dispatch_plan.assert_not_called()
 
+    def test_optional_views_are_scoped_and_failure_does_not_repeat_admission(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        root = self.f.root
+        plans = Mock()
+        target = root / "run/research-dispatcher/views"
+        self.assertEqual(dispatcher.projection_options(lambda: None, root), {})
+        self.assertFalse(target.exists())
+        with self.assertRaises(dispatcher.DispatcherIsolationError):
+            dispatcher.validate_environment({"FINANCE_RESEARCH_VIEWS_ROOT": str(target)})
+        module = "fertile_finance.runtime.research.plan_views"
+        with patch.dict(sys.modules, {module: plans}):
+            options = dispatcher.projection_options(lambda *, projection_root=None: None, root)
+            self.assertEqual(options, {"projection_root": target})
+            self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+            now = api.clock()
+            plan = replace(build_synthetic_v4_pair("factor_mining")[0], execution_venue="hosted_colab")
+            self.owner.publish(routing.managed(plan), "2", plan.expires_at, now=now)
+            inbox = Mock()
+            inbox.list_files.return_value = [f"plans/{plan.key}.json"]
+            inbox.get_bytes.return_value = plan.canonical_bytes()
+            held = routing.HeldPlan(plan.key, "program_required")
+            dis = SimpleNamespace(research_in=inbox, dispatch_plan=Mock(), **options)
+            error = StringIO()
+            plans.publish_held_plan.side_effect = OSError("private provider diagnostic")
+            with redirect_stderr(error):
+                outcomes = dispatcher._poll_plans(dis, root=root, now_ts=now, offline=False)
+            self.assertEqual(outcomes, ([held], 0))
+            plans.publish_held_plan.assert_called_once_with(target, plan, reason=held.status, now_ts=now)
+            self.assertNotIn("private provider", error.getvalue())
+            inbox.get_bytes.assert_called_once()
+            dis.dispatch_plan.assert_not_called()
+            self.assertEqual(self.owner.balance(now=now).held_micro_cu, 0)
+
+            pause = root / "data/research-dispatcher/paused"
+            pause.touch()
+            status = {"last_orphan_reap_at": now}
+            dispatcher.publish_view(dis, root, now, capacity=status)
+            plans.publish_dispatcher_capacity.assert_called_once_with(
+                target, status, accepting=False, now_ts=now
+            )
+            dispatcher.publish_view(dis, root, now, held=(plan, held))
+            plans.publish_held_plan.assert_called_once()
+            pause.unlink()
+            dis.projection_root = root / "data/research"
+            dispatcher.publish_view(dis, root, now, capacity=status)
+            plans.publish_dispatcher_capacity.assert_called_once()
+            target.rmdir()
+            target.symlink_to(root / "data")
+            with redirect_stderr(error):
+                self.assertEqual(dispatcher.projection_options(lambda projection_root: None, root), {})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,29 @@ import yaml
 
 
 class Render(unittest.TestCase):
+    def test_only_paired_finance_reads_dispatcher_views(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            release = units.release_path(root, "a" * 40)
+            target = release / "finance/python/fertile_finance/runtime/research/plan_views.py"
+            target.parent.mkdir(parents=True)
+            views = root / "run/research-dispatcher/views"
+            def render():
+                return units.render(root, release.name, "trader", "trading",
+                                    include_optional=True, settings={}, mounts=set())
+            self.assertNotIn(str(views), render()["fertile-finance-api.service"])
+            target.touch()
+            new = render()
+            units.validate_units(new)
+            api = new["fertile-finance-api.service"]
+            self.assertIn(units.quote(views), api)
+            self.assertIn("ReadOnlyPaths=" + units.quote(f"-{views.parent}"), api)
+            self.assertNotIn("ReadWritePaths=", api)
+            self.assertNotIn(str(root / "data/research-dispatcher"), api)
+            for name, content in new.items():
+                if name != "fertile-finance-api.service":
+                    self.assertNotIn(str(views), content, name)
+
     def test_target_orders_shutdown_after_every_generated_member(self):
         rendered = units.render(Path("/srv/fertile"), "a" * 40, "trader", "trading",
                                 include_optional=True, settings={}, mounts=set())

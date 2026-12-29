@@ -33,6 +33,23 @@ LAB="$FERTILE_ROOT/current/fertile/scripts/strategy-lab-python"
 
 联测用 `"$FERTILE_ROOT/current/runtime/venv/bin/python" -I -B tests/research_unified.py --release "$FERTILE_ROOT/current"`。当前检出和已安装的 Finance 版本须匹配，使用临时合成数据。检查发布版的导入、一次试算、按摘要重试、管理员读回与默认禁用信号。
 
+## 目录与开发试验
+
+使用前对照本机工作流锁、Finance 包和接收端版本。以下扩展需要配套的 [Agent 目录工具](https://github.com/viramoon/agent/blob/main/docs/strategy-drive.md)、[Finance SDK](https://github.com/viramoon/finance/blob/main/docs/unified-research.md) 与[持有者研究视图](configuration.md#持有者研究视图)。未升级时保留原有操作，旧版读者继续使用兼容投影。总仓普通改动不会更新安装或发布指针。
+
+| 在哪里查 | 能确认什么 | 不能据此推断什么 |
+| --- | --- | --- |
+| 获准的原始文档、表格与历史附件 | 来源、修订、原文和授权范围。保留原件，另行验证摘要 | 已清洗行情、可用特征、策略绩效 |
+| Agent 的 `registry/catalog/strategy-lab.v2.json` | 按需列举、读取定义和邻接关系。固定索引摘要和活动版本，多版本分别登记 | 索引不能代替原件。只有明确缺少 v2 且未要求 v2 时才可读同目录 v1，损坏或无权必须停下 |
+| 本机 `catalog.json` | 已核准活动对象的兼容投影。版本切换后复核本机绑定 | 研究附表、模型权重、控制开关与执行权不会随投影导入 |
+| 开发区 `ws.datasets()` 与 `ws.audit` | 按域、版本、摘要、标的、频率、清洗凭据与决策时钟复核切片 | 缺口、留出和未授权来源不能用目录条目补齐 |
+
+1. 在开发机为每个输入单独调用 `ws.source`，限制日期。先用 `ws.estimate_mirror` 核对传输量和扫描量，再按预算调用 `ws.mirror(..., require_cleaning=True)`。将多源版本和可见时刻固定在同一轮。只用决策当时可见的数据，不前移实收时间。
+2. 用 `Idea` 声明主次源和假设，`indicator` 或 `expression` 组合因子，纯 Python `Step` 仅本机使用。`Evaluation.horizons` 可选 2、7、13、37 等观察期限，`holding_bars` 单独定义持仓长度，可逐策略覆盖。若安装版本支持 `Search`，先固定方法、种子、目标与预算，只用训练段选参数，单独报告验证期、成本和反例。
+3. 第 21 行可以保留。121 行附表的阅读预览最多 120 行、10 列，完整结果在私有工作区重新打开 `ws.study(id).result()`，用 `result.appendix(0, offset=120, limit=1)` 查第 121 行。核对 `metrics["presentation"]` 中的裁剪、遗漏和失败。预览范围与曲线点数分别核对。
+4. 复盘后按 `export-round` 的交接摘要审核，接收端把该对象放入 `study-inbox/<摘要>.json`，用 `receive-round --approved-sha256` 独立复验。`plan_digests` 和 `transfer_requests` 只关联已有计算和补数。多策略超出单页预算时，可对含 `curve_digest` 的试验单独用 `ws.export_curve(id, number, trial)` 导出，经独立批准后在目标机用 `ws.receive_curve(sha256)` 核验。`trial` 从零计。未收到该项时只能读该轮已批准的摘要。
+5. 保留方案后，兼容的单源日线策略沿用 `include-recipe` 与绑定审批。多源或自定义持仓的声明式候选使用 `research-replay.v1`，经批准将固定输入及 `compiled/<摘要>.json` 交给另一私有工作区，用 `ws.replay_candidate` 独立复算。目录 `include-replay` 仅登记研究引用。不可将回调、复算文件或计算状态直接转为活动策略。
+
 ## 按需补采与恢复
 
 研究端在[已授权的独立通道](configuration.md#独立行情请求与反馈)内使用配套 [Agent 启动工具](https://github.com/viramoon/agent/blob/f222064b30ee6367807247cf5b46f2fcb357de17/workflows/research-ideas.md#缺数自动投递与恢复)。锁定本轮工作流和 Finance 版本后，用完整标的、连续交易日期范围和 `1d` 或 `1m` 声明需求。普通只读清单检查不会下发计划。
@@ -52,6 +69,8 @@ start_research --resume "$TICKET" --wait-seconds 120
 - `waiting` 时先做独立课题、检验设计或反例核查。活跃会话可并发运行 `research_demand.continue_study`，复验通过后才执行本机回调。进程退出后按原锁和原工作区用 `--pending` 刷新，按原编号续做。过期或明确受阻须说明影响，核对原因后才考虑 `--renew`。
 - `ready` 时按返回的 `source` 核对版本、许可、清洗摘要、逐交易日覆盖和时钟。分钟线或未赶上当时决策的日线仅可按 `observations_only` 做描述性核查。分钟线的下一开盘计数不适用。不要从网页、旧归档或留出区自行补数。越权、版本冲突和异常数据须停用并立即反馈。
 - 阻断时和每轮结束时按[反馈交接](https://github.com/viramoon/agent/blob/f222064b30ee6367807247cf5b46f2fcb357de17/workflows/research-journal.md#反馈交接)区分框架与数据。保留观察、影响、复现方法、临时办法和下一步。结题说明结论与反例。待核查不能算通过，已续做不能证明问题已修复。默认只写本机，允许交接后仅传摘要。持有者在「策略实验室 → 研究反馈」查看进度和问题，已关联的 SDK 反馈可跳到对应轮次。
+
+已安装 `Demand` 的 SDK 还可在 `Idea.data` 中显式声明待补来源，并向 `ws.test` 传入本机的 `requests`。未就绪时保留每一来源的票号，重开同一工作区与三个原通道后按票号恢复。普通缺失的域名不会触发补采。`observations_only` 仅用于事后关联或描述，不能推断当时能成交。等待同步时先核对回执和开发对象是否都到达，勿换票重投。
 
 ## 研究任务入口
 
@@ -299,8 +318,8 @@ sequenceDiagram
 1. 生产机按[独立许可](configuration.md#研究快照和生产机调度器)从本机账本向分开的 Drive 根发布研究快照。以 `first_available_ts_ns` 划分开发和留出数据。未改变的输入不生成新版本，修订生成新清单并保留旧引用。分别核对采集、远端归档、快照水位。关闭账户不影响这些作业。
 2. 本地研究工作区用 `python3 -I -B scripts/research.py --workspace "$WORKSPACE" --role read_only catalog --category bars` 探查，接着用 `coverage`、`resolve`、`sample`、`factors`、`lineage`、`capacity` 查询。通过 `template`、`estimate` 和 `validate` 复核输入、预算和计划到期时间。
 3. 用 `python3 -I -B scripts/research.py --workspace "$WORKSPACE" --role controller submit --mode publish --plan-file "$PLAN"` 登记后，将返回的完整计划摘要赋给 `DIGEST`。用 `python3 -I -B scripts/research.py --workspace "$WORKSPACE" --role read_only track --plan "$DIGEST"` 对照 `inbox/drafts/`、`catalog/object_catalog.v1.json` 和 `queue/plans_queue.v1.json`。本地 `pause`、`resume`、`cancel` 及 `results` 只反映工作区，另核对主机控制与 Drive 回执。
-4. 获准发布者须从 Drive 读回 `research-in/plans/<计划摘要>.json`，核对规范计划摘要、托管地点、获准的 `research-dev` 输入版本和首次可见时间，隔离留出集。[隔离调度器](configuration.md#研究快照和生产机调度器)先核对并回收归属本机的旧会话，再检查计划。锁定版的生产轮询仅做 `recovery_only` 检查与回收，新增会话为零。检查被跳过的计划与受阻计划。后者报告 `program_required` 或具体授权状态。
-5. 核验已有记录时，按完整摘要查 `research-out` 下的 `leases/`、`shards/` 与 `results/<计划摘要>/research-v4-result.v1.json`。逐项核实唯一认领、实际执行地点与输入、有效观测、独立复算、计量和会话释放。锁定版的 `verified_complete` 可能只覆盖远端元数据、主机计算或合成观测，不能据此确认远端实算。复用已核验结果时用 `reuse --upstream "$DIGEST" --next-task <任务类型>` 核对固定版本引用。Agent 另行决定采信与结题。
+4. 获准发布者须从 Drive 读回 `research-in/plans/<计划摘要>.json`，核对规范计划摘要、托管地点、获准的 `research-dev` 输入版本和首次可见时间，隔离留出集。[隔离调度器](configuration.md#研究快照和生产机调度器)先核对并回收归属本机的旧会话，再检查计划。旧版 `recovery_only` 只核对与回收。受管版本还须经过[主机准入](research-acceptance.md#v4-列计算准入与复核)，绑定受审程序并通过授权、预算、健康和租约检查。未绑定时查 `program_required`，停派后仍继续回收。
+5. 核验已有记录时，按完整摘要查 `research-out` 下的 `leases/`、`shards/` 与 `results/<计划摘要>/research-v4-result.v1.json`。逐项核实唯一认领、实际执行地点与输入、有效观测、独立复算、计量和会话释放。受管计算另查 `computations/<程序摘要>/reports/<计划摘要>.json`，`computation_verified` 仅表示对应程序的计算产物通过核验。计量结算、机器复算、人工审核与研究采信分别核对。历史版本的 `verified_complete` 可能只覆盖远端元数据、主机计算或合成观测，不能据此确认远端实算。复用已核验结果时用 `reuse --upstream "$DIGEST" --next-task <任务类型>` 核对固定版本引用。Agent 另行决定采信与结题。
 6. **隔离演练**仅验证替身覆盖的行为。在离线无账户环境运行 `python3 -B tests/e2e_closed_loop_acceptance.py`，以可控替身一次性验证阶段 B（快照隔离、篡改拒止、水位回执与旧库迁移回滚）、阶段 C（Agent CLI 检索抽样、24h 节点自检与策略授权撤销、Colab 并行分片、短租约仲裁与孤儿回收）、阶段 D（矩阵因子挖掘、神经网络前向反传、IC 相关性与组合复用）及阶段 E（双通道 Paper/Live 独立配置、多虚拟子账户同向合并与反向延迟、无跟踪号隔离、安全换策略及重启零自动委托）。
 
 ### 隔离副本迁移与回退

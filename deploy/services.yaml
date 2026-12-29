@@ -19,6 +19,7 @@
       "directory": "${release}/finance", "command": ["${release}/bin/finance-api"],
       "market_radar_volume": "${data}/market-radar",
       "accounts_volume": "${data}/private-accounts",
+      "research_views_volume": "${root}/run/research-dispatcher/views",
       "volumes": {
         "${data}/private-strategies": "rw",
         "${data}/finance-state/backtests": "rw",

@@ -98,6 +98,10 @@
 
 **先用内部工具验证想法。** 从 [Agent 的研究入口](https://github.com/viramoon/agent/blob/main/workflows/research-ideas.md)读问题、数据和判据，按[开发研究和交接](docs/research-workflow.md#开发研究和交接)核对安装版本。只在获准、已清洗验收的开发数据上计算。外部浏览只用于找思路。小规模计算、简单对照、冻结模型复核在本机完成。优先组合现成函数和训练工具，缺少的中间步骤才写纯函数。每轮分别记录实际遇到的框架和数据问题、反例和下一步。阻断未消除时不得保留为候选。
 
+**先区分资料、目录和输入。** 原件保留来源、修订和摘要。Agent 目录只索引获准的定义、关系和活动版本，开发区另用 Finance 清单和清洗凭据核验。见[目录与开发试验](docs/research-workflow.md#目录与开发试验)。开发机可在已安装能力内自定多源因子、预测期限、持有期与训练搜索。迟到样本只作事后观察。试验完整路径与附表保存在私有工作区，超出显示预算时查本机分页。每轮复盘后由操作者单独审核跨机交接。
+
+**持有者在同站复核。** 从策略实验室看获批轮次和反馈，按计划摘要到研究工作台对照调度、计算与独立审核。只读查询不能投递、调度或修改研究计划。未知、撤权或缺失证据保持缺省。研究专用复算与可绑定策略分开，查看、复盘和研究重放均不授予执行权限。入口和所需版本见[主机接线](docs/configuration.md#持有者研究视图)。
+
 **大规模托管计算只走 v4 的 Drive → Colab。** 总仓[研究快照与并行派单](docs/research-workflow.md#增量研究快照统一-agent-cli-与并行算力闭环)可用于定位入口，须按任务版本核实。旧文档将 `colab-task.v1` 称为“新任务”的段落已过时。该协议正在清理，不再为 ZIP、v1 清单或 `research-data` 数据池新增依赖。按具体协议名识别，v4 的授权和结果文件仍可有各自的 v1 版本号。
 
 1. **立项时**，外部 Agent 为新课题[锁定 agent 已合入的提交](https://github.com/viramoon/agent/blob/main/deploy/task-loading.md)，续做沿用原锁。按该提交的 `workflows/research-ideas.md`、`workflows/research-workflow.md` 和 `workflows/research-journal.md` 查重、预注册、清洗和复核。生产机不读取研究笔记。

@@ -71,6 +71,7 @@ CALENDAR_SETTINGS = {
     "WEB_OPENAI_OTHER_RESERVED_MICROUSD",
 }
 GUEST_DIRECTORY = "WEB_GUEST_BOARD_DIR"
+RESEARCH_VIEWS = "FINANCE_RESEARCH_VIEWS_ROOT"
 LAB_SETTINGS = {"WEB_STRATEGY_LAB_PYTHON", "FERTILE_LAB_ROOT"}
 WEB_ONLY_SETTINGS = {"WEB_RESEARCH_LIBRARY_FILE", *CALENDAR_SETTINGS, *LAB_SETTINGS}
 WEB_RUNTIME_SETTINGS = {
@@ -554,7 +555,13 @@ def local_environment(service):
                 )
         # The shared database file must not grant an optional Web capability
         # or forward its paths to the notifier.
-        env.update({key: value for key, value in settings.items() if key not in WEB_ONLY_SETTINGS})
+        env.update(
+            {
+                key: value
+                for key, value in settings.items()
+                if key not in WEB_ONLY_SETTINGS and key != RESEARCH_VIEWS
+            }
+        )
     # Publication scope belongs to this machine, never to a shared env file,
     # notifier, market feed selection or a credential imported from a backup.
     env.pop(GUEST_DIRECTORY, None)
@@ -906,7 +913,7 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         except GatewayError as error:
             ib_error = str(error)
     research_base = ROOT / "data/research"
-    from runtime_root import research_root, service_volumes
+    from runtime_root import RESEARCH_VIEWS_VOLUME, research_root, service_volumes
 
     research = research_root(ROOT, data, settings)
     web_db = settings.get("FERTILE_WEB_DATABASE", "web")
@@ -1262,7 +1269,11 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             or not 1 <= stop_seconds <= MAX_STOP_SECONDS
         ):
             raise ValueError(f"{name}: invalid service limits")
-        volumes = {expand(p): mode for p, mode in service_volumes(metadata, settings).items()}
+        paths = service_volumes(metadata, settings, release=service_release)
+        volumes = {expand(p): mode for p, mode in paths.items()}
+        env.pop(RESEARCH_VIEWS, None)
+        if name == "finance-api" and paths.get(RESEARCH_VIEWS_VOLUME) == "ro":
+            env[RESEARCH_VIEWS] = expand(RESEARCH_VIEWS_VOLUME)
         if any(
             not Path(path).is_absolute() or mode not in {"ro", "rw"}
             for path, mode in volumes.items()

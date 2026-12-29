@@ -16,7 +16,7 @@ finance API 和采集器分别在本机环回的 8081、8082 端口提供健康�
 
 | 进程 | 声明为可写的目录（未标根时相对于 `${data}`） | 只读数据目录 |
 | --- | --- | --- |
-| `finance-api` | `finance-state/backtests`、`private-strategies`、`${research}/research-v2`，启用[市场雷达](../docs/configuration.md#市场雷达)后管理 `market-radar` 下的雷达、分钟线与实收账本 | `catalog`、`finance-state/{bars,collector,decisions,factor-research,market-projection,market-wal}` 以及 `${research}`（私有收件箱除外） |
+| `finance-api` | `finance-state/backtests`、`private-strategies`、`${research}/research-v2`，启用[市场雷达](../docs/configuration.md#市场雷达)后管理 `market-radar` 下的雷达、分钟线与实收账本 | `catalog`、`finance-state/{bars,collector,decisions,factor-research,market-projection,market-wal}` 以及 `${research}`（私有收件箱除外）。支持[研究视图](../docs/configuration.md#持有者研究视图)的发行版另只读 `${root}/run/research-dispatcher/views` |
 | `finance-options` | [启用历史补录](../ops/option-history.md)后只写 `market-radar` 下的独立研究库、临时文件与锁 | 同目录下只读实收账本 |
 | `finance-collector` | `catalog`、`finance-state/collector` | |
 | `finance-backtest-worker` | `finance-state/backtests` | `${research}` |

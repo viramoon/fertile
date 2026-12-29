@@ -201,7 +201,11 @@ def option_generation(root):
     return hashlib.sha256("\x00".join(parts).encode()).hexdigest()
 
 
-def service_volumes(row, settings):
+RESEARCH_VIEWS_VOLUME = "${root}/run/research-dispatcher/views"
+PLAN_VIEWS_MODULE = "finance/python/fertile_finance/runtime/research/plan_views.py"
+
+
+def service_volumes(row, settings, *, release=None):
     """Share the opt-in volume selection between both process managers."""
     volumes = dict(row.get("volumes", {}))
     radar = row.get("market_radar_volume")
@@ -219,6 +223,14 @@ def service_volumes(row, settings):
         if row["name"] != "finance-api" or accounts != "${data}/private-accounts":
             raise ValueError("invalid accounts volume")
         volumes[accounts] = "ro"
+    # Only a paired Finance release can consume the dispatcher's sanitized views.
+    # Keep both legacy releases and the dispatcher's private state out of this mount.
+    views = row.get("research_views_volume")
+    if views:
+        if row["name"] != "finance-api" or views != RESEARCH_VIEWS_VOLUME:
+            raise ValueError("invalid research views volume")
+        if release is not None and (release / PLAN_VIEWS_MODULE).is_file():
+            volumes[views] = "ro"
     return volumes
 
 

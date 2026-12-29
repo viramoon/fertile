@@ -18,7 +18,7 @@
 | 投影与证据，Finance `runtime/research/` | `projection-grant.v1` 核准设计和输入。规范 JSONL 依 `(decision_ns, ref)` 严格递增。实验绑定计划、版本、输入、分片、选择和回执。`study-evidence.v2` 是日线证据，`event-evidence.v1` 是事件报告 | 开发、留出和最终报告分根。发布前核实许可，撤权后停发。评价者从 `report-<摘要>.json` 逐字节复核报告及其请求，再按请求、卡和来源反查。Web 只读批准的有限统计 |
 | 因子，Finance `runtime/research/factor_store.py`、`domain/factor_dag.py` | `factor-review.v1` 记录定义、版本、状态和证据。`factor-publication.v1` 批准一次增量发布，绑定外存 head、旧摘要和逐项许可。读端 `S/factor-research/read-v1.json`。`factor_definition`、`factor_panel`、`factor_corr_matrix` 与 `model_artifact` 统一采用不可变 `ObjectRef`（`fertile://<kind>/<id>@<version>#sha256:<digest>`）与血缘信封 | 审核者私有目录与 API 读目录分离。按[因子手册](https://github.com/viramoon/finance/blob/main/docs/factor-research.md)恢复同一代目录、外部 head 和报告，复核旧项后原子发布。撤权先隔离读服务 |
 | Drive 研究快照与七类目录，Finance `data_layer/research_drive_snapshot.py`、`drive_library_migration.py` | 目录索引覆盖七大逻辑类别（行情、期权衍生品、宏观与财报事件、研究资料、因子、研究计划与结果、策略），强制精确 `Decimal` 与 PIT `first_available_ts_ns`，按时点与许可将 `dev` 与 `holdout` 分发至两个物理隔离 Drive 文件夹 | 生产机 `production_jobs.py research-snapshot` 独占增量发布，绝不写入 `catalog_key`；研究端仅持 `dev` 只读凭据按需拉取并逐分区校验 SHA-256。旧批次通过 `rehearse-migration` 在隔离目录验证后原子切换指针 |
-| `research.v4` 矩阵计划、策略授权与节点能力，Finance `core/study_v4.py`、`runtime/research/{policy_grant,gpu_capabilities,colab_dispatcher,colab_reaper}.py` | `research.v4` 声明四类矩阵任务、显存与 CU 预算和校验容差。`study-policy-grant.v1` 由 `PolicyGrantLedger` 持久扣减滚动额度并支持即时撤销。`gpu-capability-manifest.v1` 区分真实硬件探针 `hardware_verified` 与模拟/CPU 环境 `simulated_verification` | `finance-research-dispatcher` 与 24h 节点的 `shard-lease.v1` 接管通过本地替身验证。生产托管入口只核对与回收，按 `colab_sessions.sqlite`、账户及会话绑定限制停止目标。缺少归属证据时禁止仅凭名字前缀停机 |
+| `research.v4` 矩阵计划、策略授权与节点能力，Finance `core/study_v4.py`、`runtime/research/{policy_grant,gpu_capabilities,colab_dispatcher,colab_reaper}.py` | `research.v4` 声明四类矩阵任务、显存与 CU 预算和校验容差。`study-policy-grant.v1` 由 `PolicyGrantLedger` 持久扣减滚动额度并支持即时撤销。`gpu-capability-manifest.v1` 区分真实硬件探针 `hardware_verified` 与模拟/CPU 环境 `simulated_verification` | `finance-research-dispatcher` 与 24h 节点的 `shard-lease.v1` 接管通过本地替身验证。生产托管须通过[独立准入](research-acceptance.md#v4-列计算准入与复核)，停派后仍按 `colab_sessions.sqlite`、账户及会话绑定限制停止目标。缺少归属证据时禁止仅凭名字前缀停机 |
 
 持有者可在生产管理页查看各来源水位，并在雷达按标的与日期检查回执。生产作业将当前授权的开发快照摘要及交易日证据原子写入 `data/finance-state/research-snapshots/publish_watermarks.sqlite3`，将有效宏观检查点的时间和隔离计数写入 `data/finance-state/macro/projection.sqlite`。这些只读投影不包含原始记录、密钥、留出数据或独立 feeds 产品。切换或停用来源时清除旧投影。原配置发布失败时，仍以最后一次成功提交的快照为准，主机显示作业异常。恢复或更换缓存后由下一轮成功作业重建。
 
@@ -27,6 +27,22 @@
 阅读快照上限 6 MiB、100 篇、100 表，每表最多 48 列、20,000 行，全库共 240,000 个数据单元格。导读、重复视图、空行与实际观测分别计数。按区域去重，超限时分选获准材料或留在研究存储。不得扩大上限或悄悄截断。
 
 跨接口的 UTC 纳秒采用十进制字符串，用整数比较与排序。精确交易数值及成本保留十进制文本，成本单位为基点。可见性和交易日分开核对，交易时段由锁定的 `exchange_calendars` 按 XNYS 处理，另查提前收市和夏令时。预测形成、首次可见、未来目标期和实际公布分别记录。缺失价、未结算、排除和真实零值不能互换。
+
+## 持有者读回核对
+
+先确认[所选发行版和目录](configuration.md#持有者研究视图)支持对应字段。表中均为获准读模型。金融量沿用精确十进制文本，光标提示和导出读实际值。屏幕宽度、设备像素比只影响绘制，禁止由像素反算读数。旧数据无字段时显示缺失，不生成零值。
+
+| 页面 | 核验来源与边界 |
+| --- | --- |
+| 因子、筛选与相关性 | Finance 的 `finance-state/factor-research`。按期限看滚动 IC，按组看净值，各逻辑序列支持 1,500 个真实点。筛选明细同时指定因子、版本、股票池。`GET /api/v1/factors/correlations` 用 URL 编码的完整矩阵引用，轴号从零计，单页最多 64。未授权或已撤销时停读 |
+| 计划、算力与成果 | `GET /api/v1/research/plans` 按协议、外层状态或课题筛选，用 `next_cursor` 续读。对照计划摘要、分片、阶段时间、阻断原因、租约和算力快照。结果分布、头部试验与训练损失均须有真实回执。采信状态另查独立审核，不能按任务成功自动采信 |
+| 数据与研究反馈 | 旧任务进度和实验室 `data_only` 回执分开核对。逐来源列需求数、已验数、状态和原因。无法验证的覆盖范围保持未知 |
+| 策略实验室 | 主机启动器只向获准的 Web 会话提供阅读结果。每条策略曲线最多 1,500 点，核对起点、验证分界与末点。多策略摘要受限时按该轮摘要和试验序号核对独立曲线。旧轮次无分界沿用原验证段。分钟点按精确 UTC 时刻排序，基准缺失不补零。模型损失、重要性与校准仅在可核实时显示 |
+| 血缘与期权 | 版本化目录的邻接指标按完整对象引用核对。已订阅期权只取同一分钟当时可见的期限结构和实测波动率，不开启新订阅 |
+| 账户与缺口 | 只读账户已获准时逐账户核对估值、净现金流及时间加权收益，逐子账户核对每日归因。各序列支持 1,500 个真实点，同日多次估值不合并。缺口按 UTC 左闭右开区间及有据原因显示 |
+| 跨页定位 | 使用对象类型、ID、版本和 `sha256:` 摘要四项定位。旧记录缺字段时沿用原详情，禁止按名称跳到其他版本 |
+
+因子截面和试验分数直方图通常用 24 至 64 箱，默认 32。末箱包含上界，常量可退化成一个等界箱，低样本按实际数量显示。缺样本无分箱，旧快照保留原粒度。
 
 ## 证据能回答什么
 
@@ -113,6 +129,9 @@ python3 -I -B "$SERVICE" status --home "$ROLE_HOME"
 | 一直等待 | 检查两个独立目录、快照作业、期限和健康。已登记缺口等原采集器补采，资源紧张会让行，归档或镜像落后时按原编号重试 |
 | 出现受阻或异常 | 检查完整标的、上市有效期、授权起始日、是否免计量和跨机、交易时段、清洗证明及新历史事前登记。错误数据不要引用 |
 | 回执已发布，研究端仍等待 | 核对开发区镜像同步顺序。首次同步可能晚于回执，固定后的数据消失或摘要不同应按异常处理 |
+| 补数请求显示 `offline`、`syncing` | 核对原请求是否已到 `market-in`、原票号回执与开发分区是否齐全。恢复原通道后按票号复验，若已阻断则查具体授权、校验或到期错误 |
+| 计划或算力缺项 | 核对服务所选发行版、调度器开关、只读投影路径与时间。`views unavailable` 或 `view unavailable` 表示视图不可用，查原计划回执和实际租约。禁止以补图为由重新派单 |
+| 曲线或长表缺项 | 核对轮次摘要、附表预览和独立曲线的批准摘要。完整附表保留在开发机，缺数不靠改展示阈值修复 |
 | 管理页没有反馈或显示未更新 | 核实双方反馈授权、私有实验室和 Web 配置、配套版本。按原通道重试，避免把历史阻断误当本次失败。仅报告脱敏计数和问题码 |
 
 
