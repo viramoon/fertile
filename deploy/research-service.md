@@ -6,6 +6,8 @@
 
 离线研究机只接收工作节点所需的程序。源码安装和候选包安装均排除生产机专用的 Drive 协调器、任务打包、认领账本、任务存储及托管加载器。已有工作节点的授权、任务账本和结果回传保持独立。
 
+带合约回放的版本会随离线引擎安装合约目录、计价和记账模块。市场规则只读取同一发行包中的 `finance/python/fertile_finance/core/market_policy.json`，文件必须与 `market_policy.py` 配套。缺件时应恢复完整发行包。此处不引入账户网关、交易入口或现场配置文件。
+
 旧研究机的[原安装命令](installation.md)为 `sudo ./install.sh research`。安装后 `fertile-research.service` 自动启动，等待配置。使用 `sudo fertile setup`，按提示输入从受信设备导出的研究专用 rclone 配置和本机任务授权目录的绝对路径。回车可保留已导入的一项。也可非交互导入。
 
 ~~~bash

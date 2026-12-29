@@ -829,6 +829,11 @@ else:
             if expected_status in {"staged", "verified"}:
                 self.assertTrue(mig_report["sha256_verified"])
 
+    # Leave enough labelled training pairs after warmup and the late close
+    # to exercise the same 85% coverage requirement as the released SDK.
+    DEV_BARS = 72
+    TOTAL_BARS = DEV_BARS + 6
+
     def seed_agent_workspace(self, workspace: Path, holdout_sink: Path):
         snap_mod = import_module("fertile_finance.data_layer.research_drive_snapshot")
         ds_mod = import_module("fertile_finance.core.research_dataset")
@@ -844,13 +849,15 @@ else:
         base_ns = 1_704_200_000_000_000_000
         day_ns = 86_400_000_000_000
         synth_bars = []
-        for t_idx in range(36):
+        prices = [Decimal(100 + i * 12) for i in range(4)]
+        for t_idx in range(self.TOTAL_BARS):
             ts = base_ns + t_idx * day_ns
             # The first daily close is late. It remains available to an
             # as-of audit, but cannot enter the decision-time training panel.
             visible = ts + (60_000_000_000 if t_idx == 0 else 0)
             for a_idx, sym in enumerate(("AAA", "BBB", "CCC", "DDD")):
-                px = Decimal("100.00") + Decimal(t_idx) * Decimal("0.75") + Decimal(a_idx * 5)
+                drift = Decimal((t_idx * 3 + a_idx * 2) % 7 - 3) / 100
+                prices[a_idx] = px = (prices[a_idx] * (1 + drift)).quantize(Decimal("0.01"))
                 vol = Decimal(1000 + t_idx * 25 + a_idx * 100)
                 synth_bars.append(
                     ds_mod.EquityBarRecord(
@@ -886,11 +893,11 @@ else:
                 derive_allowed=True,
                 expires_at_ns=4_102_444_800 * 10**9,
             ),
-            dev_cutoff_ns=base_ns + 29 * day_ns,
+            dev_cutoff_ns=base_ns + (self.DEV_BARS - 1) * day_ns,
             rows=synth_bars,
             frequency="1d",
             export_target="hosted_colab",
-            created_at_ns=base_ns + 40 * day_ns,
+            created_at_ns=base_ns + self.TOTAL_BARS * day_ns,
         )
         return pub_rep
 
@@ -928,7 +935,7 @@ else:
             "--ref",
             bars_uri,
             "--as-of-ns",
-            str(base_ns + 35 * day_ns),
+            str(base_ns + (self.TOTAL_BARS - 1) * day_ns),
             "--limit",
             "5",
         )
@@ -942,7 +949,7 @@ else:
             "--ref",
             bars_uri,
             "--as-of-ns",
-            str(base_ns + 35 * day_ns),
+            str(base_ns + (self.TOTAL_BARS - 1) * day_ns),
             "--partition",
             "holdout",
         )
@@ -990,6 +997,33 @@ else:
             revoked=False,
         )
         write(policy_file, json.dumps(policy_obj.to_dict(), sort_keys=True).encode("utf-8"))
+
+        gpu_seconds, units = 0, Decimal("0")
+
+        def check_settlement(submission, execution):
+            nonlocal gpu_seconds, units
+            self.assertEqual(execution["status"], "verified_complete")
+            with closing(
+                pol_mod.PolicyGrantLedger(workspace / "private_state/derived_grants.sqlite")
+            ) as ledger:
+                if hasattr(sdk_mod.ResearchAgentSDK, "_settle"):
+                    # The SDK settles even a CPU receipt. Compare the actual
+                    # charge, without overwriting it with a second settlement.
+                    receipt = execution["data"]["result_manifest"]
+                    if receipt["allocated_tier"] != "CPU":
+                        gpu_seconds += receipt["wall_seconds"]
+                    units += Decimal(receipt["compute_units_charged"])
+                else:
+                    # The original controller releases this drill's reservation.
+                    ledger.settle_charge(
+                        submission["data"]["derived_grant_id"],
+                        actual_gpu_seconds=0,
+                        actual_compute_units="0",
+                    )
+                self.assertEqual(
+                    ledger.rolling_usage(policy_obj.policy_id, now_ts=int(time.time())),
+                    (gpu_seconds, units, 0),
+                )
 
         emitted_chain: list[dict] = []
         for idx, (task_type, slug) in enumerate(
@@ -1061,15 +1095,7 @@ else:
             self.assertGreaterEqual(len(emitted), 1)
             self.assertTrue(exe["data"]["ephemeral_cleaned_verified"])
             emitted_chain.extend(emitted)
-            # The trusted local controller reconciles the reservation only
-            # after verified completion. No GPU or CU is billed in this drill.
-            self.assertEqual(exe["status"], "verified_complete")
-            with closing(
-                pol_mod.PolicyGrantLedger(workspace / "private_state/derived_grants.sqlite")
-            ) as ledger:
-                ledger.settle_charge(
-                    sub["data"]["derived_grant_id"], actual_gpu_seconds=0, actual_compute_units="0"
-                )
+            check_settlement(sub, exe)
 
         # Follow-up reuse into factor_combination_search + lineage traversal!
         reuse_plan_file = self.base / "plan-reuse-combo.json"
@@ -1097,6 +1123,18 @@ else:
             for ref in pinned[key]:
                 self.assertIn(ref, emitted_chain)
         pinned["budget"]["expires_at"] = now_ts + 3600
+        if hasattr(sdk_mod, "_kernel_requirements"):
+            # Exercise the current SDK's weight check before publishing. This
+            # small synthetic panel needs an explicit feasible search budget.
+            pinned["constraints"]["max_single_weight"] = "0.01"
+            reuse_plan_file.write_text(json.dumps(pinned, sort_keys=True))
+            rc, invalid = run_agent_cli(
+                "--policy-grant", str(policy_file), "validate", "--plan-file", str(reuse_plan_file)
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertFalse(invalid["ok"])
+            self.assertIn("weight bounds", json.dumps(invalid))
+            pinned["constraints"].update(max_single_weight="0.70", max_turnover="1.50")
         reuse_plan_file.write_text(json.dumps(pinned, sort_keys=True))
         rc, sub_combo = run_agent_cli(
             "--policy-grant",
@@ -1116,20 +1154,8 @@ else:
             sub_combo["data"]["digest"],
         )
         self.assertEqual(rc, 0, json.dumps(exe_combo))
-        self.assertEqual(exe_combo["status"], "verified_complete")
         self.assertTrue(exe_combo["data"]["ephemeral_cleaned_verified"])
-        with closing(
-            pol_mod.PolicyGrantLedger(workspace / "private_state/derived_grants.sqlite")
-        ) as ledger:
-            ledger.settle_charge(
-                sub_combo["data"]["derived_grant_id"],
-                actual_gpu_seconds=0,
-                actual_compute_units="0",
-            )
-            self.assertEqual(
-                ledger.rolling_usage(policy_obj.policy_id, now_ts=int(time.time())),
-                (0, Decimal("0"), 0),
-            )
+        check_settlement(sub_combo, exe_combo)
         combo_ref = obj_mod.ObjectRef.from_dict(exe_combo["data"]["emitted_refs"][0]).canonical_uri
 
         rc, lin = run_agent_cli("lineage", "--ref", combo_ref, "--direction", "both")
@@ -1240,10 +1266,36 @@ else:
             ).encode("utf-8"),
         )
 
+        from fertile_finance.runtime.research.colab_reaper import ColabSessionLedger
+
         fake_colab = FakeColabCliDouble()
-        # Seed one user interactive notebook (must NOT be killed!) and one leaked `research-*` orphan (MUST be reaped!).
+        # A name alone cannot establish ownership. Record our expired lease and
+        # the interactive notebook which was present before the allocation.
         fake_colab.seed_session("m-s-user-notebook", "interactive-analysis", "T4")
-        fake_colab.seed_session("m-s-leaked-orphan", "research-deadbeefcafebabe", "L4")
+        orphan = "research-deadbeefcafebabe"
+        with closing(
+            ColabSessionLedger(
+                disp_root / "data/research-dispatcher/colab_sessions.sqlite",
+                max_concurrent_sessions=2,
+                cu_budget_limit="40.0",
+            )
+        ) as ledger:
+            ledger.reserve_session(
+                session_name=orphan,
+                account_digest=fake_colab.account_digest,
+                plan_digest=compiled_v4.key,
+                shard_id="0",
+                allocated_tier="L4",
+                estimated_vram_mb=3072,
+                reserved_cu="1.0",
+                lease_expires_at=now_ts - 1,
+                pre_existing_endpoints=tuple(fake_colab.sessions),
+                now_ts=now_ts - 120,
+            )
+            ledger.bind_endpoint_and_state(
+                orphan, endpoint="m-s-leaked-orphan", lifecycle_state="running", now_ts=now_ts - 119
+            )
+        fake_colab.seed_session("m-s-leaked-orphan", orphan, "L4")
 
         def sim_probe(session_name, tier):
             return boot_mod.HostProbeReport(
@@ -1285,7 +1337,7 @@ else:
                 pip_installer=lambda *a, **k: (),
                 now_ts=now_ts,
             )
-        self.assertIn("research-deadbeefcafebabe", paused_pass["reaped_sessions"])
+        self.assertIn(orphan, paused_pass["reaped_sessions"])
         self.assertIn("m-s-user-notebook", fake_colab.sessions)
         self.assertEqual(fake_colab.created_names, [])
         self.assertEqual(paused_pass["outcomes"][0]["status"], "paused_production_health_guard")
@@ -1523,7 +1575,7 @@ else:
             read_only_market_gateway=True,
         )
         quotes_t1: dict[str, Any] = {}
-        for sym, bid, ask in (("AAPL", "200.00", "200.10"), ("MSFT", "400.00", "400.20")):
+        for sym, bid, ask in (("AAPL.XNAS", "200.00", "200.10"), ("MSFT.XNAS", "400.00", "400.20")):
             q = sc_mod.QuoteSnapshot(
                 symbol=sym,
                 bid=bid,
@@ -1613,20 +1665,22 @@ else:
                 "paper_main", "sub_beta", "execution_enabled", now_ns=now_ns
             )
 
-            # (a) Compliant SAME-DIRECTION intents on AAPL (sub_alpha +10, sub_beta +20) -> 1 aggregated parent order of 30 shares!
+            # Both signals must be newer than the binding and execution switches.
+            now_ns += 1_000_000
+            # (a) Both children buying the same stock should produce one 30-share order.
             cyc1 = coord.coordinate_cycle(
                 "paper_main",
                 [
                     sc_mod.SubAccountTargetIntent(
                         sub_account_id="sub_alpha",
-                        symbol="AAPL",
+                        symbol="AAPL.XNAS",
                         target_shares=10,
                         signal_ts_ns=now_ns - 1000,
                         reference_price="200.10",
                     ),
                     sc_mod.SubAccountTargetIntent(
                         sub_account_id="sub_beta",
-                        symbol="AAPL",
+                        symbol="AAPL.XNAS",
                         target_shares=20,
                         signal_ts_ns=now_ns - 1000,
                         reference_price="200.10",
@@ -1646,7 +1700,7 @@ else:
                 "paper_main",
                 sc_mod.BrokerFillFact(
                     broker_fill_id="fill-aapl-1",
-                    symbol="AAPL",
+                    symbol="AAPL.XNAS",
                     side="buy",
                     filled_quantity=15,
                     fill_price="200.05",
@@ -1661,7 +1715,7 @@ else:
                 "paper_main",
                 sc_mod.BrokerFillFact(
                     broker_fill_id="fill-aapl-2",
-                    symbol="AAPL",
+                    symbol="AAPL.XNAS",
                     side="buy",
                     filled_quantity=15,
                     fill_price="200.05",
@@ -1683,7 +1737,7 @@ else:
             # (b) Same-symbol OPPOSITE-DIRECTION conflict in the same cycle (sub_alpha SELL to 5, sub_beta BUY to 25) -> DEFERRED!
             now_ns_2 = now_ns + 10_000_000_000
             quotes_t2: dict[str, Any] = {}
-            for sym, bid, ask in (("AAPL", "200.00", "200.10"), ("MSFT", "400.00", "400.20")):
+            for sym, bid, ask in (("AAPL.XNAS", "200.00", "200.10"), ("MSFT.XNAS", "400.00", "400.20")):
                 q2 = sc_mod.QuoteSnapshot(
                     symbol=sym,
                     bid=bid,
@@ -1699,14 +1753,14 @@ else:
                 [
                     sc_mod.SubAccountTargetIntent(
                         sub_account_id="sub_alpha",
-                        symbol="AAPL",
+                        symbol="AAPL.XNAS",
                         target_shares=5,
                         signal_ts_ns=now_ns_2 - 500,
                         reference_price="200.00",
                     ),
                     sc_mod.SubAccountTargetIntent(
                         sub_account_id="sub_beta",
-                        symbol="AAPL",
+                        symbol="AAPL.XNAS",
                         target_shares=25,
                         signal_ts_ns=now_ns_2 - 500,
                         reference_price="200.10",
@@ -1721,12 +1775,12 @@ else:
                 all("conflict" in o.reason or o.outcome == "deferred" for o in cyc2.outcomes)
             )
 
-            # (c) Unknown external broker fill without tracking_id -> external_unassigned + symbol quarantine on MSFT only!
+            # (c) Unknown external broker fill without tracking_id -> external_unassigned + symbol quarantine on MSFT.XNAS only!
             ext = coord.handle_broker_fill(
                 "paper_main",
                 sc_mod.BrokerFillFact(
                     broker_fill_id="fill-ext-msft",
-                    symbol="MSFT",
+                    symbol="MSFT.XNAS",
                     side="buy",
                     filled_quantity=7,
                     fill_price="400.10",
@@ -1739,7 +1793,7 @@ else:
             )
             self.assertEqual(ext.attribution_source, "external_unassigned")
             q_row = coord.risk_engine._conn.execute(
-                "SELECT active FROM symbol_quarantine_fences WHERE account_id='paper_main' AND instrument_symbol='MSFT'"
+                "SELECT active FROM symbol_quarantine_fences WHERE account_id='paper_main' AND instrument_symbol='MSFT.XNAS'"
             ).fetchone()
             self.assertEqual(q_row[0], 1)
 

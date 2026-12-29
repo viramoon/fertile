@@ -581,6 +581,7 @@ class Transport(unittest.TestCase):
         for entry, marker, extras in (
             ("runtime/strategy_lab.py", "study-curve", identity.LAB_VIEW_MODULES),
             ("runtime/research/colab_dispatcher.py", "dispatch_views", identity.RESEARCH_VIEW_MODULES),
+            ("runtime/research/task_storage.py", "market_policy", identity.CONTRACT_MODULES),
         ):
             for target in (release, checkout):
                 (target / package / entry).write_text(marker)
@@ -605,6 +606,13 @@ class Transport(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "missing research component"):
                         identity.verify_research_tools(release)
                     path.write_text("fixture")
+        # The policy and task reader might both be gone. The account worker
+        # still needs that same policy to reserve cash on its first order.
+        (release / package / "runtime/subaccount_coordinator.py").write_text("market_policy")
+        for name in ("core/market_policy.py", "core/market_policy.json", "runtime/research/task_storage.py"):
+            (release / package / name).unlink()
+        with self.assertRaisesRegex(ValueError, "missing research component: .*market_policy.json"):
+            identity.verify_research_tools(release)
         (release / declared).write_text('{"research_tools": {}}')
         with self.assertRaisesRegex(ValueError, "inventory"):
             identity.verify_research_tools(release)

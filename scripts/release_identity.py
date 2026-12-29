@@ -109,6 +109,24 @@ RESEARCH_VIEW_MODULES = (
     "runtime/research/study_observations.py",
     "runtime/research/study_reviews.py",
 )
+# The packaged controller, offline backtest and cash-order checks import
+# the same contract policy. Its JSON is a release asset, never a host setting.
+CONTRACT_MODULES = (
+    "core/contract_spec.py",
+    "core/historical_types.py",
+    "core/market_policy.json",
+    "core/market_policy.py",
+    "core/option_contract.py",
+    "data_layer/contract_catalog.py",
+    "data_layer/option_history/repair.py",
+    "data_layer/option_history/store.py",
+    "data_layer/option_terms.py",
+    "domain/capital.py",
+    "domain/contract_ledger.py",
+    "runtime/contract_account.py",
+    "runtime/contract_backtest.py",
+    "runtime/research/task_storage.py",
+)
 # The isolated CLI and the Web reader share the original ledger, data grants,
 # bindings and reading projections. Check their imports without loading the SDK.
 LAB_VIEW_MODULES = (
@@ -196,6 +214,15 @@ def verify_research_tools(root, *, checkout=None):
         or uses("unified/ledger.py", b"reading_projection")
     ):
         inventory += LAB_VIEW_MODULES
+    if (
+        uses("research/task_storage.py", b"market_policy")
+        or uses("execution.py", b"market_policy")
+        or uses("subaccount_coordinator.py", b"market_policy")
+        or uses("portfolio_backtest.py", b"contract_backtest")
+        or os.path.lexists(package.parent / "core/market_policy.py")
+        or os.path.lexists(package.parent / "core/market_policy.json")
+    ):
+        inventory += CONTRACT_MODULES
     modules = (f"finance/python/fertile_finance/{name}" for name in inventory)
     for name in (*RESEARCH_TOOLS.values(), *modules):
         path = root / name

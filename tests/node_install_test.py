@@ -182,6 +182,56 @@ class ResearchInstall(unittest.TestCase):
             with self.subTest(module=module):
                 self.assertTrue(runtime.selected(package / (module + ".py")))
 
+    def test_replay_contracts_include_only_the_release_policy_and_offline_engines(self):
+        package = Path("finance/python/fertile_finance")
+        allowed = {
+            "core/market_policy.py",
+            "core/market_policy.json",
+            "core/contract_spec.py",
+            "data_layer/contract_catalog.py",
+            "data_layer/option_terms.py",
+            "data_layer/option_history/repair.py",
+            "domain/capital.py",
+            "domain/contract_ledger.py",
+            "runtime/contract_backtest.py",
+            "runtime/contract_account.py",
+        }
+        blocked = {
+            "core/credentials.json",
+            "core/other/market_policy.json",
+            "runtime/market_policy.json",
+            "runtime/account_execution.py",
+            "runtime/account_gateway.py",
+            "runtime/reference_controller.py",
+            "runtime/reference_owner.py",
+            "runtime/research/task_storage.py",
+        }
+        checkout, stage = self.root / "checkout", self.root / "stage"
+        for name in allowed | blocked:
+            source = checkout / package / name
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_bytes(b"synthetic")
+            self.assertEqual(runtime.selected(Path("release") / package / name), name in allowed)
+        runtime.source_files(stage, checkout)
+        files = stage / "release" / package
+        self.assertEqual(
+            {p.relative_to(files).as_posix() for p in files.rglob("*") if p.is_file()}, allowed
+        )
+        identity = {"fertile": "a" * 40}
+        (stage / "release/manifest.json").write_text(json.dumps(identity))
+        for name in ("core/market_policy.json", "core/market_policy.py"):
+            path = files / name
+            path.unlink()
+            for source in (False, True):
+                with self.assertRaisesRegex(ValueError, "missing research market policy"):
+                    runtime.publish(stage, identity, source=source)
+            path.write_bytes(b"synthetic")
+        policy = checkout / package / "core/market_policy.json"
+        policy.unlink()
+        policy.symlink_to("credentials.json")
+        with self.assertRaisesRegex(ValueError, "unsafe research source"):
+            runtime.source_files(self.root / "broken", checkout)
+
     def test_no_production_launchers_or_database(self):
         for bad in (
             "release/bin/web",

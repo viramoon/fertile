@@ -15,6 +15,7 @@ from release_identity import COMMIT, digest, fingerprint, require, runtime_diges
 
 ROOT = runtime.ROOT
 TOOLS = ROOT / "tools/research"
+MARKET_POLICY = "release/finance/python/fertile_finance/core/market_policy.json"
 SCRIPTS = {"node_worker.py", "release_identity.py"}
 CONTROLLER = {
     "research_admission",
@@ -24,7 +25,7 @@ CONTROLLER = {
     "research_index",
 }
 DATA = set(
-    "option_slice research_validity "
+    "option_slice option_terms contract_catalog research_validity "
     "collector_store drive_library_migration event_projection historical_catalog "
     "historical_records historical_factors history_archive history_partitions history_storage "
     "ingest_minutes ingest_universe "
@@ -36,7 +37,9 @@ DATA = set(
     "replay_session session_calendar source_plan".split()
 )
 ENGINES = set(
-    "strategy_backtest portfolio_backtest research_backtest fill_audit history macro".split()
+    # The contract journal and transitions are local dependencies of portfolio replay.
+    "strategy_backtest portfolio_backtest contract_backtest contract_account "
+    "research_backtest fill_audit history macro".split()
 )
 
 
@@ -50,6 +53,7 @@ def selected(rel):
         "platform/bin/rclone",
         "release/manifest.json",
         "release/runtime/nautilus.json",
+        MARKET_POLICY,
         "release/finance/sql/market-minutes.sql",
         "release/finance/sql/market-options.sql",
         "release/finance/sql/option-research.sql",
@@ -78,7 +82,7 @@ def selected(rel):
     if package == "data_layer":
         return rel.stem in DATA
     if package == "data_layer/option_history":
-        return rel.stem in {"analysis", "exposure", "rows", "store"}
+        return rel.stem in {"analysis", "exposure", "repair", "rows", "store"}
     if package == "runtime":
         return rel.stem in ENGINES
     if package == "runtime/research":
@@ -129,6 +133,13 @@ def publish(stage, identity, *, source=False):
     target = runtime.RELEASES / sha
     release = stage / "release"
     require(json.loads((release / "manifest.json").read_bytes()) == identity, "manifest mismatch")
+    policy = stage / MARKET_POLICY
+    pair = (policy, policy.with_suffix(".py"))
+    if any(os.path.lexists(path) for path in pair):
+        require(
+            all(path.is_file() and not path.is_symlink() and path.stat().st_size for path in pair),
+            "missing research market policy",
+        )
     # The checkout-mode worker expects scripts and finance to be siblings.
     (release / "fertile/scripts").rename(release / "scripts")
     (release / "fertile").rmdir()
