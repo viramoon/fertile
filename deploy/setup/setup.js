@@ -34,6 +34,11 @@ const errors = {
   duplicate_channel_login: "Paper 与 Live 必须使用不同的 IBKR 用户名。",
   stop_new_orders: "全局停单中。请先核查待处理委托、持仓及停单记录。",
   databento:"请核对 Databento API Key 格式。",
+  smtp:"请核对 SMTP 域名、加密方式、邮箱和账号。用户名和授权码只支持可打印的 ASCII 字符。",
+  smtp_wait:"每分钟最多发送一封测试邮件，请稍后再试。",
+  smtp_test:"请先测试当前草稿，确认邮件中继已接受。",
+  smtp_manual:"主账号文件格式异常，本页不会覆盖。请先由运维核对。",
+  smtp_stop:"请先停用邮件进程，再移除主账号。",
   market_grant:"请核对产品、个人双副本许可和两个历史目录。启用历史还需起始日和免计量许可。",
   market_range:"请核对名录代码、有效日期、可用时间和标的范围。实时订阅须有当前有效的标的。",
   theta: "请核对 ThetaData API Key 格式。",
@@ -274,7 +279,29 @@ $("collectForm").onsubmit=event=>{
       "设置已保存。请在备份与恢复中创建加密快照，保管归档密钥。":"已保存，后台将自动应用新的采集设置。";
   });
 };
+function renderMail(s) {
+  $("smtpRow").hidden=!viaWeb || !s.mail;
+  if (!viaWeb || !s.mail) return;
+  const {test,current,cooling}=s.mail;
+  const blocked=test==="unavailable", sending=test==="testing";
+  text("smtpState",blocked?"需检查":current?"已设为主账号":s.smtp?"草稿已保存":"未配置");
+  $("smtpState").classList.toggle("ok",current);
+  text("smtpResult",({
+    unavailable:"邮件配置文件无法读取，请先由运维核对。",
+    testing:"正在发送测试邮件，请等待结果。",
+    accepted:"邮件中继已接受测试邮件，请检查收件箱。",
+    login_failed:"认证失败，请核对用户名和授权码。",
+    tls_failed:"TLS 验证失败，请核对域名、证书和加密方式。",
+    unreachable:"无法连接公网邮件中继，请核对域名和端口。",
+    unconfirmed:"无法确认测试结果，请先检查收件箱再重试。",
+  })[test] || (s.smtp && !current ? "草稿尚未通过测试。":""));
+  $("smtpForm").querySelector("button").disabled=blocked || sending;
+  $("smtpTest").disabled=blocked || !s.smtp || sending || cooling;
+  text("smtpTest",cooling && !sending?"一分钟内仅可测试一次":"发送测试邮件");
+  $("smtpApply").disabled=current || test!=="accepted";
+}
 function render(s) {
+  renderMail(s);
   globalThis.renderResearch?.(s.researchV4);
   renderCollection(s);
   state=s;
@@ -456,6 +483,20 @@ submit("eqForm",async data=>{
   await request("databento",{value:data.get("key")});
   return "凭据已保存。请在采集与存储中核对许可、进程和实际收数。";
 });
+submit("smtpForm",async data=>{
+  const account=Object.fromEntries(data);
+  account.port=account.tls==="implicit"?465:587;
+  await request("production",{smtp:{operation:"save",account}});
+  return "SMTP 草稿已保存，尚未发信。";
+});
+click("smtpTest",async()=>{
+  await request("production",{smtp:{operation:"test"}});
+  return "已提交一次测试，请查看 SMTP 测试结果。";
+});
+click("smtpApply",async()=>{
+  await request("production",{smtp:{operation:"apply"}});
+  return "已写入邮件主账号。邮件进程下次启动时读取。";
+});
 click("sourceKeys",async()=>panel("connections"));
 $("marketQuery").onsubmit=event=>{
   event.preventDefault();
@@ -492,7 +533,7 @@ submit("backup",async data=>{
 submit("restore",async data=>{
   const args=Object.fromEntries(data);
   const {preview}=await request("preview",args);
-  const items=[preview.mode && "IBKR "+preview.mode.toUpperCase(),preview.theta && "ThetaData API Key",preview.databento && "Databento API Key",preview.production && "采集设置和历史归档密钥"].filter(Boolean);
+  const items=[preview.mode && "IBKR "+preview.mode.toUpperCase(),preview.theta && "ThetaData API Key",preview.databento && "Databento API Key",preview.smtp && "SMTP 草稿（需重新测试）",preview.production && "采集设置和历史归档密钥"].filter(Boolean);
   if(!confirm("即将从 "+args.name+" 覆盖本机的 "+items.join("、")+"。请确认已备份本机旧值。不会恢复委托授权。")) return;
   await request("restore",{...args,ticket:preview.ticket});
   return "已恢复选定凭据，策略和委托保持关闭";

@@ -14,18 +14,26 @@ from unittest.mock import patch
 
 def browser(app, key):
     from host_setup import Server
+    from host_holder import holder_service
 
-    with Server(app, 0) as server:
+    with (
+        Server(app, 0) as server,
+        holder_service(app),
+        patch("host_smtp.send_test", return_value="accepted") as relay,
+    ):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             subprocess.run(
                 ["node", Path(__file__).with_name("production-role-browser.mjs")],
-                input=json.dumps(dict(port=server.server_port, key=key)),
+                input=json.dumps(dict(port=server.server_port, key=key,
+                                      holder=str(app.root / "run/production/holder.sock"))),
                 text=True,
                 timeout=60,
                 check=True,
             )
+            relay.assert_called_once()
+            assert not app.config.smtp.exists() and not app.mail.env.exists()
         finally:
             server.shutdown()
             thread.join(timeout=5)

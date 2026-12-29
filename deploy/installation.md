@@ -12,6 +12,8 @@ sudo bash install.sh production
 
 两种角色都支持 `sudo fertile status --json`、`sudo fertile doctor`、启停、升级和回滚。同角色重复安装保留配置及进度，角色冲突会拒绝。已登记生产机如需切换版本，请使用 `sudo fertile upgrade`。重装会阻止隐式停机升版。安装失败先检查网络和磁盘，再用原命令重试。
 
+受管 PostgreSQL 自动创建 Web 角色并通过本机 Unix socket 验证系统身份，无需填写数据库密码。需要邮件时，在同站「连接与凭据」[录入和测试 SMTP](../ops/host-setup.md#smtp-邮件)。业务投递进程默认关闭。
+
 ## 选择生产机访问方式
 
 首次运行 `sudo ./install.sh production` 时，交互终端询问一次，回车选仅本机。下面三个参数互斥，均可跳过询问，适用于签名包和指定提交的源码安装。指定版本、源码、目录或入口时跳过提问。无人值守及 `--dry-run` 不提问。省略选项时新机仅本机可用，重装或升级保留已有入口。预演只展示计划并做预检，不申请证书。

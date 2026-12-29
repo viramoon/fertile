@@ -80,13 +80,17 @@ WEB_RUNTIME_SETTINGS = {
     "WEB_CREDENTIAL_RECIPIENT_PUBLIC_KEY_FILE",
     *WEB_ONLY_SETTINGS,
 }
-NOTIFIER_SETTINGS = {
+SMTP_PRIMARY_FILE = "web-smtp-primary.env"
+SMTP_ACCOUNT_SETTINGS = {
     "WEB_SMTP_HOST",
     "WEB_SMTP_PORT",
     "WEB_SMTP_TLS",
     "WEB_SMTP_FROM",
     "WEB_SMTP_TO",
     "WEB_SMTP_CREDENTIAL_FILE",
+}
+NOTIFIER_SETTINGS = {
+    *SMTP_ACCOUNT_SETTINGS,
     "WEB_SMTP_TIMEOUT_SECONDS",
     "WEB_NOTIFIER_QUIET_TIME_ZONE",
     "WEB_NOTIFIER_QUIET_START",
@@ -570,6 +574,13 @@ def local_environment(service):
             env.pop(key, None)
     if local_file := service.get("local_env_file"):
         local = read_env(ROOT / "secrets" / local_file, secret=True)
+        if local_file == SMTP_PRIMARY_FILE:
+            # The console owns the account, never the deployment's delivery limits.
+            if local.keys() != SMTP_ACCOUNT_SETTINGS or not all(local.values()):
+                raise ValueError("incomplete managed SMTP account")
+            manual = ROOT / "secrets/web-notifier.env"
+            if os.path.lexists(manual):
+                local = {**read_env(manual, secret=True), **local}
         if local.keys() - NOTIFIER_SETTINGS or not all(
             local.get(key) for key in ("WEB_SMTP_HOST", "WEB_SMTP_FROM", "WEB_SMTP_TO")
         ):
@@ -1238,6 +1249,8 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         if not skip and local_file:
             if name != "web-notifier" or local_file != "web-notifier.env":
                 raise ValueError("invalid local_env_file")
+            if os.path.lexists(ROOT / "secrets" / SMTP_PRIMARY_FILE):
+                local_file = SMTP_PRIMARY_FILE
             skip = check_secret(ROOT / "secrets" / local_file)
         if name == "host-setup":
             # Only an enabled console in manual mode needs the external guard.
