@@ -263,7 +263,13 @@ class Production:
             check(folder_id(raw) not in excluded, "drive_folder")
 
     def start(self):
-        if not self.manual or self.unified:
+        settings = self.app.strategy.settings
+        legacy_options = (
+            settings.get("FERTILE_ENABLE_MARKET_RADAR") == "1"
+            and settings.get("FERTILE_ENABLE_OPTION_HISTORY") == "1"
+            and settings.get("FERTILE_MARKET_SOURCE", "ib") == "ib"
+        )
+        if not self.manual or self.unified or legacy_options:
             self.thread.start()
 
     def request_shutdown(self):
@@ -887,6 +893,17 @@ class Production:
     def manual_sample(self):
         # The standalone writers own their connections and check the actual
         # grants, pacing and live lane locally. Never launch duplicate owners.
+        if not self.unified:
+            # The standalone options writer consumes v1, which has no realtime flag.
+            ledger = self.app.strategy.data / "market-radar"
+            current, backlog = health.option_pressure(ledger)
+            self.backfill.sample(
+                ledger,
+                self.root / "cache",
+                ibkr=False,
+                theta=current and not backlog and not self.app.strategy.failure,
+            )
+            return
         current, backlog = health.option_pressure(self.ledger)
         self.backfill.sample(
             self.ledger,

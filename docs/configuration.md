@@ -170,7 +170,9 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 
 ## 生产机历史请求调度
 
-配套 Finance 包含 `data_layer/backfill.py` 时，`production_service.py` 在采集监管循环中调用 `production_backfill.py`，独立于研究开关和 Drive 授权。雷达、独立 EQUS、`finance-options`、日链与官方宏观采集使用同一个 `FINANCE_BACKFILL_HEALTH` 绝对路径。显式启用独立雷达的旧部署由 `supervision.py` 传递路径，生产监管器仅采样，不再启动第二组写者。尚未锁入配套 Finance 的发布仍按旧规则提供 v1 信号，用于已开启的旧 Drive 任务或独立纯数据请求。
+配套 Finance 包含 `data_layer/backfill.py` 时，`production_service.py` 在采集监管循环中调用 `production_backfill.py`，独立于研究开关和 Drive 授权。雷达、独立 EQUS、`finance-options`、日链与官方宏观采集使用同一个 `FINANCE_BACKFILL_HEALTH` 绝对路径。显式启用独立雷达的旧部署由 `supervision.py` 传递路径，生产监管器仅采样，不再启动第二组写者。尚未锁入配套 Finance 的发布仍为已开启的旧 Drive 任务或独立纯数据请求提供 v1 信号。
+
+旧版受管生产机在 `config/runtime.env` 使用 IB 来源并同时启用 `FERTILE_ENABLE_MARKET_RADAR=1` 和 `FERTILE_ENABLE_OPTION_HISTORY=1` 时，监管器也为独立期权写者生成 v1 信号。按实际数据目录核对 `market-radar/options-v1.sqlite` 的心跳和实时积压。心跳失效、终端暂停、实时积压过高或策略异常时，`theta_ready` 为假。状态恢复后，写者仍须检查主机余量和自身许可。此路径不放行 IBKR 历史请求。无监管器或缺少有效采样时，新的历史请求保持等待。
 
 `run/production/backfill.json` 是服务用户私有的 `production-backfill.v2` 信号，目录 0700，文件 0600。它与 Web 的 `status.json`、研究会话的 `research-health.json` 分开维护。`observed` 和 `valid_until` 为 Unix 整秒。通常相隔 10 秒采集两次 CPU 读数，信号最长有效 30 秒。启动首样、失效、采样异常或时钟未同步时暂停新历史请求，恢复采样后常驻写者自动续跑。研究开关改变无需重启这些采集进程。
 
