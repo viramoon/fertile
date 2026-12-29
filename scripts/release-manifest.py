@@ -154,6 +154,7 @@ def main():
             *(["host_holder.py"] if b"holder_service" in console else []),
             "host_drive.py",
             "host_config.py",
+            *(["host_smtp.py"] if b"host_smtp" in console else []),
             "host_strategy.py",
             "host_gateway.py",
             "ibkr_config.py",

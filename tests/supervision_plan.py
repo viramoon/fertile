@@ -481,6 +481,49 @@ class RuntimePlan(unittest.TestCase):
         self.assertFalse(any(b"relay.example.invalid" in path.read_bytes()
                              for path in self.run.rglob("*") if path.is_file()))
 
+    def test_managed_smtp_account_is_private_and_preserves_operator_delivery_limits(self):
+        from host_config import Config, write
+        from host_smtp import MailSetup
+
+        self.releases()
+        account = {"host":"smtp.example.test", "port":465, "tls":"implicit",
+                   "from":"sender@example.test", "to":"owner@example.test",
+                   "username":"fixture-login", "password":"fixture-password"}
+        mail = MailSetup(Config(self.root))
+        mail.apply({"operation": "save", "account": account})
+        enabled = {"FERTILE_ENABLE_WEB_NOTIFIER":"1"}
+        with (patch.dict(os.environ, {"PATH":os.defpath, "FERTILE_MARKET_SOURCE":"replay"}, clear=True),
+              patch.object(ctl.shutil,"which",return_value="/bin/true"),
+              patch("host_smtp.send_test",return_value="accepted")):
+            def notifier():
+                plan = ctl.build_plan(settings_overrides=enabled)
+                for value in (account["host"],account["username"],account["password"],account["to"]):
+                    self.assertNotIn(value,json.dumps(plan))
+                self.assertNotIn("WEB_SMTP_HOST",ctl.local_environment(plan["services"]["web"]))
+                return plan["services"]["web-notifier"]
+            self.assertEqual(notifier()["skip"],"needs_credentials")
+            mail.apply({"operation":"test"})
+            mail.worker.join(3)
+            mail.apply({"operation":"apply"})
+            self.assertEqual(ctl.build_plan()["services"]["web-notifier"]["skip"],"disabled")
+            service=notifier()
+            self.assertFalse(service["skip"])
+            env=ctl.local_environment(service)
+            self.assertEqual(env["WEB_SMTP_HOST"],account["host"])
+            self.assertEqual(env["WEB_SMTP_TO"],account["to"])
+            self.assertNotIn(account["password"],str(env))
+            self.assertEqual(json.loads(Path(env["WEB_SMTP_CREDENTIAL_FILE"]).read_text())["username"],account["username"])
+            manual=self.root/"secrets/web-notifier.env"
+            previous=(b"WEB_SMTP_HOST=legacy.example.test\nWEB_SMTP_FROM=before@example.test\n"
+                      b"WEB_SMTP_TO=other@example.test\nWEB_NOTIFIER_COOLDOWN_SECONDS=120\n")
+            write(manual,previous)
+            env=ctl.local_environment(notifier())
+            self.assertEqual(env["WEB_NOTIFIER_COOLDOWN_SECONDS"],"120")
+            self.assertEqual(env["WEB_SMTP_HOST"],account["host"])
+            mail.remove()
+            self.assertEqual(manual.read_bytes(),previous)
+            self.assertEqual(ctl.local_environment(notifier())["WEB_SMTP_HOST"],"legacy.example.test")
+
     def test_hyperliquid_requires_opt_in_artifacts_and_instance_config(self):
         release, _ = self.releases()
         name = "finance-collector-hyperliquid"

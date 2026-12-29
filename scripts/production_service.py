@@ -811,7 +811,7 @@ class Production:
         dirty = self.dirty.is_set()
         self.dirty.clear()
         generation = {}
-        for name, path in self.config.paths.items():
+        for name, path in self.config.market_paths.items():
             try:
                 info = path.lstat()
                 generation[name] = (info.st_ino, info.st_ctime_ns)

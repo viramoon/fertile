@@ -33,6 +33,7 @@ from host_drive import Drive, profile, folder_id
 from host_strategy import Strategy
 from host_gateway import ManagedGateway
 from host_holder import holder_service, remove_credential
+from host_smtp import MailSetup
 from ibkr_config import load_ibkr
 from runtime_root import read_settings
 
@@ -91,6 +92,7 @@ def digest(value):
 class Console:
     def __init__(self, root, release):
         self.config = Config(root)
+        self.mail = MailSetup(self.config)
         self.root = root
         self.drive = Drive(self.config)
         self.strategy = Strategy(self.config, release)
@@ -158,6 +160,7 @@ class Console:
                 status["probeTargetAccountId"] = None
         return {
             **files,
+            "mail": self.mail.status() if self.production else None,
             "researchV4": self.research_manager.status() if self.production else None,
             "production": self.production.summary() if self.production else None,
             "mode": mode,
@@ -173,6 +176,8 @@ class Console:
 
     def save(self, values):
         self.config.validate(values)
+        if "smtp" in values:
+            check(not self.mail.busy(), "busy")
         if "production" in values:
             if self.production is None:
                 raise Refused("production")
@@ -200,7 +205,7 @@ class Console:
             self.strategy.permit = None
         else:
             self.config.save(values)
-        if self.production:
+        if self.production and values.keys() & self.config.market_paths.keys():
             self.production.changed()
 
     def dispatch(self, action, args, revision, session, *, holder=False):
@@ -250,6 +255,12 @@ class Console:
             return {"availability": availability(self.production, **args)}
         if action == "status":
             fields(args)
+        elif action == "production" and "smtp" in args:
+            # A separate, strict production settings variant. Never mix mail and market changes.
+            check(self.production is not None and session.startswith("web:"), "auth")
+            fields(args, "smtp")
+            check(type(args["smtp"]) is dict)
+            self.mail.apply(args["smtp"])
         elif action == "remove-credential":
             check(session.startswith("web:"), "auth")
             remove_credential(self, args)
@@ -410,6 +421,7 @@ class Console:
                             "mode": values.get("ibkr", {}).get("mode"),
                             "theta": "theta" in values,
                             "databento": "databento" in values,
+                            "smtp": "smtp" in values,
                             "production": "production" in values,
                         }
                     }

@@ -2,8 +2,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { createConnection } from 'node:net';
+import { randomBytes } from 'node:crypto';
 const { chromium } = createRequire(new URL('../frontend/package.json', import.meta.url))('playwright');
-const {port,key} = JSON.parse(readFileSync(0,'utf8'));
+const {port,key,holder} = JSON.parse(readFileSync(0,'utf8'));
 const origin = 'http://127.0.0.1:' + port;
 const browser = await chromium.launch({
   executablePath: process.env.CHROME_BIN,
@@ -71,6 +73,80 @@ try {
   assert.equal(updated.production.budget_gib,16);
   await submit('#logout','logout');
   assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0);
+  // Emulate the same-site gateway only. The form, private host socket, confirmation,
+  // revision, local files and state transitions are real. Python replaces the relay.
+  {
+    const admin=await browser.newPage({viewport:{width:375,height:844}});
+    admin.setDefaultTimeout(8000);
+    admin.on('pageerror',e=>errors.push(e.name));
+    const binding=randomBytes(32).toString('hex');
+    const account={host:'smtp.example.test',username:'synthetic-user',password:'synthetic-pass',
+      from:'sender@example.test',to:'owner@example.test'};
+    const operations=[];
+    await admin.route('**/*',async route=>{
+      const req=route.request(), url=new URL(req.url());
+      if(url.origin!==origin) return route.abort();
+      if(url.pathname==='/api/v1/me/capabilities')
+        return route.fulfill({json:{subject:'admin',csrf_token:'fixture'}});
+      if(url.pathname==='/manage/production/action'){
+        const body=req.postDataJSON();
+        assert.equal(req.headers()['x-csrf-token'],'fixture');
+        if(body.action!=='status'){
+          assert.ok(body.confirmation===key);
+          if(body.action==='production'){
+            const {operation,account:submitted}=body.args.smtp;
+            if(operation==='save') assert.deepEqual(submitted,{...account,tls:'starttls',port:587});
+            operations.push(operation);
+          } else {
+            assert.equal(body.action,'remove-credential');
+            assert.deepEqual(body.args,{source:'smtp'});
+            operations.push('remove');
+          }
+        }
+        const reply=await new Promise((resolve,reject)=>{
+          const socket=createConnection(holder);
+          let result='';
+          socket.on('error',reject).on('data',chunk=>{result+=chunk;}).on('end',()=>resolve(result));
+          socket.end(JSON.stringify({confirmation:null,...body,binding}));
+        });
+        assert.ok(![key,...Object.values(account)].some(value=>reply.includes(value)));
+        assert.ok(JSON.parse(reply).status);
+        return route.fulfill({contentType:'application/json',body:reply});
+      }
+      const asset=url.pathname.replace(/^\/manage\/production\//,'');
+      if(['','setup.js','setup.css','research.js'].includes(asset))
+        return route.fulfill({response:await route.fetch({url:origin+'/'+asset})});
+      return route.abort();
+    });
+    await admin.goto(origin+'/manage/production/');
+    await admin.locator('#smtpRow').waitFor();
+    const confirm=async button=>{
+      await admin.click(button);
+      await admin.fill('#reconfirmForm input',key);
+      const reply=admin.waitForResponse(r=>r.url().endsWith('/action') && r.request().postDataJSON().action!=='status');
+      await admin.click('#reconfirmForm button[value="confirm"]');
+      await reply;
+    };
+    for(const [field,value] of Object.entries(account)) await admin.fill('#smtpForm [name="'+field+'"]',value);
+    await admin.selectOption('#smtpForm select','starttls');
+    assert.ok(await admin.isDisabled('#smtpTest'));
+    await confirm('#smtpForm button');
+    await admin.locator('#smtpTest:enabled').waitFor();
+    assert.ok(await admin.isDisabled('#smtpApply'));
+    assert.equal(await admin.inputValue('#smtpForm [name="password"]'),'');
+    await confirm('#smtpTest');
+    await admin.click('#refresh');
+    await admin.locator('#smtpApply:enabled').waitFor();
+    await confirm('#smtpApply');
+    await admin.locator('#smtpState.ok').waitFor();
+    assert.ok(await admin.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    await admin.selectOption('#removeCredential select','smtp');
+    await confirm('#removeCredential button');
+    await admin.locator('#smtpState').filter({hasText:'未配置'}).waitFor();
+    assert.deepEqual(operations,['save','test','apply','remove']);
+    assert.equal(await admin.evaluate(()=>localStorage.length+sessionStorage.length),0);
+    await admin.close();
+  }
   // Exercise the HTTPS entry point's browser state with the same setup assets
   // and a synthetic Web session. Hold DELETE so both tabs must clear first.
   for(const lost of [false,true]){

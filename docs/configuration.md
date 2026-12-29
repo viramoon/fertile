@@ -225,9 +225,11 @@ publisher=("$bundle/runtime/venv/bin/python" -I -B "$bundle/web/scripts/research
 | secrets/host-setup.enabled | 本机选择主生产机配置页的标记。仅使用安装控制器创建和撤销。 |
 | secrets/setup-rclone.conf | Web 配置快照专用的单目录 Drive 连接。不得指向策略库或普通数据备份目录。 |
 | secrets/thetadata/.env | 本机 Theta Terminal 使用的 `THETADATA_API_KEY`。不传给看板、采集器或执行器。 |
-| secrets/web-database.env | 可选，web 专用的 DATABASE_URL。 |
+| secrets/web-database.env | 仅在另配数据库时提供 DATABASE_URL。默认本机库由部署创建角色，使用 Unix socket 的 peer 认证，无需输入或生成密码。 |
 | secrets/web-rollback-database.env | supervisord 外部库迁移回退专用。属主为运行账户，权限 0600。`DATABASE_URL` 的 URI 路径须是恢复库名。 |
-| secrets/web-notifier.env | 启用 notifier 时配置固定 SMTP 中继、发件和收件地址及可选的凭据文件引用。notifier 与 web 使用同一 DATABASE_URL。 |
+| secrets/web-smtp.json | [同站生产机管理页](../ops/host-setup.md#smtp-邮件)保存的 SMTP 草稿，含登录凭据。只随主机配置加密快照迁移，恢复不改变本机通知主账号。 |
+| secrets/web-smtp-primary.env、secrets/web-smtp-*.json | 持有者在中继接受测试邮件后选择设为主账号，主机写入固定中继、地址及独立的认证文件引用。仅 web-notifier 启动时加载，普通 Web 和采集服务不接收。 |
+| secrets/web-notifier.env | 原有手工部署配置。有 Web 主账号时沿用这里的超时、静默与投递限额，账号六项由 Web 主账号提供。没有 Web 主账号时仍使用原有配置。notifier 与 web 使用同一 DATABASE_URL。 |
 | secrets/ibkr.env | 相对于 `$FERTILE_ROOT`。用于单通道 paper 或 live 的 Gateway 登录、账户模式与白名单，详见 [IBKR 账户模式](#ibkr-账户模式)。 |
 | secrets/ibkr-paper.env | 兼容的 paper 登录文件，在没有 `secrets/ibkr.env` 时使用。仅包含用户名和密码。 |
 | secrets/ibkr-paper-channel.env、secrets/ibkr-live-channel.env | 同机双通道独立配置：Paper（`4002` 只读／`4003` 模拟执行）与 Live（`4001` 只读／`4004` 独立实盘执行）。两通道同时存在时强制使用不同的 `IBKR_USERNAME` 和不同的账户号；Live 执行默认关闭，需通过只读探针、重验管理员令牌与临时本地授权方可开启，进程或主机重启后一律回到非委托状态。 |
