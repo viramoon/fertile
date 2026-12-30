@@ -1,5 +1,7 @@
 # 期权热力图、补录与核验
 
+新版本按[实际合约与时点条款](market-contracts.md)计价。优先级由持有者维护的底层展开。仅观察到交易无法确认全部挂牌。SPX 与 SPXW 即使同到期、同行权价也分别记账。QQQ1 等调整系列不得自行去尾。未知条款保留原始张数、金额缺口及计价覆盖度。期权指数参考取已授权的 IBKR 点位，股票和 ETF 取 EQUS.MINI。无可见参考价时显示缺失，不能用隐含价格替代。
+
 管理员从仪表盘、市场雷达、持仓量页或 Ctrl/Cmd + K 输入 `heatmap SPXW` 进入 `/options/heatmap`。先用 `/options/heatmap?market=replay` 验证合成回放。正式页要求 `restricted_market_data`，查询只读已发布的本机数据。没有采集记录时保留空白。浏览不会触发补录、下单或云盘同步。
 
 ## 先确定可得数据

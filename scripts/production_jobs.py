@@ -563,6 +563,18 @@ def research_snapshot(root: Path) -> None:
         check(license_policy.is_active(now_ns) and license_policy.derive_allowed, "license")
         return license_policy
 
+    if (root / "secrets/contract-archive.json").is_file():
+        # This optional path consumes only preexisting verified archives. It does not
+        # register IB equity snapshots or change any grant in references-only mode.
+        import sqlite3
+        from production_contracts import project
+
+        try:
+            status = project(Config(root), dev_transport, holdout_transport, cutoff, state_dir)
+        except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error):
+            status = {"at": now_ns, "reason": "archive_unverified", "datasets": {}}
+        write(work / "contract-status.json", encode(status))
+
     if "data_only" in spec:
         # One snapshot writer serializes index updates and holdout assignment.
         from production_data_only import tick
@@ -651,7 +663,9 @@ def research_snapshot(root: Path) -> None:
             # The pinned extractor predates per-root settings. Never discard an explicit grant.
             import inspect
 
-            if "multipliers" in inspect.signature(extract).parameters:
+            if "catalog" in inspect.signature(extract).parameters:
+                options.update(catalog=ledger_dir / "contracts.sqlite", audit=audit)
+            elif "multipliers" in inspect.signature(extract).parameters:
                 options.update(multipliers=cfg.get("multipliers", {}), audit=audit)
             else:
                 check(not cfg.get("multipliers"), "version")

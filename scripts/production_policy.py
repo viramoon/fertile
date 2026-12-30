@@ -92,7 +92,7 @@ def encode(value):
 
 
 def save(path, value):
-    if not path.exists() or read(path) != value:
+    if not path.exists() or read(path, 1024 * 1024) != value:
         write(path, value)
 
 
@@ -398,7 +398,7 @@ def prepare(config, raw_values, *, uploaded=None):
         restore.import_history(cfg, uploaded, CHANNELS, REMOTE, product)
     if cfg["databento"] or old["references_only"]:
         cfg["references_only"] = True
-    if cfg["databento"] and cfg["eq_live"]:
+    if cfg["databento"] and cfg["eq_live"] and not cfg["eq_official"]:
         check(market.live_symbols(market.definitions(cfg["eq_definitions"])), "market_range")
     fresh = remote_enabled(cfg) and not cfg["key"]
     if fresh:

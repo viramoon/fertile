@@ -3,6 +3,7 @@
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from hashlib import sha256
 import json
 import re
 import sqlite3
@@ -17,9 +18,38 @@ REFERENCES = (
     "INDU",
     *(f"{kind}-{venue}" for venue in ("NYSE", "NASD") for kind in ("TICK", "TRIN", "AD", "VOL")),
 )
-FUTURES = re.compile(r"(VX|VXM|ES|NQ|RTY|SOFR|6E|YM|ZN|ZB|GC|CL)-([0-9]{8})")
+# Read-only validation of the old pinned release, never the dynamic discovery grammar.
+LEGACY_FAMILIES = "VX|VXM|ES|NQ|RTY|SOFR|6E|YM|ZN|ZB|GC|CL"
+FUTURES = re.compile(r"(" + LEGACY_FAMILIES + r")-([0-9]{8})")
 DEFAULTS = dict(ib_futures=[], ib_lines=100, ib_reserve=5)
 EARLIEST = date(2007, 1, 3)
+
+
+def cash_candidate(name):
+    """Reject ambiguous identities before importing a USD/STK route or definition.
+
+    This legacy filter grants nothing. In paired releases Finance separately
+    applies the current exchange policy and the broker's exact contract details.
+    """
+    return (
+        name not in REFERENCES
+        and not re.fullmatch(r"D?U[0-9]+", name)
+        and not re.search(r"-[0-9]{6,8}$", name)
+        and not re.fullmatch(r".+[0-9]{6}[CP][0-9]{8}", name)
+        and not ("-" in name and name.partition("-")[0] in LEGACY_FAMILIES.split("|"))
+    )
+
+
+def dated_record(symbol):
+    """Recognize a calendar date on an existing receipt, never grant a subscription."""
+    match = re.fullmatch(r"[A-Z0-9]{1,16}-([0-9]{8})", symbol)
+    if not match:
+        return False
+    try:
+        date.fromisoformat(match[1])
+        return True
+    except ValueError:
+        return False
 
 
 def market_day() -> date:
@@ -103,7 +133,7 @@ def settlement(symbol, state, cause, actual, expected, daily, legacy):
     if not (
         type(actual) is int
         and type(expected) is int
-        and 0 <= actual < expected <= (1380 if FUTURES.fullmatch(symbol) else 390)
+        and 0 <= actual < expected <= (1380 if dated_record(symbol) else 390)
         and meta.get("observed") == actual
         and meta.get("expected") == expected
         and type(meta.get("confirmations")) is int
@@ -150,3 +180,69 @@ def report(path: Path, symbols: list[str], today: date) -> dict:
         except (sqlite3.Error, ValueError, OSError):
             results.clear()
     return dict(start=str(start), end=str(today), days={s: results.get(s, {}) for s in symbols})
+
+
+def managed_evidence(owner, symbol, use, start, end, now):
+    """Require the actual line of the committed generation and a fresh receipt."""
+    from host_config import decode
+    from production_status import _connect_readonly
+
+    try:
+        active = owner.intent.effective()
+        if not active or active["disabled"]:
+            return "outside_scope"
+        with closing(_connect_readonly(owner.ledger / "contracts.sqlite")) as db:
+            db.execute("BEGIN")
+            stamp, body = db.execute(
+                "SELECT generation,body FROM market_head JOIN market_outbox USING(generation)"
+            ).fetchone()
+            plan = decode(body)
+            if (
+                sha256(body).hexdigest() != stamp
+                or plan["schema"] != "reference-owner.v1"
+                or plan["intent"] != active["generation"]
+                or plan["policy"] != active["policy"]
+                or not plan["asof"] <= now < plan["expires"]
+            ):
+                return "unknown"
+            if use != "live":
+                allowed = db.execute(
+                    """SELECT source_id FROM owner_history WHERE generation=? AND name=?
+                       AND first<=? AND last>=? AND expires>?""",
+                    (stamp, symbol, start, end, now),
+                ).fetchall()
+                if len(allowed) != 1:
+                    return "outside_scope"
+                return int(allowed[0][0])
+            lines = [
+                line for line in plan["lines"] if line["name"] == symbol and line["ends_ns"] > now
+            ]
+            if len(lines) != 1:
+                return "outside_scope"
+            line = lines[0]
+            if line["identity"] not in plan["active"]:
+                return "pending"
+            observed, session, payload = db.execute(
+                "SELECT observed_ns,session,body FROM ib_line_snapshot WHERE id=1"
+            ).fetchone()
+            if session != plan["session"] or not 0 <= now - observed <= 15 * 10**9:
+                return "pending"
+            rows = [
+                row
+                for row in json.loads(payload)
+                if row["identity"] == line["identity"]
+                and row["version"] == line["version"]
+                and row["session"] == session
+                and row["con_id"] == str(line["con_id"])
+                and line["requested_ns"] <= row["at"] <= observed
+                and now - row["at"] <= 30 * 10**9
+            ]
+            if len(rows) != 1:
+                return "pending"
+            return {
+                "realtime": "confirmed_live",
+                "delayed": "delayed",
+                "denied": "not_entitled",
+            }.get(rows[0]["state"], "pending")
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        return "unknown"
