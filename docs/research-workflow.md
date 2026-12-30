@@ -4,16 +4,16 @@
 
 ## 开发研究和交接
 
-Agent 仓独立锁定工作流。按[任务加载](https://github.com/viramoon/agent/blob/f222064b30ee6367807247cf5b46f2fcb357de17/deploy/task-loading.md)选 `research` 角色。新课题锁定启动时最新的主线提交，续做保留原锁。与本版本联测的[研究指引](https://github.com/viramoon/agent/blob/f222064b30ee6367807247cf5b46f2fcb357de17/workflows/research-ideas.md)来自 `f222064b30ee6367807247cf5b46f2fcb357de17`。Finance 提供[数据、试验和模型工具](https://github.com/viramoon/finance/blob/89f071bdeedbd9b5b2b9c8cab631b5a6a78b3097/docs/unified-research.md)。旧安装没有对应包时，启动脚本会拒绝操作，不能借用另一个工作区的模块。
+Agent 仓独立锁定工作流。按[任务加载](https://github.com/viramoon/agent/blob/c32df9045cc0d4d920ff4d753f3376344de1efd1/deploy/task-loading.md)选 `research` 角色。新课题锁定启动时最新的主线提交，续做保留原锁。与本版本联测的[研究指引](https://github.com/viramoon/agent/blob/c32df9045cc0d4d920ff4d753f3376344de1efd1/workflows/research-ideas.md)来自 `c32df9045cc0d4d920ff4d753f3376344de1efd1`。Finance 提供[数据、试验和模型工具](https://github.com/viramoon/finance/blob/b48ae483fa5b8e783d5c535ebfa7ffa16b381ca7/docs/unified-research.md)。旧安装没有对应包时，启动脚本会拒绝操作，不能借用另一个工作区的模块。
 
 | 要做的事 | 由谁负责 | 检查点 |
 | --- | --- | --- |
 | 找到能证伪的问题 | Agent 查相关文档和已有轮次，网页只提供思路 | 声明预期、反例、数据域和试验预算 |
-| 启动检查 | 用 [Agent 启动工具](https://github.com/viramoon/agent/blob/f222064b30ee6367807247cf5b46f2fcb357de17/scripts/research_start.py)核对已有角色锁和私有开发镜像 | 缺镜像、缺索引、无可列对象和校验失败分别返回下一步。缺少指定行情时[声明需求并恢复](#按需补采与恢复)，选定对象后用 `--audit` 复验 |
+| 启动检查 | 用 [Agent 启动工具](https://github.com/viramoon/agent/blob/c32df9045cc0d4d920ff4d753f3376344de1efd1/scripts/research_start.py)核对已有角色锁和私有开发镜像 | 缺镜像、缺索引、无可列对象和校验失败分别返回下一步。缺少指定行情时[声明需求并恢复](#按需补采与恢复)，选定对象后用 `--audit` 复验 |
 | 读取内部数据 | 操作者提供限定到 `research/development/` 的开发镜像，Agent 用 `ws.datasets()`、`ws.source` 和 `ws.audit` | 主次源清洗、实际收录、授权、交易日历和版本。扫描量、区间行数、可评分数分别核对 |
 | 计算与复盘 | 用 `ws.test(idea)` 组合指标、策略和评估，只补必要的中间函数 | 读五组、收益曲线、风险、入场次数、分段与同日配对。每轮用 `review` 填发现、反例、框架和数据反馈及下一步 |
 | 考察模型 | `ws.plan_neural`、`ws.test_neural` 负责训练和基准。`ws.replay_neural` 复用冻结参数。`ws.forecast` 可作中间变量 | 对照相同信号日与结算日。单独判断误差、交易和成本，空仓须指出。模型可用于打分、调仓、否决或特征，不向浏览器发送权重 |
-| 交接研究证据 | 用[逐轮交接](https://github.com/viramoon/agent/blob/f222064b30ee6367807247cf5b46f2fcb357de17/docs/strategy-drive.md#逐轮交接)向主机提供审核后的摘要 | 研究端保留私有派生路径。主机独立核对版本、许可和父轮次。管理员可在策略实验室查阅证据和反馈 |
+| 交接研究证据 | 用[逐轮交接](https://github.com/viramoon/agent/blob/c32df9045cc0d4d920ff4d753f3376344de1efd1/docs/strategy-drive.md#逐轮交接)向主机提供审核后的摘要 | 研究端保留私有派生路径。主机独立核对版本、许可和父轮次。管理员可在策略实验室查阅证据和反馈 |
 | 复跑策略 | 操作者经审核投影结构化目录并绑定数据，Web 管理员在同一范围加载参数、修改并重新回测 | 禁止直接执行研究函数。已审核的版本、程序和范围才可复跑。确认信号、绑定交易和启动执行各自授权 |
 
 做策略对照时用 `Evaluation.focus` 预先指定主方案，调用 `result.cost_table()` 检查不同单边费率下的同日净差、区间和极端日影响。跨轮先核对数据版本、时钟和结算日，再看 `result.metrics["paired"]`。命名方案按名称和有序因子匹配，新增、移除或因子顺序变化会列入 `skipped`。需要比较不同名称时用 `result.compare(主方案, 对照, other=上一轮结果)`。每轮分别记录工具与数据的实际检查、问题影响和下一步。若任一项阻断，不得保留该轮方案。
@@ -35,7 +35,7 @@ LAB="$FERTILE_ROOT/current/fertile/scripts/strategy-lab-python"
 
 ## 目录与开发试验
 
-使用前对照本机工作流锁、Finance 包和接收端版本。以下扩展需要配套的 [Agent 目录工具](https://github.com/viramoon/agent/blob/main/docs/strategy-drive.md)、[Finance SDK](https://github.com/viramoon/finance/blob/main/docs/unified-research.md) 与[持有者研究视图](configuration.md#持有者研究视图)。未升级时保留原有操作，旧版读者继续使用兼容投影。总仓普通改动不会更新安装或发布指针。
+使用前对照本机工作流锁、Finance 包和接收端版本。以下扩展需要配套的 [Agent 目录工具](https://github.com/viramoon/agent/blob/c32df9045cc0d4d920ff4d753f3376344de1efd1/docs/strategy-drive.md)、[Finance SDK](https://github.com/viramoon/finance/blob/b48ae483fa5b8e783d5c535ebfa7ffa16b381ca7/docs/unified-research.md) 与[持有者研究视图](configuration.md#持有者研究视图)。未升级时保留原有操作，旧版读者继续使用兼容投影。总仓普通改动不会更新安装或发布指针。
 
 | 在哪里查 | 能确认什么 | 不能据此推断什么 |
 | --- | --- | --- |
@@ -60,11 +60,11 @@ LAB="$FERTILE_ROOT/current/fertile/scripts/strategy-lab-python"
 
 复算成功后核对 `replayed/<摘要>.json` 回执，分别查看 `eligible_for_approval` 和 `reason`。公开时钟的假设可单独研究，生产审批要求真实收录时钟。缺少验证成交、验证指标、来源许可或合格接入时，保留研究材料并说明阻断。不得把多源、多日或分钟声明压成旧单日参数。
 
-操作者按 [Finance 的批准与撤销说明](https://github.com/viramoon/finance/blob/main/docs/subaccount-execution.md#从账户绑定运行)独立核准。持有者到[账户管理](../ops/host-setup.md#双通道与执行账本的许可核对)选择精确摘要。Paper 与 Live 使用同一目录和信号逻辑，分别核验账户开关、交易合约、行情用途、风控和通道许可。生产监听以账户绑定为准，不自动开通行情。复算、批准和绑定各自留痕，均不自动发单。
+操作者按 [Finance 的批准与撤销说明](https://github.com/viramoon/finance/blob/b48ae483fa5b8e783d5c535ebfa7ffa16b381ca7/docs/subaccount-execution.md#从账户绑定运行)独立核准。持有者到[账户管理](../ops/host-setup.md#双通道与执行账本的许可核对)选择精确摘要。Paper 与 Live 使用同一目录和信号逻辑，分别核验账户开关、交易合约、行情用途、风控和通道许可。生产监听以账户绑定为准，不自动开通行情。复算、批准和绑定各自留痕，均不自动发单。
 
 ## 按需补采与恢复
 
-研究端在[已授权的独立通道](configuration.md#独立行情请求与反馈)内使用配套 [Agent 启动工具](https://github.com/viramoon/agent/blob/f222064b30ee6367807247cf5b46f2fcb357de17/workflows/research-ideas.md#缺数自动投递与恢复)。锁定本轮工作流和 Finance 版本后，用完整标的、连续交易日期范围和 `1d` 或 `1m` 声明需求。普通只读清单检查不会下发计划。
+研究端在[已授权的独立通道](configuration.md#独立行情请求与反馈)内使用配套 [Agent 启动工具](https://github.com/viramoon/agent/blob/c32df9045cc0d4d920ff4d753f3376344de1efd1/workflows/research-ideas.md#缺数自动投递与恢复)。锁定本轮工作流和 Finance 版本后，用完整标的、连续交易日期范围和 `1d` 或 `1m` 声明需求。普通只读清单检查不会下发计划。
 
 ```sh
 start_research() {
@@ -80,7 +80,7 @@ start_research --resume "$TICKET" --wait-seconds 120
 - 请求前先核对已清洗的开发区。同一工作区和通道的相同需求共享原编号。仅缺数时投递 `data_only`，不携带行情、研究代码、计算授权或下单指令。研究端记录返回的 `ticket` 为 `TICKET`。默认期限一天，优先级 1，不能因等待而重复投递。
 - `waiting` 时先做独立课题、检验设计或反例核查。活跃会话可并发运行 `research_demand.continue_study`，复验通过后才执行本机回调。进程退出后按原锁和原工作区用 `--pending` 刷新，按原编号续做。过期或明确受阻须说明影响，核对原因后才考虑 `--renew`。
 - `ready` 时按返回的 `source` 核对版本、许可、清洗摘要、逐交易日覆盖和时钟。分钟线或未赶上当时决策的日线仅可按 `observations_only` 做描述性核查。分钟线的下一开盘计数不适用。不要从网页、旧归档或留出区自行补数。越权、版本冲突和异常数据须停用并立即反馈。
-- 阻断时和每轮结束时按[反馈交接](https://github.com/viramoon/agent/blob/f222064b30ee6367807247cf5b46f2fcb357de17/workflows/research-journal.md#反馈交接)区分框架与数据。保留观察、影响、复现方法、临时办法和下一步。结题说明结论与反例。待核查不能算通过，已续做不能证明问题已修复。默认只写本机，允许交接后仅传摘要。持有者在「策略实验室 → 研究反馈」查看进度和问题，已关联的 SDK 反馈可跳到对应轮次。
+- 阻断时和每轮结束时按[反馈交接](https://github.com/viramoon/agent/blob/c32df9045cc0d4d920ff4d753f3376344de1efd1/workflows/research-journal.md#反馈交接)区分框架与数据。保留观察、影响、复现方法、临时办法和下一步。结题说明结论与反例。待核查不能算通过，已续做不能证明问题已修复。默认只写本机，允许交接后仅传摘要。持有者在「策略实验室 → 研究反馈」查看进度和问题，已关联的 SDK 反馈可跳到对应轮次。
 
 已安装 `Demand` 的 SDK 还可在 `Idea.data` 中显式声明待补来源，并向 `ws.test` 传入本机的 `requests`。未就绪时保留每一来源的票号，重开同一工作区与三个原通道后按票号恢复。普通缺失的域名不会触发补采。`observations_only` 仅用于事后关联或描述，不能推断当时能成交。等待同步时先核对回执和开发对象是否都到达，勿换票重投。
 
