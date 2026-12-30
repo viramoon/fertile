@@ -35,6 +35,9 @@ def run(release):
 
     env = {"PATH": os.defpath, "LANG": "C.UTF-8", "FINANCE_PYTHON": str(python)}
 
+    class PackagedRejection(Exception):
+        """Only the exact public rejection can trigger the local producer check."""
+
     def study(operation, **options):
         command = [
             python,
@@ -48,20 +51,26 @@ def run(release):
         for name, value in options.items():
             command.extend(["--" + name.replace("_", "-"), str(value)])
         result = subprocess.run(command, env=env, timeout=120, capture_output=True)
-        # Only Finance's explicit input rejection maps to the producer tests'
-        # ValueError. Missing launcher options, crashes and tracebacks must fail.
-        if result.returncode == 2 and not result.stdout and result.stderr.strip().startswith(b"{"):
-            if json.loads(result.stderr) == {
-                "status": "blocked",
-                "reason": "check_local_permissions_inputs_or_transport",
-            }:
-                raise ValueError("Finance rejected the input")
+        blocked = b'{"status":"blocked","reason":"check_local_permissions_inputs_or_transport"}\n'
+        if result.returncode == 2 and not result.stdout and result.stderr == blocked:
+            raise PackagedRejection
         assert result.returncode == 0, f"packaged {operation} failed"
-        return json.loads(result.stdout)
+        try:
+            return json.loads(result.stdout)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise AssertionError(f"invalid packaged {operation} response") from None
 
     class Projection(JoinedInput):
         def invoke(self, operation, **options):
-            return study(operation, **options)
+            try:
+                return study(operation, **options)
+            except PackagedRejection:
+                # The CLI intentionally hides the cause. Check the same synthetic
+                # input with the installed SDK so the producer can assert it.
+                self.assertEqual(operation, "macro-input")
+                self.assertFalse(os.path.lexists(options["output"]))
+                super().invoke(operation, **options)
+                self.fail("packaged projection rejected an input accepted by the SDK")
 
     class History(MacroHistory):
         def runTest(self):
