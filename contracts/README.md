@@ -13,6 +13,16 @@ Web 的 `GET /api/v1/research/library` 由生成的前端客户端读取，沿�
 
 接口示例、生成快照及客户端测试输入适用 [四仓数据发布政策](../docs/data-policy.md)。行情 fixture 可复现并登记合成来源，CI 报告只发布获准公开的摘要。
 
+## 1.0.5 的接口兼容与换绑
+
+[#256](https://github.com/viramoon/fertile/issues/256) 按 Finance → Web → 前端的顺序生成和验证。三项完整提交号见[版本记录](../RELEASES.md)。相对 1.0.4，Finance 和 Web 新增因子相关性读取，Web 另增策略实验室的账户策略与研究曲线读取。受管主机上的回测与复盘需要管理身份。期权权利金缺少计价证据时可能为空或缺省，不能按零值显示。定月期货按已核实的最后交易时刻结束分钟覆盖。
+
+**旧客户端不能继续换绑。** Web 的 `POST /api/v1/execution/subaccounts/{account_id}/strategy-switch` 收紧了 `GatewayStrategySwitchRequest`。`begin`、`complete`、`abort` 都必须提交当前正整数 `binding_revision` 和完整的 `new_strategy`，包括策略标识、版本和摘要。完成或中止时须与待交接目标一致。缺字段的旧请求会被拒绝。遇到 `409 switch_state_changed_read_first` 时先重读详情，再由持有者确认，不能用新修订自动重试。完成或中止后复核修订和关闭状态，重新授权后才可启用执行。见[双通道核对](../ops/host-setup.md#双通道与执行账本的许可核对)。
+
+**升级与回退。** 切换前断开旧写入客户端，停止两个通道的新增委托，核对未决订单、持仓和成交，单独备份受保护的子账户账本和审计记录。按[整套升级与回滚流程](../deploy/installation.md#升级故障恢复和回滚)切换同版服务和静态资源，刷新浏览器后再核对绑定。数据库迁移终点仍为 `20261228000000`。回退时保持停发，保留新旧账本并[单独对账](../ops/host-setup.md#维护和回退)，不要混用不同版本的写入端。停发不会撤单或平仓。
+
+可在隔离环境用[账户交接演练](../tests/host_account_bridge.py)验证双通道，再核对 [Web 换绑测试](https://github.com/viramoon/web/blob/1adf01b8012391c1c338da0e775df93ebb799a2d/src/w1_http_tests/strategy_lab/account_strategies.rs)和客户端重生成检查。
+
 ## 分布式研究计划
 
 [研究工作台](../docs/distributed-research.md)复用 Web 管理员会话及 `strategy_research` 权限。客户端只访问同源 Web，Web 通过生成的 Rust 客户端调用 Finance。两份快照仅公开 `GET /api/v1/research/plans` 读取计划。返回的 `StudyIndex` 包含版本、动作及对应修订的进度。缺少进度不能推断任务完成。数值报告保留精确十进制文本。

@@ -2,6 +2,150 @@
 
 由 `scripts/release.sh --write` 生成。版本标签只在总仓创建，组件由完整提交号锁定。
 
+## v1.0.5
+
+[总仓源码](https://github.com/viramoon/fertile/tree/v1.0.5) · [构建](deploy/build.md) · [兼容性与回退](docs/release.md)
+比较基线 v1.0.1
+
+### finance · `b48ae483fa5b8e783d5c535ebfa7ffa16b381ca7`
+
+- https://github.com/viramoon/finance/pull/226 (merged) · https://github.com/viramoon/finance/issues/224
+- https://github.com/viramoon/finance/pull/227 (merged) · https://github.com/viramoon/finance/issues/223
+- https://github.com/viramoon/finance/pull/228 (merged) · https://github.com/viramoon/finance/issues/222
+- https://github.com/viramoon/finance/pull/229 (merged) · https://github.com/viramoon/finance/issues/225
+- https://github.com/viramoon/finance/pull/234 (merged) · https://github.com/viramoon/finance/issues/230
+- https://github.com/viramoon/finance/pull/235 (merged) · https://github.com/viramoon/finance/issues/233
+- https://github.com/viramoon/finance/pull/236 (merged) · https://github.com/viramoon/finance/issues/232
+- https://github.com/viramoon/finance/pull/237 (merged) · https://github.com/viramoon/finance/issues/231
+- https://github.com/viramoon/finance/pull/241 (merged) · https://github.com/viramoon/finance/issues/238
+- https://github.com/viramoon/finance/pull/242 (merged) · https://github.com/viramoon/finance/issues/239
+- https://github.com/viramoon/finance/pull/243 (merged) · https://github.com/viramoon/finance/issues/240
+- https://github.com/viramoon/finance/pull/246 (merged) · https://github.com/viramoon/finance/issues/244
+- https://github.com/viramoon/finance/pull/249 (merged) · https://github.com/viramoon/finance/issues/248
+- https://github.com/viramoon/finance/pull/251 (merged) · https://github.com/viramoon/finance/issues/250
+- https://github.com/viramoon/finance/pull/253 (merged) · https://github.com/viramoon/finance/issues/252
+- https://github.com/viramoon/finance/pull/259 (merged) · https://github.com/viramoon/finance/issues/256
+- https://github.com/viramoon/finance/pull/260 (merged) · https://github.com/viramoon/finance/issues/257
+- https://github.com/viramoon/finance/pull/261 (merged) · https://github.com/viramoon/finance/issues/255
+- https://github.com/viramoon/finance/pull/262 (merged) · https://github.com/viramoon/finance/issues/254
+- https://github.com/viramoon/finance/pull/263 (merged) · https://github.com/viramoon/finance/issues/258
+- https://github.com/viramoon/finance/pull/265 (merged) · https://github.com/viramoon/finance/issues/264
+- https://github.com/viramoon/finance/pull/268 (merged) · https://github.com/viramoon/finance/issues/267
+- https://github.com/viramoon/finance/pull/269 (merged) · https://github.com/viramoon/finance/issues/266
+- https://github.com/viramoon/finance/pull/280 (merged) · https://github.com/viramoon/finance/issues/279
+- https://github.com/viramoon/finance/pull/284 (merged) · https://github.com/viramoon/finance/issues/270
+- https://github.com/viramoon/finance/pull/285 (merged) · https://github.com/viramoon/finance/issues/245
+- https://github.com/viramoon/finance/pull/286 (merged) · https://github.com/viramoon/finance/issues/271
+- https://github.com/viramoon/finance/pull/287 (merged) · https://github.com/viramoon/finance/issues/272
+- https://github.com/viramoon/finance/pull/288 (merged) · https://github.com/viramoon/finance/issues/273
+- https://github.com/viramoon/finance/pull/289 (merged) · https://github.com/viramoon/finance/issues/274
+- https://github.com/viramoon/finance/pull/290 (merged) · https://github.com/viramoon/finance/issues/275
+- https://github.com/viramoon/finance/pull/291 (merged) · https://github.com/viramoon/finance/issues/276
+- https://github.com/viramoon/finance/pull/292 (merged) · https://github.com/viramoon/finance/issues/277
+- https://github.com/viramoon/finance/pull/293 (merged) · https://github.com/viramoon/finance/issues/281
+- https://github.com/viramoon/finance/pull/294 (merged) · https://github.com/viramoon/finance/issues/278
+- https://github.com/viramoon/finance/pull/295 (merged) · https://github.com/viramoon/finance/issues/283
+- https://github.com/viramoon/finance/pull/296 (merged) · https://github.com/viramoon/finance/issues/282
+- https://github.com/viramoon/finance/pull/299 (merged) · https://github.com/viramoon/finance/issues/298
+- https://github.com/viramoon/finance/pull/303 (merged) · https://github.com/viramoon/finance/issues/302
+- https://github.com/viramoon/finance/pull/304 (merged) · https://github.com/viramoon/finance/issues/301
+- https://github.com/viramoon/finance/pull/306 (merged) · https://github.com/viramoon/finance/issues/305
+- https://github.com/viramoon/finance/pull/308 (merged) · https://github.com/viramoon/finance/issues/307
+- https://github.com/viramoon/finance/pull/311 (merged) · https://github.com/viramoon/finance/issues/310
+- https://github.com/viramoon/finance/pull/312 (merged) · https://github.com/viramoon/finance/issues/300
+- https://github.com/viramoon/finance/pull/313 (merged) · https://github.com/viramoon/finance/issues/309
+- https://github.com/viramoon/finance/pull/314 (merged) · https://github.com/viramoon/finance/issues/250
+- https://github.com/viramoon/finance/pull/316 (merged) · https://github.com/viramoon/finance/issues/315
+- https://github.com/viramoon/finance/pull/317 (merged) · https://github.com/viramoon/finance/issues/240
+- https://github.com/viramoon/finance/pull/320 (merged) · https://github.com/viramoon/finance/issues/319
+- https://github.com/viramoon/finance/pull/375 (merged) · https://github.com/viramoon/finance/issues/327
+- https://github.com/viramoon/finance/pull/377 (merged) · https://github.com/viramoon/finance/issues/333
+- https://github.com/viramoon/finance/pull/378 (merged) · https://github.com/viramoon/finance/issues/333
+- https://github.com/viramoon/finance/pull/379 (merged) · https://github.com/viramoon/finance/issues/333
+- https://github.com/viramoon/finance/pull/381 (merged) · https://github.com/viramoon/finance/issues/380
+- https://github.com/viramoon/finance/pull/382 (merged) · https://github.com/viramoon/finance/issues/318
+- https://github.com/viramoon/finance/pull/383 (merged) · https://github.com/viramoon/finance/issues/321, https://github.com/viramoon/finance/issues/322, https://github.com/viramoon/finance/issues/323, https://github.com/viramoon/finance/issues/324, https://github.com/viramoon/finance/issues/325, https://github.com/viramoon/finance/issues/326, https://github.com/viramoon/finance/issues/328, https://github.com/viramoon/finance/issues/329, https://github.com/viramoon/finance/issues/330, https://github.com/viramoon/finance/issues/331, https://github.com/viramoon/finance/issues/332, https://github.com/viramoon/finance/issues/334, https://github.com/viramoon/finance/issues/335, https://github.com/viramoon/finance/issues/336, https://github.com/viramoon/finance/issues/337, https://github.com/viramoon/finance/issues/338, https://github.com/viramoon/finance/issues/339, https://github.com/viramoon/finance/issues/340, https://github.com/viramoon/finance/issues/341, https://github.com/viramoon/finance/issues/342, https://github.com/viramoon/finance/issues/343, https://github.com/viramoon/finance/issues/344, https://github.com/viramoon/finance/issues/345, https://github.com/viramoon/finance/issues/346, https://github.com/viramoon/finance/issues/347, https://github.com/viramoon/finance/issues/348, https://github.com/viramoon/finance/issues/349, https://github.com/viramoon/finance/issues/350, https://github.com/viramoon/finance/issues/351, https://github.com/viramoon/finance/issues/352, https://github.com/viramoon/finance/issues/353, https://github.com/viramoon/finance/issues/354, https://github.com/viramoon/finance/issues/355, https://github.com/viramoon/finance/issues/356, https://github.com/viramoon/finance/issues/357, https://github.com/viramoon/finance/issues/358, https://github.com/viramoon/finance/issues/359, https://github.com/viramoon/finance/issues/360, https://github.com/viramoon/finance/issues/361, https://github.com/viramoon/finance/issues/362, https://github.com/viramoon/finance/issues/363, https://github.com/viramoon/finance/issues/364, https://github.com/viramoon/finance/issues/365, https://github.com/viramoon/finance/issues/366, https://github.com/viramoon/finance/issues/367, https://github.com/viramoon/finance/issues/368, https://github.com/viramoon/finance/issues/369, https://github.com/viramoon/finance/issues/370, https://github.com/viramoon/finance/issues/371, https://github.com/viramoon/finance/issues/372, https://github.com/viramoon/finance/issues/373, https://github.com/viramoon/finance/issues/374
+- https://github.com/viramoon/finance/pull/387 (merged) · https://github.com/viramoon/finance/issues/384
+- https://github.com/viramoon/finance/pull/388 (merged) · https://github.com/viramoon/finance/issues/385
+- https://github.com/viramoon/finance/pull/390 (merged) · https://github.com/viramoon/finance/issues/386
+- https://github.com/viramoon/finance/pull/393 (merged) · https://github.com/viramoon/finance/issues/392
+- https://github.com/viramoon/finance/pull/395 (merged) · https://github.com/viramoon/finance/issues/391
+- https://github.com/viramoon/finance/pull/396 (merged) · https://github.com/viramoon/finance/issues/394
+- https://github.com/viramoon/finance/pull/397 (merged) · https://github.com/viramoon/finance/issues/389
+- https://github.com/viramoon/finance/pull/398 (merged) · https://github.com/viramoon/finance/issues/386
+- https://github.com/viramoon/finance/pull/401 (merged) · https://github.com/viramoon/finance/issues/400
+- https://github.com/viramoon/finance/pull/402 (merged) · https://github.com/viramoon/finance/issues/399
+- https://github.com/viramoon/finance/pull/403 (merged) · https://github.com/viramoon/finance/issues/389
+
+### web · `1adf01b8012391c1c338da0e775df93ebb799a2d`
+
+- https://github.com/viramoon/web/pull/167 (merged) · https://github.com/viramoon/web/issues/166
+- https://github.com/viramoon/web/pull/169 (merged) · https://github.com/viramoon/web/issues/168
+- https://github.com/viramoon/web/pull/173 (merged) · https://github.com/viramoon/web/issues/172
+- https://github.com/viramoon/web/pull/175 (merged) · https://github.com/viramoon/web/issues/171
+- https://github.com/viramoon/web/pull/176 (merged) · https://github.com/viramoon/web/issues/170
+- https://github.com/viramoon/web/pull/177 (merged) · https://github.com/viramoon/web/issues/174
+- https://github.com/viramoon/web/pull/179 (merged) · https://github.com/viramoon/web/issues/178
+- https://github.com/viramoon/web/pull/181 (merged) · https://github.com/viramoon/web/issues/180
+- https://github.com/viramoon/web/pull/183 (merged) · https://github.com/viramoon/web/issues/182
+- https://github.com/viramoon/web/pull/185 (merged) · https://github.com/viramoon/web/issues/184
+- https://github.com/viramoon/web/pull/187 (merged) · https://github.com/viramoon/web/issues/186
+- https://github.com/viramoon/web/pull/189 (merged) · https://github.com/viramoon/web/issues/188
+- https://github.com/viramoon/web/pull/191 (merged) · https://github.com/viramoon/web/issues/190
+- https://github.com/viramoon/web/pull/193 (merged) · https://github.com/viramoon/web/issues/192
+- https://github.com/viramoon/web/pull/201 (merged) · https://github.com/viramoon/web/issues/200
+- https://github.com/viramoon/web/pull/202 (merged) · https://github.com/viramoon/web/issues/196, https://github.com/viramoon/web/issues/197, https://github.com/viramoon/web/issues/198
+- https://github.com/viramoon/web/pull/204 (merged) · https://github.com/viramoon/web/issues/203
+- https://github.com/viramoon/web/pull/206 (merged) · https://github.com/viramoon/web/issues/205
+- https://github.com/viramoon/web/pull/208 (merged) · https://github.com/viramoon/web/issues/207
+- https://github.com/viramoon/web/pull/218 (merged) · https://github.com/viramoon/web/issues/210
+- https://github.com/viramoon/web/pull/219 (merged) · https://github.com/viramoon/web/issues/210
+- https://github.com/viramoon/web/pull/221 (merged) · https://github.com/viramoon/web/issues/220
+- https://github.com/viramoon/web/pull/222 (merged) · https://github.com/viramoon/web/issues/209, https://github.com/viramoon/web/issues/211, https://github.com/viramoon/web/issues/212, https://github.com/viramoon/web/issues/213, https://github.com/viramoon/web/issues/214, https://github.com/viramoon/web/issues/215, https://github.com/viramoon/web/issues/216, https://github.com/viramoon/web/issues/217
+- https://github.com/viramoon/web/pull/226 (merged) · https://github.com/viramoon/web/issues/225
+- https://github.com/viramoon/web/pull/228 (merged) · https://github.com/viramoon/web/issues/223
+- https://github.com/viramoon/web/pull/229 (merged) · https://github.com/viramoon/web/issues/224
+- https://github.com/viramoon/web/pull/230 (merged) · https://github.com/viramoon/web/issues/227
+- https://github.com/viramoon/web/pull/231 (merged) · https://github.com/viramoon/web/issues/224
+- https://github.com/viramoon/web/pull/233 (merged) · https://github.com/viramoon/web/issues/227
+
+### frontend · `0f64d2b44a75c3f1d6d9cad5704f3478a42f2395`
+
+- https://github.com/viramoon/frontend/pull/163 (merged) · https://github.com/viramoon/frontend/issues/162
+- https://github.com/viramoon/frontend/pull/165 (merged) · https://github.com/viramoon/frontend/issues/164
+- https://github.com/viramoon/frontend/pull/169 (merged) · https://github.com/viramoon/frontend/issues/166
+- https://github.com/viramoon/frontend/pull/170 (merged) · https://github.com/viramoon/frontend/issues/168
+- https://github.com/viramoon/frontend/pull/171 (merged) · https://github.com/viramoon/frontend/issues/167
+- https://github.com/viramoon/frontend/pull/173 (merged) · https://github.com/viramoon/frontend/issues/172
+- https://github.com/viramoon/frontend/pull/175 (merged) · https://github.com/viramoon/frontend/issues/174
+- https://github.com/viramoon/frontend/pull/177 (merged) · https://github.com/viramoon/frontend/issues/176
+- https://github.com/viramoon/frontend/pull/179 (merged) · https://github.com/viramoon/frontend/issues/178
+- https://github.com/viramoon/frontend/pull/181 (merged) · https://github.com/viramoon/frontend/issues/180
+- https://github.com/viramoon/frontend/pull/183 (merged) · https://github.com/viramoon/frontend/issues/5
+- https://github.com/viramoon/frontend/pull/186 (merged) · https://github.com/viramoon/frontend/issues/184
+- https://github.com/viramoon/frontend/pull/187 (merged) · https://github.com/viramoon/frontend/issues/185
+- https://github.com/viramoon/frontend/pull/189 (merged) · https://github.com/viramoon/frontend/issues/188
+- https://github.com/viramoon/frontend/pull/190 (merged) · https://github.com/viramoon/frontend/issues/182
+- https://github.com/viramoon/frontend/pull/192 (merged) · https://github.com/viramoon/frontend/issues/191
+- https://github.com/viramoon/frontend/pull/193 (merged) · https://github.com/viramoon/frontend/issues/197
+- https://github.com/viramoon/frontend/pull/194 (merged) · https://github.com/viramoon/frontend/issues/196
+- https://github.com/viramoon/frontend/pull/198 (merged) · https://github.com/viramoon/frontend/issues/195
+- https://github.com/viramoon/frontend/pull/200 (merged) · https://github.com/viramoon/frontend/issues/199
+- https://github.com/viramoon/frontend/pull/202 (merged) · https://github.com/viramoon/frontend/issues/201
+- https://github.com/viramoon/frontend/pull/204 (merged) · https://github.com/viramoon/frontend/issues/203
+- https://github.com/viramoon/frontend/pull/206 (merged) · https://github.com/viramoon/frontend/issues/205
+- https://github.com/viramoon/frontend/pull/223 (merged) · https://github.com/viramoon/frontend/issues/209
+- https://github.com/viramoon/frontend/pull/225 (merged) · https://github.com/viramoon/frontend/issues/224
+- https://github.com/viramoon/frontend/pull/227 (merged) · https://github.com/viramoon/frontend/issues/226
+- https://github.com/viramoon/frontend/pull/228 (merged) · https://github.com/viramoon/frontend/issues/207, https://github.com/viramoon/frontend/issues/208, https://github.com/viramoon/frontend/issues/210, https://github.com/viramoon/frontend/issues/211, https://github.com/viramoon/frontend/issues/212, https://github.com/viramoon/frontend/issues/213, https://github.com/viramoon/frontend/issues/214, https://github.com/viramoon/frontend/issues/215, https://github.com/viramoon/frontend/issues/216, https://github.com/viramoon/frontend/issues/217, https://github.com/viramoon/frontend/issues/218, https://github.com/viramoon/frontend/issues/219, https://github.com/viramoon/frontend/issues/220, https://github.com/viramoon/frontend/issues/221, https://github.com/viramoon/frontend/issues/222
+- https://github.com/viramoon/frontend/pull/232 (merged) · https://github.com/viramoon/frontend/issues/231
+- https://github.com/viramoon/frontend/pull/234 (merged) · https://github.com/viramoon/frontend/issues/230
+- https://github.com/viramoon/frontend/pull/235 (merged) · https://github.com/viramoon/frontend/issues/233
+- https://github.com/viramoon/frontend/pull/236 (merged) · https://github.com/viramoon/frontend/issues/229
+- https://github.com/viramoon/frontend/pull/238 (merged) · https://github.com/viramoon/frontend/issues/233
+- https://github.com/viramoon/frontend/pull/239 (merged) · https://github.com/viramoon/frontend/issues/237
+- https://github.com/viramoon/frontend/pull/240 (merged) · https://github.com/viramoon/frontend/issues/230
+
 ## v1.0.4
 
 [总仓源码](https://github.com/viramoon/fertile/tree/v1.0.4) · [构建](deploy/build.md) · [兼容性与回退](docs/release.md)
