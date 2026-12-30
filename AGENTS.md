@@ -62,8 +62,8 @@
 | --- | --- | --- |
 | 美股、ETF | Databento | `EQUS.SUMMARY` 提供 T+1 综合量 1 分钟和日线。`EQUS.MINI` 提供盘中和同源日内回测 1 分钟数据，逐笔与一档按需。1 秒数据限获准的本地短期缓存。不能混用两个产品的量。 |
 | 美股及指数期权 | ThetaData Options Pro | 实收逐笔成交与配对报价、1 分钟行情、日链、按公布日可见的持仓量、分钟与日终 Greeks。不能据此推断有逐次独立报价。禁用 IBKR 期权轮询和 Theta 股票源。 |
-| 指定到期月期货、参考指数 | IBKR | 期货实时一档、指数实时点位。历史按合约和许可单独核对 1 分钟数据，期货含扩展时段。只用批准的静态清单，按实际到期日记录，不自动换月。 |
-| 市场宽度 | IBKR | NYSE 与 Nasdaq 的实时统计分量。不可当成证券报价、逐笔成交流或有保证的分钟历史。 |
+| 指定到期月期货、参考指数 | IBKR | 期货实时一档、指数实时点位。历史按合约和许可单独核对 1 分钟数据，期货含扩展时段。配套版本按[稳定品种意向](ops/market-contracts.md)和当期许可发现实际合约。有首个实时回执才完成行情换月，旧持仓与任务保留原合约。 |
+| 市场宽度 | Databento 闭合成分数据 | 固定当时成分、复权、缺失及暖机。SUMMARY 信号在 T+1 公布后计算。改用 MINI 做盘中信号时重新验证样本、值和触发。 |
 
 从研究计划、快照和[来源能力矩阵](https://github.com/viramoon/finance/blob/82940ee6b6c1b5f25eed2ed62f9ea6a084bec4cf/docs/integrations/minute-source-plan.md#L11-L29)核对产品、频率、可见时间和留存范围。真实覆盖取决于部署版本、账户许可与回执。
 
@@ -73,12 +73,12 @@
 
 | 订阅 | 项目使用范围 | 非专业用户月费参考 |
 | --- | --- | --- |
-| US Securities Snapshot and Futures Value Bundle | [CME、CBOT、NYMEX、COMEX 一档](https://www.interactivebrokers.com/en/pricing/research-news-marketdata.php#d-two)，[SPX、VIX](https://www.interactivebrokers.com/support/faq/content/market-data-package-need-see-66010691)、[RUT](https://www.interactivebrokers.com/support/faq/content/market-data-package-need-see-52477286)、[INDU](https://www.interactivebrokers.com/support/faq/content/market-data-package-need-see-52477291) 实时点位及 [NYSE 市场宽度](https://www.interactivebrokers.com/support/faq/content/market-data-package-need-see-25475672)。即使含美股快照，也不将其用于股票采集或补数。 | 10 美元，符合佣金减免条件时免基础费 |
-| CFE Enhanced (L1) | [VX、VXM 定月期货](https://www.interactivebrokers.com/support/faq/content/market-data-package-need-see-49271643)实时一档。VIX 指数使用组合包。项目不订阅 L2。 | 4.50 美元 |
-| NASDAQ Global Index Data Service (GIDS) | [NDX 实时点位](https://www.interactivebrokers.com/support/faq/content/market-data-package-need-see-52477300)及 [Nasdaq 市场宽度](https://www.interactivebrokers.com/support/faq/content/market-data-package-need-see-25475672)。 | 3.50 美元 |
+| US Securities Snapshot and Futures Value Bundle | [CME、CBOT、NYMEX、COMEX 一档](https://www.interactivebrokers.com/en/pricing/research-news-marketdata.php#d-two)，[SPX、VIX](https://www.interactivebrokers.com/support/faq/content/market-data-package-need-see-66010691)、[RUT](https://www.interactivebrokers.com/support/faq/content/market-data-package-need-see-52477286)、[INDU](https://www.interactivebrokers.com/support/faq/content/market-data-package-need-see-52477291) 实时点位。即使含美股快照，也不将其用于股票采集或补数。 | 10 美元，符合佣金减免条件时免基础费 |
+| CFE Enhanced (L1) | [VX 标准月期货](https://www.interactivebrokers.com/support/faq/content/market-data-package-need-see-49271643)实时一档。VIX 指数使用组合包。项目不订阅 L2。 | 4.50 美元 |
+| NASDAQ Global Index Data Service (GIDS) | [NDX 实时点位](https://www.interactivebrokers.com/support/faq/content/market-data-package-need-see-52477300)。 | 3.50 美元 |
 
-- [IBKR 统计接口](https://www.interactivebrokers.com/support/faq/content/see-market-statistics-via-api-52490332)中，NYSE 用 `-NYSE`，Nasdaq 用 `-NASD`。两组均取 `TICK`、`TRIN`、`AD`、`VOL`。前两者读 Last，后两者的 BidPrice、AskPrice、BidSize 分别表示上涨、下跌、持平的家数或量。
-- 按[合约映射](https://github.com/viramoon/finance/blob/82940ee6b6c1b5f25eed2ed62f9ea6a084bec4cf/crates/finance-ib/src/market/reference.rs)核对交易所、到期日和乘数。美国期货行情还要求相应交易权限。XSP、VVIX 等即使代码支持，也不预设已开通。清单外、权限未核实、延迟或无数据时说明原因，不自动扩订。
+- IBKR 市场宽度常驻为零。TICK、TRIN、AD、VOL 在 NYSE 和 Nasdaq 的旧记录只供原口径复核。VXM、XSP、Micro 不列入常驻计划。E-mini 的四个股指基准保留。
+- 按[来源核对与操作步骤](ops/market-contracts.md)交叉核对 ContractDetails、品种策略、日历、点值、价格档位与时区。授权和容量允许时规划 89 条期货、6 条指数、5 条预留。VVIX 不可用时按策略尝试 90 加 5。无合格候选就保留缺口。行情换月、研究连续视图与账户移仓分别授权。指数不下单，现有委托网关限美元 STK。
 - 依 [IBKR 非专业费表及脚注](https://www.interactivebrokers.com/en/pricing/research-news-marketdata.php#d-one)，三项基础费合计约 18 美元/月。每订阅用户月佣金达到 30 美元、符合组合包减免条件时约 8 美元/月。股票快照等额外费用另计，实际以账户费表为准。
 - [IBKR API 使用说明](https://www.interactivebrokers.com/docs/market-data/faq)第 5–8 条对实时和历史行情均有限制。仅凭这三项订阅不得将 API 行情展示给游客，也不得上传到共享盘或第三方可访问的系统。归档、跨机和托管计算按实际协议逐项核验，未获许可不发布。
 

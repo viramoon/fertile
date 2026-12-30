@@ -1,5 +1,7 @@
 # 部署与校验命令
 
+行情范围与许可见[品种清单手册](../ops/market-contracts.md)。主机按生产配置调度 production_intent.py 与 production_listings.py。production_approvals.py 校验持有者导入，production_contracts.py 仅从双份归档投影。它们都不提供交易账户连接或命令执行接口。
+
 [统一安装器](../install.sh)按 `production` 或 `research` 选择角色。[生产机](production_service.py)接入[配置与策略控制](../ops/host-setup.md)，由 Finance 保管持久进度。[旧研究机](admin_research.py)用[离线运行时](node_runtime.py)启动原有研究服务。用 `python -I -B tests/production_test.py` 和 `python -I -B tests/node_install_test.py` 验证角色隔离、恢复和升级。运行 `python -I -B tests/host_setup_test.py -v` 验证认证、恢复与子进程，需安装静态检查依赖与 rclone。两种 SDK 离线检查和 systemd 演练分别在 `tests/release-business.sh` 与 `tests/production-guest.sh` 中执行。
 
 ## 生产部署

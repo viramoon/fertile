@@ -1,5 +1,7 @@
 # Fertile 四仓模块地图
 
+查行情换月、名录、快照与资金差异，先读[持有者操作和调用链](../ops/market-contracts.md)。入口为 production_intent、production_listings、production_contracts 和 production_approvals。动态功能须联测四仓的实际提交。
+
 接手一个问题时，先核对[协作规则](../AGENTS.md)和对应 issue 最新方案。issue #1 的初始化限制只适用于那次任务。定位当前版本请运行 `git rev-parse HEAD` 和 `git submodule status --recursive`，再查下表。链接中的 `main` 方便导航，判断实际能力须在本次 gitlink 上查源码和测试。服务部署以[系统清单](../deploy/service.yaml)和[进程清单](../deploy/services.yaml)为准。
 
 | 我要查什么 | 先看谁调用谁 | 实现与独立验证 |

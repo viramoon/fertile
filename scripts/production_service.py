@@ -20,6 +20,7 @@ import production_market as market
 import production_policy as policy
 import production_macro
 import production_references as references
+import production_intent as intent
 from production_status import _connect_readonly, observe, query
 
 
@@ -41,8 +42,24 @@ def dispatch_backlog(ledger, cfg, run, now_ns):
             query = f"SELECT count(*) FROM jobs WHERE source='ibkr' AND state IN ('waiting','retry') AND {timer}<=?"
             params = [tick]
             if cfg["references_only"]:
-                contracts = decode(read(run / "vx.json")) if cfg["vx"] else {}
-                _, scope = references.plan(cfg, contracts)
+                if (
+                    (ledger / "contracts.sqlite").is_file()
+                    and (ledger / "intent-v1.sqlite").exists()
+                    and (run.parent.parent / "secrets/production/intent.json").is_file()
+                ):
+                    with closing(_connect_readonly(ledger / "contracts.sqlite")) as catalog:
+                        row = catalog.execute(
+                            "SELECT body FROM market_head JOIN market_outbox USING(generation)"
+                        ).fetchone()
+                    plan = decode(row[0]) if row else None
+                    scope = (
+                        [entry["name"] for entry in plan["history"] if entry["ends_ns"] > now_ns]
+                        if plan and plan["expires"] > now_ns
+                        else []
+                    )
+                else:
+                    contracts = decode(read(run / "vx.json")) if cfg["vx"] else {}
+                    _, scope = references.plan(cfg, contracts)
                 if not scope:
                     return count
                 query += (
@@ -138,6 +155,17 @@ class Production:
         self.data = self.root / "data"
         self.ledger = private_dir(self.data / "market-radar")
         self.run = private_dir(self.root / "run/production")
+        self.intent = None
+        self.intent_boot_problem = None
+        try:
+            if intent.release_policy(self.release):
+                self.intent = intent.Intent(self.config, self.release)
+            elif os.path.lexists(self.ledger / "intent-v1.sqlite"):
+                self.intent_boot_problem = "ib_version"
+        except intent.INVALID:
+            self.intent_boot_problem = "intent_digest"
+        self.intent_problem = self.intent_boot_problem
+        self.managed_references = bool(self.intent_problem)
         self.backfill = Backfill(self.run)
         self.unified = health.supported(self.release)
         self.research_pending = True
@@ -151,6 +179,8 @@ class Production:
             FERTILE_RESEARCH_ROOT=str(self.data / "research"),
         )
         self.env.pop("FINANCE_BACKFILL_HEALTH", None)
+        self.env.pop("FINANCE_REFERENCE_DB", None)
+        self.env.pop("FINANCE_CONTRACT_DB", None)
         check(
             read(self.config.directory / "production.enabled") == b"production-v1\n", "production"
         )
@@ -199,12 +229,83 @@ class Production:
 
                 result["data_only_status"] = summary(self.run)
             result["source_states"] = dict(self.source_states)
+            if result.get("eq_official"):
+                with suppress(ValueError, OSError, KeyError):
+                    head = decode(read(self.data / "universe/head.json"))
+                    result["listing_status"] = {
+                        k: head[k]
+                        for k in (
+                            "day",
+                            "known",
+                            "pending",
+                            "unresolved",
+                            "conflicts",
+                            "missing",
+                            "cloud",
+                        )
+                    }
             if self.unified:
                 result["history"] = self.history_status()
             if not self.config.production.exists():
                 for key, value in self.existing_licenses():
                     result[key] = value
-            if result["ib"]:
+            worker = self.release / "finance/python/fertile_finance/runtime/account_execution.py"
+            result["worker_version"] = (
+                "present" if worker.is_file() and not worker.is_symlink() else "worker_version"
+            )
+            problem = self.intent_problem
+            try:
+                result["market_intent"] = (
+                    self.intent.status()
+                    if self.intent
+                    else {"mode": "unsupported", "reason": problem or "ib_version"}
+                )
+            except intent.INVALID:
+                problem = "intent_digest"
+                result["market_intent"] = {"mode": "unsupported", "reason": problem}
+            # Before migration an operator can still select the index and VX
+            # feeds of the older package. Dated lists are never editable here.
+            result["initial_indexes"] = (
+                []
+                if problem or result["market_intent"].get("active") or result.get("ib_futures")
+                else [name for name in references.INDEXES if name != "XSP"]
+            )
+            if self.intent:
+                from production_approvals import status
+
+                result["market_permissions"] = status(self.config, policy.current(self.config))
+                if not problem:
+                    with suppress(*intent.INVALID):
+                        result["reference_status"] = intent.current_report(self, result)
+                if self.config.directory.joinpath("contract-archive.json").is_file() and result.get(
+                    "research_snapshot"
+                ):
+                    with suppress(OSError, ValueError, KeyError):
+                        proof = decode(read(self.run / "contract-status.json"))
+                        from production_contracts import binding
+
+                        if (
+                            0 <= time.time_ns() - proof["at"] < 3600 * 10**9
+                            and proof.get("binding") == binding(self.config)
+                            and result["market_permissions"].get("archive") == "stored"
+                        ):
+                            result["contract_status"] = {
+                                "at": proof["at"],
+                                "datasets": proof["datasets"],
+                            }
+            if result["ib"] and (
+                self.managed_references or problem or result["market_intent"].get("active")
+            ):
+                report = result.get("reference_status") or {}
+                result["ib_usage"] = report.get("counts", {}).get("requested", 0)
+                if report.get("stale", True):
+                    result["ib_problem"] = problem or "intent_evidence"
+                result["ib_report"] = references.report(
+                    self.ledger / "minutes-v1.sqlite",
+                    report.get("target_names", []),
+                    references.market_day(),
+                )
+            elif result["ib"]:
                 try:
                     generated = self.run / "vx.json"
                     contracts = (
@@ -459,7 +560,11 @@ class Production:
         disabled = private / "no-embedded-equity-writer"
         check(not os.path.lexists(disabled), "unsafe")
         env["FINANCE_DATABENTO_FILE"] = str(disabled)
+        if self.intent:
+            env["FINANCE_CONTRACT_DB"] = str(self.ledger / "contracts.sqlite")
         if "ib" in settings:
+            if self.managed_references:
+                env["FINANCE_REFERENCE_DB"] = str(self.ledger / "contracts.sqlite")
             if connection is None or not connection.allowed_account:
                 raise ValueError("missing collection account")
             env.update(
@@ -730,23 +835,69 @@ class Production:
             if not ib_ready:
                 states["gateway"] = "attention"
         contracts = {}
-        if ib_ready and cfg["vx"]:
+        self.intent_problem = self.intent_boot_problem
+        active = None
+        radar_cfg = cfg
+        try:
+            if self.intent:
+                active = intent.schedule(self, cfg, connection, private)
+                if not active:
+                    # Static legacy definitions can still be inspected. Old
+                    # breadth instruments can never reach the new owner.
+                    rule = intent.release_policy(self.release)
+                    if rule is None:
+                        raise Refused("ib_version")
+                    public, _ = rule
+                    radar_cfg = {
+                        **cfg,
+                        "indexes": [r for r in cfg["indexes"] if r in public["indexes"]],
+                        "ib_futures": [
+                            n
+                            for n in cfg["ib_futures"]
+                            if public["futures"].get(n.partition("-")[0], {}).get("depth")
+                        ],
+                    }
+        except intent.INVALID as error:
+            self.intent_problem = (
+                str(error)
+                if isinstance(error, Refused) and str(error) in ("ib_version", "ib_migrate")
+                else "intent_digest"
+            )
+        if self.intent_problem:
+            ib_ready = False
+        # Even if a restored policy is incompatible, never resurrect a
+        # previous static scope behind an accepted or disabled root generation.
+        managed = bool(active or self.intent_problem)
+        if managed != self.managed_references:
+            self.last_radar = None
+            self.managed_references = managed
+        if managed:
+            radar_cfg = {**cfg, "ib_futures": [], "vx": False, "indexes": []}
+        if ib_ready and radar_cfg["vx"]:
             self.job("vx", [*jobs, "vx"], 86400)
             if self.done("vx"):
                 contracts = decode(read(self.run / "vx.json"))
             elif self.jobs["vx"].failed:
                 states["universe"] = "attention"
         theta_ready = theta and restored["theta"]
-        ib_blocked = False
+        ib_blocked = bool(self.intent_problem and ib)
         if ib_ready:
             try:
                 check(self.supports_references(cfg), "ib_version")
-                check(not cfg["vx"] or contracts, "ib_pending")
-                references.plan(cfg, contracts)
+                check(not radar_cfg["vx"] or contracts, "ib_pending")
+                references.plan(radar_cfg, contracts)
             except Refused:
                 ib_ready = False
                 ib_blocked = True
-        settings = policy.radar(cfg, ib_ready, theta_ready, contracts)
+        settings = policy.radar(radar_cfg, ib_ready, theta_ready, contracts)
+        if self.intent and theta_ready and cfg["databento"] and cfg["eq_mini"]:
+            settings["mini"] = dict(
+                **policy.LOCAL,
+                source="databento",
+                product="equs.mini",
+                license=cfg["databento_license"],
+                backup_personal_drive=False,
+            )
         states["radar"] = self.radar({} if cold else settings, private, cfg, connection)
         if not ib and not theta:
             states["radar"] = "unconfigured"

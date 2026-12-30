@@ -78,3 +78,9 @@ input:is([type=checkbox],[type=radio]){accent-color:var(--green);width:17px;heig
 #collection p,#marketResult{overflow-wrap:anywhere}
 #collection pre{white-space:pre-wrap}
 #collection textarea{display:block;width:100%;max-width:100%;margin-top:6px;border:1px solid #c4d4ce;border-radius:7px;padding:10px 12px;color:#223f35;background:#fcfdfd;resize:vertical}
+#collection :is(#intentPanel,#permissionsPanel) > *,#initialReferences{min-width:0}
+#collection :is(#intentPanel,#permissionsPanel) pre,#oldScope{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;color:#315247;font:inherit;font-size:14px}
+#intentPanel summary{cursor:pointer;color:var(--green);font-weight:600;font-size:14px}
+#intentPanel .actions{margin:16px 0 12px}
+#intentPanel :is(#intentCoverage,#intentStatus){color:#203f35;font-weight:600}
+#permissionForm .actions{margin-top:16px}

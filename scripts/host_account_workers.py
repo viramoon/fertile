@@ -14,6 +14,7 @@ from typing import Any
 
 from host_config import Refused, check, decode, fields, private_dir, read, sync, write
 from ibkr_config import PORTS
+from production_references import cash_candidate
 from runtime_root import isolated_lab, read_settings, restored_strategy_data
 
 
@@ -48,6 +49,7 @@ def contracts(value):
         and all(
             type(symbol) is str
             and re.fullmatch(r"[A-Z][A-Z0-9-]{0,15}\.(XNYS|XNAS|ARCX|ARCA|NASDAQ|NYSE)", symbol)
+            and cash_candidate(symbol.rpartition(".")[0])
             and type(contract) is int
             and 0 < contract < 2**31 - 1
             for symbol, contract in value.items()

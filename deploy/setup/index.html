@@ -96,6 +96,32 @@
 <label>开始<input type="date" name="start" required></label><label>结束<input type="date" name="end" required></label>
 <button class="primary">核对缺口</button><button type="button" id="sourceKeys">配置连接凭据</button>
 <div id="marketResult" aria-live="polite"></div></form></div>
+<div class="row" id="intentPanel">
+<div><h2>Drive 品种清单</h2>
+<p>配置盘指向 fertile/config。只读期货、指数和期权焦点三份根清单。首轮请对照旧范围确认，后续按交易所日历换月。删行会等你确认。</p>
+<small>停用后仍监控有权限的持仓和未结委托。这里不会下单、移仓或购买行情。</small>
+<p id="workerVersion"></p><pre id="contractStatus"></pre></div>
+<div><p id="intentStatus" role="status"></p>
+<pre id="intentDiff"></pre>
+<div class="actions">
+<button type="button" id="intentPreview">检查清单</button>
+<button type="button" id="intentActivate" class="primary">应用预览</button>
+<button type="button" id="intentRollback">回退上一版</button>
+<button type="button" id="intentDisable">停用清单</button>
+</div><p id="intentCoverage"></p>
+<details><summary>订阅回执与历史窗口</summary><pre id="intentReceipts"></pre></details>
+</div></div>
+<div class="row" id="permissionsPanel" hidden>
+<div><h2>名录与归档许可</h2><p>只导入已获批准的用途和私有目录连接。导入不会开通产品或启动交易。撤销后停止对应发布，既有回执和持仓保留。</p>
+<small>机器证据由已绑定来源更新。这里只显示文件是否到位，实际许可和收数以有效回执为准。</small>
+<pre id="permissionStatus"></pre></div>
+<form id="permissionForm" method="post" autocomplete="off">
+<label>用途<select name="purpose">
+<option value="directory">官方名录许可 · JSON</option><option value="publication">名录专用 Drive 连接 · rclone</option><option value="archive">实际合约归档许可 · JSON</option>
+</select></label>
+<label>许可文件<input type="file" name="proof"></label>
+<div class="actions"><button class="primary" name="operation" value="import">校验并导入</button>
+<button name="operation" value="revoke">撤销此项</button></div></form></div>
 <form id="collectForm" method="post" autocomplete="off">
 <div class="row"><div><h2>美股与 ETF</h2>
 <p>EQUS.MINI 供盘中和日内回放。EQUS.SUMMARY 的综合量按 T+1 发布。只有已确认的免计量历史请求且估价为零才可下载。两种产品不互补。采集许可不包括交易前报价或委托授权。</p>
@@ -109,7 +135,9 @@
 <label class="check"><input type="checkbox" name="eq_l1">另行授权 MINI 实时一档 mbp-1</label>
 <label>历史起点（仅实时时留空）<input type="date" name="eq_start" min="2018-01-01"></label>
 <label class="check"><input type="checkbox" name="eq_unmetered">已核对历史授权、免计量范围与费用限制</label>
-<label>已批准名录 CSV<textarea name="eq_definitions" rows="4" maxlength="32768"></textarea></label>
+<label class="check"><input name="eq_official" type="checkbox">使用经过授权的官方时点名录</label>
+<small id="directoryStatus">核对 Nasdaq Trader 两份目录和证券定义。只有已核验的变更会生效。</small>
+<label>手填名录 CSV（仅在未选自动名录时使用）<textarea name="eq_definitions" rows="4" maxlength="32768"></textarea></label>
 <label class="check"><input type="checkbox" name="eq_archive">允许本机记录、显示、非展示计算及个人 Drive 双副本加密归档</label>
 <label class="check"><input type="checkbox" name="eq_cross_device">另行允许跨机发布已核验的分钟研究快照</label>
 <label class="check"><input type="checkbox" name="eq_hosted_colab">另行允许托管计算</label>
@@ -120,26 +148,12 @@
 <p>首次登录时请留意手机验证。需要暂停或重试时，前往「策略执行」中的只读 Gateway。</p></div>
 <div><label class="check"><input type="checkbox" name="ib">启用 IBKR 只读行情采集</label>
 <small>请确认所选产品的显示、记录、名录和非展示计算许可。历史范围与可用行情以券商返回为准。</small>
-<fieldset class="indices"><legend>另有许可的参考品种</legend>
-<label><input type="checkbox" name="indexes" value="SPX"> SPX</label>
-<label><input type="checkbox" name="indexes" value="XSP"> XSP</label>
-<label><input type="checkbox" name="indexes" value="VIX"> VIX</label>
-<label><input type="checkbox" name="indexes" value="VVIX"> VVIX</label>
-<label><input type="checkbox" name="indexes" value="RUT"> RUT</label>
-<label><input type="checkbox" name="indexes" value="NDX"> NDX</label>
-<label><input type="checkbox" name="indexes" value="INDU"> INDU</label>
-<label><input type="checkbox" name="indexes" value="TICK-NYSE"> TICK-NYSE</label>
-<label><input type="checkbox" name="indexes" value="TRIN-NYSE"> TRIN-NYSE</label>
-<label><input type="checkbox" name="indexes" value="AD-NYSE"> AD-NYSE</label>
-<label><input type="checkbox" name="indexes" value="VOL-NYSE"> VOL-NYSE</label>
-<label><input type="checkbox" name="indexes" value="TICK-NASD"> TICK-NASD</label>
-<label><input type="checkbox" name="indexes" value="TRIN-NASD"> TRIN-NASD</label>
-<label><input type="checkbox" name="indexes" value="AD-NASD"> AD-NASD</label>
-<label><input type="checkbox" name="indexes" value="VOL-NASD"> VOL-NASD</label>
-</fieldset>
-<label class="check"><input type="checkbox" name="vx">CFE Enhanced · VX 月度合约</label>
-<label>另行批准的定月期货（空格或逗号分隔）<textarea name="ib_futures" rows="2" maxlength="2400" placeholder="ROOT-YYYYMMDD"></textarea></label>
-<small>仅实际到期日，手工换月。到期日及以后只保留历史参考。可用根 VX、VXM、ES、NQ、RTY、SOFR、6E、YM、ZN、ZB、GC、CL。</small>
+<div id="initialReferences" hidden>
+<p>迁移前的指数和 VX 来源。首次应用 Drive 清单后由清单接管，旧定月记录保留。</p>
+<div id="initialIndexes" class="indices"></div>
+<label class="check"><input type="checkbox" name="vx">CFE Enhanced · VX 标准月</label></div>
+<details><summary>迁移前的静态范围（只读）</summary><pre id="oldScope"></pre></details>
+<small>常驻上限 95 条。至少预留 5 条，按实测其他客户端峰值和换月余量收紧。市场宽度不使用 IBKR 订阅。</small>
 <label>行情线总额<input name="ib_lines" type="number" min="1" max="100" required></label>
 <label>其他客户端预留<input name="ib_reserve" type="number" min="0" max="99" required></label>
 <p id="ibUsage" role="status"></p>
@@ -212,8 +226,9 @@
 <p id="dataOnlyStatus" role="status"></p>
 </fieldset>
 <fieldset class="permissions"><legend>按数据源授权跨机研究与托管 Colab</legend>
-<label class="check"><input name="ib_cross_device" type="checkbox">IBKR 旧股票版跨机许可（新参考清单不导出）</label>
-<label class="check"><input name="ib_hosted_colab" type="checkbox">IBKR 旧股票版托管许可（新参考清单不导出）</label>
+<label class="check"><input name="ib_cross_device" type="checkbox">IBKR 允许跨机研究</label>
+<label class="check"><input name="ib_hosted_colab" type="checkbox">IBKR 允许托管计算</label>
+<small>仅在供应商许可明确允许时勾选。参考合约还需逐数据集授权、双份归档回读和独立目标核验。不会写入旧股票数据集。</small>
 <label class="check"><input name="theta_cross_device" type="checkbox">ThetaData 允许跨机 24h 研究节点</label>
 <label class="check"><input name="theta_hosted_colab" type="checkbox">ThetaData 允许托管 Colab GPU 按需拉取 dev</label>
 <label class="check"><input name="macro_cross_device" type="checkbox">宏观事件允许跨机 24h 研究节点</label>

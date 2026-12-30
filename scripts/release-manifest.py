@@ -19,6 +19,57 @@ def digest(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+# These files first shipped together. Detect any partial payload, including
+# one that lost both of the original discovery markers during a copy.
+MARKET_FILES = (
+    "core/market_policy.json",
+    "core/market_policy.py",
+    "core/contract_spec.py",
+    "domain/reference_plan.py",
+    "runtime/reference_owner.py",
+    "runtime/reference_controller.py",
+    "data_layer/reference_details.py",
+    "data_layer/reference_queue.py",
+    "data_layer/contract_catalog.py",
+    "data_layer/option_terms.py",
+    "data_layer/option_history/repair.py",
+    "data_layer/listing_directory.py",
+    "data_layer/verified_objects.py",
+    "data_layer/contract_projection.py",
+    "data_layer/contract_history.py",
+    "domain/capital.py",
+    "domain/contract_ledger.py",
+    "runtime/contract_account.py",
+    "runtime/contract_backtest.py",
+    "runtime/contract_audit.py",
+)
+
+
+def check_market_artifacts(root):
+    """Older versions have none of the paired Finance modules."""
+    base = root / "finance/python/fertile_finance"
+    operator = root / "fertile/deploy/setup/index.html"
+    paired = any(os.path.lexists(base / name) for name in MARKET_FILES)
+    if paired or (operator.is_file() and b"intentPanel" in operator.read_bytes()):
+        for name in (
+            "production_intent.py",
+            "production_approvals.py",
+            "production_listings.py",
+            "production_contracts.py",
+        ):
+            path = root / "fertile/scripts" / name
+            if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+                raise ValueError(f"missing host console component: {name}")
+    if paired:
+        for name in MARKET_FILES:
+            path = base / name
+            if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+                raise ValueError(f"missing Finance market component: {name}")
+        policy = json.loads((base / "core/market_policy.json").read_bytes())
+        if not isinstance(policy, dict) or policy.get("version") != "market-policy.v1":
+            raise ValueError("unsupported Finance market policy")
+
+
 def installed_wheel():
     direct = json.loads(
         metadata.distribution("nautilus_trader").read_text("direct_url.json") or "{}"
@@ -147,6 +198,8 @@ def main():
                 for name in ("production_jobs.py", "production_data_only.py"):
                     if not (scripts / name).is_file():
                         raise ValueError(f"missing host console component: {name}")
+            if b"production_intent" in supervisor:
+                check_market_artifacts(root)
             if b"production_references" in supervisor:
                 if not (scripts / "production_references.py").is_file():
                     raise ValueError("missing host console component: production_references.py")
