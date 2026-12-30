@@ -154,14 +154,21 @@ class FinanceReleaseArtifacts(unittest.TestCase):
             entry = scripts / "host_setup.py"
             entry.touch()
 
-            def missing(name):
+            def manifest_error():
                 result = subprocess.run(
                     [sys.executable, manifest, "verify", release, "ref", "finance", "web", "frontend"],
                     capture_output=True, text=True, check=False,
                 )
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("missing host console", result.stderr)
-                self.assertIn(": " + name, result.stderr)
+                return result.stderr
+
+            def missing(name):
+                error = manifest_error()
+                self.assertIn("missing host console", error)
+                self.assertIn(": " + name, error)
+
+            def host_complete():
+                self.assertIn("missing deployment executable: bin/finance-api", manifest_error())
 
             missing("host_drive.py")
             entry.write_bytes(manifest.with_name("host_setup.py").read_bytes())
@@ -193,12 +200,9 @@ class FinanceReleaseArtifacts(unittest.TestCase):
             runtime = release / "finance/python/fertile_finance/runtime"
             runtime.mkdir(parents=True)
             (runtime / "live_execution.py").touch()
+
             # Both original commands are a complete legacy pair.
-            result = subprocess.run(
-                [sys.executable, manifest, "verify", release, "ref", "finance", "web", "frontend"],
-                capture_output=True, text=True, check=False,
-            )
-            self.assertIn("bin/finance-api", result.stderr)
+            host_complete()
             (commands / "finance-execute").write_text("--subaccounts")
             missing("finance-execute-live")
             (commands / "finance-execute-live").write_text("--subaccounts")
@@ -206,6 +210,28 @@ class FinanceReleaseArtifacts(unittest.TestCase):
                          "account_signals.py", "account_strategies.py"):
                 missing(name)
                 (runtime / name).touch()
+            host_complete()
+            (runtime / "accounts").mkdir()
+            reports = runtime / "ibkr_reports.py"
+            for name, statement in (
+                ("accounts/ibkr.py", "from ..ibkr_reports import identity"),
+                ("paper_gateway.py", "from .ibkr_reports import Reports"),
+                ("account_gateway.py", "from .ibkr_reports import milliseconds"),
+            ):
+                consumer = runtime / name
+                consumer.write_text(statement + "\n")
+                missing(reports.name)
+                consumer.write_text("")
+            host_complete()
+            (runtime / "account_gateway.py").write_text("from .ibkr_reports import milliseconds\n")
+            reports.touch()
+            missing(reports.name)
+            reports.unlink()
+            reports.symlink_to(runtime / "account_gateway.py")
+            missing(reports.name)
+            reports.unlink()
+            reports.write_text("def milliseconds(raw): return 0\n")
+            host_complete()
 
     def test_optional_finance_binaries_come_from_selected_cargo_targets(self):
         manifest = Path(__file__).resolve().parents[1] / "scripts/release-manifest.py"
@@ -319,6 +345,38 @@ class RuntimePlan(unittest.TestCase):
             str(data / "catalog"): "rw",
             str(state / "collector"): "rw",
         })
+
+    def test_research_views_follow_selected_finance_release_and_never_reach_web(self):
+        current, previous = self.releases()
+        reader = current / "finance/python/fertile_finance/runtime/research/plan_views.py"
+        reader.parent.mkdir(parents=True)
+        reader.touch()
+        path = str(self.root / "run/research-dispatcher/views")
+        key = "FINANCE_RESEARCH_VIEWS_ROOT"
+        (self.root / "secrets").mkdir()
+        shared = self.root / "secrets/web-database.env"
+        shared.write_text(f"{key}=/other\n")
+        shared.chmod(0o600)
+        with (patch.dict(os.environ, {"PATH": os.defpath, "FERTILE_MARKET_SOURCE": "replay",
+                                      key: "/ambient"}, clear=True),
+              patch.object(ctl.shutil, "which", return_value="/bin/true")):
+            services = ctl.build_plan()["services"]
+            for name, service in services.items():
+                with self.subTest(name=name):
+                    if name == "finance-api":
+                        self.assertEqual(ctl.local_environment(service)[key], path)
+                        self.assertEqual(service["volumes"][path], "ro")
+                        self.assertNotIn(str(self.root / "data/research-dispatcher"), service["volumes"])
+                    else:
+                        self.assertNotIn(path, service["volumes"])
+                        self.assertNotIn(key, service["env"])
+                        if name == "web":
+                            self.assertNotIn(key, ctl.local_environment(service))
+            self.assertEqual(services["finance-research-dispatcher"]["skip"], "disabled")
+            service_releases.select(self.root, current, "finance-api", previous)
+            prior = ctl.build_plan()["services"]["finance-api"]
+            self.assertNotIn(key, prior["env"])
+            self.assertNotIn(path, prior["volumes"])
 
     def test_radar_is_private_opt_in_and_has_exactly_one_owner_during_handoff(self):
         self.releases()

@@ -1,5 +1,6 @@
 """Offline host controls against the same SQLite contract consumed by finance-api."""
 
+from dataclasses import replace
 from decimal import Decimal
 from io import StringIO
 import json
@@ -333,7 +334,7 @@ class HostChannels(unittest.TestCase):
         broker = IsolatedBrokerTestDouble(account_id=account, environment="paper")
         now = time.time_ns()
         quote = QuoteSnapshot(
-            symbol="AAPL",
+            symbol="AAPL.XNAS",
             bid="199.95",
             ask="200.00",
             bid_size=20,
@@ -356,10 +357,22 @@ class HostChannels(unittest.TestCase):
             self.subs.path, reset_execution_on_startup=False
         ) as worker:
             worker.attach_venue_adapter(account, broker)
+            if (REPO / "finance/python/fertile_finance/core/market_policy.py").is_file():
+                # An unqualified first order must fail even with a fresh quote.
+                bare = replace(quote, symbol="AAPL")
+                broker.set_quote(bare)
+                blocked = worker.coordinate_cycle(
+                    account,
+                    [SubAccountTargetIntent("child", bare.symbol, 5, now)],
+                    {bare.symbol: bare},
+                    now_ns=now + 1,
+                )
+                self.assertEqual(blocked.outcomes[0].reason, "unverified_instrument")
+                self.assertFalse(broker.submitted_orders)
             cycle = worker.coordinate_cycle(
                 account,
-                [SubAccountTargetIntent("child", "AAPL", 5, now)],
-                {"AAPL": quote},
+                [SubAccountTargetIntent("child", quote.symbol, 5, now)],
+                {quote.symbol: quote},
                 now_ns=now + 10,
                 pre_send_hook=stop_in_flight,
             )
@@ -603,6 +616,18 @@ assert sys.stdin.buffer.read() == b""
         self.module.touch()
         self.app.strategy.resume()
         self.assertEqual(self.call("status")["live"]["worker"]["mode"], "watch")
+
+    def test_restart_cannot_use_dispatcher_state_as_the_account_lab(self):
+        self.app.strategy.stop(shutdown=True)
+        reserved = private_dir(self.root / "data/research-dispatcher")
+        self.runtime.write_text(self.runtime.read_text().replace(str(self.lab), str(reserved)))
+        restarted = Console(self.root, self.release)
+        self.addCleanup(restarted.strategy.stop, shutdown=True)
+        restarted.strategy.resume()
+        workers = restarted.strategy.subaccounts.workers
+        self.assertFalse(workers.children)
+        self.assertTrue(all(workers.status(ch)["reason"] == "lab" for ch in self.cfg))
+        self.assertFalse(list(reserved.iterdir()))
 
     def test_replaced_route_invalidates_probe_and_revoke_only_stops_bound_channel(self):
         self.probe("paper")

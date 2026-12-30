@@ -97,6 +97,81 @@ RESEARCH_MODULES = LEGACY_RESEARCH_MODULES + (
     "runtime/research/policy_grant.py",
     "runtime/research/vram_scheduler.py",
 )
+# These features can ship independently. Older releases must remain verifiable,
+# while a partially copied publisher or lab must fail before service activation.
+RESEARCH_VIEW_MODULES = (
+    "core/read_projection.py",
+    "domain/hosted_neural.py",
+    "runtime/research/dispatch_views.py",
+    "runtime/research/factor_views.py",
+    "runtime/research/plan_views.py",
+    "runtime/research/publication_access.py",
+    "runtime/research/study_observations.py",
+    "runtime/research/study_reviews.py",
+)
+# The packaged controller, offline backtest and cash-order checks import
+# the same contract policy. Its JSON is a release asset, never a host setting.
+CONTRACT_MODULES = (
+    "core/contract_spec.py",
+    "core/historical_types.py",
+    "core/market_policy.json",
+    "core/market_policy.py",
+    "core/option_contract.py",
+    "data_layer/contract_catalog.py",
+    "data_layer/option_history/repair.py",
+    "data_layer/option_history/store.py",
+    "data_layer/option_terms.py",
+    "domain/capital.py",
+    "domain/contract_ledger.py",
+    "runtime/contract_account.py",
+    "runtime/contract_backtest.py",
+    "runtime/research/task_storage.py",
+)
+# The isolated CLI and the Web reader share the original ledger, data grants,
+# bindings and reading projections. Check their imports without loading the SDK.
+LAB_VIEW_MODULES = (
+    "domain/__init__.py",
+    "domain/discrete_search.py",
+    "domain/forecast_evaluation.py",
+    "domain/hosted_neural.py",
+    "domain/hosted_neural_kernel.py",
+    "domain/indicators.py",
+    "domain/minute_strategy.py",
+    "domain/research_diagnostics.py",
+    "domain/research_execution.py",
+    "domain/research_expression.py",
+    "domain/research_targets.py",
+    "domain/strategy_evaluation.py",
+    "domain/strategy_lab.py",
+    "domain/volume_anchor_panel.py",
+    "runtime/__init__.py",
+    "runtime/lab_files.py",
+    "runtime/strategy_lab.py",
+    "runtime/strategy_library.py",
+    "runtime/unified/__init__.py",
+    "runtime/unified/__main__.py",
+    "runtime/unified/bindings.py",
+    "runtime/unified/blobs.py",
+    "runtime/unified/cleaning.py",
+    "runtime/unified/curves.py",
+    "runtime/unified/data.py",
+    "runtime/unified/evidence.py",
+    "runtime/unified/exchange.py",
+    "runtime/unified/factor_search.py",
+    "runtime/unified/feedback.py",
+    "runtime/unified/forms.py",
+    "runtime/unified/ideas.py",
+    "runtime/unified/ledger.py",
+    "runtime/unified/model_evidence.py",
+    "runtime/unified/models.py",
+    "runtime/unified/predictions.py",
+    "runtime/unified/presentation.py",
+    "runtime/unified/recipes.py",
+    "runtime/unified/replay.py",
+    "runtime/unified/requests.py",
+    "runtime/unified/search.py",
+    "runtime/unified/workspace.py",
+)
 RESEARCH_WHEELS = frozenset(
     {"apsw", "exchange-calendars", "pyarrow", "scipy", "statsmodels", "tzdata"}
 )
@@ -121,6 +196,33 @@ def verify_research_tools(root, *, checkout=None):
         for service in declared.get("services", [])
     )
     inventory = RESEARCH_MODULES if has_dispatcher else LEGACY_RESEARCH_MODULES
+    package = root / "finance/python/fertile_finance/runtime"
+
+    def uses(module, marker):
+        path = package / module
+        return path.is_file() and not path.is_symlink() and marker in path.read_bytes()
+
+    if (
+        uses("research/colab_dispatcher.py", b"dispatch_views")
+        or os.path.lexists(package / "research/plan_views.py")
+        or os.path.lexists(package / "research/dispatch_views.py")
+    ):
+        inventory += RESEARCH_VIEW_MODULES
+    if (
+        uses("strategy_lab.py", b"study-curve")
+        or os.path.lexists(package / "unified/curves.py")
+        or uses("unified/ledger.py", b"reading_projection")
+    ):
+        inventory += LAB_VIEW_MODULES
+    if (
+        uses("research/task_storage.py", b"market_policy")
+        or uses("execution.py", b"market_policy")
+        or uses("subaccount_coordinator.py", b"market_policy")
+        or uses("portfolio_backtest.py", b"contract_backtest")
+        or os.path.lexists(package.parent / "core/market_policy.py")
+        or os.path.lexists(package.parent / "core/market_policy.json")
+    ):
+        inventory += CONTRACT_MODULES
     modules = (f"finance/python/fertile_finance/{name}" for name in inventory)
     for name in (*RESEARCH_TOOLS.values(), *modules):
         path = root / name

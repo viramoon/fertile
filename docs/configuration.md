@@ -33,7 +33,7 @@
 | FERTILE_ENABLE_STRATEGY_SYNC | 默认自动拉取[私有策略版本](#私有分钟策略同步)。省略时按专用配置启动，`0` 停用，`1` 要求配置到位。 |
 | FERTILE_ENABLE_STRATEGY_PUBLISH | 默认 0。仅在唯一发布机将本项和 `FERTILE_ENABLE_STRATEGY_SYNC` 都显式设为 `1`。独立于行情备份和诊断。 |
 | FERTILE_ENABLE_FINANCE_PROJECTOR、FERTILE_ENABLE_WEB_NOTIFIER | 值为 `1` 时启用对应进程。projector 需要 F3 模块和 WAL 命令，notifier 需要 W3 制品、已迁移的数据库及专用环境文件。默认关闭。[进程条件与交接](../deploy/hot-upgrade.md#宿主与持久目录) |
-| FERTILE_ENABLE_RESEARCH_DISPATCHER | 默认 0。设为 `1` 时启用硬隔离无特权进程 `finance-research-dispatcher`（`Nice=10`、`IOSchedulingClass=best-effort`），读取 `secrets/research-dispatcher.json` 与 `secrets/research-dispatcher-rclone.conf`，仅访问只读研究目录、专用 `data/research-dispatcher` 与 `tools/colab`，零访问券商密钥与交易数据。 |
+| FERTILE_ENABLE_RESEARCH_DISPATCHER | 默认 0。设为 `1` 时启用硬隔离无特权进程 `finance-research-dispatcher`（`Nice=10`、`IOSchedulingClass=best-effort`），读取 `secrets/research-dispatcher.json` 与 `secrets/research-dispatcher-rclone.conf`，读取准入标识、必要主机配置与 `tools/colab`，本机持久写入限于 `data/research-dispatcher` 和 `run/research-dispatcher`，无法访问券商密钥与交易数据。 |
 | FERTILE_HEALTH_CONFIG | 站点巡检覆盖文件的路径。可在未来生产服务器的文件里显式填写 `public_origin`。 |
 | FERTILE_PUBLIC_ORIGIN | 运维显式启用公网巡检的 HTTPS origin，如 `https://<your-origin>`。非空环境变量优先于覆盖文件。 |
 | FERTILE_BACKUP_HISTORICAL_SOURCES | 新增历史 K 线、逐笔日归档在私人 Drive 上的许可来源列表，默认空。仅在全部序列获准后配置。 [备份配置](../ops/backup.md#配置) |
@@ -322,6 +322,19 @@ scanner:
 - 隔离验收 `tests/t3c_radar.py` 使用合成授权与离线预检覆盖默认和替代榜单、行数与数量上限、客户端编号与回放限制。真实进程只启用本地来源，验证网关权限与未启用时的空筛选。该测试不会连接券商。
 - `/healthz/ready` 不验证行情订阅。用有受限行情权限的 web 管理员在 `/market/radar` 核对数据源、日 RSI 可筛数、入池、实际订阅、实时、分钟就绪和停查状态。期权流另核对日内首末成交、中断和迟到计数。行情缺失时保留未知。盘后补录默认关闭，启用后只将完整交易时段计入补齐，回补不会改写已发出的信号。
 - 使用当日可见的实际期权根与到期日查看 ThetaData 日更 OI。做市商对侧张数仅从成交与有效前置 NBBO 估计，不能识别交易者或推导真实净持仓。保留期、口径和盘后限制见 finance 的说明。授权中止后关闭来源，按许可处置对应本地记录。
+
+## 持有者研究视图
+
+在同一安装核对每个进程实际选用的发行版。只读研究页需要生产者、Finance API 或实验室启动器、Web 和前端具备相应能力。旧组合不要求新目录。升级先核对[开发试验和目录](research-workflow.md#目录与开发试验)，再按下表准备已授权的本机输入。未配套时保留既有界面和原始回执，不能据空白界面推断未计算。
+
+| 使用者 | 受管设置及目录 | 更新方式 |
+| --- | --- | --- |
+| 策略实验室 | 在 `config/runtime.env` 成对填写 `FERTILE_LAB_ROOT` 和 `WEB_STRATEGY_LAB_PYTHON` 的真实绝对路径。前者为服务身份独占的 0700 目录，独立于资料、行情、留出、凭据、运行目录和程序。后者为已核验发行版内的 `fertile/scripts/strategy-lab-python`，不可放在可写实验室中 | 服务计划仅向 Web 注入这两个值。主机从本地配置读取，独立授权后导入反馈，或仅将实验室目录交给[账户进程](../ops/host-setup.md#运行和检查执行进程)。不可与子账户账本、策略会话或调度器目录交叠。操作者核准活动目录、开发镜像和轮次摘要后再验证阅读。无须开启托管、绑定策略或启用信号 |
+| 计划与算力 | `finance-research-dispatcher` 在原有私有目录下独占写 `run/research-dispatcher/views`。受管服务按所选 Finance 包的 `runtime/research/plan_views.py` 启用只读卷，自动为 `finance-api` 设置 `FINANCE_RESEARCH_VIEWS_ROOT`。此内部变量不写入用户配置 | API 只读 `capacity/dispatcher.v1.json` 和 `plan-views/<计划摘要>.json`。授权调度器按真实路由与回收记录刷新。`trial-evidence` 仅供获准的离线复核，不由 API 发布。停派或视图故障不会触发重派。Web 经受保护的 HTTP 接口读取，不能访问调度器的会话库或密钥 |
+| 课题描述、独立审核与血缘 | 在 `FERTILE_RESEARCH_ROOT` 下分别使用 `plan-metadata`、`plan-findings`、`plan-reviews` 和版本化 `catalog`。按完整计划摘要核对描述、展示审批和独立采信。后两种审批各自保留 `-records` 历史 | 由具备相应权限的离线发布工具写入。原计划正文及摘要保持不变。课题标题不能代替审批，审核必须绑定实际成果 |
+| 因子、期权与账户 | 因子读 `FERTILE_DATA_ROOT` 下已有的 `finance-state/factor-research`。期权和账户分别沿用市场雷达、只读账户的独立授权 | 由各自发布者提供真实序列。查询不会自动开订阅、补采、创建回测或启用账户 |
+
+按原守护方案重建服务计划。systemd 在启动前按[调度器要求](#研究快照和生产机调度器)准备私有运行目录，安装与发行版匹配的单元。先以未登录会话验证拒绝，再用持有者会话按[读回清单](research-operations.md#持有者读回核对)核验。回退时保留私有数据和原始证据，恢复对应的服务计划、启动器及兼容目录。未含新模块的发行版不接收调度器视图路径。
 
 ## 独立行情请求与反馈
 

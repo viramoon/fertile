@@ -12,6 +12,7 @@ from configparser import ConfigParser, Error as ConfigError
 from decimal import Decimal
 from importlib import import_module
 from hashlib import sha256
+from inspect import signature
 import json
 import os
 from pathlib import Path
@@ -48,6 +49,7 @@ FORBIDDEN_ENV_EXACT: frozenset[str] = frozenset(
         "FERTILE_DATA_ROOT",
         "FERTILE_POSTGRES_PORT",
         "FINANCE_COLLECTOR_CONFIG",
+        "FINANCE_RESEARCH_VIEWS_ROOT",
         "WEB_CREDENTIAL_DIR",
         "FINANCE_EXECUTION_PYTHON",
         "ALERT_WEBHOOK_URL",
@@ -355,6 +357,43 @@ def load_dispatcher_config(
     }
 
 
+def projection_options(dispatcher_type, root: Path) -> dict[str, Path]:
+    """Older releases have no sanitized view writer. Never give the writer the research root."""
+    try:
+        if "projection_root" not in signature(dispatcher_type).parameters:
+            return {}
+        views = import_module("fertile_finance.runtime.research.plan_views")
+        if callable(getattr(views, "publish_held_plan", None)) and callable(
+            getattr(views, "publish_dispatcher_capacity", None)
+        ):
+            return {"projection_root": _private_directory(root / "run/research-dispatcher/views")}
+    except Exception:
+        print("research-dispatcher views unavailable", file=sys.stderr, flush=True)
+    return {}
+
+
+def publish_view(dispatcher, root, now, *, capacity=None, held=None, revision=None):
+    """Use the current reaper or admission receipt. Never retry a computation on a view error."""
+    target = root / "run/research-dispatcher/views"
+    if getattr(dispatcher, "projection_root", None) != target:
+        return
+    try:
+        views = import_module("fertile_finance.runtime.research.plan_views")
+        allowed = accepting(root, revision)
+        if capacity is not None:
+            views.publish_dispatcher_capacity(
+                _private_directory(target), capacity, accepting=allowed, now_ts=now
+            )
+        elif allowed and held is not None:
+            plan, outcome = held
+            views.publish_held_plan(
+                _private_directory(target), plan, reason=outcome.status, now_ts=now
+            )
+    except Exception:
+        # The upstream exception may contain paths, request text or a provider response.
+        print("research-dispatcher view unavailable", file=sys.stderr, flush=True)
+
+
 def build_runtime(
     loaded: dict[str, Any],
     *,
@@ -499,6 +538,11 @@ def build_runtime(
         pip_installer=pip_installer,
         dispatcher_config=cfg,
         injected_env=loaded["env"],
+        **(
+            projection_options(disp_mod.ParallelColabDispatcher, loaded["root"])
+            if colab_cli_override is None and not loaded["local_mode"]
+            else {}
+        ),
     )
     dispatcher = disp_mod.ParallelColabDispatcher(**options)
     if colab_cli_override is None and not loaded["local_mode"]:
@@ -608,7 +652,11 @@ def _poll_plans(
             if offline:
                 outcomes.append(dispatcher.dispatch_plan(plan, now_ts=now))
             else:
-                outcomes.append(route(dispatcher, root, plan, now, revision=revision))
+                outcome = route(dispatcher, root, plan, now, revision=revision)
+                outcomes.append(outcome)
+                # Host admission can stop before Finance's dispatch_plan is reached.
+                if getattr(outcome, "route", None) == "blocked":
+                    publish_view(dispatcher, root, now, held=(plan, outcome), revision=revision)
         except (ValueError, grants.PolicyGrantError):
             # Never log a private path, identifier, or the plan body.
             skipped += 1
@@ -647,6 +695,14 @@ def run_once(
         )
         offline = colab_cli_override is not None and loaded["local_mode"]
         dispatcher.console_profile = loaded
+        if not offline:
+            publish_view(
+                dispatcher,
+                loaded["root"],
+                now,
+                capacity=getattr(reap_report, "dispatcher_status", None),
+                revision=loaded["cfg"].get("console_revision"),
+            )
         outcomes, skipped = _poll_plans(
             dispatcher, root=loaded["root"], now_ts=now_ts, offline=offline
         )

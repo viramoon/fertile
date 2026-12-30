@@ -128,6 +128,12 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8091:127.0.0.1:8091 "$HOST"
 
 配套版本在 `/portfolio?portfolio=subaccounts` 的「账户策略回执」展示各绑定的输入、目标、持仓、止损和最近已结委托。按 UTC 时间判断回执新旧。最近一次已结委托与当前计算分开展示，逐个子账户核对申请和成交股数，区分全成、部分成交撤余单与零成交撤单。Paper 和 Live 共用回报处理逻辑，授权与网关仍隔离。委托网关应输出 UTC 或显式时区。查不到已完成订单时先用原订单引用匹配成交和费用。缺少完整证据时保持停发，核对券商流水，禁止根据空查询或仓位推断撤单。
 
+配套版本的持有者可查 `GET /api/v1/strategy-lab/account-strategies`。它依赖账户功能和私有实验室，读取候选与最近回执无需交易许可。若目录不可核验，请保留原绑定，查版本和审批状态，勿改用旧单次窗口。可核验的空目录表示当前没有可选项。
+
+- 同一策略标识与版本可以对应多组参数。核对完整 `strategy_digest`。实验室取确切回测的 `run_id`，跨源声明和分钟计划取各自获准的摘要。不要以模板、课题或最近一次预览代替。首次登记只能按同一三元组幂等重试。
+- 换绑的开始、完成和中止均核对当前 `binding_revision` 与 `new_strategy` 的精确三元组。复核待交接目标的版本和摘要。完成或中止后修订递增、执行关闭，原策略恢复时也须重验。收到 `switch_state_changed_read_first` 时重读当前绑定和待交接目标。
+- 子账户启用时复核 `strategy_version_ref`、`strategy_digest` 和当前整数 `binding_revision`。收到 `confirmation_mismatch` 时重读并重新确认。旧实验窗口的字符串修订不能用于账户确认。旧会话保留对账和停发，已有子账户绑定的通道不会因暂停而恢复旧单次委托。
+
 - 使用账户管理的换绑流程处理原持仓与未决委托。新版本按自己的依赖监听，不继承原许可，不重放换绑前的信号。即使换回同一版本和摘要，修订号也已改变，旧检查仍失效。核对新合约与依赖后再检查、授权。调整分配、风控或预检同样需要复核。
 - 撤销合约时停止该目标的执行许可。更换凭据、网关断连、许可失效、令牌轮换、相关受保护文件替换、进程异常或重启后均不能自动恢复委托。Live 到期只停用获许可的实体。更新原始报价许可后重新核对并保存映射。
 - 「停止当前通道委托」覆盖本通道全部实体及子账户。停止该通道网关或更换凭据也撤销该通道许可。另一通道的同名子账户保持原状态。「停止新增委托」可选择单个实体或子账户，刷新发现配置变化时范围重置为全局。局部停单需重新核对范围和别名。停发不会撤单或平仓，持仓处于阻断状态时仍须独立管理风险。
@@ -136,7 +142,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8091:127.0.0.1:8091 "$HOST"
 
 需配套支持策略实验室的 Finance、Web、前端和 Agent 版本。以下为新版本运行配置，不会更新已有发布锁或自动启用服务。在 `config/runtime.env` 同时写入 `WEB_STRATEGY_LAB_PYTHON` 和 `FERTILE_LAB_ROOT` 两个绝对路径。前者是能以隔离模式导入配套 Finance 的受信 Python 3.12，后者是当前服务用户拥有的 0700 私有目录。解释器须在该目录外，两者均须与站点静态目录隔离。不要指向 Drive 根、交易配置、账户目录或备份。两项都不配置时保持关闭。配置变化后重建服务计划并重启 Web 和主机配置服务。通知进程、热切换候选和数据库迁移不会继承这两项设置。主机监管器直接读取私有运行配置，只将实验室目录传给相应的账户进程。回退到不支持这两个键的旧版前，先停用本地信号，再移除两项配置。
 
-- 私有目录由 Agent 单独核验并导入 `registry/catalog/strategy-lab.v1.json` 选定的对象。Web 服务不需要 rclone 配置。程序按版本关联 `research/documents/records`、`factors/definitions`、`strategies/definitions` 和 `registry/links`。旧的独立策略同步仍须指向 `strategies/compiled` 的文件夹 ID。不要将策略同步根绑定到 definitions 的上级。
+- 私有目录由 Agent 单独核验并导入[活动对象](../docs/research-workflow.md#目录与开发试验)。优先读取 `registry/catalog/strategy-lab.v2.json`，明确缺失且未要求 v2 时才读同目录 `strategy-lab.v1.json`。Web 服务不需要 rclone 配置。程序按版本关联 `research/documents/records`、`factors/definitions`、`strategies/definitions` 和 `registry/links`。旧的独立策略同步仍须指向 `strategies/compiled` 的文件夹 ID。不要将策略同步根绑定到 definitions 的上级。
 - `setup` 仍绑定数据根 `data`，宏观与基本面收件分开。历史主备分别绑定 `data/history` 与 `backups/history`，整机备份绑定 `backups/system`。原研究投递、结果、开发、留出角色分别绑定 `research/inbox`、`research/results`、`research/development`、`research/holdout`。投递器在 inbox 下继续使用 plans 子目录。各角色保持原隔离要求。
 - 登录后访问 `/strategies?library=lab`。无授权样本时只读，回测需登记开发面板。本地信号和交易执行分别确认，执行记录与研究预设分开。回滚、换版或换数据前先停发、查回执、处理未结仓位并停掉执行进程。
 
@@ -146,6 +152,9 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8091:127.0.0.1:8091 "$HOST"
 
 配套版本沿用已审批的本地 EQUS.MINI 一档行情。按 [Finance 账户执行手册](https://github.com/viramoon/finance/blob/main/docs/subaccount-execution.md)核对 `$FERTILE_LAB_ROOT/execution-grant.json` 中的绝对行情目录、许可、版本、`schema=mbp-1` 和 `non_display_execution=true`。必须另行确认授权范围。缺许可、合约不符、输入过期或没有合格报价时，查看账户回执中的原因，禁止扩大订阅或替换来源。当前委托适配器仅支持经批准的美元股票和 ETF 整股 SMART 路由。
 
+- 受管三源采集器在 `$FERTILE_ROOT/data/market-radar` 发布 `databento-l1.sock`。报价许可的 `directory` 指向实际套接字所在目录。单独部署采集器或更改 `FERTILE_DATA_ROOT` 时，分别核实报价目录和子账本路径。停用子账户后停止计算新目标。其他子账户需要全实体持仓估值时，仍可按原许可读取剩余持仓的报价。缺必要估值时阻断委托。
+- 送单前若出现 `quote_changed` 或 `quote_changed_before_send`，即使价格相同，也要核对报价时间和来源。已消费的信号不会重发。先确认主机许可和两层开关，再等待新信号。观察期间产生的入场目标不能在启用后补发。
+- 支持费用预留的版本按策略估算、每笔 1 美元及每股 0.01 美元三者中的最大值为买入预留。可在本机私有 `$FERTILE_LAB_ROOT/account-fee-reserve.json`（0600）设置后两项，例如 `{"minimum_usd":"1.00","per_share_usd":"0.01"}`。两项均须为正十进制字符串。配置无效时暂停买入，保护性卖出仍按原规则核验。遇到 `commission_over_reserve`，先核对实际成交、费用、持仓及可用现金，完成对账后再重新授权。重启不能消除待核对状态。
 - 主机配置进程随原有子账本启动 `finance-execute` 和 `finance-execute-live` 各一份 `--subaccounts --watch`。观察进程不连券商。只有所选通道通过本机授权时才替换为 `--subaccounts --execute`。账户和一次性授权通过保持打开的匿名管道传入。管道关闭后禁止新增委托，执行进程退出后只能恢复监听。送单后失去连接时，保留原订单和预留，重新授权后先按原父单引用对账，禁止重复发送。不要手工补启命令，也不要并行启动旧的单日实验室委托。
 - `private-subaccounts/subaccounts.sqlite3` 记录资金、持仓、委托、成交、风险和停发状态。同目录的 `routes-paper.json` 与 `routes-live.json` 固定通道、实体、合约和报价许可摘要。目录 0700，文件 0600。它们不随主机配置快照迁移，普通数据备份排除私有子账本。账户密钥与一次性授权信封不得写进配置响应、研究资料或日志。
 - 离线联测见[主机双通道测试](../tests/host_channels_test.py)和[配套发布演练](../tests/host_account_bridge.py)。后者由 `tests/release-business.sh` 在具备配套模块时运行，使用合成时钟、行情、只读网关和券商适配器替身。真实账户不得用作验收数据。

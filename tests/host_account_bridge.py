@@ -150,6 +150,7 @@ def main(release, sdk, *, declaration):
         str(packages(sdk)),
     ]
     from test_accounts_execution import AccountWorker, SYMBOL, ACCOUNTS, DAY, SECOND
+    from fertile_finance.runtime import account_strategies as rules
     from host_config import initialize, private_dir, admin_token, write
     from host_holder import invoke
     from host_setup import Console
@@ -232,11 +233,22 @@ def main(release, sdk, *, declaration):
             log = fixture.root / f"{channel}.orders"
             return log.read_text().splitlines() if log.exists() else []
 
+        def check_fill(channel, row, side, quantity):
+            # Older account workers publish the live signal without a terminal order.
+            if hasattr(rules, "order_result"):
+                parent = coord.list_parent_orders(aliases[channel])[-1]
+                assert row["last_order"] == dict(
+                    status="filled",
+                    side=side,
+                    requested=quantity,
+                    filled=quantity,
+                    at_ns=str(parent.updated_ns),
+                )
+
         clock(fixture.now)
         strategies = {ch: fixture.run_id for ch in ACCOUNTS}
         inputs = {ch: [SYMBOL] for ch in ACCOUNTS}
         if declaration:
-            from fertile_finance.runtime import account_strategies as rules
             from fertile_finance.runtime.lab_files import digest
             from fertile_finance.runtime.strategy_lab_execution import approve
 
@@ -329,6 +341,12 @@ def main(release, sdk, *, declaration):
             arm(ch)
             assert not orders(ch)
             enable(ch)
+        # The ready handshake precedes the first binding read. Wait for any
+        # observation-only cycle in progress to finish without an opening quote.
+        clock(DAY.opens - SECOND // 2)
+        for ch in aliases:
+            receipt(ch, at_ns=str(fixture.now), status="blocked", reason="local_quote_unavailable")
+            assert not orders(ch)
         clock(DAY.opens + SECOND)
         fixture.publish()
         if declaration:
@@ -339,6 +357,7 @@ def main(release, sdk, *, declaration):
         paper_qty = 19 if declaration else 20
         row = receipt("paper", held=paper_qty, target=paper_qty)
         assert Decimal(row["stop_price"]) == 90
+        check_fill("paper", row, "buy", paper_qty)
         if declaration:
             receipt("live", status="reconcile_required")
             until = time.monotonic() + 15
@@ -357,6 +376,7 @@ def main(release, sdk, *, declaration):
             enable("live")
         row = receipt("live", held=20, target=20)
         assert Decimal(row["stop_price"]) == 90
+        check_fill("live", row, "buy", 20)
         for ch in aliases:
             qty = paper_qty if ch == "paper" else 20
             assert orders(ch) == [f"BUY {qty} IOC LMT"]
@@ -390,15 +410,18 @@ def main(release, sdk, *, declaration):
         coord.set_subaccount_execution_mode(aliases["paper"], "alpha", "signal_only")
         clock(fixture.now + SECOND)
         fixture.publish(price=89)
-        receipt("live", held=0, target=0, reason="stop_loss", stop_price=None)
-        receipt("paper", held=20, target=0, status="signal_only")
+        row = receipt("live", held=0, target=0, reason="stop_loss", stop_price=None)
+        check_fill("live", row, "sell", 20)
+        row = receipt("paper", held=20, target=0, status="signal_only")
+        check_fill("paper", row, "buy", 20)
         assert orders("paper") == ["BUY 20 IOC LMT"]
         coord.set_subaccount_execution_mode(aliases["paper"], "alpha", "execution_enabled")
         receipt("paper", held=20, target=0, reason="expired")
         assert orders("paper") == ["BUY 20 IOC LMT"]
         clock(fixture.now + SECOND)
         fixture.publish(price=89)
-        receipt("paper", held=0, target=0, reason="stop_loss", stop_price=None)
+        row = receipt("paper", held=0, target=0, reason="stop_loss", stop_price=None)
+        check_fill("paper", row, "sell", 20)
         for ch in aliases:
             assert orders(ch) == ["BUY 20 IOC LMT", "SELL 20 IOC LMT"]
 
@@ -418,13 +441,14 @@ def main(release, sdk, *, declaration):
         assert not channels["paper"]["armed"] and channels["live"]["armed"]
         child = channels["paper"]["entities"][0]["children"][0]
         assert (child["digest"], child["bindingRevision"]) == (new, 2)
-        receipt(
+        row = receipt(
             "paper",
             inputs=["ALT.XNAS"],
             strategy_digest=new,
             binding_revision=2,
             reason="local_quote_unavailable",
         )
+        assert row.get("last_order") is None
         fixture.publish("ALT", price=50)
         # The opening decision predates this switch. The loss and fees also
         # reduce the new budget, so the fresh quote yields 39, not 40 shares.

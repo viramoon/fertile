@@ -45,6 +45,8 @@ python3 -B tests/research_acceptance.py --release "$CANDIDATE" --browser
 
 [接口演练](../tests/research_acceptance.py)核对匿名拒绝、旧命令和写路由下线、异文冲突、回执丢失、预算收紧、过期修订、暂停、续跑及终态取消。报告摘要须与私有原件相符，取消不能擦掉证据，资源样本缺失时周报保持未知。[浏览器演练](../tests/research_browser.mjs)验证只读任务页面、规范摘要、历史控制、窄屏合成报告和取消状态。事件研究另验[原表核查、报告回链和退出](research-workflow.md#阅读与历史核对)。
 
+[装包组件演练](../tests/research_components.py)还会核对宏观输入被拒绝的具体原因。以同一政策事件重复出现为例，命令行必须返回统一的脱敏错误，且不能生成投影文件。演练再用安装包内同版 SDK 检查同一份合成输入，确认拒绝原因确实是记录重复。命令行异常退出、泄露内部错误或与 SDK 判定不一致都会使演练失败。
+
 每次演练使用独立临时状态。Web 的 `stable` 配置默认允许管理员每分钟共用 10 次写入。用独立实例向无副作用的策略校验端点提交不完整的合成声明，前 10 次应为 422，第 11 次为 429，收件箱仍为空。研究计划的写路由在撤权前后都不可用。
 
 [缺日历演练](../tests/research_calendar.py)使用空虚拟环境，按共用和专用主机两种方式初始化研究计算。缺少 `exchange_calendars` 时，`doctor` 必须在调用传输工具前返回 `calendar_unavailable`，服务保持禁用且不计费。恢复时按[最小安装](research-workflow.md#先选主机)重新核对锁定环境和 XNYS 日历，不要关闭市场时段保护。

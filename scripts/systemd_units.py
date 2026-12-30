@@ -266,6 +266,7 @@ def dispatcher_sandbox(root, release):
 
 def render(root, commit, user, group, *, include_optional=False, settings=None, mounts=None):
     from runtime_root import (
+        RESEARCH_VIEWS_VOLUME,
         account_generation,
         option_generation,
         option_history_enabled,
@@ -307,13 +308,11 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
         for key in ("after", "wants"):
             if names := row.get(key):
                 dependencies.append(f"{key.capitalize()}=" + " ".join(map(service_unit, names)))
+        volumes = service_volumes(row, settings, release=release)
         paths = dict.fromkeys(
             [
                 root,
-                *(
-                    Path(Template(path).substitute(fields))
-                    for path in service_volumes(row, settings)
-                ),
+                *(Path(Template(path).substitute(fields)) for path in volumes),
             ]
         )
         dependencies.append("RequiresMountsFor=" + " ".join(map(quote, paths)))
@@ -347,6 +346,9 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
         condition = f"ExecCondition={command} condition {name}"
         limits = row.get("limits", {})
         sched_lines = []
+        if name == "finance-api" and RESEARCH_VIEWS_VOLUME in volumes:
+            # Bind the parent read-only even if the first atomic view is not published yet.
+            sched_lines.append("ReadOnlyPaths=" + quote(f"-{root}/run/research-dispatcher"))
         if name == "finance-research-dispatcher":
             escaped_root = str(root).replace("%", "%%")
             dependencies.append(

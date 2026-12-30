@@ -1,20 +1,24 @@
 """Owner, writer, SDK and private projection with three offline Drive replicas."""
 
+from configparser import ConfigParser
 from contextlib import nullcontext
 from dataclasses import replace
 from decimal import Decimal
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from time import time_ns
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE / "scripts"))
 import production_data_only as owner
+import production_policy as policy
 from host_config import write
 from production_jobs import research_snapshot
 from production_market import publish_minutes
@@ -22,10 +26,53 @@ from production_market import publish_minutes
 import test_research_market_inputs as stock
 from fertile_finance.data_layer import research_drive_snapshot as snap
 from fertile_finance.runtime.strategy_lab import dispatch
-from fertile_finance.runtime.unified import Workspace, Source
+from fertile_finance.runtime.unified import Evaluation, Workspace, Source
 from fertile_finance.runtime.unified.feedback import record
 
 Volume = snap.LocalDirectoryTransport
+
+
+class OfflineDrive:
+    """Keep the production remotes and exact SDK commands. Replace only the rclone process."""
+
+    def __init__(self):
+        self.files = {}
+        self.writes = []
+
+    def run(self, cmd, **kwargs):
+        assert cmd[0] == "rclone" and "--drive-skip-shortcuts" in cmd
+        name, key = next(value.split(":", 1) for value in cmd if ":" in value)
+        config = ConfigParser(interpolation=None)
+        config.read(cmd[cmd.index("--config") + 1])
+        folder = cmd[cmd.index("--drive-root-folder-id") + 1]
+        assert config[name]["root_folder_id"] == folder
+        files = self.files.setdefault(folder, {})
+        if cmd[1] == "copyto":
+            assert name in ("submit", "market-out", "research-dev")
+            if "--immutable" in cmd:
+                assert key not in files
+            files[key] = Path(cmd[2]).read_bytes()
+            self.writes.append((name, key))
+            if name == "submit":
+                # The remote committed the object. Its response never reached the client.
+                assert "--immutable" in cmd
+                raise subprocess.CalledProcessError(5, cmd)
+            data = b""
+        elif cmd[1:3] == ["lsjson", "--recursive"]:
+            prefix = key + "/" if key else ""
+            data = json.dumps([
+                {"Path": path.removeprefix(prefix)} for path in files if path.startswith(prefix)
+            ]).encode()
+        elif key not in files:
+            raise subprocess.CalledProcessError(3, cmd)
+        elif cmd[1:3] == ["lsjson", "--stat"]:
+            data = b'{"IsDir":false}'
+        else:
+            assert cmd[1] == "cat"
+            data = files[key]
+            if "--count" in cmd:
+                data = data[:int(cmd[cmd.index("--count") + 1])]
+        return subprocess.CompletedProcess(cmd, 0, data)
 
 
 class Owner(unittest.TestCase):
@@ -121,11 +168,25 @@ class Owner(unittest.TestCase):
 
     def test_scheduled_snapshot_job_uses_regular_writer_without_hosted_compute(self):
         base = self.inputs.base
+        profile = self.private / "research-drive.conf"
+        write(self.private / "setup-rclone.conf", (
+            b"[setup]\ntype = drive\nroot_folder_id = test-folder-only\n"
+            b'token = {"access_token":"example","refresh_token":"fake-token"}\n'
+        ))
+        cfg = dict(
+            policy.DEFAULT, key="test", research_snapshot=True,
+            research_dev="synthetic-development", research_holdout="synthetic-holdout",
+            data_only_enabled=True, data_only_feedback=True, data_only_new_history=True,
+            data_only_in=self.spec["data_only"]["inbox"], data_only_out=self.spec["data_only"]["outbox"],
+            databento=True, eq_archive=True, eq_unmetered=True, eq_start="2025-01-01",
+            eq_summary=True, eq_cross_device=True,
+        )
+        write(profile, policy.research_drive_profile(SimpleNamespace(directory=self.private), cfg))
         spec = dict(
-            self.spec,
+            self.spec, rclone_config=str(profile),
             schema="production-research-snapshot.v1",
-            dev_remote="research-dev", dev_folder_id="synthetic-development",
-            holdout_remote="research-holdout", holdout_folder_id="synthetic-holdout",
+            dev_remote="research-dev", dev_folder_id=cfg["research_dev"],
+            holdout_remote="research-holdout", holdout_folder_id=cfg["research_holdout"],
             state_dir=str(base / "publisher"), dev_cutoff_ns=self.cutoff,
             sources=dict(databento=dict(
                 license_id="synthetic", cross_device=True, hosted_colab=False,
@@ -133,28 +194,43 @@ class Owner(unittest.TestCase):
             )),
         )
         write(self.private / "research-snapshot.json", owner.encode(spec))
-        endpoints = {"market-in": self.inbox, "market-out": self.outbox,
-                     "research-dev": self.inputs.dev, "research-holdout": Volume(base / "holdout")}
+        # The requester has distinct local aliases and no holdout section.
+        client = self.ws.root / "client.conf"
+        folders = dict(submit=cfg["data_only_in"], results=cfg["data_only_out"], data=cfg["research_dev"])
+        write(client, "".join(
+            f"[{name}]\ntype = drive\nroot_folder_id = {folder}\nscope = "
+            + ("drive.file" if name == "submit" else "drive.readonly") + "\n"
+            for name, folder in folders.items()
+        ).encode())
 
-        class Replica(snap.RcloneScopedDriveTransport):
-            def __new__(cls, name, *args, **kwargs):
-                return endpoints[name]
+        def desk():
+            def remote(name):
+                return snap.RcloneScopedDriveTransport(name, folders[name], rclone_config=client)
+            return Workspace(self.ws.root).data_requests(
+                inbox=remote("submit"), outbox=remote("results"), development=remote("data")
+            )
 
-        ticket = self.desk.ensure("scheduled", **stock.line())["ticket"]
+        drive = OfflineDrive()
         self.inputs.refresh()
         write(self.work / "backfill.json", self.inputs.health.read_bytes())
-        with patch.object(snap, "RcloneScopedDriveTransport", Replica):
+        with patch.object(snap.subprocess, "run", drive.run):
+            interrupted = desk().ensure("scheduled", **stock.line())
+            self.assertEqual(interrupted["code"], "offline")
+            ticket = interrupted["ticket"]
+            self.assertEqual(desk().resume(ticket)["code"], "submitted")
             research_snapshot(self.root)
             self.assertEqual(owner.summary(self.work)["pending"], 1)
             self.assertEqual(len(self.inputs.interests()), 1)
+            self.assertEqual(desk().resume(ticket)["code"], "missing")
             # Unequal windows reveal an off-by-one error that constant volumes cannot.
             minute = stock.stock.minute
             with patch.object(stock.stock, "minute", side_effect=lambda n: minute(n, n + 1)):
                 self.deliver()
             research_snapshot(self.root)
             self.assertEqual(owner.summary(self.work)["ready"], 1)
-            result = self.desk.resume(ticket)
+            result = desk().resume(ticket)
             self.assertEqual((result["state"], result["rows"]), ("ready", 210))
+            self.assertEqual(result["usage"], "observations_only")
             self.assertIsNone(result["late_for_next_open"])
             self.assertEqual(result["received_after_event"], 210)
             bars = self.ws.query(Source(**result["source"])).rows()
@@ -162,9 +238,20 @@ class Owner(unittest.TestCase):
             self.assertEqual(volume, list(range(1, 211)))
             self.assertEqual((sum(volume[:30]), sum(volume[-30:])), (465, 5865))
             research_snapshot(self.root)
-            self.assertFalse(endpoints["research-holdout"].list_files())
+            self.assertFalse(drive.files.get(cfg["research_holdout"]))
+            self.assertEqual(sum(name == "submit" for name, _ in drive.writes), 1)
             self.assertFalse(self.inputs.interests())
             self.assertEqual(len(self.ws.datasets()), 1)
+            self.assertEqual(desk().resume(ticket), result)
+            self.assertFalse((self.lab / "binding.json").exists())
+            transfer, = dispatch(self.lab, "feedback", {})["transfers"]
+            self.assertEqual(transfer["request"], ticket)
+            self.assertNotIn("EXAMPLE", json.dumps(transfer))
+            if hasattr(Evaluation, "holding_bars"):
+                self.assertEqual(transfer["frequency"], "1m")
+                self.assertEqual(transfer["source_coverage"], [
+                    dict(source="databento", required=1, verified=1, state="ready", code="verified")
+                ])
 
     def test_out_of_scope_never_prioritizes_the_collector(self):
         settings = dict(self.settings, history_start=dict(summary="2025-07-07"))
@@ -173,6 +260,19 @@ class Owner(unittest.TestCase):
         self.assertEqual(self.tick()["blocked"], 1)
         self.assertEqual(self.desk.resume(ticket)["code"], "permission")
         self.assertFalse(self.inputs.interests())
+
+    def test_unsafe_feedback_directory_does_not_interrupt_the_data_job(self):
+        external = self.root / "data-store"
+        ledger = Volume(external / "private-subaccounts").root
+        write(self.root / "config/runtime.env", (
+            f"FERTILE_DATA_ROOT={external}\nFERTILE_LAB_ROOT={ledger}\n"
+            "WEB_STRATEGY_LAB_PYTHON=/opt/isolated/bin/python\n"
+        ).encode())
+        ticket = self.desk.ensure("separate", **stock.line())["ticket"]
+        status = self.tick()
+        self.assertEqual((status["projection_failed"], status["pending"]), (1, 1))
+        self.assertEqual(self.desk.resume(ticket)["code"], "missing")
+        self.assertFalse(list(ledger.iterdir()))
 
 
 if __name__ == "__main__":

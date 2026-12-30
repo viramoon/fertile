@@ -108,6 +108,34 @@ def market_data(root, settings):
     return source, data
 
 
+def isolated_lab(root: Path, data: Path, lab: Path) -> bool:
+    """Keep the writable lab separate for Web, account listeners and feedback imports."""
+    if not lab.is_absolute() or lab.resolve() != lab:
+        return False
+    reserved = [
+        root / name
+        for name in ("releases", "backups", "secrets", "config", "run", "strategy-session")
+    ]
+    for base in {data, root / "data"}:
+        reserved.extend(
+            base / name
+            for name in (
+                "private-accounts",
+                "private-subaccounts",
+                "private-strategies",
+                "catalog",
+                "finance-state",
+                "market-radar",
+                "research",
+                "research-dispatcher",
+            )
+        )
+    return all(
+        not lab.is_relative_to(path) and not path.is_relative_to(lab)
+        for path in (p.resolve() for p in reserved)
+    )
+
+
 def restored_strategy_data(root, settings):
     return bool(
         re.fullmatch(r"web_rollback_[0-9a-f]{40}", settings.get("FERTILE_WEB_DATABASE", "web"))
@@ -201,7 +229,11 @@ def option_generation(root):
     return hashlib.sha256("\x00".join(parts).encode()).hexdigest()
 
 
-def service_volumes(row, settings):
+RESEARCH_VIEWS_VOLUME = "${root}/run/research-dispatcher/views"
+PLAN_VIEWS_MODULE = "finance/python/fertile_finance/runtime/research/plan_views.py"
+
+
+def service_volumes(row, settings, *, release=None):
     """Share the opt-in volume selection between both process managers."""
     volumes = dict(row.get("volumes", {}))
     radar = row.get("market_radar_volume")
@@ -219,6 +251,14 @@ def service_volumes(row, settings):
         if row["name"] != "finance-api" or accounts != "${data}/private-accounts":
             raise ValueError("invalid accounts volume")
         volumes[accounts] = "ro"
+    # Only a paired Finance release can consume the dispatcher's sanitized views.
+    # Keep both legacy releases and the dispatcher's private state out of this mount.
+    views = row.get("research_views_volume")
+    if views:
+        if row["name"] != "finance-api" or views != RESEARCH_VIEWS_VOLUME:
+            raise ValueError("invalid research views volume")
+        if release is not None and (release / PLAN_VIEWS_MODULE).is_file():
+            volumes[views] = "ro"
     ledger = row.get("subaccounts_volume")
     if ledger and settings.get("FERTILE_ENABLE_ACCOUNTS") == "1":
         if (
