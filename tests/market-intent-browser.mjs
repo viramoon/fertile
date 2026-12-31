@@ -53,6 +53,7 @@ try {
   await view.goto(origin+'/manage/production/');
   await view.click('#collectionTab');
   await view.locator('#intentPanel').waitFor();
+  assert.match(await view.textContent('#dataOnlyStatus'), /核对通道配置和采集授权.*导入反馈 1/);
   assert.match(await view.textContent('#intentDiff'), /移除 6E 6J/);
   assert.match(await view.textContent('#intentStatus'), /删行/);
   assert.ok(!await view.isVisible('#initialReferences'));

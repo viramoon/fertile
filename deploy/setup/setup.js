@@ -322,6 +322,7 @@ function renderCollection(s) {
       (enabled?"已启用":"已关闭")+" · "+(states[cfg.source_states?.[key]]||"待核对")).join("；"));
   const form=$("collectForm");
   form.querySelector('button').disabled=!!(s.orders || s.signals || cfg.invalid || cfg.manual);
+  if(cfg.manual || cfg.invalid) text("dataOnlyStatus","");
   if(cfg.manual) {
     text("collectHelp",errors.manual_collection);
     return;
@@ -332,11 +333,12 @@ function renderCollection(s) {
   }
   const tick=cfg.data_only_status;
   const messages={waiting:"等待持有机检查",version:"当前版本缺少补采组件",unavailable:"核对通道配置和采集授权"};
+  const feedback=tick?.imported?" · 导入反馈 "+tick.imported:"";
   text("dataOnlyStatus",!tick?"":tick.state==="checked"?
     "本次检查 · 就绪 "+tick.ready+" · 等待 "+tick.pending+" · 受阻 "+tick.blocked+
     " · 待检查 "+tick.remaining+" · 导入反馈 "+tick.imported+
     " · 异常 "+(tick.invalid+tick.unavailable+tick.projection_failed+tick.invalid_feedback):
-    (messages[tick.state]||"状态待核实"));
+    (messages[tick.state]||"状态待核实")+feedback);
   const report=cfg.ib_report;
   const labels={not_entitled:"未授权",no_trade:"确认无成交",settled_sparse:"已复核部分分钟无成交",gap:"数据缺口",complete:"已齐备",pending:"待处理"};
   text("ibUsage",errors[cfg.ib_problem] || (cfg.ib ? "实时清单 "+cfg.ib_usage+" / "+(cfg.ib_lines-cfg.ib_reserve)+" 条（计划值）" : "未启用"));

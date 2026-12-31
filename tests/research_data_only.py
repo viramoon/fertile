@@ -114,7 +114,7 @@ class Owner(unittest.TestCase):
                            feedback=True, enabled=True),
         )
 
-    def tick(self):
+    def tick(self, *, expected_state="checked"):
         endpoints = {"market-in": self.inbox, "market-out": self.outbox}
 
         class Replica(snap.RcloneScopedDriveTransport):
@@ -126,7 +126,7 @@ class Owner(unittest.TestCase):
         with patch.object(snap, "RcloneScopedDriveTransport", Replica):
             status = owner.tick(self.root, self.spec, self.inputs.publisher, self.cutoff,
                                 {"databento": self.policy}.__getitem__)
-        self.assertEqual(status["state"], "checked")
+        self.assertEqual(status["state"], expected_state)
         self.assertFalse(Volume(self.inputs.base / "holdout").list_files())
         return status
 
@@ -435,6 +435,24 @@ class Owner(unittest.TestCase):
                                     {"databento": self.policy}.__getitem__)
                 self.assertEqual(result["state"], "unavailable")
                 remote.assert_not_called()
+
+    def test_stale_history_grant_does_not_starve_authorized_feedback(self):
+        self.configure_roster(read(self.private / "definitions.csv").decode(), official=False)
+        path = self.private.parent / "production.json"
+        cfg = dict(decode(read(path)), data_only_new_history=False, data_only_feedback=True)
+        write(path, policy.validate(cfg))
+        self.send_feedback(1)
+        self.desk.ensure("stale-history", **stock.line())
+        with patch.object(owner, "preparer", wraps=owner.preparer) as prepare:
+            status = self.tick(expected_state="unavailable")
+            prepare.assert_called_once()
+        self.assertFalse(self.inputs.interests())
+        self.assertFalse(self.outbox.list_files())
+        self.assertEqual(status["imported"], 1)
+        self.assertEqual(dispatch(self.lab, "feedback", {})["rounds"], 1)
+        self.spec["data_only"]["new_history"] = False
+        self.assertEqual(self.tick()["imported"], 0)
+        self.assertEqual(dispatch(self.lab, "feedback", {})["rounds"], 1)
 
     def test_scheduled_snapshot_job_uses_regular_writer_without_hosted_compute(self):
         base = self.inputs.base

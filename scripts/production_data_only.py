@@ -154,9 +154,6 @@ def preparer(private, work, sources, publisher, cutoff, policy, reserve):
 
 def process(root, spec, publisher, cutoff, license_for, status):
     snapshot = import_module("fertile_finance.data_layer.research_drive_snapshot")
-    History = import_module("fertile_finance.data_layer.history_archive").History
-    Sources = import_module("fertile_finance.data_layer.research_bars").Sources
-    process_requests = import_module("fertile_finance.runtime.research.data_only").process_requests
     cfg = spec["data_only"]
     fields(cfg, "enabled", "feedback", "new_history", "inbox", "outbox")
     check(all(type(cfg[k]) is bool for k in ("enabled", "feedback", "new_history")))
@@ -187,7 +184,21 @@ def process(root, spec, publisher, cutoff, license_for, status):
             lab, can_import = lab_root(root)
         except (OSError, ValueError, KeyError):
             status["projection_failed"] += 1
+    # Notes have their own grant and share only the verified exchange. A
+    # stale collector license must stop market work without starving notes.
+    if lab and can_import:
+        try:
+            receive = import_module("fertile_finance.runtime.unified.feedback").receive
+            result = receive(lab, inbox)
+            status.update(imported=result["imported"], invalid_feedback=result["invalid"])
+        except Exception:
+            status["projection_failed"] += 1
     if enabled:
+        History = import_module("fertile_finance.data_layer.history_archive").History
+        Sources = import_module("fertile_finance.data_layer.research_bars").Sources
+        process_requests = import_module(
+            "fertile_finance.runtime.research.data_only"
+        ).process_requests
         sources = Sources(
             root / "data/market-radar", History(private / "history.json"), None, production=True
         )
@@ -202,13 +213,6 @@ def process(root, spec, publisher, cutoff, license_for, status):
     if lab and not can_import:
         # Count an unavailable receiver even on a tick with no market work.
         status["projection_failed"] = max(1, status["projection_failed"])
-    if lab and can_import:
-        try:
-            receive = import_module("fertile_finance.runtime.unified.feedback").receive
-            result = receive(lab, inbox)
-            status.update(imported=result["imported"], invalid_feedback=result["invalid"])
-        except Exception:
-            status["projection_failed"] += 1
 
 
 def tick(root, spec, publisher, cutoff, license_for):

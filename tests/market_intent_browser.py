@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -13,6 +14,8 @@ from market_intent_test import MockDrive
 from host_setup import Server
 from host_holder import holder_service
 from production_intent import Intent
+from production_data_only import COUNTS
+from host_config import write
 
 
 def exercise(release):
@@ -21,6 +24,10 @@ def exercise(release):
     try:
         app = fixture.app
         owner = app.production
+        fixture.update(**fixture.setup_exchange())
+        status = dict.fromkeys(COUNTS, 0)
+        status.update(state="unavailable", checked_at=int(time.time()), imported=1)
+        write(owner.run / "data-only-status.json", json.dumps(status).encode())
         drive = MockDrive(app.config)
         owner.release = release
         owner.intent = Intent(app.config, release, drive)
