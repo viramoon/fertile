@@ -582,6 +582,124 @@ class Transport(unittest.TestCase):
             ("runtime/strategy_lab.py", "study-curve", identity.LAB_VIEW_MODULES),
             ("runtime/research/colab_dispatcher.py", "dispatch_views", identity.RESEARCH_VIEW_MODULES),
             ("runtime/research/task_storage.py", "market_policy", identity.CONTRACT_MODULES),
+            # The fixtures above pass without these imports or their targets.
+            # Enable each separately, including both lazy Workspace imports.
+            (
+                "runtime/research/exchange.py",
+                "from .publish import authorize",
+                ("runtime/research/publish.py",),
+            ),
+            (
+                "runtime/strategy_library.py",
+                "from ..core.atomic_file import rename_new",
+                ("core/atomic_file.py",),
+            ),
+            (
+                "runtime/unified/workspace.py",
+                "from .panel import compare",
+                ("runtime/unified/panel.py",),
+            ),
+            (
+                "runtime/unified/workspace.py",
+                "from .data_requests import DataRequests",
+                ("runtime/unified/data_requests.py",),
+            ),
+            (
+                "runtime/unified/workspace.py",
+                "from .mirror import mirror",
+                ("runtime/unified/mirror.py",),
+            ),
+            (
+                "runtime/unified/data.py",
+                "from ...data_layer.history_partitions import sessions",
+                ("data_layer/history_partitions.py",),
+            ),
+            (
+                "runtime/unified/data_requests.py",
+                "from ...data_layer.market_requirements import requirements\n"
+                "from ..research.data_request import DataPlan\n"
+                "from ..research.data_only import check_receipt\n"
+                "from ..research.market_quality import check_bar",
+                (
+                    "data_layer/market_requirements.py",
+                    "runtime/research/data_request.py",
+                    "runtime/research/data_only.py",
+                    "runtime/research/market_quality.py",
+                ),
+            ),
+            (
+                "runtime/research/data_only.py",
+                "from .market_inputs import MarketPreparer",
+                ("runtime/research/market_inputs.py",),
+            ),
+            (
+                "data_layer/market_requirements.py",
+                "from .research_bars import Sources\nfrom . import source_plan as plan\n"
+                "from .task_demands import Blocked\nfrom ..core.market_protocol import Kind\n"
+                "from . import *\nif False:\n    from .unused import optional\n"
+                "raise AssertionError('inspection must not run this module')",
+                (
+                    "data_layer/research_bars.py",
+                    "data_layer/source_plan.py",
+                    "data_layer/task_demands.py",
+                    "core/market_protocol.py",
+                ),
+            ),
+            (
+                "data_layer/research_bars.py",
+                "from .history_archive import History\nfrom . import ingest_continuity as feed\n"
+                "from .ingest_index import Index\nfrom .ingest_minutes import ledger\n"
+                "from .market_requirements import shared",
+                (
+                    "data_layer/history_archive.py",
+                    "data_layer/ingest_continuity.py",
+                    "data_layer/ingest_index.py",
+                    "data_layer/ingest_minutes.py",
+                ),
+            ),
+            (
+                "data_layer/task_demands.py",
+                "from .option_history import bars",
+                ("data_layer/option_history/bars.py",),
+            ),
+            (
+                "data_layer/option_history/bars.py",
+                "from ..history_archive import History\nfrom .rows import count",
+                ("data_layer/option_history/rows.py",),
+            ),
+            (
+                "runtime/unified/feedback.py",
+                "from ..research.market_reasons import REASONS",
+                ("runtime/research/market_reasons.py",),
+            ),
+            (
+                "runtime/research/colab_bootstrap.py",
+                "colab_session_worker.py",
+                ("runtime/research/colab_session_worker.py",),
+            ),
+            (
+                "runtime/research/colab_dispatcher.py",
+                "shard_compute",
+                ("runtime/research/shard_compute.py", "runtime/research/shard_worker.py"),
+            ),
+            (
+                "runtime/research/colab_dispatcher.py",
+                "execution_trace",
+                ("runtime/research/execution_trace.py", "runtime/research/events.py"),
+            ),
+            (
+                "runtime/research/events.py",
+                "from .journal import _check_results",
+                ("runtime/research/journal.py",),
+            ),
+            (
+                "runtime/research/journal.py",
+                "from .machine import Machine",
+                ("runtime/research/machine.py",),
+            ),
+            ("runtime/research/colab_dispatcher.py", "neural_shard", identity.NEURAL_SHARD_MODULES),
+            ("runtime/unified/__main__.py", "simulate-neural", identity.NEURAL_SIM_MODULES),
+            ("runtime/research/neural_shard.py", "market_identity", identity.MARKET_IDENTITY_MODULES),
         ):
             for target in (release, checkout):
                 (target / package / entry).write_text(marker)

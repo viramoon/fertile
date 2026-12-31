@@ -219,7 +219,7 @@ def exercise(release, fixtures, work):
     research, host = work / "research", work / "host"
     for path in research, host:
         path.mkdir(mode=0o700)
-        catalog(path)
+    catalog(research)
     manifest = seed(research).dev_manifest
     ws, receiver = Workspace(research), Workspace(host)
     count = sum(p.row_count for p in manifest.partitions)
@@ -248,6 +248,13 @@ def exercise(release, fixtures, work):
     copyfile(research / "study-outbox" / out["name"], inbox / (out["sha256"] + ".json"))
     for _ in range(2):
         assert invoke(host, "receive-round", "--approved-sha256", out["sha256"]) == trial.round["digest"]
+    # Receiving a review on a clean host must not require an editable catalog.
+    archive = invoke(host, "studies", web=True)
+    assert archive == invoke(research, "studies")
+    assert archive["scope"] is None and not (host / "catalog.json").exists()
+    assert not (host / "binding.json").exists()
+    assert not (host / "execution.json").exists()
+    catalog(host)
     assert invoke(host, "studies", web=True) == invoke(research, "studies")
     assert not (host / "binding.json").exists()
     request = receiver.stage_binding(src, strategies=["anchor"])

@@ -42,27 +42,37 @@ def summary(work):
 
 
 def lab_root(root):
-    """Never create a lab, use its interpreter or change execution state."""
+    """Return the isolated projection path and whether feedback can be imported."""
     _private = import_module("fertile_finance.runtime.strategy_library")._private
 
     settings = read_settings(root / "config/runtime.env")
     lab = Path(settings["FERTILE_LAB_ROOT"])
     executable = Path(settings["WEB_STRATEGY_LAB_PYTHON"])
-    _private(lab, directory=True)
     check(executable.is_absolute() and not executable.resolve().is_relative_to(lab))
     _, data = market_data(root, settings)
     check(isolated_lab(root, data, lab))
-    return lab
+    try:
+        _private(lab, directory=True)
+    except FileNotFoundError:
+        # The SDK binds terminal retries to the configured path and both
+        # transports. It validates the directory under lock and never creates it.
+        return lab, False
+    return lab, True
+
+
+def _host_policy(private):
+    """Unmanaged installations have only the snapshot and their manual roster."""
+    if os.path.lexists(private.parent / "production.json"):
+        return current(Config(private.parents[1]))
+    return None
 
 
 def _active_definitions(private, settings, policy, reserve):
     """Only the host may select a roster. The collector path must agree with that choice."""
     manual = private / "definitions.csv"
     target = settings.get("definitions", str(manual))
-    cfg = None
-    if os.path.lexists(private.parent / "production.json"):
-        root = private.parents[1]
-        cfg = current(Config(root))
+    cfg = _host_policy(private)
+    if cfg is not None:
         check(
             cfg["data_only_enabled"]
             and (not reserve or cfg["data_only_new_history"])
@@ -77,7 +87,7 @@ def _active_definitions(private, settings, policy, reserve):
             "market_grant",
         )
         if cfg["eq_official"]:
-            path, text, _ = published(root, cfg)
+            path, text, _ = published(private.parents[1], cfg)
             check(target == str(path), "market_range")
             return definitions(text, verified=True)
 
@@ -144,30 +154,51 @@ def preparer(private, work, sources, publisher, cutoff, policy, reserve):
 
 def process(root, spec, publisher, cutoff, license_for, status):
     snapshot = import_module("fertile_finance.data_layer.research_drive_snapshot")
-    History = import_module("fertile_finance.data_layer.history_archive").History
-    Sources = import_module("fertile_finance.data_layer.research_bars").Sources
-    process_requests = import_module("fertile_finance.runtime.research.data_only").process_requests
-    receive = import_module("fertile_finance.runtime.unified.feedback").receive
-
     cfg = spec["data_only"]
     fields(cfg, "enabled", "feedback", "new_history", "inbox", "outbox")
     check(all(type(cfg[k]) is bool for k in ("enabled", "feedback", "new_history")))
     check(cfg["feedback"] or cfg["enabled"])
     check(not cfg["new_history"] or cfg["enabled"])
     private = root / "secrets/production"
+    # A snapshot can lag behind a settings change. Neither side alone may
+    # re-enable a channel, including the lab projection of market progress.
+    host = _host_policy(private)
+    enabled = cfg["enabled"] and (host is None or host["data_only_enabled"])
+    feedback = cfg["feedback"] and (host is None or host["data_only_feedback"])
+    if not (enabled or feedback):
+        return
+    if host is not None:
+        check(
+            cfg["inbox"] == host["data_only_in"] and cfg["outbox"] == host["data_only_out"],
+            "drive_folder",
+        )
     work = root / "run/production"
     profile = Path(spec["rclone_config"])
     inbox = snapshot.RcloneScopedDriveTransport("market-in", cfg["inbox"], rclone_config=profile)
     outbox = snapshot.RcloneScopedDriveTransport("market-out", cfg["outbox"], rclone_config=profile)
     publisher.check_exchange(inbox, outbox)
     snapshot.assert_disjoint_targets(inbox, outbox)
-    lab = None
-    if cfg["feedback"]:
+    lab, can_import = None, False
+    if feedback:
         try:
-            lab = lab_root(root)
+            lab, can_import = lab_root(root)
         except (OSError, ValueError, KeyError):
             status["projection_failed"] += 1
-    if cfg["enabled"]:
+    # Notes have their own grant and share only the verified exchange. A
+    # stale collector license must stop market work without starving notes.
+    if lab and can_import:
+        try:
+            receive = import_module("fertile_finance.runtime.unified.feedback").receive
+            result = receive(lab, inbox)
+            status.update(imported=result["imported"], invalid_feedback=result["invalid"])
+        except Exception:
+            status["projection_failed"] += 1
+    if enabled:
+        History = import_module("fertile_finance.data_layer.history_archive").History
+        Sources = import_module("fertile_finance.data_layer.research_bars").Sources
+        process_requests = import_module(
+            "fertile_finance.runtime.research.data_only"
+        ).process_requests
         sources = Sources(
             root / "data/market-radar", History(private / "history.json"), None, production=True
         )
@@ -179,12 +210,9 @@ def process(root, spec, publisher, cutoff, license_for, status):
         )
         for name in COUNTS:
             status[name] += counts.get(name, 0)
-    if lab:
-        try:
-            result = receive(lab, inbox)
-            status.update(imported=result["imported"], invalid_feedback=result["invalid"])
-        except Exception:
-            status["projection_failed"] += 1
+    if lab and not can_import:
+        # Count an unavailable receiver even on a tick with no market work.
+        status["projection_failed"] = max(1, status["projection_failed"])
 
 
 def tick(root, spec, publisher, cutoff, license_for):

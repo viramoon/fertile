@@ -114,7 +114,7 @@ class Owner(unittest.TestCase):
                            feedback=True, enabled=True),
         )
 
-    def tick(self):
+    def tick(self, *, expected_state="checked"):
         endpoints = {"market-in": self.inbox, "market-out": self.outbox}
 
         class Replica(snap.RcloneScopedDriveTransport):
@@ -126,13 +126,20 @@ class Owner(unittest.TestCase):
         with patch.object(snap, "RcloneScopedDriveTransport", Replica):
             status = owner.tick(self.root, self.spec, self.inputs.publisher, self.cutoff,
                                 {"databento": self.policy}.__getitem__)
-        self.assertEqual(status["state"], "checked")
+        self.assertEqual(status["state"], expected_state)
         self.assertFalse(Volume(self.inputs.base / "holdout").list_files())
         return status
 
     def deliver(self):
         with patch.object(stock.stock, "CLOSE", time_ns() - 3 * stock.storage.DAY):
             self.inputs.ingest("summary")
+
+    def send_feedback(self, number):
+        clear = dict(status="clear", observation="Checked coverage", impact="", follow_up="")
+        record(self.ws.root, dict(
+            schema="research-feedback.v1", kind="descriptive", study="idea", round=number,
+            failure_count=0, feedback=dict(framework=clear, data=clear)
+        ), outgoing=self.inbox)
 
     def configure_roster(self, text, *, official=True, live=False):
         self.private.parent.chmod(0o700)
@@ -321,11 +328,7 @@ class Owner(unittest.TestCase):
         self.assertFalse(self.ws.datasets()[0]["hosted_colab"])
         self.assertFalse(self.inputs.interests())
         self.assertEqual(self.tick()["ready"], 0)
-        clear = dict(status="clear", observation="Checked coverage", impact="", follow_up="")
-        record(self.ws.root, dict(
-            schema="research-feedback.v1", kind="descriptive", study="idea", round=1,
-            failure_count=0, feedback=dict(framework=clear, data=clear)
-        ), outgoing=self.inbox)
+        self.send_feedback(1)
         self.assertEqual(self.tick()["imported"], 1)
         self.assertEqual(self.tick()["imported"], 0)
         view = dispatch(self.lab, "feedback", {})
@@ -340,6 +343,116 @@ class Owner(unittest.TestCase):
         publish_minutes(self.private, self.inputs.base, self.inputs.base / "publisher",
                         self.policy, time_ns(), "synthetic", lambda *args, **kw: published.append(args))
         self.assertEqual(len(published), 1)
+
+    def test_unmounted_lab_retries_only_terminal_progress_on_the_original_route(self):
+        ticket = self.desk.ensure("offline", **stock.line())["ticket"]
+        self.assertEqual(self.tick()["pending"], 1)
+        self.send_feedback(1)
+        saved = self.lab.rename(self.root / "detached")
+        self.deliver()
+        result = self.tick()
+        self.assertEqual((result["ready"], result["projection_failed"], result["imported"]), (1, 1, 0))
+        self.assertEqual(self.desk.resume(ticket)["rows"], 210)
+        self.assertFalse(self.lab.exists())
+        self.assertEqual(dispatch(saved, "feedback", {})["transfers"][0]["state"], "pending")
+
+        # Reading another lab, or disabling feedback during recovery, cannot
+        # consume the marker. A published receipt must never be produced again.
+        config = self.root / "config/runtime.env"
+        settings = read(config)
+        other = Volume(self.root / "other-lab").root
+        with (patch.object(self.outbox, "put_bytes", side_effect=AssertionError()),
+              patch("fertile_finance.runtime.research.data_only.advance", side_effect=AssertionError())):
+            write(config, settings.replace(str(self.lab).encode(), str(other).encode()))
+            self.assertEqual(self.tick()["ready"], 0)
+            self.assertEqual(dispatch(other, "feedback", {})["transfer_count"], 0)
+            write(config, settings)
+            saved.rename(self.lab)
+            self.spec["data_only"]["feedback"] = False
+            self.assertEqual(self.tick()["ready"], 0)
+            self.assertEqual(dispatch(self.lab, "feedback", {})["transfers"][0]["state"], "pending")
+            self.spec["data_only"]["feedback"] = True
+            self.assertEqual(self.tick()["imported"], 1)
+            transfer, = dispatch(self.lab, "feedback", {})["transfers"]
+            self.assertEqual((transfer["request"], transfer["state"], transfer["verified"]),
+                             (ticket, "ready", 1))
+            with patch("fertile_finance.runtime.unified.feedback.transfer") as replay:
+                self.assertEqual(self.tick()["ready"], 0)
+                replay.assert_not_called()
+
+    def test_feedback_needs_both_grants_while_market_requests_continue(self):
+        self.configure_roster(read(self.private / "definitions.csv").decode(), official=False)
+        path = self.private.parent / "production.json"
+        cfg = decode(read(path))
+        self.assertFalse(cfg["data_only_feedback"])
+        self.send_feedback(1)
+        ticket = self.desk.ensure("independent", **stock.line())["ticket"]
+        with patch.object(owner, "lab_root", wraps=owner.lab_root) as lab:
+            # Stale snapshot still allows feedback, but the current host does not.
+            status = self.tick()
+            self.assertEqual((status["pending"], status["imported"]), (1, 0))
+            self.deliver()
+            # The snapshot has not yet incorporated the new feedback grant.
+            write(path, policy.validate(dict(cfg, data_only_feedback=True)))
+            self.spec["data_only"]["feedback"] = False
+            status = self.tick()
+            self.assertEqual((status["ready"], status["imported"]), (1, 0))
+            lab.assert_not_called()
+        self.assertFalse(list(self.lab.iterdir()))
+        self.assertEqual(self.desk.resume(ticket)["rows"], 210)
+        self.spec["data_only"]["feedback"] = True
+        self.assertEqual(self.tick()["imported"], 1)
+        self.assertEqual(self.tick()["imported"], 0)
+
+    def test_feedback_only_rechecks_current_permission_after_revocation(self):
+        self.configure_roster(read(self.private / "definitions.csv").decode(), official=False)
+        path = self.private.parent / "production.json"
+        cfg = dict(decode(read(path)), data_only_enabled=False, data_only_new_history=False,
+                   data_only_feedback=True)
+        write(path, policy.validate(cfg))
+        self.send_feedback(1)
+        with patch.object(owner, "preparer", wraps=owner.preparer) as prepare:
+            self.assertEqual(self.tick()["imported"], 1)
+            prepare.assert_not_called()
+        self.spec["data_only"].update(enabled=False, new_history=False)
+        self.send_feedback(2)
+        write(path, policy.validate(dict(cfg, data_only_feedback=False)))
+        with patch.object(owner, "lab_root", wraps=owner.lab_root) as lab:
+            self.assertEqual(self.tick()["imported"], 0)
+            lab.assert_not_called()
+        self.assertEqual(dispatch(self.lab, "feedback", {})["rounds"], 1)
+        write(path, policy.validate(cfg))
+        self.assertEqual(self.tick()["imported"], 1)
+        self.assertEqual(dispatch(self.lab, "feedback", {})["rounds"], 2)
+
+    def test_stale_exchange_folders_are_rejected_before_access(self):
+        self.configure_roster(read(self.private / "definitions.csv").decode(), official=False)
+        for key in ("inbox", "outbox"):
+            with self.subTest(key=key), patch.object(snap, "RcloneScopedDriveTransport") as remote:
+                settings = dict(self.spec["data_only"], **{key: "old-folder"})
+                spec = dict(self.spec, data_only=settings)
+                result = owner.tick(self.root, spec, self.inputs.publisher, self.cutoff,
+                                    {"databento": self.policy}.__getitem__)
+                self.assertEqual(result["state"], "unavailable")
+                remote.assert_not_called()
+
+    def test_stale_history_grant_does_not_starve_authorized_feedback(self):
+        self.configure_roster(read(self.private / "definitions.csv").decode(), official=False)
+        path = self.private.parent / "production.json"
+        cfg = dict(decode(read(path)), data_only_new_history=False, data_only_feedback=True)
+        write(path, policy.validate(cfg))
+        self.send_feedback(1)
+        self.desk.ensure("stale-history", **stock.line())
+        with patch.object(owner, "preparer", wraps=owner.preparer) as prepare:
+            status = self.tick(expected_state="unavailable")
+            prepare.assert_called_once()
+        self.assertFalse(self.inputs.interests())
+        self.assertFalse(self.outbox.list_files())
+        self.assertEqual(status["imported"], 1)
+        self.assertEqual(dispatch(self.lab, "feedback", {})["rounds"], 1)
+        self.spec["data_only"]["new_history"] = False
+        self.assertEqual(self.tick()["imported"], 0)
+        self.assertEqual(dispatch(self.lab, "feedback", {})["rounds"], 1)
 
     def test_scheduled_snapshot_job_uses_regular_writer_without_hosted_compute(self):
         base = self.inputs.base
