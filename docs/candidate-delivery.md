@@ -37,6 +37,8 @@ gh workflow run candidate-route.yml --ref main -f tag="$TAG" -f candidate="$SHA"
 
 ## 验证与回退
 
+[离线账户演练](../tests/host_account_bridge.py)使用合成账户和本地网关替身。若启用模拟委托时报 `worker_start`，先检查[演练脚本](../tests/release-business.sh)创建的 SDK 环境。执行进程需要同一环境中的 `ibapi`、`google` 和 `nautilus-ibapi`、`protobuf` 各自唯一的 `.dist-info` 目录，Finance 会读取其中的版本。监听进程不加载执行 SDK。排查时保持禁网，不使用真实账户或凭据。
+
 在仓库根目录进入配置好静态检查依赖的 Python 3.12 环境，执行以下离线检查。
 
 ```bash
