@@ -39,6 +39,7 @@ unknown_fill unsupported_position unsupported_quantity invalid_snapshot non_real
 quote_changed stale_quote wrong_quote_source ambiguous_contract client_id_conflict
 contract_mismatch empty_quote gateway_timeout gateway_unavailable disconnected
 invalid_order_id missing_market_rule open_orders order_mismatch position_changed
+gateway_backlog invalid_gateway_message
 unknown_session unsupported_precision ready partial confirmed pending mismatch fee_missing
 account_mismatch conflicting_record credentials currency_mismatch decision_mismatch
 duplicate_account duplicate_key future_snapshot gateway_error gateway_offline history_limit
@@ -142,6 +143,10 @@ PROBES = frozenset(
     }
 )
 STATES = frozenset(("ok", "skipped", "failed"))
+COUNTERS = ("count", "total", "age_ms", "elapsed_us")
+COMMON_FIELDS = frozenset(("v", "at_ms", "mode", "phase", "code", *COUNTERS))
+FINANCE_FIELDS = COMMON_FIELDS | {"trace", "source"}
+SYSTEM_FIELDS = COMMON_FIELDS | {"probe"}
 
 
 class EvidenceError(ValueError):
@@ -192,13 +197,17 @@ def secure_open(path, flags=os.O_RDONLY, *, maximum=CAP):
         raise
 
 
-def strict_json(raw):
-    def pairs(items):
-        obj = dict(items)
-        require(len(obj) == len(items))
-        return obj
+def _unique_pairs(items):
+    obj = dict(items)
+    require(len(obj) == len(items))
+    return obj
 
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs)
+
+_DECODER = json.JSONDecoder(object_pairs_hook=_unique_pairs)
+
+
+def strict_json(raw):
+    return _DECODER.decode(raw.decode("utf-8"))
 
 
 def bounded(value, limit=10**12):
@@ -256,22 +265,21 @@ def validate(row, source, hour):
     require(isinstance(row, dict) and type(row.get("v")) is int and row["v"] == 1)
     require(bounded(row.get("at_ms"), 10**15) and row["at_ms"] // HOUR == hour)
     require(row.get("mode") in MODES)
-    common = {"v", "at_ms", "mode", "phase", "code"}
-    counters = {"count", "total"}
-    if row["mode"] == "debug":
-        counters.update(("age_ms", "elapsed_us"))
+    if row["mode"] != "debug":
+        require("age_ms" not in row and "elapsed_us" not in row)
     if source == "finance":
         require(row["mode"] != "normal" and row.get("phase") in PHASES and row.get("code") in CODES)
-        require(row.keys() <= common | counters | {"trace", "source"})
+        require(row.keys() <= FINANCE_FIELDS)
         if "trace" in row:
             require(isinstance(row["trace"], str) and TRACE.fullmatch(row["trace"]))
         if "source" in row:
             require(row["source"] in SOURCES)
     else:
         require(source == "system" and row.get("phase") == "health" and row.get("code") in STATES)
-        require(row.keys() <= common | counters | {"probe"} and row.get("probe") in PROBES)
-    for key in row.keys() & counters:
-        require(bounded(row[key]))
+        require(row.keys() <= SYSTEM_FIELDS and row.get("probe") in PROBES)
+    for key in COUNTERS:
+        if key in row:
+            require(bounded(row[key]))
     return row
 
 
@@ -341,9 +349,11 @@ def finance_evidence(
         missing.add("account")
         if reconcile:
             missing.add("reconciliation")
-    stages = {"decision", "execution", "indicator"} if decision_start is not None else set()
+    # One bit per required stage keeps incomplete traces small across hourly files.
+    stages = {"decision": 1, "execution": 2, "indicator": 4} if decision_start is not None else {}
     if stages and minute:
-        stages.add("feed")
+        stages["feed"] = 8
+    required = sum(stages.values())
     traces = {}
     complete = not stages
     require(0 <= now - min(times) <= 14 * HOUR, "clock_skew")
@@ -352,8 +362,11 @@ def finance_evidence(
             with secure_open(secure_dir(conf.directory) / f"finance-{hour}.jsonl") as stream:
                 offset = max(0, os.fstat(stream.fileno()).st_size - 512 * 1024)
                 if offset:
-                    stream.seek(offset)
-                    stream.readline(1025)
+                    # The tail may already start on a complete JSON record.
+                    stream.seek(offset - 1)
+                    if stream.read(1) != b"\n":
+                        fragment = stream.readline(1024)
+                        require(len(fragment) < 1024 and fragment.endswith(b"\n"))
                 for event in records(stream, "finance", hour):
                     at = event["at_ms"]
                     if event["mode"] != conf.mode or at > now + 10000:
@@ -381,12 +394,13 @@ def finance_evidence(
                         "filter_blocked",
                     }:
                         continue
-                    trace = traces.setdefault(event["trace"], set())
                     if phase == "risk" and event["code"] in ("closed_skip", "closed", "checked"):
                         phase = "execution"
-                    if phase != "feed" or event["code"] == "published":
-                        trace.add(phase)
-                    complete = trace >= stages
+                    if phase not in stages or (phase == "feed" and event["code"] != "published"):
+                        continue
+                    trace = event["trace"]
+                    traces[trace] = traces.get(trace, 0) | stages[phase]
+                    complete = traces[trace] == required
             if complete and not missing:
                 break
         except FileNotFoundError:
