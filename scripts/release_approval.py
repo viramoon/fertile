@@ -1,7 +1,6 @@
-"""Validate the owner's explicit release decision against one finished main run."""
+"""Validate one explicit owner decision against the exact release evidence."""
 
 import argparse
-from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -11,7 +10,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from admin_transaction import CORE
-from release_bundle import RUST_LOCKS
+from release_bundle import RUST_LOCKS, check_audit, current_audit
 from release_control import REPOSITORY, VERSION, archive_name
 from release_identity import DIGEST, digest, fingerprint, require
 from release_observe import OBSERVATION_PLATFORM
@@ -130,18 +129,52 @@ def intent(metadata, sums):
     }
 
 
-def decision(metadata, sums, record, *, candidate=False):
-    expected = intent(metadata, sums)
-    require(
-        all(record[k] == v for k, v in expected.items()),
-        "release decision refers to different bytes",
-    )
+def dependency_evidence(metadata):
+    """A comparison key only. The full, fresh report is bound separately by intent()."""
     review = metadata["review"]
-    require(not review["adverse"], "resolve adverse package statuses before publication")
-    checked = datetime.fromisoformat(review["security"]["checked_at"])
+    check_audit(review)
+    security = review["security"].copy()
+    del security["checked_at"]
+    # Scanner order can change even when its inputs and findings are identical.
+    for key in ("advisories", "python"):
+        security[key] = sorted(security[key], key=fingerprint)
+    release = metadata["release"]
+    notices = {k: v for k, v in metadata["files"].items() if k.startswith("notices/")}
     require(
-        timedelta(0) <= datetime.now(UTC) - checked < timedelta(days=7), "revalidate stale audit"
+        all(
+            notices.get("notices/" + name, {}).get("size", 0) > 0
+            for name in ("third-party.json", "NOTICE", "GPL-3", "LGPL-3")
+        )
+        and metadata["wheelhouse"]
+        and all(row["license_files"] or row["license"].strip() for row in metadata["wheelhouse"]),
+        "incomplete license inventory",
     )
+    return fingerprint(
+        {
+            "review": review | {"security": security},
+            "finance": release["finance_commit"],
+            "inputs": release["dependency_sha256"],
+            "target": release["target"],
+            "nautilus": release["nautilus"],
+            "wheels": sorted(metadata["wheelhouse"], key=fingerprint),
+            "notices": notices,
+        }
+    )
+
+
+def candidate_confirmation(metadata, sums, summary):
+    return intent(metadata, sums) | {
+        "attempt": 1,
+        "dependency_sha256": dependency_evidence(metadata),
+        "samples_sha256": summary["samples_sha256"],
+        "seconds": summary["seconds"],
+        "stress": summary["stress"],
+    }
+
+
+def manual_review(review, record):
+    """Only the independent 24-hour manual route uses per-issue dispositions."""
+    current_audit(review)
     resolved = record["advisories"]
     require(sorted(resolved) == expected_issues(review), "missing or unrelated advisory decisions")
     for key, item in resolved.items():
@@ -153,7 +186,28 @@ def decision(metadata, sums, record, *, candidate=False):
         record["license_review"].strip() and record["security_review"].strip(),
         "record the LGPL, bundled license and security review",
     )
-    observation(metadata, record["observation"], candidate=candidate)
+
+
+def decision(metadata, sums, record, *, candidate=False):
+    summary = record["observation"]
+    observation(metadata, summary, candidate=candidate)
+    if candidate:
+        expected = candidate_confirmation(metadata, sums, summary)
+        require(
+            all(record.get(key) == summary[key] for key in ("samples_sha256", "seconds", "stress")),
+            "different observation or replay",
+        )
+        require(
+            record == expected | {"observation": summary},
+            "expected the generated candidate confirmation for these bytes",
+        )
+        return
+    expected = intent(metadata, sums)
+    require(
+        all(record.get(k) == v for k, v in expected.items()),
+        "release decision refers to different bytes",
+    )
+    manual_review(metadata["review"], record)
 
 
 def approved_run(run, sha, number):

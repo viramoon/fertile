@@ -60,7 +60,7 @@ jobs:
           name: fertile-candidate
           path: ${{ runner.temp }}/candidate
           digest-mismatch: error
-      - name: 复核已合入 PR、提交、签名输入、依赖处置、许可及整机观察
+      - name: 复核已合入 PR、提交、签名输入、依赖审计、许可及整机观察
         id: proof
         env:
           GH_TOKEN: ${{ github.token }}

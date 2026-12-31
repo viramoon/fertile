@@ -127,6 +127,31 @@ class Events(unittest.TestCase):
             return {}
         self.fail(endpoint)
 
+    def test_only_matching_latest_reachable_annotated_tag_is_a_reference(self):
+        record = dict(publish=TAG, dependency_sha256="a" * 64)
+        previous = dict(
+            record,
+            publish="v1.0.2",
+            commit=self.repo.base,
+            validation_run="42",
+            sha256sums="b" * 64,
+        )
+        self.assertIn("没有一致", publish.comparison(record))
+        git("tag", "-a", "v1.0.2", self.repo.base, "-m", publish.message(previous, "99"))
+        self.assertIn("v1.0.2", publish.comparison(record))
+        self.assertIn("没有一致", publish.comparison(record | {"dependency_sha256": "c" * 64}))
+        # A later release without this evidence cannot fall back to an older match.
+        del previous["dependency_sha256"]
+        legacy = publish.message(previous, "99")
+        self.assertEqual(
+            legacy,
+            f"Fertile v1.0.2\n\n{self.repo.base}\nSHA256SUMS {'b' * 64}\nvalidation 42/1\napproval 99",
+        )
+        git("tag", "-a", "v1.0.3", self.repo.base, "-m", "legacy")
+        self.assertIn("没有一致", publish.comparison(record))
+        with self.assertRaises(ValueError):
+            publish.message(previous | {"dependency_sha256": "invalid"}, "99")
+
     def test_failed_preparation_unrelated_push_repair_and_stale_approval(self):
         self.assertEqual(
             ci.plan("ci", "pull_request", self.pr, self.sha, candidates=True),

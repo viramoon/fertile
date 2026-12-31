@@ -271,6 +271,37 @@ class CandidateAudit(unittest.TestCase):
     def test_empty_recent_list_is_explicit_in_the_packaged_review(self):
         self.check_review([])
 
+    def test_packaging_blocks_hidden_findings_and_adverse_statuses(self):
+        self.assess(success=True, RECENT="[]")
+        package = {"name": "fixture", "version": "1"}
+        for filename, field, extra, error in (
+            (
+                "nautilus-rustsec.json",
+                "vulnerabilities",
+                {"advisory": {"id": "RUSTSEC-TEST"}, "package": package},
+                "advisories differ",
+            ),
+            (
+                "uv-audit.json",
+                "vulnerabilities",
+                {"id": "PYSEC-TEST", "dependency": package},
+                "advisories differ",
+            ),
+            ("uv-audit.json", "adverse_statuses", package, "adverse package"),
+        ):
+            with self.subTest(filename=filename, field=field):
+                path = self.output / filename
+                original = path.read_bytes()
+                data = json.loads(original)
+                entries = data[field]
+                if isinstance(entries, dict):
+                    entries = entries["list"]
+                entries.append(extra)
+                path.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError, error):
+                    self.package()
+                path.write_bytes(original)
+
     def test_stable_only_is_distinct_from_an_invalid_or_missing_snapshot(self):
         self.check_review([{"tag_name": "v1.231.0", "draft": False, "prerelease": False}])
         path = self.output / "upstream.json"

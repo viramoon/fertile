@@ -16,7 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import approved_wheels
 import release_control as protocol
 import release_notices
-from release_bundle import REPO, registry_coverage, require_sources
+import release_wheels
+from release_bundle import REPO, check_audit, registry_coverage, require_sources
 from release_identity import (
     RESEARCH_WHEELS,
     digest,
@@ -219,6 +220,10 @@ def payload(directory, metadata):
         )
         path = directory / "wheelhouse" / row["group"] / row["file"]
         require(digest(path) == row["sha256"] and path not in expected, "invalid wheel inventory")
+        require(
+            all(row[key] == value for key, value in release_wheels.inventory(path).items()),
+            "wheel metadata or license inventory mismatch",
+        )
         expected.add(path)
     require(
         expected == {p for p in (directory / "wheelhouse").rglob("*") if p.is_file()},
@@ -260,6 +265,7 @@ def verify(folder, commit, run):
     metadata = protocol.verify_release(folder, sums, version, commit)
     identity = metadata["release"]
     require_sources(identity)
+    check_audit(metadata["review"])
     registry_coverage(metadata["review"]["security"])
     pin = json.loads((REPO / "deploy/nautilus-wheel.json").read_bytes())
     require(
