@@ -55,6 +55,10 @@ try {
   await view.locator('#intentPanel').waitFor();
   assert.equal(await view.locator('[name=eq_summary]').count(),0);
   assert.ok(await view.isChecked('[name=eq_mini]'));
+  await view.uncheck('[name=databento]');
+  await view.check('[name=databento]');
+  assert.equal(await view.inputValue('[name=eq_start]'),'2024-01-01');
+  assert.ok(!await view.isChecked('[name=eq_live]'));
   assert.match(await view.textContent('#marketCapabilities'),/MINI 1m/);
   assert.match(await view.textContent('#marketRequestsStatus'), /核对通道配置和采集授权.*导入反馈 1/);
   assert.match(await view.textContent('#intentDiff'), /移除 6E 6J/);

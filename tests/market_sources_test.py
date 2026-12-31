@@ -64,6 +64,31 @@ class Sources(unittest.TestCase):
         self.owner.source_states = {"databento": "running"}
         return db, market.feed_id(cfg, "mini")
 
+    def test_mini_first_setup_suggestion_is_not_a_grant_or_upgrade_override(self):
+        self.invoke("databento", value="fixture-api-key")
+        view = policy.summary(self.cfg)
+        self.assertEqual(view["mini_default_start"], "2023-03-28")
+        self.assertFalse(view["databento"] or view["eq_mini"] or view["eq_live"])
+        self.assertFalse(view["eq_start"] or view["eq_archive"] or view["eq_unmetered"])
+        self.remote()
+        self.assertEqual(policy.summary(self.cfg)["mini_default_start"], "2023-03-28")
+        self.policy(**GRANT, eq_start=view["mini_default_start"], eq_unmetered=True)
+        legacy = policy.current(self.cfg)
+        legacy.pop("eq_mini_live_only")
+        for start in ("2023-03-28", "2025-01-01", ""):
+            with self.subTest(start=start):
+                legacy.update(eq_start=start, eq_unmetered=bool(start))
+                raw = policy.encode(legacy)
+                write(self.cfg.production, raw)
+                self.assertEqual(policy.summary(self.cfg)["mini_default_start"], "")
+                cfg = policy.current(self.cfg, collection_only=True)
+                settings = json.loads(read(policy.materialize(self.cfg, cfg) / "equities.json"))
+                self.assertEqual(settings["live"]["series"], "mini")
+                self.assertEqual(settings.get("history_start", {}), {"mini": start} if start else {})
+                self.assertEqual(read(self.cfg.production), raw)
+        self.update(databento=False)
+        self.assertEqual(policy.summary(self.cfg)["mini_default_start"], "")
+
     def test_only_approved_native_products_reach_the_writer(self):
         self.remote()
         self.invoke("databento", value="fixture-api-key")

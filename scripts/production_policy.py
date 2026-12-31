@@ -409,6 +409,11 @@ def current(config, *, collection_only=False) -> dict:
 
 def summary(config) -> dict:
     cfg = current(config)
+    # Suggest a first setup in the holder form only. Existing grants, including
+    # a disabled source or an empty start for live-only, are not new defaults.
+    new_equities = all(
+        cfg[k] == value for k, value in market.DEFAULTS.items() if k != "references_only"
+    )
     # Never return folder identifiers, storage paths, or key material.
     return dict(
         {
@@ -419,6 +424,7 @@ def summary(config) -> dict:
             not in ("primary", "backup", "cache", "research_dev", "research_holdout", *DATA_FOLDERS)
         },
         drive_colab_enabled=cfg["drive_colab_enabled"],
+        mini_default_start=market.PRODUCTS["mini"][2] if new_equities else "",
         remote=bool(cfg["key"]),
         external=bool(cfg["cache"]),
         market_request_sources=market_permissions(cfg),

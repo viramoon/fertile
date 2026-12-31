@@ -303,6 +303,26 @@ $("permissionForm").onsubmit=event=>{
     return operation==="import"?"已保存。实际发布还需当前授权、数据和回读证据。":"已撤销，历史回执保留。";
   });
 };
+function offerMiniDefaults(form, start) {
+  // Stop suggesting products once the holder has saved an equity configuration.
+  form.onchange=null;
+  if(!start) return;
+  const {databento,eq_mini,eq_live,eq_start,eq_daily,eq_mini_live_only}=form.elements;
+  let untouched=true, suggestedDate=false;
+  form.onchange=({target})=>{
+    if(target===databento && untouched) {
+      eq_mini.checked=eq_live.checked=databento.checked;
+      suggestedDate=databento.checked;
+      eq_start.value=suggestedDate?start:"";
+    } else if([eq_mini,eq_live,eq_start,eq_daily,eq_mini_live_only].includes(target)) {
+      if(target===eq_mini && !eq_mini.checked) eq_live.checked=false;
+      untouched=false;
+      if(target===eq_start) suggestedDate=false;
+      const history=eq_daily.checked || (eq_mini.checked && !eq_mini_live_only.checked);
+      if(suggestedDate) eq_start.value=history?start:"";
+    }
+  };
+}
 function renderCollection(s) {
   const cfg=s.production;
   $("collectionTab").hidden=!cfg;
@@ -408,6 +428,7 @@ function renderCollection(s) {
       else input.value=cfg[input.name];
     }
   }
+  offerMiniDefaults(form,cfg.mini_default_start);
   const location=form.elements.namedItem('location');
   location.querySelector('[value=keep]').hidden=!cfg.external;
   location.value=cfg.external?"keep":"";

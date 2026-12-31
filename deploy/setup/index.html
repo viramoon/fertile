@@ -134,6 +134,7 @@
 <p>EQUS.MINI 分钟线自 2023-03-28 起按许可回补，成交量仅覆盖所观测场所。EQUS.SUMMARY 仅采集 T+1 日线，价格限常规时段，综合量含盘前盘后。只有已确认的免计量历史请求且估价为零才可下载。两种产品不互补。采集许可不包括交易前报价或委托授权。</p>
 <p>使用经审核的时点名录。每行填写 symbol,venue,asset,since,until,available_ns,version。资产为 stock 或 etf，日期为 YYYY-MM-DD，未到期可留空 until。不得用今天的成分反推过去。</p></div>
 <div><label class="check"><input type="checkbox" name="databento">启用 Databento</label>
+<small>首次启用默认选中 MINI 实时分钟和历史回补，起点为 2023-03-28。可按需修改。确认许可并保存后生效，已有配置沿用原选择。</small>
 <label>许可标识<input name="databento_license" required maxlength="64"></label>
 <label class="check"><input type="checkbox" name="eq_mini">允许 MINI 分钟线</label>
 <label class="check"><input type="checkbox" name="eq_daily">允许 SUMMARY 日线</label>
