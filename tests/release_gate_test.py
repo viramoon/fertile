@@ -537,6 +537,75 @@ class Transport(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
 
+    def test_workspace_imports_require_the_same_local_research_components(self):
+        release = self.base / "release"
+        checkout = self.base / "checkout"
+        package = Path("finance/python/fertile_finance/runtime/unified")
+        deployed = release / "fertile/deploy/services.yaml"
+        deployed.parent.mkdir(parents=True)
+        deployed.write_bytes((ROOT / "deploy/services.yaml").read_bytes())
+        files = [
+            *identity.RESEARCH_TOOLS.values(),
+            *(
+                f"finance/python/fertile_finance/{name}"
+                for name in identity.RESEARCH_MODULES + identity.LAB_VIEW_MODULES
+            ),
+        ]
+        for name in files:
+            for target in (release / name, checkout / name.removeprefix("fertile/")):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("fixture")
+        (release / identity.RESEARCH_TOOLS["macro"]).chmod(0o755)
+
+        def workspace(text):
+            for folder in (release, checkout):
+                (folder / package / "workspace.py").write_text(text)
+
+        def valid():
+            identity.verify_research_tools(release)
+            identity.verify_research_tools(release, checkout=checkout)
+
+        def missing(module):
+            for source in (None, checkout):
+                with self.assertRaisesRegex(ValueError, f"missing research component: .*/{module}.py"):
+                    identity.verify_research_tools(release, checkout=source)
+
+        legacy = (
+            '"""Examples: from . import declarations"""\n'
+            "# from .validation import overlap\n"
+            "raise RuntimeError('never load a candidate')\n"
+        )
+        workspace(legacy)
+        valid()
+        direct = "from . import (bindings,\n declarations as records,)\n"
+        lazy = "def inspect():\n    from .validation import fold_capacity as capacity\n"
+        for module, snippet in (("declarations", direct), ("validation", lazy)):
+            with self.subTest(module=module):
+                workspace(legacy + snippet)
+                path = release / package / (module + ".py")
+                saved = checkout / package / path.name
+                saved.write_text("fixture")
+                missing(module)
+                path.touch()
+                missing(module)
+                path.unlink()
+                path.symlink_to(saved)
+                missing(module)
+                path.unlink()
+                path.write_text("stale")
+                with self.assertRaisesRegex(ValueError, "research component mismatch"):
+                    identity.verify_research_tools(release, checkout=checkout)
+                path.write_bytes(saved.read_bytes())
+                valid()
+                path.unlink()
+        workspace(legacy + direct + lazy)
+        for module in ("declarations", "validation"):
+            (release / package / (module + ".py")).write_text("fixture")
+        valid()
+        workspace("from . import (")
+        with self.assertRaisesRegex(ValueError, "invalid research component: .*workspace.py"):
+            identity.verify_research_tools(release)
+
     def test_research_tools_are_complete_executable_and_same_revision(self):
         release = self.base / "release"
         checkout = self.base / "checkout"
