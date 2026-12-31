@@ -233,6 +233,16 @@ def verify_research_tools(root, *, checkout=None):
         or uses("unified/ledger.py", b"reading_projection")
     ):
         inventory += LAB_VIEW_MODULES
+    # Older readers and dispatchers can lack individual imports. Inspect
+    # both startup and on-demand paths without loading candidate code.
+    for entry, marker, dependency in (
+        ("research/exchange.py", b"from .publish import", "runtime/research/publish.py"),
+        ("strategy_library.py", b"core.atomic_file", "core/atomic_file.py"),
+        ("unified/workspace.py", b"from .panel import", "runtime/unified/panel.py"),
+        ("unified/workspace.py", b"from .data_requests import", "runtime/unified/data_requests.py"),
+    ):
+        if uses(entry, marker):
+            inventory += (dependency,)
     if uses("research/colab_bootstrap.py", b"colab_session_worker.py"):
         inventory += ("runtime/research/colab_session_worker.py",)
     if uses("research/colab_dispatcher.py", b"shard_compute"):

@@ -582,6 +582,28 @@ class Transport(unittest.TestCase):
             ("runtime/strategy_lab.py", "study-curve", identity.LAB_VIEW_MODULES),
             ("runtime/research/colab_dispatcher.py", "dispatch_views", identity.RESEARCH_VIEW_MODULES),
             ("runtime/research/task_storage.py", "market_policy", identity.CONTRACT_MODULES),
+            # The fixtures above pass without these imports or their targets.
+            # Enable each separately, including both lazy Workspace imports.
+            (
+                "runtime/research/exchange.py",
+                "from .publish import authorize",
+                ("runtime/research/publish.py",),
+            ),
+            (
+                "runtime/strategy_library.py",
+                "from ..core.atomic_file import rename_new",
+                ("core/atomic_file.py",),
+            ),
+            (
+                "runtime/unified/workspace.py",
+                "from .panel import compare",
+                ("runtime/unified/panel.py",),
+            ),
+            (
+                "runtime/unified/workspace.py",
+                "from .data_requests import DataRequests",
+                ("runtime/unified/data_requests.py",),
+            ),
             (
                 "runtime/research/colab_bootstrap.py",
                 "colab_session_worker.py",
