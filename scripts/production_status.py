@@ -468,8 +468,79 @@ def storage(cache, budget):
     )
 
 
+def _databento(path, cfg, now_ns):
+    """Observe a single read snapshot. Never infer coverage from a running process."""
+    from production_market import day, feed_id, market_day, selected
+
+    today = str(market_day())
+    with closing(_connect_readonly(path)) as db:
+        db.execute("BEGIN")
+        # The latest visible revision can shorten a listing. Resolve revisions
+        # before filtering dates, and reject overlapping listing identities.
+        symbols, unique = db.execute(
+            """SELECT count(*),count(DISTINCT symbol) FROM definitions d
+            WHERE since<=? AND until_day>=? AND available=(
+                SELECT max(available) FROM definitions
+                WHERE symbol=d.symbol AND since=d.since AND available<=?)""",
+            (today, today, now_ns),
+        ).fetchone()
+        if symbols != unique:
+            raise ValueError("ambiguous roster")
+        args = ()
+        where = ""
+        if cfg is not None:
+            if not cfg["eq_start"]:
+                return symbols, None
+            feeds = tuple(feed_id(cfg, alias) for alias in selected(cfg))
+            if not feeds:
+                return symbols, None
+            where = "WHERE r.day>=? AND r.feed IN (" + ",".join("?" for _ in feeds) + ")"
+            args = (cfg["eq_start"], *feeds)
+        held = "0"
+        if _columns(db, "archive_review"):
+            held = """EXISTS (SELECT 1 FROM archive_review a
+                      WHERE (a.feed,a.day,a.symbol)=(r.feed,r.day,r.symbol))"""
+        first, last, completed, pending, gaps, blocked, archived, invalid = db.execute(
+            f"""WITH slices AS (
+                SELECT day,actual,expected,archive,{held} AS held FROM received r {where}
+            )
+            SELECT min(CASE WHEN actual>0 THEN day END),max(CASE WHEN actual>0 THEN day END),
+              count(*) FILTER (WHERE actual=expected AND NOT held),
+              count(*) FILTER (WHERE actual<expected AND NOT held),
+              count(*) FILTER (WHERE actual>0 AND actual<expected),
+              count(*) FILTER (WHERE held),
+              count(*) FILTER (WHERE archive IS NOT NULL AND NOT held),
+              count(*) FILTER (WHERE expected<=0 OR actual<0 OR actual>expected
+                OR typeof(expected)!='integer' OR typeof(actual)!='integer'
+                OR (archive IS NOT NULL AND actual!=expected))
+            FROM slices""",
+            args,
+        ).fetchone()
+        if invalid:
+            raise ValueError("invalid coverage")
+        if first is not None:
+            day(first)
+            day(last)
+        return symbols, dict(
+            product="databento",
+            first_day=first,
+            last_day=last,
+            completed=completed,
+            pending=pending,
+            gaps=gaps,
+            blocked=blocked,
+            archived=archived,
+        )
+
+
 def observe(
-    ledger, cache, budget, *, run_dir: Path | None = None, dispatcher_file: Path | None = None
+    ledger,
+    cache,
+    budget,
+    *,
+    cfg=None,
+    run_dir: Path | None = None,
+    dispatcher_file: Path | None = None,
 ):
     now_s = time.time()
     snapshot_watermarks: dict[str, str] = {}
@@ -513,6 +584,21 @@ def observe(
         except (OSError, sqlite3.Error, ValueError):
             errors.add("ibkr" if key == "ibkr" else "options")
     payload = dict(symbols=symbols, storage=storage(cache, budget), coverage=rows)
+    equities = ledger / "databento-v1.sqlite"
+    if (cfg is None and equities.exists()) or (cfg is not None and cfg.get("databento")):
+        # An old IBKR directory cannot attest the active Databento universe.
+        payload.update(symbols=0, symbols_known=False)
+        try:
+            if equities.exists():
+                roster, result = _databento(equities, cfg, time.time_ns())
+                payload.update(symbols=roster, symbols_known=True)
+                if result is not None:
+                    snap = _parse_valid_rfc3339(snapshot_watermarks.get("databento"), now_s)
+                    if snap:
+                        result["research_snapshot_at"] = snap
+                    rows.append(result)
+        except (OSError, sqlite3.Error, ValueError, KeyError, Refused):
+            errors.add("databento")
     candidates = []
     if dispatcher_file is not None:
         candidates.append(dispatcher_file)

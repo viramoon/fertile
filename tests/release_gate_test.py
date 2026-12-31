@@ -537,6 +537,105 @@ class Transport(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
 
+    def test_workspace_imports_require_the_same_local_research_components(self):
+        release = self.base / "release"
+        checkout = self.base / "checkout"
+        package = Path("finance/python/fertile_finance/runtime/unified")
+        deployed = release / "fertile/deploy/services.yaml"
+        deployed.parent.mkdir(parents=True)
+        deployed.write_bytes((ROOT / "deploy/services.yaml").read_bytes())
+        files = [
+            *identity.RESEARCH_TOOLS.values(),
+            *(
+                f"finance/python/fertile_finance/{name}"
+                for name in identity.RESEARCH_MODULES + identity.LAB_VIEW_MODULES
+            ),
+        ]
+        for name in files:
+            for target in (release / name, checkout / name.removeprefix("fertile/")):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("fixture")
+        (release / identity.RESEARCH_TOOLS["macro"]).chmod(0o755)
+
+        def workspace(text):
+            for folder in (release, checkout):
+                (folder / package / "workspace.py").write_text(text)
+
+        def valid():
+            identity.verify_research_tools(release)
+            identity.verify_research_tools(release, checkout=checkout)
+
+        def missing(module):
+            for source in (None, checkout):
+                with self.assertRaisesRegex(ValueError, f"missing research component: .*/{module}.py"):
+                    identity.verify_research_tools(release, checkout=source)
+
+        legacy = (
+            '"""Examples: from . import declarations"""\n'
+            "# from .validation import overlap\n"
+            "raise RuntimeError('never load a candidate')\n"
+        )
+        workspace(legacy)
+        valid()
+        direct = "from . import (bindings,\n declarations as records,)\n"
+        lazy = "def inspect():\n    from .validation import fold_capacity as capacity\n"
+        for module, snippet in (("declarations", direct), ("validation", lazy)):
+            with self.subTest(module=module):
+                workspace(legacy + snippet)
+                path = release / package / (module + ".py")
+                saved = checkout / package / path.name
+                saved.write_text("fixture")
+                missing(module)
+                path.touch()
+                missing(module)
+                path.unlink()
+                path.symlink_to(saved)
+                missing(module)
+                path.unlink()
+                path.write_text("stale")
+                with self.assertRaisesRegex(ValueError, "research component mismatch"):
+                    identity.verify_research_tools(release, checkout=checkout)
+                path.write_bytes(saved.read_bytes())
+                valid()
+                path.unlink()
+        workspace(legacy + direct + lazy)
+        for module in ("declarations", "validation"):
+            (release / package / (module + ".py")).write_text("fixture")
+        valid()
+        workspace("from . import (")
+        with self.assertRaisesRegex(ValueError, "invalid research component: .*workspace.py"):
+            identity.verify_research_tools(release)
+
+    def test_option_reader_follows_workspace_data_and_evidence_imports(self):
+        package = self.base / "runtime"
+        unified = package / "unified"
+        unified.mkdir(parents=True)
+        old = (
+            "# from . import option_observations\n"
+            "from ..elsewhere import option_observations\n"
+            "raise RuntimeError('never import a candidate')\n"
+        )
+        entries = [unified / name for name in ("workspace.py", "data.py", "evidence.py")]
+        for entry in entries:
+            entry.write_text(old)
+        self.assertEqual(identity._workspace_dependencies(package), ())
+        reader = "runtime/unified/option_observations.py"
+        for entry, statement in zip(entries, (
+            "from . import option_observations",
+            "from . import (bindings,\n option_observations as options,)",
+            "def audit():\n    from .option_observations import read as observe",
+        )):
+            with self.subTest(entry=entry.name):
+                entry.write_text(old + statement)
+                self.assertEqual(identity._workspace_dependencies(package), (reader,))
+                entry.write_text("from . import (")
+                with self.assertRaisesRegex(ValueError, "invalid research component: .*" + entry.name):
+                    identity._workspace_dependencies(package)
+                entry.write_text(old)
+        for entry in entries:
+            entry.write_text("from . import option_observations")
+        self.assertEqual(identity._workspace_dependencies(package), (reader,))
+
     def test_research_tools_are_complete_executable_and_same_revision(self):
         release = self.base / "release"
         checkout = self.base / "checkout"
@@ -582,6 +681,147 @@ class Transport(unittest.TestCase):
             ("runtime/strategy_lab.py", "study-curve", identity.LAB_VIEW_MODULES),
             ("runtime/research/colab_dispatcher.py", "dispatch_views", identity.RESEARCH_VIEW_MODULES),
             ("runtime/research/task_storage.py", "market_policy", identity.CONTRACT_MODULES),
+            # The fixtures above pass without these imports or their targets.
+            # Enable each separately, including both lazy Workspace imports.
+            (
+                "runtime/research/exchange.py",
+                "from .publish import authorize",
+                ("runtime/research/publish.py",),
+            ),
+            (
+                "runtime/strategy_library.py",
+                "from ..core.atomic_file import rename_new",
+                ("core/atomic_file.py",),
+            ),
+            (
+                "runtime/unified/workspace.py",
+                "from .panel import compare",
+                ("runtime/unified/panel.py",),
+            ),
+            (
+                "runtime/unified/workspace.py",
+                "from .data_requests import DataRequests",
+                ("runtime/unified/data_requests.py",),
+            ),
+            (
+                "runtime/unified/workspace.py",
+                "from .mirror import mirror",
+                ("runtime/unified/mirror.py",),
+            ),
+            (
+                "runtime/unified/evidence.py",
+                "def inspect():\n    from . import option_observations as options",
+                ("runtime/unified/option_observations.py",),
+            ),
+            (
+                "runtime/unified/option_observations.py",
+                "from ...data_layer.option_history.products import PRODUCTS",
+                ("data_layer/option_history/products.py",),
+            ),
+            (
+                "runtime/unified/data.py",
+                "from ...data_layer.history_partitions import sessions",
+                ("data_layer/history_partitions.py",),
+            ),
+            (
+                "runtime/unified/data_requests.py",
+                "from ...data_layer.market_requirements import requirements\n"
+                "from ..research.data_request import DataPlan\n"
+                "from ..research.data_only import check_receipt\n"
+                "from ..research.market_quality import check_bar",
+                (
+                    "data_layer/market_requirements.py",
+                    "runtime/research/data_request.py",
+                    "runtime/research/data_only.py",
+                    "runtime/research/market_quality.py",
+                ),
+            ),
+            (
+                "runtime/unified/data_requests.py",
+                "from ...data_layer.market_requirements import requirements\n"
+                "from ..research.data_request import MarketRequest\n"
+                "from ..research.market_requests import check_receipt",
+                (
+                    "runtime/research/market_requests.py",
+                    "data_layer/option_history/market.py",
+                    "data_layer/option_history/daily_evidence.py",
+                    "data_layer/option_history/demands.py",
+                    "data_layer/reference_demand.py",
+                ),
+            ),
+            (
+                "runtime/research/data_only.py",
+                "from .market_inputs import MarketPreparer",
+                ("runtime/research/market_inputs.py",),
+            ),
+            (
+                "data_layer/market_requirements.py",
+                "from .research_bars import Sources\nfrom . import source_plan as plan\n"
+                "from .task_demands import Blocked\nfrom ..core.market_protocol import Kind\n"
+                "from . import *\nif False:\n    from .unused import optional\n"
+                "raise AssertionError('inspection must not run this module')",
+                (
+                    "data_layer/research_bars.py",
+                    "data_layer/source_plan.py",
+                    "data_layer/task_demands.py",
+                    "core/market_protocol.py",
+                ),
+            ),
+            (
+                "data_layer/research_bars.py",
+                "from .history_archive import History\nfrom . import ingest_continuity as feed\n"
+                "from .ingest_index import Index\nfrom .ingest_minutes import ledger\n"
+                "from .market_requirements import shared",
+                (
+                    "data_layer/history_archive.py",
+                    "data_layer/ingest_continuity.py",
+                    "data_layer/ingest_index.py",
+                    "data_layer/ingest_minutes.py",
+                ),
+            ),
+            (
+                "data_layer/task_demands.py",
+                "from .option_history import bars",
+                ("data_layer/option_history/bars.py",),
+            ),
+            (
+                "data_layer/option_history/bars.py",
+                "from ..history_archive import History\nfrom .rows import count",
+                ("data_layer/option_history/rows.py",),
+            ),
+            (
+                "runtime/unified/feedback.py",
+                "from ..research.market_reasons import REASONS",
+                ("runtime/research/market_reasons.py",),
+            ),
+            (
+                "runtime/research/colab_bootstrap.py",
+                "colab_session_worker.py",
+                ("runtime/research/colab_session_worker.py",),
+            ),
+            (
+                "runtime/research/colab_dispatcher.py",
+                "shard_compute",
+                ("runtime/research/shard_compute.py", "runtime/research/shard_worker.py"),
+            ),
+            (
+                "runtime/research/colab_dispatcher.py",
+                "execution_trace",
+                ("runtime/research/execution_trace.py", "runtime/research/events.py"),
+            ),
+            (
+                "runtime/research/events.py",
+                "from .journal import _check_results",
+                ("runtime/research/journal.py",),
+            ),
+            (
+                "runtime/research/journal.py",
+                "from .machine import Machine",
+                ("runtime/research/machine.py",),
+            ),
+            ("runtime/research/colab_dispatcher.py", "neural_shard", identity.NEURAL_SHARD_MODULES),
+            ("runtime/unified/__main__.py", "simulate-neural", identity.NEURAL_SIM_MODULES),
+            ("runtime/research/neural_shard.py", "market_identity", identity.MARKET_IDENTITY_MODULES),
         ):
             for target in (release, checkout):
                 (target / package / entry).write_text(marker)

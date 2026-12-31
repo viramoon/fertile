@@ -51,9 +51,11 @@ def main(release, sdk):
         str(release / "fertile/scripts"),
         str(release / "finance/python"),
         str(repo / "finance/tests"),
+        str(repo / "tests"),
     ]
     from host_config import Config, Refused
     from host_strategy import Strategy
+    from legacy_binding import select
     from test_minute_roles import RoleTests, encoded, template, library
 
     with ExitStack() as stack:
@@ -107,20 +109,20 @@ def main(release, sdk):
             policy="",
         )
         try:
-            strategy.select(
-                dict(inputs, binding=encoded(dict(binding, backtest_id=None)).decode())
+            select(
+                strategy, dict(inputs, binding=encoded(dict(binding, backtest_id=None)).decode())
             )
         except Refused as exc:
             assert str(exc) == "plan"
         else:
             raise AssertionError("experimental binding accepted")
         try:
-            strategy.select(dict(inputs, grant="{}"))
+            select(strategy, dict(inputs, grant="{}"))
         except Refused as exc:
             assert str(exc) == "grant"
         else:
             raise AssertionError("empty data permission accepted")
-        strategy.select(inputs)
+        select(strategy, inputs)
         summary = strategy.summary()
         assert (
             summary["target"] == binding["instruments"]["target"]
@@ -136,7 +138,7 @@ def main(release, sdk):
             max_session_buy_usd="50.03",
             max_deviation_bps=30,
         )
-        strategy.select(dict(inputs, policy=json.dumps(policy)))
+        select(strategy, dict(inputs, policy=json.dumps(policy)))
         assert strategy.summary()["limits"]["max_order_usd"] == "50.01"
         _, directory = strategy.selection()
         for live in (False, True):

@@ -82,7 +82,7 @@ def colab_environment(root, cfg):
 
 
 def drive_colab(root):
-    """Invoke only the local release. Finance owns task locks, claims and session cleanup."""
+    """Invoke only the local release. Finance owns lease recovery and receipt delivery."""
     config = Config(root)
     cfg = current(config)
     check(cfg["drive_colab_enabled"] and cfg["approved_research_data"], "research_grant")
@@ -93,14 +93,15 @@ def drive_colab(root):
     os.environ.update(env)
     private = private_dir(config.directory / "production")
     control = private_dir(root / "data/research")
-    # Existing single-protocol installations keep their entry point. Once enrolled
-    # either witness requires admission, even if the other tree is lost.
-    if os.path.lexists(root / "data/research-dispatcher/admission-v1") or os.path.lexists(
+    api = import_module(COORDINATOR)
+    enrolled = os.path.lexists(root / "data/research-dispatcher/admission-v1") or os.path.lexists(
         control / "drive-colab/admission-v1.id"
-    ):
+    )
+    # Never start the former polling CLI from a release predating the cutover.
+    if enrolled or not hasattr(api.Controller, "drain"):
         from research_routing import run_drive
 
-        return run_drive(root, import_module(COORDINATOR), private, cfg)
+        return run_drive(root, api, private, cfg, enrolled=enrolled)
     args = [
         "--root",
         control,
@@ -119,7 +120,9 @@ def drive_colab(root):
     ]
     if cfg["archive_theta"]:
         args.extend(["--options-config", private / "options.json"])
-    return import_module(COORDINATOR).main(list(map(str, args)))
+    if cfg["market_requests_enabled"]:
+        args.extend(["--market-inbox-config", private / "research-snapshot.json"])
+    return api.main(list(map(str, args)))
 
 
 def vx_expirations(today, session):
@@ -575,9 +578,9 @@ def research_snapshot(root: Path) -> None:
             status = {"at": now_ns, "reason": "archive_unverified", "datasets": {}}
         write(work / "contract-status.json", encode(status))
 
-    if "data_only" in spec:
+    if "market_requests" in spec:
         # One snapshot writer serializes index updates and holdout assignment.
-        from production_data_only import tick
+        from production_market_requests import tick
 
         tick(root, spec, publisher, cutoff, license_for)
 
@@ -651,6 +654,9 @@ def research_snapshot(root: Path) -> None:
         ),
     ):
         path = ledger_dir / name
+        if product == "ibkr" and sources.get(product, {}).get("references_only"):
+            # Reference-only access is never permission to publish an IB equity tape.
+            continue
         if product not in sources or not path.is_file():
             continue
         audit = []

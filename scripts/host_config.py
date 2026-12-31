@@ -158,7 +158,8 @@ def ibkr_values(values):
     for value in values.values():
         check(type(value) is str and 0 < len(value) <= 512 and value.isprintable(), "account")
     check(
-        re.fullmatch(r"DU[0-9]+" if mode == "paper" else r"U[0-9]+", values["account"]), "account"
+        re.fullmatch(r"DU[A-Za-z0-9]+" if mode == "paper" else r"U[0-9]+", values["account"]),
+        "account",
     )
     return (
         (
@@ -185,6 +186,7 @@ class Config:
         self.root = root
         self.directory = private_dir(root / "secrets")
         self.ib = self.directory / "ibkr.env"
+        self.market_selection = self.directory / "ibkr-market-channel"
         self.theta = private_dir(self.directory / "thetadata") / ".env"
         self.databento = self.directory / "databento-key"
         self.smtp = self.directory / "web-smtp.json"
@@ -199,12 +201,25 @@ class Config:
         self.execution_files: tuple[Path, ...] = ()
         self.journal = self.directory / ".setup-rollback"
 
+    @property
+    def market_channel(self):
+        if not os.path.lexists(self.market_selection):
+            return None
+        channel = read(self.market_selection, 16).decode().strip()
+        check(channel in CHANNEL_SECRETS, "account")
+        return channel
+
+    @property
+    def market_ib(self):
+        channel = self.market_channel
+        return self.directory / CHANNEL_SECRETS[channel] if channel else self.ib
+
     def available(self):
         return {key: os.path.lexists(path) for key, path in self.paths.items()}
 
-    def export(self):
-        values = {}
-        if os.path.lexists(self.ib):
+    def export(self, *, replacements=None):
+        values = dict(replacements or {})
+        if "ibkr" not in values and os.path.lexists(self.ib):
             read(self.ib, 8192)
             cfg = load_ibkr(self.root)
             values["ibkr"] = dict(
@@ -213,16 +228,16 @@ class Config:
                 username=cfg.values["IBKR_USERNAME"],
                 password=cfg.values["IBKR_PASSWORD"],
             )
-        if os.path.lexists(self.theta):
+        if "theta" not in values and os.path.lexists(self.theta):
             raw = read(self.theta, 4096)
             key = raw.decode().removeprefix("THETADATA_API_KEY=").rstrip("\n")
             check(theta_value(key) == raw, "theta")
             values["theta"] = key
-        if os.path.lexists(self.databento):
+        if "databento" not in values and os.path.lexists(self.databento):
             values["databento"] = read(self.databento, 4096).decode()
-        if os.path.lexists(self.smtp):
+        if "smtp" not in values and os.path.lexists(self.smtp):
             values["smtp"] = decode(read(self.smtp, 8192))
-        if self.production.exists():
+        if "production" not in values and self.production.exists():
             values["production"] = decode(read(self.production))
         self.validate(values)
         return values
@@ -239,12 +254,17 @@ class Config:
             production=validate,
             smtp=smtp_value,
         )
-        return {k: serializers[k](v) for k, v in values.items()}
+        from host_drive import snapshot_payload
+
+        result = {k: serializers[k](v) for k, v in values.items()}
+        check(all(len(raw) <= 65536 for raw in result.values()), "snapshot_size")
+        snapshot_payload(values)
+        return result
 
     def recover(self):
         if not os.path.lexists(self.journal):
             return
-        before = decode(read(self.journal))
+        before = decode(read(self.journal, 256 * 1024))
         check(before.keys() <= self.paths.keys(), "unsafe")
         for key, old in before.items():
             path = self.paths[key]
@@ -260,6 +280,7 @@ class Config:
         # Caller holds the deployment and Gateway locks. Validate the entire
         # snapshot, including any old destination, before changing either file.
         changes = self.validate(values)
+        self.export(replacements=values)
         check(not os.path.lexists(self.journal), "busy")
         previous = {}
         for key in changes:
@@ -282,6 +303,7 @@ class Config:
         versions = []
         for path in [
             *self.paths.values(),
+            self.market_selection,
             *self.execution_files,
             self.directory / "web-smtp-primary.env",
             self.directory / "contract-archive.json",

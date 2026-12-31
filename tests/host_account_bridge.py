@@ -263,17 +263,52 @@ def main(release, sdk, *, declaration):
             assert (choice["holding_bars"], choice["inputs"]) == (2, [SYMBOL, "ALT.XNAS"])
             strategies["paper"] = candidate
             inputs["paper"] = choice["inputs"]
-        aliases = {
-            ch: fixture.entity(
-                ch,
-                key=strategies[ch],
-                ident="momentum-rule" if declaration and ch == "paper" else "pair",
-            )
-            for ch in ACCOUNTS
-        }
-        if not declaration:
-            from test_subaccount_coordinator_and_reconcile import _child_profile
+        # Start with no entities. Only the broker transport is fake. Exercise
+        # account updates, the holder RPC, auto-login, and the host's real enrollment.
+        import test_accounts_channels as readonly
+        from dataclasses import asdict
+        from fertile_finance.runtime.accounts import ibkr, inputs as account_inputs
+        from test_subaccount_coordinator_and_reconcile import _child_profile, _parent_profile
 
+        scope.enter_context(patch.multiple(readonly, PAPER=ACCOUNTS["paper"], LIVE=ACCOUNTS["live"]))
+
+        def verify(ch, account):
+            app.gateway.probe_channel(ch)
+            driver = readonly.sdk(amount="100000", available="100000", settled="100000")
+            return json.loads(account_inputs.encode(asdict(ibkr.onboarding(ch, account, sdk=driver))))
+
+        app.onboarding.verify = verify
+        app.strategy.resume()
+        coord = host._coordinator()
+        for ch in ACCOUNTS:
+            state = call(
+                "ibkr-channel",
+                channel=ch,
+                value=dict(
+                    mode=ch, account=ACCOUNTS[ch], username="fixture_" + ch, password="offline"
+                ),
+            )
+            assert not state[ch]["entities"]
+        until = time.monotonic() + 15
+        while True:
+            app.monitor()
+            state = call("status")
+            if all(row["onboarding"]["state"] == "ready" for row in state.values()):
+                break
+            assert time.monotonic() < until, {ch: row["onboarding"] for ch, row in state.items()}
+            time.sleep(0.05)
+        aliases = {ch: row["onboarding"]["alias"] for ch, row in state.items()}
+        for ch, alias in aliases.items():
+            assert not state[ch]["armed"] and not state[ch]["probed"] and not orders(ch)
+            assert not state[ch]["entities"][0]["enabled"]
+            coord.register_sub_account(
+                alias, "alpha", allocated_capital="10000",
+                strategy_id="momentum-rule" if declaration and ch == "paper" else "pair",
+                strategy_version="1", strategy_digest=strategies[ch],
+            )
+            coord.bind_entity_risk_profile(alias, _parent_profile("parent-" + ch))
+            coord.bind_subaccount_risk_profile(alias, "alpha", _child_profile("sub-" + ch, "10000"))
+        if not declaration:
             # A sibling on the same Live account starts in observation mode.
             account = aliases["live"]
             fixture.coordinator.register_sub_account(
@@ -287,19 +322,7 @@ def main(release, sdk, *, declaration):
             fixture.coordinator.bind_subaccount_risk_profile(
                 account, "late", _child_profile("sub-late", "10000")
             )
-            fixture.coordinator.record_preflight_check(
-                account, passed=True, preflight_digest="d" * 64
-            )
-        app.strategy.resume()
-        coord = host._coordinator()
         for ch, alias in aliases.items():
-            call(
-                "ibkr-channel",
-                channel=ch,
-                value=dict(
-                    mode=ch, account=ACCOUNTS[ch], username="fixture_" + ch, password="offline"
-                ),
-            )
             call(
                 "ibkr-channel",
                 channel=ch,
@@ -310,7 +333,6 @@ def main(release, sdk, *, declaration):
                     non_display_execution=True,
                 ),
             )
-            call("login-channel-gateway", channel=ch)
             row = receipt(ch, inputs=inputs[ch], strategy_digest=strategies[ch])
             assert row["status"] == "blocked" and not orders(ch)
         assert all(state["worker"]["mode"] == "watch" for state in call("status").values())

@@ -46,14 +46,14 @@ try {
   assert.ok(!state.orders && !state.signals && !state.theta);
   await page.click('#collectionTab');
   const form=page.locator('#collectForm');
-  const research=form.locator('[name="drive_colab_enabled"]');
-  const approval=form.locator('[name="approved_research_data"]');
-  assert.equal(state.production.drive_colab_enabled,false);
-  assert.ok(!(await research.isChecked()) && !(await approval.isVisible()));
-  await research.check();
-  assert.ok(await approval.isVisible());
-  assert.ok(!(await form.evaluate(el => el.checkValidity())));
-  await approval.check();
+  assert.equal(await form.locator('[name="drive_colab_enabled"]').count(),0);
+  const requests=form.locator('[name="market_requests_enabled"]');
+  const reserve=form.locator('[name="market_requests_new_history"]');
+  assert.ok(await reserve.isDisabled());
+  await requests.check();
+  await reserve.check();
+  assert.ok(await reserve.isChecked());
+  await form.locator('[name="market_requests_priority"]').fill("8");
   await form.locator('select[name="theta"]').selectOption('standard');
   await form.locator('[name="budget_gib"]').fill('16');
   await form.locator('[name="ib"]').check();
@@ -63,10 +63,10 @@ try {
     await page.setViewportSize({width,height:800});
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   }
-  await research.uncheck();
-  assert.ok(!(await approval.isChecked()) && !(await approval.isVisible()));
+  await requests.uncheck();
+  assert.ok(await reserve.isDisabled() && !(await reserve.isChecked()));
   const updated=await submit('#collectForm button','production');
-  assert.equal(updated.production.drive_colab_enabled,false);
+  assert.equal(updated.production.market_requests_priority,8);
   assert.equal(updated.production.theta,'standard');
   assert.deepEqual(updated.production.indexes,['VIX']);
   assert.ok(updated.production.vx && updated.production.ib && !updated.orders && !updated.signals);

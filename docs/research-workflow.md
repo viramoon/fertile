@@ -13,7 +13,7 @@ Agent 仓独立锁定工作流。按[任务加载](https://github.com/viramoon/a
 | 读取内部数据 | 操作者提供限定到 `research/development/` 的开发镜像，Agent 用 `ws.datasets()`、`ws.source` 和 `ws.audit` | 主次源清洗、实际收录、授权、交易日历和版本。扫描量、区间行数、可评分数分别核对 |
 | 计算与复盘 | 用 `ws.test(idea)` 组合指标、策略和评估，只补必要的中间函数 | 读五组、收益曲线、风险、入场次数、分段与同日配对。每轮用 `review` 填发现、反例、框架和数据反馈及下一步 |
 | 考察模型 | `ws.plan_neural`、`ws.test_neural` 负责训练和基准。`ws.replay_neural` 复用冻结参数。`ws.forecast` 可作中间变量 | 对照相同信号日与结算日。单独判断误差、交易和成本，空仓须指出。模型可用于打分、调仓、否决或特征，不向浏览器发送权重 |
-| 交接研究证据 | 用[逐轮交接](https://github.com/viramoon/agent/blob/c32df9045cc0d4d920ff4d753f3376344de1efd1/docs/strategy-drive.md#逐轮交接)向主机提供审核后的摘要 | 研究端保留私有派生路径。主机独立核对版本、许可和父轮次。管理员可在策略实验室查阅证据和反馈 |
+| 交接研究证据 | 用[逐轮交接](https://github.com/viramoon/agent/blob/d336b01bf0338b3e5a637d65bc3dd164ed7974a9/docs/strategy-drive.md#逐轮交接)向主机提供审核后的摘要 | 研究端保留私有派生路径。主机独立核对版本、许可和父轮次。管理员可在策略实验室查阅证据和反馈 |
 | 复跑策略 | 操作者经审核投影结构化目录并绑定数据，Web 管理员在同一范围加载参数、修改并重新回测 | 禁止直接执行研究函数。已审核的版本、程序和范围才可复跑。确认信号、绑定交易和启动执行各自授权 |
 
 做策略对照时用 `Evaluation.focus` 预先指定主方案，调用 `result.cost_table()` 检查不同单边费率下的同日净差、区间和极端日影响。跨轮先核对数据版本、时钟和结算日，再看 `result.metrics["paired"]`。命名方案按名称和有序因子匹配，新增、移除或因子顺序变化会列入 `skipped`。需要比较不同名称时用 `result.compare(主方案, 对照, other=上一轮结果)`。每轮分别记录工具与数据的实际检查、问题影响和下一步。若任一项阻断，不得保留该轮方案。
@@ -29,13 +29,15 @@ LAB="$FERTILE_ROOT/current/fertile/scripts/strategy-lab-python"
 
 `receive-round`、`bind` 和 `extend` 都要求逐次传入 `--approved-sha256`。接收研究结论不会安装策略或启用交易。旧版目录和本机面板仍可读，新绑定从批准的数据域重建计算。只允许向后追加相同前缀和价格口径的行情。重绑后需要重新选择参数。原始价格、完整中间序列和权重不会逐份复制进目录 JSON。
 
+在没有 `catalog.json` 的接收机上，可先用同一入口的 `studies` 核对获准轮次。全新接收根的 `scope` 为空，不会因此创建绑定或启用执行。配套的策略实验室研究页允许管理员只读查看这些记录。目录恢复后还要核对数据域、策略和因子版本，符合条件才能载入参数。不要创建空目录文件或扩大行情展示许可来恢复阅读。
+
 小规模开发优先在本机执行。超过资源预算时先评估缩小范围，再确认跨机与托管许可。需要实际托管时走下一节。授权本机代跑用[模拟流程](hosted-neural.md)，与托管回执明确分开。不要用模拟结果申请真实交易。
 
 联测用 `"$FERTILE_ROOT/current/runtime/venv/bin/python" -I -B tests/research_unified.py --release "$FERTILE_ROOT/current"`。当前检出和已安装的 Finance 版本须匹配，使用临时合成数据。检查发布版的导入、一次试算、按摘要重试、管理员读回与默认禁用信号。配套版本还核对[基准展示许可与输入失效](research-operations.md#策略净值可读买入持有基准缺失)。只给合成正例的主源授予展示许可，禁止为通过验收修改真实数据的许可。
 
 ## 目录与开发试验
 
-使用前对照本机工作流锁、Finance 包和接收端版本。以下扩展需要配套的 [Agent 目录工具](https://github.com/viramoon/agent/blob/c32df9045cc0d4d920ff4d753f3376344de1efd1/docs/strategy-drive.md)、[Finance SDK](https://github.com/viramoon/finance/blob/b48ae483fa5b8e783d5c535ebfa7ffa16b381ca7/docs/unified-research.md) 与[持有者研究视图](configuration.md#持有者研究视图)。未升级时保留原有操作，旧版读者继续使用兼容投影。总仓普通改动不会更新安装或发布指针。
+使用前对照本机工作流锁、Finance 包和接收端版本。以下扩展需要配套的 [Agent 目录工具](https://github.com/viramoon/agent/blob/d336b01bf0338b3e5a637d65bc3dd164ed7974a9/docs/strategy-drive.md)、[Finance SDK](https://github.com/viramoon/finance/blob/b48ae483fa5b8e783d5c535ebfa7ffa16b381ca7/docs/unified-research.md) 与[持有者研究视图](configuration.md#持有者研究视图)。未升级时保留原有操作，旧版读者继续使用兼容投影。总仓普通改动不会更新安装或发布指针。
 
 | 在哪里查 | 能确认什么 | 不能据此推断什么 |
 | --- | --- | --- |
@@ -73,13 +75,15 @@ start_research() {
 }
 start_research --study "$STUDY" --instrument "$INSTRUMENT" --frequency 1m \
   --start "$START" --end "$END"
+start_research --study "$STUDY" --requirements "$REQUIREMENTS_JSON" --start "$START" --end "$END"
 start_research --pending
 start_research --resume "$TICKET" --wait-seconds 120
 ```
 
-- 请求前先核对已清洗的开发区。同一工作区和通道的相同需求共享原编号。仅缺数时投递 `data_only`，不携带行情、研究代码、计算授权或下单指令。研究端记录返回的 `ticket` 为 `TICKET`。默认期限一天，优先级 1，不能因等待而重复投递。
+- 请求前先核对已清洗的开发区。各研究按票号独立恢复，同一底层缺口共用采集结果。仅缺数时投递 `market-request.v2`，不携带行情、研究代码、计算授权或下单指令。研究端记录返回的 `ticket` 为 `TICKET`。默认期限一天，优先级 1，不能因等待而重复投递。
+- 清单中每行声明 `instrument_id`、`dataset`、`frequency`，可指定 `source`、`product`、`version`。用 `--as-of-ns` 限定最晚可见时间，用 `--cancel "$TICKET"` 单独撤销。
 - `waiting` 时先做独立课题、检验设计或反例核查。活跃会话可并发运行 `research_demand.continue_study`，复验通过后才执行本机回调。进程退出后按原锁和原工作区用 `--pending` 刷新，按原编号续做。过期或明确受阻须说明影响，核对原因后才考虑 `--renew`。
-- `ready` 时按返回的 `source` 核对版本、许可、清洗摘要、逐交易日覆盖和时钟。分钟线或未赶上当时决策的日线仅可按 `observations_only` 做描述性核查。分钟线的下一开盘计数不适用。不要从网页、旧归档或留出区自行补数。越权、版本冲突和异常数据须停用并立即反馈。
+- `ready` 时按返回的 `sources` 逐项核对版本、许可、清洗摘要、逐交易日覆盖和时钟。分钟线或未赶上当时决策的日线仅可按 `observations_only` 做描述性核查。分钟线的下一开盘计数不适用。不要从网页、旧归档或留出区自行补数。越权、版本冲突和异常数据须停用并立即反馈。
 - 阻断时和每轮结束时按[反馈交接](https://github.com/viramoon/agent/blob/c32df9045cc0d4d920ff4d753f3376344de1efd1/workflows/research-journal.md#反馈交接)区分框架与数据。保留观察、影响、复现方法、临时办法和下一步。结题说明结论与反例。待核查不能算通过，已续做不能证明问题已修复。默认只写本机，允许交接后仅传摘要。持有者在「策略实验室 → 研究反馈」查看进度和问题，已关联的 SDK 反馈可跳到对应轮次。
 
 已安装 `Demand` 的 SDK 还可在 `Idea.data` 中显式声明待补来源，并向 `ws.test` 传入本机的 `requests`。未就绪时保留每一来源的票号，重开同一工作区与三个原通道后按票号恢复。普通缺失的域名不会触发补采。`observations_only` 仅用于事后关联或描述，不能推断当时能成交。等待同步时先核对回执和开发对象是否都到达，勿换票重投。
@@ -94,10 +98,10 @@ start_research --resume "$TICKET" --wait-seconds 120
 
 | 来源和入口 | 谁执行、如何授权 | 如何确认结果与释放 |
 | --- | --- | --- |
-| `data_only` 纯数据 | 研究端声明需求，生产机快照作业复用原采集器 | 按[原编号复验](#按需补采与恢复)。无 Colab 会话与算力租约 |
+| `market-request.v2` 数据需求 | 研究端声明需求，生产机快照作业复用原采集器 | 按[原编号复验](#按需补采与恢复)。无 Colab 会话与算力租约 |
 | `research.v4` 本地计划 | Agent SDK 的 `controller` 用 `submit --mode publish` 登记。默认 `local_worker` 和显式 `hosted_colab` 均写本地工作区 | `published` 表示**已登记到本地队列**。用 [`track` 核对计划摘要](#增量研究快照统一-agent-cli-与并行算力闭环)。仅有本地登记时，Drive 投递未确认。未尝试的本地计划标为未计算，结果未核验 |
 | `research.v4` 托管计划 | 仅获准发布者可另行投递 `execution_venue=hosted_colab` 的计划。[生产机隔离调度器](configuration.md#研究快照和生产机调度器)由 `FERTILE_ENABLE_RESEARCH_DISPATCHER` 独立控制，默认关闭。核对期限、许可、预算、主机健康、设备上限与租约 | 查单轮摘要的 `held_reasons`，结合 `run/research-dispatcher/dispatcher-status.json` 和 `colab_sessions.sqlite` 核对已有会话回收。策略允许的档位不证明实时库存。研究页缺少算力快照时库存未知 |
-| `colab-task.v1` [旧 Drive 任务包](#drive-研究任务) | 原发布者的清单与载荷沿用专用 `research-in`。8091 的 `drive_colab_enabled` 只控制此协调器。按原账号、`approved_research_data`、逐来源托管许可及预算补数，依 `colab.hardware` 执行获准任务 | 按任务身份和清单原文摘要查 `research-out` 认领、输出和终态回执。按[原授权与控制记录](research-acceptance.md#谁可以做什么)查询、暂停或取消，确认专属会话释放，另以独立计量结算 |
+| `colab-task.v1` [旧 Drive 任务包](#drive-研究任务) | 停止新认领，仅保留已登记任务的收尾 | 核对原回执、释放记录和迁移结果 |
 | 原有 `research.v2`、`research.v3` 常驻任务 | 原节点沿用已有许可、任务锁和交换区接续。按[旧任务控制](research-acceptance.md#一次登记与恢复)查询、暂停或取消，原发布侧用 `sync --stops-only` 传播 | 按原请求摘要核对控制修订、远端确认和核验回执。未确认前保留原账本，不转为代码包或重新派发 |
 | Finance 旧版单会话 `research_runner.py` | 仅核对原授权任务。`daily-ridge-v1` 控制端按计划选择设备，默认 CPU。只有 `run` 同时指定 `--allow-colab` 和 `--colab-account` 才可申请托管资源。真实快照另需 `--grant`，按原尝试次数和时长控制 | 用 `status` 查尝试及待处理记录，用 `verify` 独立复算。按[锁定版手册](https://github.com/viramoon/finance/blob/45b776a05f850c0abcea62c21ee3244b9173617a/docs/colab-research.md#旧控制端的-cli-启动和释放)核对释放 |
 
@@ -164,16 +168,7 @@ sequenceDiagram
 
 ## Drive 研究任务
 
-本节仅供核对原有 `colab-task.v1` 实例。新课题见[研究任务入口](#研究任务入口)。先核对[协议路由、旧任务控制和准入](research-acceptance.md)。启用统一账本后必须取得本机独立授权。V1 在访问研究池前对照研究账号、三个 Drive 目录及每个请求来源的托管批准。没有额外托管权利的 IBKR 资料留在本人获准的本地环境。未完成的能力单独关闭，合成结果不参与排名。
-
-在原 Google Drive 的专用 `research-in` 核对代码包。在生产机核对[目录、授权与负载信号](configuration.md#生产机-drive-研究调度)。未找到 Finance 协调器时显示 `waiting`，不会启动 Colab，原有行情采集、宏观导入和加密归档继续工作。
-
-1. 上游发布不可变任务包。清单声明任务身份、所需来源、标的、交易日、频率、Colab 硬件与超时。研究载荷只在专用云端执行。只由一台生产机消费该入口。Finance 在本地持锁并按清单摘要、任务身份核对进度，重启先对账，同名异内容记冲突。
-2. Finance 按 XNYS 交易日核对 `research-data`。已校验的云端分区直接复用。缺云端分区时，先查双副本 History 和本机分钟或期权账本。已有数据只补归档、导出和回读，无需再次请求供应商。行情价格、数量和成交量保留精确十进制，真实稀疏或无成交记录不补零。研究清洗、有效性判定和实验切分由外部研究端负责。
-3. 双端均缺时，依原许可按来源登记异步需求。旧版把正股和指数列在 IBKR 下，不能据此恢复 IBKR 股票采集。期权历史只走 ThetaData，OPRA 仅预留给引擎复查。宏观资料独立在 Drive 维护。先检查主机新鲜信号，再检查对应来源的可用资源。IBKR 受 100 条行情线的安全余量、节流冷却、前台确认与写入积压约束。ThetaData 独立核对 Terminal、订阅档位和请求限制。在支持[统一历史调度](configuration.md#生产机历史请求调度)的组合中，高负载时常规和研究历史请求都会等待，实时订阅与时效性采集继续运行。
-4. 所需分区均在研究盘校验通过后，Finance 先写本地会话锁和 `research-out` 认领，再申请 Colab。仅提交清单与小型研究载荷，行情由研究身份直接读取。回执与产出写入 `research-out`。完成、异常或超时后均须停止会话，重启先核对未回收记录与活动实例，确认归零后才可继续。
-
-下文记录既有模板、收件箱和离线回归流程，用于维护旧记录与复现测试。旧交换区与上述三个文件夹及 v4 目录必须分开。
+旧版入口停止接收新任务，只回收已有资源、补发回执，并在获准后将有效数据需求一次迁移到统一通道。历史成果与计算授权保留在原账本。按[主机配置](configuration.md#生产机-drive-研究调度)核对收尾状态。
 
 ## 阅读与历史核对
 

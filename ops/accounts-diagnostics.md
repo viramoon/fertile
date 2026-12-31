@@ -6,13 +6,15 @@
 
 | 功能 | 在 config/runtime.env 中设置 | 独立私有输入 |
 | --- | --- | --- |
-| 账户 | `FERTILE_ENABLE_ACCOUNTS=1`，默认 0 | `secrets/accounts.json`，本用户 0600，目录 0700。填写别名、来源、模式、账户类型、计价币种和账户范围 |
+| 生产双通道 | 生产角色自动准备，`FERTILE_ENABLE_ACCOUNTS=0` 显式关闭 | 通过[管理页面](host-setup.md#双通道与执行账本的许可核对)保存后开始核验 |
+| 手工来源 | `FERTILE_ENABLE_ACCOUNTS=1` | `secrets/accounts.json`，本用户 0600，目录 0700。填写别名、来源、模式、账户类型、计价币种和账户范围 |
 | 观察 | `FERTILE_RUN_MODE=observation`。默认为 `normal`，排障可选 `debug` | 无需券商或云盘凭据 |
 | 日志异地副本 | `FERTILE_LOG_REMOTE=private_logs:observation`。默认留空，仅本地 | `secrets/diagnostics.env` 与 `secrets/diagnostics-rclone.conf`，本用户 0600。具体设置见下文 |
 
 配置格式、轮询间隔、历史补录、合约乘数和合成输入示例见同发布 finance 的[账户说明](https://github.com/viramoon/finance/blob/main/docs/accounts.md)。单实例最多 24 个别名，不要重复导入同一个经济账户。密钥轮换保持原账户身份。更换账户另设别名，移除后停止展示，私有账本不会自动擦除。报表、标注和密钥放在私有目录，不能放到普通备份、代码库或静态资源目录。API、Web 不读取此配置。各进程共享实例用户，参数隔离不能替代主机安全措施。
 
-- IBKR 用现有受管只读 Gateway。配置 `FERTILE_MARKET_SOURCE=ib`，`secrets/ibkr.env` 写明账户模式和唯一允许账号，Paper 模拟账号也需填写。Paper 端口 4002，Live 端口 4001，均限 IPv4 回环。指定 `FINANCE_ACCOUNTS_PYTHON` 为安装了同一发布 `finance/scripts/requirements-paper.txt` 的独立 Python 3.12 解释器绝对路径。专用 client ID 默认 97。旧网关不支持核实只读开关时，只允许受管 Paper，并提示核查。Live 必须核实只读。该进程不使用独立 Paper 下单网关。
+- 受管 Paper 和 Live 分别登录，账户采集共用 Finance 进程。登录、建账不发单。账户清单热更新，普通回放保持隔离。
+- 以下仅适用于原有单通道手工部署。配置 `FERTILE_MARKET_SOURCE=ib`，`secrets/ibkr.env` 写明账户模式和唯一允许账号，Paper 模拟账号也需填写。Paper 端口 4002，Live 端口 4001，均限 IPv4 回环。指定 `FINANCE_ACCOUNTS_PYTHON` 为安装了同一发布 `finance/scripts/requirements-paper.txt` 的独立 Python 3.12 解释器绝对路径。专用 client ID 默认 97。旧网关不支持核实只读开关时，只允许受管 Paper，并提示核查。Live 必须核实只读。该进程不使用独立 Paper 下单网关。
 - Paper 要核对试跑账本，配置 `options.reconcile_paper`，保证账户、计划与回报可对应。跨客户端的成交可见性和历史天数受 Gateway 限制。用完整本地 Flex XML 补齐可核实的执行与资金变动。确认未知时人工复核，不会重发。不得用试跑授权接实盘执行。
 - Binance 国际站现货和 USD-M 分开，限 USDT 计价。只用禁用交易、提币和资金划转的读取密钥，限制来源 IP。按指定交易对查询，记录范围有限。Hyperliquid 按地址分别读传统账户现货与主永续，限 USDC。不要提供签名私钥。未启用统一保证金、多交易所下单或调拨。
 - 本机报表 `statement` 可用于离线实测前演练，环境选 `simulation` 或 `backtest`。不要将虚构持仓并入实盘。首次接入前的成本、非本币手续费、未覆盖流水等信息缺失时，部分盈亏或收益率可能为空。
@@ -51,6 +53,12 @@ control="$FERTILE_ROOT/current/fertile/scripts"
 ```
 
 `report` 按事件行计数，包含最近的追踪号及失败巡检次数。出现重复轮询时并不等于独立委托数。缺少记录、分段异常或 `truncated` 要单独调查。查询只读本机数据，单追踪号最多显示 1000 条。交易月份是否达标仍以完整试跑报告、券商回报和人工核对为准。
+
+巡检项 `diagnostics:finance` 在观察或调试模式下按活动窗口逐小时核对本机 Finance 日志，每个小时段只检查末尾 512 KiB。窗口从完整行起始时保留该行，落在一行中间时跳过残片。检查范围内的完整行都要通过字段、时间和原因码校验。窗口外的记录可用上面的 `report` 和 `trace` 回查。
+
+Paper 的指标、决策与执行证据须来自同一追踪号，可以跨小时，分钟输入还要求已发布的行情记录。网关积压 `gateway_backlog` 和无效报文 `invalid_gateway_message` 会计入报告，后续记录照常核对。这两种错误都不能证明执行完成。遇到未知原因码时按下节检查读取器版本。
+
+开发者可在总仓根目录运行 `python -I -B tests/benchmark_diagnostic_events.py`。该脚本用 3,600 个不同追踪号的合成记录，在临时目录测量七次扫描的 CPU 时间中位数，另测一次 Python 内存分配峰值。
 
 ## 诊断版本切换
 

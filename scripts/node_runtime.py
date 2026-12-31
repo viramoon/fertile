@@ -93,6 +93,7 @@ def selected(rel):
             "drive_colab",
             "hosted_task",
             "market_inputs",
+            "market_requests",
             "task_ledger",
             "task_package",
             "task_storage",

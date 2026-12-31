@@ -5,22 +5,50 @@ from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch
 import sys
 import tempfile
-import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "finance/python")]
 from fertile_finance.core.study_v4 import build_synthetic_v4_pair
 from fertile_finance.core.research_plan import encode
+import production_research_dispatcher as dispatcher
 import research_managed as m
 from research_admission import enroll, hosted_route
 from research_routing import managed
 
 
+class Summary(unittest.TestCase):
+    def test_verified_purposes_define_scope_and_held_plans_do_not(self):
+        def verified(purpose):
+            return Obj(route="hosted_colab", result_manifest=Obj(purpose=purpose))
+
+        held = m.HeldPlan("a" * 64, "program_required")
+        column = verified("column_sum")
+        neural = verified("neural_training")
+        for outcomes, expected in (
+            ([], "recovery_only"),
+            ([held], "recovery_only"),
+            ([held, column], "managed_column"),
+            ([neural, held, neural], "managed_neural"),
+            ([neural, column], "managed_mixed"),
+            ([verified("private")], "managed_unknown"),
+        ):
+            with self.subTest(scope=expected):
+                self.assertEqual(
+                    dispatcher._dispatch_scope(outcomes, offline=False), expected
+                )
+                self.assertEqual(
+                    dispatcher._dispatch_scope(outcomes, offline=True), "validation_only"
+                )
+
+
 class Managed(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.now = int(time.time())
+        # Dispatch and the admission ledger must use the same fixture clock,
+        # even when a release and the next balance read cross a wall second.
+        self.now = 1_800_000_000
+        self.enterContext(patch.object(m, "time", Obj(time=lambda: self.now)))
         (self.root / "data").mkdir(mode=0o700)
         self.owner = enroll(self.root, "8", now=self.now)
         self.plan = Obj(
@@ -109,10 +137,10 @@ class Managed(unittest.TestCase):
         rt.dispatch_plan.side_effect = dispatch
 
     def dispatch(self):
-        return m.route(self.fake, self.root, self.plan, int(time.time()))
+        return m.route(self.fake, self.root, self.plan, self.now)
 
     def status(self):
-        return self.owner.status(self.request, now=int(time.time()))
+        return self.owner.status(self.request, now=self.now)
 
     def test_release_before_independent_meter_and_no_double_charge(self):
         self.assertEqual(self.dispatch().status, "computation_verified")
@@ -120,7 +148,7 @@ class Managed(unittest.TestCase):
         self.cli.create_session.assert_called_once()
         row = self.status()
         self.assertEqual(
-            self.owner.balance(now=int(time.time())).held_micro_cu, 2_000_000
+            self.owner.balance(now=self.now).held_micro_cu, 2_000_000
         )
         for result in (True, False):
             self.assertIs(
@@ -130,12 +158,12 @@ class Managed(unittest.TestCase):
                     receipt_sha=row["release_sha"],
                     meter_sha="a" * 64,
                     charged="1.25",
-                    now=int(time.time()),
+                    now=self.now,
                 ),
                 result,
             )
         self.assertEqual(
-            self.owner.balance(now=int(time.time())).spent_micro_cu, 1_250_000
+            self.owner.balance(now=self.now).spent_micro_cu, 1_250_000
         )
 
     def test_changed_console_revision_stops_new_work_but_allows_release(self):
@@ -145,7 +173,7 @@ class Managed(unittest.TestCase):
         write(marker, b"a" * 32)
         self.cli.create_session.side_effect = lambda *_: write(marker, b"b" * 32)
         outcome = m.route(
-            self.fake, self.root, self.plan, int(time.time()), revision="a" * 32
+            self.fake, self.root, self.plan, self.now, revision="a" * 32
         )
         self.assertEqual(outcome.status, "paused")
         self.cli.create_session.assert_called_once()
@@ -156,7 +184,7 @@ class Managed(unittest.TestCase):
 
     def test_revoke_after_start(self):
         self.cli.create_session.side_effect = lambda *_: self.owner.control(
-            self.request, "revoke", now=int(time.time())
+            self.request, "revoke", now=self.now
         )
         self.assertEqual(self.dispatch().status, "not_enabled")
         self.cli.upload_file.assert_not_called()
@@ -166,14 +194,14 @@ class Managed(unittest.TestCase):
 
     def test_revoke_in_flight_keeps_readback_without_promoting_result(self):
         self.cli.exec_script.side_effect = lambda *_: self.owner.control(
-            self.request, "revoke", now=int(time.time())
+            self.request, "revoke", now=self.now
         )
         self.assertEqual(self.dispatch().status, "not_enabled")
         self.runtime.research_out.get_bytes.assert_called_once()
         self.cli.checked_sessions.assert_called_once()
         self.assertEqual(self.status()["state"], "released")
         self.assertEqual(
-            self.owner.balance(now=int(time.time())).held_micro_cu, 2_000_000
+            self.owner.balance(now=self.now).held_micro_cu, 2_000_000
         )
         self.assertEqual(self.dispatch().status, "revoked")
         self.cli.create_session.assert_called_once()

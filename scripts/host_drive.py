@@ -13,7 +13,7 @@ import tempfile
 from host_config import Refused, check, decode, fields, read, write
 
 NAME = re.compile(r"fertile-v1-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{24}\.bin")
-LIMIT = 32768
+LIMIT = 128 * 1024
 LIST_LIMIT = 1024 * 1024
 HEADER = b"fertile-setup-v1\0"
 
@@ -85,9 +85,16 @@ def cipher(password, salt):
     return AESGCM(key)
 
 
-def seal(name, values, password):
-    salt, nonce = os.urandom(16), os.urandom(12)
+def snapshot_payload(values):
+    """Measure the exact UTF-8 envelope plus the salt, nonce and authentication tag."""
     payload = json.dumps({"version": 1, "values": values}, ensure_ascii=False).encode()
+    check(len(HEADER) + 16 + 12 + 16 + len(payload) <= LIMIT, "snapshot_size")
+    return payload
+
+
+def seal(name, values, password):
+    payload = snapshot_payload(values)
+    salt, nonce = os.urandom(16), os.urandom(12)
     return (
         HEADER
         + salt
@@ -195,6 +202,13 @@ class Drive:
             values["production"].update(drive_colab_enabled=False, approved_research_data=False)
         production = values.get("production", {})
         for key in ("data_only_enabled", "data_only_feedback", "data_only_new_history"):
+            if key in production:
+                production[key] = False
+        for key in (
+            "market_requests_enabled",
+            "market_requests_feedback",
+            "market_requests_new_history",
+        ):
             if key in production:
                 production[key] = False
         return values, hashlib.sha256(blob).hexdigest()

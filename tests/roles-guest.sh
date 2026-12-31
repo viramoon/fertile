@@ -70,7 +70,10 @@ from fertile_finance.runtime.research import distributed, event_inputs, worker
 PY
 else
   systemctl is-active fertile-host-setup.service
+  systemctl is-active fertile-finance-accounts.service
   test -f "$root/secrets/production.enabled"
+  test ! -e "$root/secrets/accounts.json"
+  test ! -e "$root/data/replay/private-subaccounts"
   test ! -e "$root/strategy-session/signals.enabled"
   test ! -e "$root/strategy-session/ib.enabled"
   curl -fsS --noproxy '*' http://127.0.0.1:8091/ | grep 'production' >/dev/null
@@ -91,6 +94,12 @@ for i in range(90):
             snapshot = json.loads(body)
             if snapshot["state"] == "current":
                 assert snapshot["detail"]["symbols"] == 0
+                c.request("GET", "/api/v1/accounts/subaccounts", headers={"Authorization": "Bearer " + secret})
+                r = c.getresponse()
+                body = r.read()
+                assert secret.encode() not in body and r.status == 200
+                accounts = json.loads(body)
+                assert accounts["state"] == "unconfigured" and accounts["entities"] == []
                 break
     except OSError:
         pass

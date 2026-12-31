@@ -84,15 +84,17 @@ v1 的固定文档与 v2 的角色模板都按同一套规范字节和摘要同�
 
 ## 只读账户与诊断
 
-`FERTILE_ENABLE_ACCOUNTS=1` 启用独立采集进程和管理员接口。只读输入放在 `secrets/accounts.json`。IBKR 需设置 `FINANCE_ACCOUNTS_PYTHON` 和单一允许账号。`FERTILE_RUN_MODE` 支持 normal、observation、debug。`FERTILE_LOG_REMOTE` 非空时独立归档结构化诊断。前两项默认关闭或 normal，日志远端默认空。私有配置和恢复见[只读账户与诊断归档](../ops/accounts-diagnostics.md)。
+配套生产版本用 `FERTILE_MANAGED_ACCOUNTS=1` 或已有的生产机标记启用账户服务。无凭据时等待。显式设置 `FERTILE_ENABLE_ACCOUNTS=0` 会关闭服务。手工维护的其他来源需显式设置 `FERTILE_ENABLE_ACCOUNTS=1` 并提供 `secrets/accounts.json`，与双通道共用同一采集进程。`FERTILE_RUN_MODE` 支持 normal、observation、debug。`FERTILE_LOG_REMOTE` 非空时独立归档结构化诊断。运行模式默认 normal，日志远端默认空。私有配置和恢复见[只读账户与诊断归档](../ops/accounts-diagnostics.md)。
 
 ## IBKR 账户模式
 
-运行账户在 `$FERTILE_ROOT/secrets/ibkr.env` 填写以下设置。新文件存在时优先使用。纸面实例仍可用旧版 `secrets/ibkr-paper.env`，其中仅填写两项登录凭据。使用 `FERTILE_MARKET_SOURCE=ib` 的旧单通道配置每个实例只使用一个账户模式。准备 live 专用第二用户名、开通权限及回退步骤见 [Gateway 运维](../ops/ibgateway.md)。
+生产机通过 Web 分别保存 `secrets/ibkr-paper-channel.env` 和 `secrets/ibkr-live-channel.env`。主机核验后更新 `private-accounts/channels.json`，`finance-accounts --managed` 动态读取。文件均为 0600，不能外传。两路只读网关分别使用 4002 和 4001，专用委托会话分别使用 4003 和 4004。注册与交易授权独立。生产行情可由持有者选用其中一个只读通道。
+
+仅旧行情和旧账本对账沿用 `$FERTILE_ROOT/secrets/ibkr.env`。新文件存在时优先使用。纸面实例仍可用旧版 `secrets/ibkr-paper.env`，其中仅填写两项登录凭据。使用 `FERTILE_MARKET_SOURCE=ib` 的旧单通道配置每个实例只使用一个账户模式。准备 live 专用第二用户名、开通权限及回退步骤见 [Gateway 运维](../ops/ibgateway.md)。
 
 [双通道与停单](../ops/host-setup.md#双通道与执行账本的许可核对)和旧单通道受管网关互斥。Paper 和 Live 分别登录。先核对只读网关、实体别名、绑定摘要和交易合约，再按实体重验管理员身份并授权。回放只演练许可。配置保存、策略同步与观察均不发单。执行开关、预检、持仓、余额、报价和限额仍分别核对。过期、断连或重启后必须重新检查。
 
-配套 Finance 支持账户模式后，在同一受管实例配置 `FERTILE_ENABLE_ACCOUNTS=1`、非回放数据根及[私有实验室](../ops/host-setup.md#私有策略实验室)的两项路径。重建服务计划，重新生成使用这些挂载的 systemd 单元。启用账户服务后，仅 Finance API 和主机配置服务声明 `$FERTILE_DATA_ROOT/private-subaccounts` 读写卷。主机随原有子账本启动按绑定监听的进程。没有实验室设置或发布缺少模块时不会启动该进程。交易标准、用途许可和配置回退见[执行进程说明](../ops/host-setup.md#运行和检查执行进程)。
+配套 Finance 支持账户模式后，在同一受管实例配置[私有实验室](../ops/host-setup.md#私有策略实验室)的两项路径。重建服务计划，重新生成使用这些挂载的 systemd 单元。启用账户服务后，仅 Finance API 和主机配置服务声明账户根下的 `private-subaccounts` 读写卷。生产机使用回放行情时账户根为 `$FERTILE_ROOT/data`，与回放数据隔离。主机随原有子账本启动按绑定监听的进程。没有实验室设置或发布缺少模块时不会启动该进程。交易标准、用途许可和配置回退见[执行进程说明](../ops/host-setup.md#运行和检查执行进程)。
 
 `stop-new-orders` 可选择全局、实体或子账户。主机与 Finance 通过 `private-subaccounts/subaccounts.sqlite3` 的同一持久围栏同步，在资金预留后、送单前再次复核。停单不撤在途单、不平仓，需在 `/portfolio` 和 `/portfolio/risk` 核对剩余风险。Paper 与 Live 的账户范围、凭据和许可分别验证。
 
@@ -158,17 +160,7 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 
 ## 生产机 Drive 研究调度
 
-本节只适用于旧 `colab-task.v1` 协调器。新课题先查[研究任务入口](research-workflow.md#研究任务入口)和[独立的 v4 开关](#研究快照和生产机调度器)。旧任务配置在生产机[本机设置](../ops/host-setup.md#配置-drive-研究任务)保存。以下字段仅用于生产机私有 `secrets/production.json`，不得写入 `runtime.env`、安装参数、旧研究节点或浏览器存储。这三个目录不得与历史双副本、开发与留出快照、研究交换区或隔离调度器的目录重合。缺少 Finance 协调入口的旧发布保持等待。
-
-| 配置 | 约束 |
-| --- | --- |
-| `drive_colab_enabled` | 布尔值，默认关闭。主机页只回显这个研究开关。旧配置在内存中补默认值，读取不改写已批准的采集、许可、归档身份和密钥 |
-| `approved_research_data` | 启用时必须明确批准所选历史源的明文存放与托管执行，至少勾选 `archive_ib` 或 `archive_theta`。仅有宏观归档不够。登记统一账本后，V1 每份清单还须[绑定研究账号、目录与各来源的托管批准](research-acceptance.md)。账户订阅或开关本身不能授予共享盘使用权。停用时撤回此授权 |
-| `research_in`、`research_data`、`research_out` | Drive 文件夹 ID 或分享链接，在本机提取 ID。分别供投递、明文 Parquet 数据池和认领、回执、产出使用。三个 ID 互斥，也与 setup、paper-strategies、primary、backup 互斥。绑定后留空沿用，停用仍保留绑定 |
-| `colab_account_sha256` | 专用研究账号邮箱的 64 位小写十六进制 SHA-256。只在本机与专用 CLI 核对身份 |
-| `colab_env` | `tools/colab` 下的单层目录名，首位字母或数字，后续仅字母、数字、点、短横线或下划线，总长不超过 96。不得填写命令或绝对路径 |
-
-主机以原配置盘的授权生成单独的 `secrets/production/research.conf`，权限 0600，仅有 `research-in`、`research-data`、`research-out` 三个普通 Drive 连接。加密的 `history` 和 `history-backup` 及其密码仍只在独立的历史归档配置。设置不同的根 ID 不能代替 Drive 访问控制，须核对父目录和继承权限。上述连接文件、密钥和生产凭据都留在生产机，Colab 仅用专用研究身份按授权读写研究区。
+旧 `colab-task.v1` 已停止新认领，网页不再提供旧开关。已配置过旧协调器的主机须保留原先隔离的三个目录、CLI 身份和私有控制账本，以便核对在途会话、释放资源和补发回执。旧锁缺少迁移能力时，仅执行释放与回执回收。配套 Finance 就绪且持有者已授权[统一补采](#独立行情请求与反馈)后，按账本迁移仍有效的数据需求。载荷、托管权限和历史结果不会迁移到数据请求中。独立计算仍通过[研究调度](managed-research.md)管理。
 
 ## 生产机历史请求调度
 
@@ -338,21 +330,34 @@ scanner:
 
 ## 独立行情请求与反馈
 
-生产机持有者在设置页「采集与存储」配置。默认关闭。先核对安装的 Finance 含 `runtime/research/data_only.py`，需要 Web 查看进度时还要安装配套 Web、前端并配置[私有实验室](research-workflow.md#开发研究和交接)。
+打开生产机「采集与存储 → 数据需求与补采」。默认关闭。先核对配套 Finance 已含 `runtime/research/market_requests.py`，旧锁缺少组件时页面提示版本不符。查看进度和取消请求无需安装实验室。
 
-1. 启用研究快照，分别绑定开发区与留出区。为「研究补采与反馈」另备两个私有 Drive 目录 `fertile/research/market-in` 与 `fertile/research/market-out`，填写各自链接或 ID。两个目录不能共享同一 ID，也要与历史、配置、研究计算队列、策略、开发区和留出区隔离。用独立同级目录并核实实际授权，避免父目录的继承权限泄露其他数据。
-2. 接收纯数据计划前，核实当前有效的 Databento 名录、EQUS.SUMMARY 股票或 ETF 综合量分钟线或日线、历史起始日、双副本、免计量范围及跨机研究许可。只授予确有权使用的范围。若获准将**从未收录的历史缺口**用作开发数据，再勾选事前登记。既有留出、部分入库、来源冲突或失效许可不允许重分类。保留真实收录时间，不能把迟到记录当作历史交易信号。
+1. 启用研究快照，分别绑定开发区和留出区。再为 `market-in` 和 `market-out` 绑定两个独立私有 Drive 文件夹。核实与历史、配置、策略、研究计算队列及快照目录的实际隔离和权限。
+2. 选择接收请求、是否准许新增历史采集和默认值。优先级范围 0 至 9，8 与 9 为紧急，默认 1。有效期为 1 至 7 天，默认 1 天。显式值以请求为准。只允许开发用途和双副本归档均获授权的来源，分别核验以下条件。
+
+   | 来源 | 历史数据和限制 |
+   | --- | --- |
+   | Databento | 名录内股票与 ETF。SUMMARY 日线、分钟线或 MINI 历史分钟。需要明确的免计量范围和起始日，产品不自动互换 |
+   | IBKR | 核验过身份的指数、期货分钟。临时需求不改变实时订阅清单 |
+   | ThetaData | 按订阅和生效日期处理 OHLC、链、持仓量、日 Greeks、分钟二阶 Greeks、成交配对报价。独立授权时可单独接收请求 |
+
+   未勾选新增历史时只核验已有数据。新增开发区登记只适用于事先授权且从未入库的缺口。禁止重分类既有留出分区。保留真实到达时钟。
+
 3. 如需汇总反馈，单独勾选导入。生产服务用已配置的 `FERTILE_LAB_ROOT` 和 `WEB_STRATEGY_LAB_PYTHON` 核实私有实验室设置。研究端也需明确允许发送筛选后的意见。可单独导入反馈，无须启用行情请求。不开启托管执行、旧协调器或交易授权。
-4. 保存后主机将设置写入私有采集配置，在 `secrets/production` 生成 `research-snapshot.json` 与专用的 `research-snapshot.conf`。不得分发给 Agent。仅给研究端提供[独立三通道](https://github.com/viramoon/agent/blob/c32df9045cc0d4d920ff4d753f3376344de1efd1/docs/strategy-drive.md#纯数据通道)或受限同步镜像。Agent 只能向请求区投递、从回执和开发区读取。不要授予留出、历史、主机配置或凭证访问权。
-5. 原 `research-snapshot` 作业约每两分钟检查。按系统负载和采集健康让行。每次最多推进 16 个请求、导入 32 条反馈，下一次轮转继续。「研究补采与反馈」显示本次计数，超过十分钟未更新时显示等待检查。逐项结果到「策略实验室 → 研究反馈」按请求编号核对，最终以研究端按原编号复验的结果为准。
+4. 保存后主机将设置写入私有采集配置，在 `secrets/production` 生成 `research-snapshot.json` 与专用的 `research-snapshot.conf`。不得分发给 Agent。仅给研究端提供[独立三通道](https://github.com/viramoon/agent/blob/d336b01bf0338b3e5a637d65bc3dd164ed7974a9/docs/strategy-drive.md#纯数据通道)或受限同步镜像。Agent 只能向请求区投递、从回执和开发区读取。不要授予留出、历史、主机配置或凭证访问权。
+5. 原 `research-snapshot` 作业约每两分钟检查。按系统负载和采集健康让行。每次最多推进 16 个请求、导入 32 条反馈，下一次轮转继续。「数据需求与补采」显示本次计数，超过十分钟未更新时显示等待检查。展开请求可查看各数据集的通过数、需求数和原因。取消待处理请求后，下一轮撤销该请求贡献的提级，保留共享需求和已采集数据。可选的「策略实验室 → 研究反馈」也可按编号核对，最终以研究端按原编号复验的结果为准。
 
-**换名录后怎样核对补采范围。** 每轮 `data_only` 都会核对持有者的采集设置与 `secrets/production/equities.json`。选择[官方名录](../ops/market-contracts.md)后，补采只接受当前授权下已发布且摘要一致的目录版本。授权过期、目录与采集配置尚未同步或内容校验失败时，「研究补采与反馈」提示「核对通道配置和采集授权」（`unavailable`）。本轮不登记新需求，也不会退回残留的手填文件。核对许可和名录同步状态后，按原编号等待下一轮。手填模式沿用私有的 `secrets/production/definitions.csv`，旧版配置省略名录路径时只认这个文件。
+**换名录后怎样核对补采范围。** 每轮处理 Databento 需求时 都会核对持有者的采集设置与 `secrets/production/equities.json`。选择[官方名录](../ops/market-contracts.md)后，补采只接受当前授权下已发布且摘要一致的目录版本。授权过期、目录与采集配置尚未同步或内容校验失败时，「数据需求与补采」提示「核对通道配置和采集授权」（`unavailable`）。不会改用残留的手填文件，其他获准来源可独立推进。核对许可和名录同步状态后，按原编号等待下一轮。手填模式沿用私有的 `secrets/production/definitions.csv`，旧版配置省略名录路径时只认这个文件。
 
 补采无须托管计算许可。开发对象会记录快照的完整许可，撤销托管权限后，仍带旧授权的快照配置须先同步才能继续补采。
 
 作业每轮按代码分组保存全部修订。对每个交易日的请求，先按代码和上市起日选出请求时点可见的最新修订，再核对上市区间、场所、资产类型及采集账本中的定义版本。名录已排除的标的会返回 `unlisted`。
 
-关闭接收会停止新一轮处理，不撤销已收录分区。已登记的优先级按原时限失效。关闭反馈会停止导入，已有记录保留。恢复配置后须重新核对并主动开启。保留 `secrets/production/data-only-journal` 和原始分界记录，普通发布和重启均需据此保持开发与留出的隔离。不要通过清空登记、改时钟或更换目录来解除阻断。故障参见[研究排错](research-operations.md#故障处理)。
+受管生产机每轮分别核对行情请求和反馈导入的开关。当前设置与研究快照配置都已允许、收件和回执目录一致时，相应通道才会运行。关闭反馈后，下一轮停止导入和向实验室写入请求进度，保留已有记录。仍获准的行情请求可照常处理。关闭行情接收后，仍可单独导入已获准的反馈。
+
+例如，持有者已关闭新历史登记，研究快照配置还未同步。此时行情仍暂停，已获准的反馈可以导入。管理页同时显示「核对通道配置和采集授权」和本次导入的反馈数。导入成功只说明意见已送达。补采仍须核对原请求回执。
+
+关闭接收会停止新一轮处理，不撤销已收录分区。已登记的优先级按原时限失效。恢复配置后须重新核对并主动开启。保留 `secrets/production/data-only-journal` 和原始分界记录，普通发布和重启均需据此保持开发与留出的隔离。不要通过清空登记、改时钟或更换目录来解除阻断。故障参见[研究排错](research-operations.md#故障处理)。
 
 ## 研究快照和生产机调度器
 

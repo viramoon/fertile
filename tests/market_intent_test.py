@@ -84,6 +84,59 @@ class Sync(unittest.TestCase):
         self.intent = Intent(cfg, self.base, self.drive)
         self.second = Intent(cfg, self.base, self.drive)
 
+    def test_inspection_does_not_mark_a_legacy_installation_as_migrated(self):
+        path = self.intent.path
+        pending = self.intent.status()
+        self.assertEqual((pending["mode"], pending["reason"]), ("shadow", "intent_pending"))
+        self.assertIsNone(self.second.effective())
+        self.assertFalse(path.exists())
+        with self.assertRaisesRegex(Refused, "intent_changed"):
+            self.second.command("activate", "a" * 64)
+        self.assertFalse(path.exists())
+        self.second.command("preview", None)
+        self.assertTrue(path.is_file())
+        self.assertEqual(self.intent.status(), pending)
+        current = self.activate()
+        self.assertEqual(self.second.effective()["generation"], current)
+        saved = path.rename(path.with_suffix(".unmounted"))
+        for read in (self.intent.status, self.second.effective, self.intent.synchronize):
+            with self.subTest(read=read), self.assertRaisesRegex(Refused, "intent_digest"):
+                read()
+            self.assertFalse(path.exists())
+        saved.rename(path)
+        self.assertEqual(self.intent.effective()["generation"], current)
+
+    def test_first_sync_is_visible_to_an_existing_reader(self):
+        self.assertFalse(self.second.path.exists())
+        version = self.activate()
+        self.assertEqual(self.second.status()["active"], version)
+        self.assertEqual(self.second.effective()["generation"], version)
+
+    def test_inspection_preserves_legacy_collection_but_never_grants_new_scope(self):
+        sys.path.insert(0, str(HERE / "tests"))
+        import production_test
+        from production_service import Production
+
+        case = production_test.Production()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        case.accounts()
+        manager = case.owner.intent = Intent(case.cfg, self.base, self.drive)
+        self.assertEqual(case.owner.summary()["market_intent"]["mode"], "shadow")
+        with self.assertRaisesRegex(Refused, "ib_contract"):
+            case.policy(ib=True, indexes=["INDU"])
+        self.assertFalse(manager.path.exists())
+
+        case.app.strategy.release = case.root / "legacy-release"
+        before = Production(case.app)
+        self.addCleanup(before.close)
+        self.assertIsNone(before.intent_problem)
+        self.assertEqual(manager.synchronize(), "intent_preview")
+        after = Production(case.app)
+        self.addCleanup(after.close)
+        self.assertEqual(after.intent_problem, "ib_version")
+        self.assertEqual(after.summary()["initial_indexes"], [])
+
     def activate(self):
         self.assertEqual(self.intent.synchronize(), "intent_preview")
         self.assertIsNone(self.intent.effective())

@@ -944,6 +944,11 @@ def diagnostic_sample(root, conf, checks, instant, started):
             )
         if "FERTILE_ACCOUNTS_PROBE" in os.environ:
             settings["FERTILE_ENABLE_ACCOUNTS"] = os.environ["FERTILE_ACCOUNTS_PROBE"]
+        # A managed writer starts empty. Probe it as soon as the first
+        # verified channel is published, without waiting for a restart.
+        if channels := os.environ.get("FERTILE_ACCOUNTS_CHANNELS"):
+            if not os.path.lexists(channels):
+                settings["FERTILE_ENABLE_ACCOUNTS"] = "0"
         options = load(root, settings)
         if options.accounts:
             checks.update(

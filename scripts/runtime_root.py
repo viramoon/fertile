@@ -163,15 +163,104 @@ def host_database_binding(version):
     return hashlib.sha256(":".join(map(str, version)).encode("ascii")).hexdigest()
 
 
-def account_generation(root, source):
+MANAGED_ACCOUNTS_MODULE = "finance/python/fertile_finance/runtime/accounts/managed.py"
+
+
+def require_managed_accounts(release):
+    """Inspect the selected Finance package without importing its broker code."""
+    runtime = release / "finance/python/fertile_finance/runtime"
+    for path in (release / MANAGED_ACCOUNTS_MODULE, runtime / "accounts/sdk_worker.py"):
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"missing host console account component: {path.name}")
+    command = release / "finance/scripts/finance-accounts"
+    if command.is_symlink() or not command.is_file() or not os.access(command, os.X_OK):
+        raise ValueError("missing deployment executable: finance-accounts")
+    needs_errors = False
+    for name, marker, description in (
+        ("accounts/__main__.py", b"--managed", "managed account poller"),
+        ("accounts/sdk_worker.py", b"--onboard", "managed account SDK worker"),
+        ("accounts/ibkr.py", b"def onboarding(", "managed IBKR verification"),
+        ("subaccount_coordinator.py", b"def onboard_ibkr(", "managed IBKR enrollment"),
+    ):
+        path = runtime / name
+        content = path.read_bytes() if not path.is_symlink() and path.is_file() else b""
+        if marker not in content:
+            raise ValueError(f"missing {description}")
+        needs_errors |= b".errors import category" in content
+    if needs_errors:
+        path = runtime / "accounts/errors.py"
+        if path.is_symlink() or not path.is_file() or b"def category(" not in path.read_bytes():
+            raise ValueError("missing host console account component: errors.py")
+
+
+def managed_accounts(root, settings):
+    """Production can keep its replay collector without connecting a replay account."""
+    enabled = settings.get("FERTILE_ENABLE_ACCOUNTS")
+    managed = settings.get("FERTILE_MANAGED_ACCOUNTS")
+    if enabled not in (None, "0", "1") or managed not in (None, "0", "1"):
+        raise ValueError("account switches must be 0 or 1")
+    if enabled == "0" or managed == "0":
+        return False
+    if managed == "1" or settings.get("FERTILE_MARKET_SOURCE", "ib") == "ib":
+        return True
+    # Upgrades retain the role recorded by the original production installer.
+    marker = root / "secrets/production.enabled"
+    if not os.path.lexists(marker):
+        return False
+    info = marker.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or stat.S_IMODE(info.st_mode) != 0o600
+        or info.st_nlink != 1
+        or info.st_size != len(b"production-v1\n")
+        or marker.resolve() != marker
+        or marker.read_bytes() != b"production-v1\n"
+    ):
+        raise ValueError("invalid production role for managed accounts")
+    return True
+
+
+def account_root(root, settings):
+    source, data = market_data(root, settings)
+    if source == "replay" and managed_accounts(root, settings):
+        if data.resolve() == (root / "data").resolve():
+            raise ValueError("separate replay storage is required for managed accounts")
+        return root / "data"
+    return data
+
+
+def account_mode(root, settings, release):
+    """Never activate a dormant hand-written plan just by installing a new release."""
+    manual = settings.get("FERTILE_ENABLE_ACCOUNTS", "0")
+    if manual not in ("0", "1"):
+        raise ValueError("FERTILE_ENABLE_ACCOUNTS must be 0 or 1")
+    if release and managed_accounts(root, settings):
+        try:
+            require_managed_accounts(release)
+        except (OSError, ValueError):
+            # Old gitlinks can still use the explicitly configured manual reader.
+            # Packaging a new console requires the full SDK and fails independently.
+            pass
+        else:
+            if manual == "1" and os.path.lexists(root / "secrets/accounts.json"):
+                return "mixed"
+            return "managed"
+    return "manual" if manual == "1" else "off"
+
+
+def account_generation(root, source, mode="manual"):
     """A shared service-plan guard over public file metadata only, never credential contents."""
     directory = root / "secrets"
     if directory.resolve() != directory or not directory.is_dir():
         raise ValueError("invalid private configuration directory")
+    # A single managed writer hot-reloads channels.json. Pin only the immutable
+    # service contract so onboarding never invalidates a running API or unit.
+    if mode == "managed":
+        return hashlib.sha256(f"managed-accounts-v1:{source}".encode()).hexdigest()
     names = ["accounts.json"]
     if source == "ib":
         names.extend(("ibkr.env", "ibkr-paper.env"))
-    parts = [source]
+    parts = [source] if mode == "manual" else [source, mode]
     for name in names:
         try:
             info = (directory / name).lstat()
@@ -233,7 +322,7 @@ RESEARCH_VIEWS_VOLUME = "${root}/run/research-dispatcher/views"
 PLAN_VIEWS_MODULE = "finance/python/fertile_finance/runtime/research/plan_views.py"
 
 
-def service_volumes(row, settings, *, release=None):
+def service_volumes(row, settings, *, release=None, mode="manual"):
     """Share the opt-in volume selection between both process managers."""
     volumes = dict(row.get("volumes", {}))
     radar = row.get("market_radar_volume")
@@ -246,8 +335,10 @@ def service_volumes(row, settings, *, release=None):
         if row["name"] != "finance-options" or options != "${data}/market-radar":
             raise ValueError("invalid option history volume")
         volumes[options] = "rw"
+    managed = mode in ("managed", "mixed")
+    enabled = managed or settings.get("FERTILE_ENABLE_ACCOUNTS") == "1"
     accounts = row.get("accounts_volume")
-    if accounts and settings.get("FERTILE_ENABLE_ACCOUNTS") == "1":
+    if accounts and enabled:
         if row["name"] != "finance-api" or accounts != "${data}/private-accounts":
             raise ValueError("invalid accounts volume")
         volumes[accounts] = "ro"
@@ -260,13 +351,23 @@ def service_volumes(row, settings, *, release=None):
         if release is not None and (release / PLAN_VIEWS_MODULE).is_file():
             volumes[views] = "ro"
     ledger = row.get("subaccounts_volume")
-    if ledger and settings.get("FERTILE_ENABLE_ACCOUNTS") == "1":
+    if ledger and enabled:
         if (
             row["name"] not in {"finance-api", "host-setup"}
             or ledger != "${data}/private-subaccounts"
         ):
             raise ValueError("invalid subaccounts volume")
         volumes[ledger] = "rw"
+    if managed:
+        if row["name"] == "host-setup":
+            # The host publishes channels.json. Only finance-accounts owns ledger.sqlite3.
+            volumes.update(row["managed_account_volumes"])
+        for path in list(volumes):
+            if row["name"] == "finance-accounts" or path in (
+                "${data}/private-subaccounts",
+                "${data}/private-accounts",
+            ):
+                volumes[path.replace("${data}", "${account_data}")] = volumes.pop(path)
     return volumes
 
 

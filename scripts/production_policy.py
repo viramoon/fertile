@@ -63,15 +63,17 @@ RESEARCH_SNAPSHOT_DEFAULTS = dict(
     macro_cross_device=False,
     macro_hosted_colab=False,
 )
-DATA_FOLDERS = ("data_only_in", "data_only_out")
-DATA_ONLY = dict(
-    data_only_enabled=False,
-    data_only_in="",
-    data_only_out="",
-    data_only_new_history=False,
-    data_only_feedback=False,
+DATA_FOLDERS = ("market_requests_in", "market_requests_out")
+MARKET_REQUESTS = dict(
+    market_requests_enabled=False,
+    market_requests_in="",
+    market_requests_out="",
+    market_requests_new_history=False,
+    market_requests_feedback=False,
+    market_requests_priority=1,
+    market_requests_ttl_days=1,
 )
-OPTIONAL = dict(RESEARCH_SNAPSHOT_DEFAULTS, **references.DEFAULTS, **DATA_ONLY)
+OPTIONAL = dict(RESEARCH_SNAPSHOT_DEFAULTS, **references.DEFAULTS, **MARKET_REQUESTS)
 DEFAULT = dict(LEGACY_DEFAULT, **OPTIONAL, **RESEARCH)
 CHANNELS = {
     "ib": {"ib-bars": "bars.1m", "ib-index": "ingest.rows"},
@@ -165,11 +167,15 @@ def check_research_folders(cfg):
 
 
 def data_exchange(cfg):
-    return bool(cfg.get("data_only_enabled") or cfg.get("data_only_feedback"))
+    return bool(cfg.get("market_requests_enabled") or cfg.get("market_requests_feedback"))
 
 
 def check_data_exchange(cfg):
-    if any(cfg[k] for k in DATA_ONLY):
+    check(
+        0 <= cfg["market_requests_priority"] <= 9 and 1 <= cfg["market_requests_ttl_days"] <= 7,
+        "market_defaults",
+    )
+    if data_exchange(cfg) or any(cfg[k] for k in DATA_FOLDERS):
         check(all(FOLDER.fullmatch(cfg[k]) for k in DATA_FOLDERS), "drive_folder")
         reserved = {
             cfg[k]
@@ -177,18 +183,41 @@ def check_data_exchange(cfg):
         }
         check(len({cfg[k] for k in DATA_FOLDERS} - reserved) == 2, "drive_folder")
     if data_exchange(cfg):
-        check(cfg["key"] and cfg["research_snapshot"], "data_only_grant")
-    check(not cfg["data_only_new_history"] or cfg["data_only_enabled"], "data_only_grant")
-    if cfg["data_only_enabled"]:
-        check(
+        check(cfg["key"] and cfg["research_snapshot"], "market_requests_grant")
+    check(
+        not cfg["market_requests_new_history"] or cfg["market_requests_enabled"],
+        "market_requests_grant",
+    )
+    if cfg["market_requests_enabled"]:
+        check(any(market_permissions(cfg).values()), "market_requests_market")
+
+
+def option_history_scope(tier):
+    """Use the same subscription bounds for the collector and research requests."""
+    return dict(
+        history_start=START[tier],
+        trade_quotes=tier != "value",
+        daily_greeks=tier != "value",
+        minutes=tier == "pro",
+    )
+
+
+def market_permissions(cfg):
+    """A source needs its own archive, development grant and historical coverage."""
+    return {
+        "databento": bool(
             cfg["databento"]
             and cfg["eq_cross_device"]
             and cfg["eq_archive"]
             and cfg["eq_start"]
             and cfg["eq_unmetered"]
-            and (cfg["eq_summary"] or cfg["eq_daily"]),
-            "data_only_market",
-        )
+            and (cfg["eq_summary"] or cfg["eq_daily"] or cfg["eq_mini"])
+        ),
+        "ibkr": bool(cfg["ib"] and cfg["ib_cross_device"] and cfg["archive_ib"]),
+        "thetadata": bool(
+            cfg["theta"] != "off" and cfg["theta_cross_device"] and cfg["archive_theta"]
+        ),
+    }
 
 
 def _rclone_section_folders(raw: bytes) -> dict[str, bytes]:
@@ -232,7 +261,13 @@ def _other_configured_folders(config, *, skip_research_dev_consumer: bool = Fals
 def upgrade(cfg):
     """Only the complete pre-research shape receives defaults. Never repair partial grants."""
     check(type(cfg) is dict, "production")
+    # Upgrade persisted folder bindings in memory. There is no second scheduler.
     cfg = {**market.DEFAULTS, **cfg}
+    for name in MARKET_REQUESTS:
+        previous = name.replace("market_requests_", "data_only_")
+        if previous in cfg:
+            check(name not in cfg, "production")
+            cfg[name] = cfg.pop(previous)
     return cfg if cfg.keys() & RESEARCH.keys() else {**cfg, **RESEARCH}
 
 
@@ -341,8 +376,9 @@ def current(config, *, collection_only=False) -> dict:
     cfg = decode(read(config.production))
     check(type(cfg) is dict, "production")
     if collection_only:
+        cfg = upgrade(cfg)
         cfg.update(RESEARCH)
-        cfg.update(DATA_ONLY)
+        cfg.update(MARKET_REQUESTS)
     cfg = _with_optional_defaults(cfg, allow_internal=True)
     validate(cfg)
     return cfg
@@ -362,7 +398,8 @@ def summary(config) -> dict:
         drive_colab_enabled=cfg["drive_colab_enabled"],
         remote=bool(cfg["key"]),
         external=bool(cfg["cache"]),
-        data_only_folders=all(cfg[k] for k in DATA_FOLDERS),
+        market_request_sources=market_permissions(cfg),
+        market_requests_folders=all(cfg[k] for k in DATA_FOLDERS),
         research_folders=bool(cfg["research_dev"] and cfg["research_holdout"]),
     )
 
@@ -370,6 +407,9 @@ def summary(config) -> dict:
 def prepare(config, raw_values, *, uploaded=None):
     old = current(config)
     values = _with_optional_defaults(raw_values, allow_internal=False)
+    # Closing the legacy UI must not lose the bindings needed to release a running job.
+    if not (raw_values.keys() & RESEARCH.keys()):
+        values.update({key: old[key] for key in RESEARCH})
     for key in market.DEFAULTS:
         if key not in raw_values:
             values[key] = old[key]
@@ -536,7 +576,7 @@ def materialize(config, raw_cfg, *, with_research=True):
     """Only the local owner writes these inputs, after stopping previous writers."""
     cfg = _with_optional_defaults(raw_cfg, allow_internal=True)
     if not with_research:
-        # data_only runs under the snapshot writer, independently of the Colab controller.
+        # market_requests runs under the snapshot writer, independently of the Colab controller.
         cfg.update(RESEARCH)
     validate(cfg)
     cache = cache_directory(config, cfg)
@@ -632,10 +672,7 @@ def materialize(config, raw_cfg, *, with_research=True):
             all_details=True,
             ohlc="all",
             intraday_ohlc=focus,
-            history_start=START[tier],
-            trade_quotes=tier != "value",
-            daily_greeks=tier != "value",
-            minutes=tier == "pro",
+            **option_history_scope(tier),
         )
         if cfg["archive_theta"]:
             settings["archive_config"] = str(history)
@@ -655,9 +692,16 @@ def materialize(config, raw_cfg, *, with_research=True):
                 expires_at_ns=str(4_102_444_800 * 10**9),
             )
 
-        if cfg["ib"] and cfg["ib_cross_device"] and not cfg["references_only"]:
+        if (
+            cfg["ib"]
+            and cfg["ib_cross_device"]
+            and (
+                not cfg["references_only"] or (cfg["market_requests_enabled"] and cfg["archive_ib"])
+            )
+        ):
             sources["ibkr"] = dict(
                 license_id=cfg["ib_license"],
+                references_only=cfg["references_only"],
                 cross_device=cfg["ib_cross_device"],
                 hosted_colab=cfg["ib_hosted_colab"],
                 display_allowed=True,
@@ -697,12 +741,14 @@ def materialize(config, raw_cfg, *, with_research=True):
                     sources=sources,
                     **(
                         {
-                            "data_only": dict(
-                                enabled=cfg["data_only_enabled"],
-                                feedback=cfg["data_only_feedback"],
-                                new_history=cfg["data_only_new_history"],
-                                inbox=cfg["data_only_in"],
-                                outbox=cfg["data_only_out"],
+                            "market_requests": dict(
+                                enabled=cfg["market_requests_enabled"],
+                                feedback=cfg["market_requests_feedback"],
+                                new_history=cfg["market_requests_new_history"],
+                                default_priority=cfg["market_requests_priority"],
+                                default_ttl_days=cfg["market_requests_ttl_days"],
+                                inbox=cfg["market_requests_in"],
+                                outbox=cfg["market_requests_out"],
                             )
                         }
                         if data_exchange(cfg)

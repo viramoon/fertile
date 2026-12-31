@@ -411,11 +411,11 @@ class Production(unittest.TestCase):
             research_snapshot=True,
             research_dev="synthetic-dev",
             research_holdout="synthetic-holdout",
-            data_only_enabled=True,
-            data_only_new_history=True,
-            data_only_feedback=True,
-            data_only_in="synthetic-market-in",
-            data_only_out="synthetic-market-out",
+            market_requests_enabled=True,
+            market_requests_new_history=True,
+            market_requests_feedback=True,
+            market_requests_in="synthetic-market-in",
+            market_requests_out="synthetic-market-out",
             databento=True,
             eq_archive=True,
             eq_unmetered=True,
@@ -425,6 +425,46 @@ class Production(unittest.TestCase):
             eq_definitions="EXAMPLE,XNYS,etf,2024-01-01,,1710000000000000000,d1",
         )
 
+    def test_each_provider_can_receive_market_requests_without_compute(self):
+        setup = self.setup_exchange()
+        for provider in ("thetadata", "ibkr", "databento"):
+            with self.subTest(provider=provider):
+                settings = dict(setup, databento=provider == "databento",
+                                eq_cross_device=provider == "databento",
+                                ib_cross_device=provider == "ibkr",
+                                theta_cross_device=provider == "thetadata",
+                                eq_summary=False, eq_mini=True,
+                                market_requests_priority=8, market_requests_ttl_days=7)
+                view = self.update(**settings)["production"]
+                self.assertEqual([k for k,v in view["market_request_sources"].items() if v],
+                                 [provider])
+                cfg = policy.current(self.cfg)
+                private = policy.materialize(self.cfg, cfg)
+                spec = json.loads(read(private / "research-snapshot.json"))
+                self.assertEqual(set(spec["sources"]), {provider})
+                self.assertEqual(spec["market_requests"]["default_priority"], 8)
+                self.assertEqual(spec["market_requests"]["default_ttl_days"], 7)
+                self.assertFalse(cfg["drive_colab_enabled"])
+        for invalid in (dict(market_requests_priority=True), dict(market_requests_priority=10),
+                        dict(market_requests_ttl_days=0), dict(market_requests_ttl_days=8)):
+            with self.assertRaises(Refused):
+                self.update(**invalid)
+
+    def test_previous_exchange_folders_upgrade_once_without_a_second_grant(self):
+        self.update(**self.setup_exchange())
+        values = json.loads(read(self.cfg.production))
+        legacy = {k.replace("market_requests_", "data_only_"): v for k, v in values.items()
+                  if k not in ("market_requests_priority", "market_requests_ttl_days")}
+        write(self.cfg.production, policy.encode(legacy))
+        cfg = policy.current(self.cfg)
+        self.assertEqual(cfg["market_requests_in"], values["market_requests_in"])
+        self.assertFalse(policy.current(self.cfg, collection_only=True)["market_requests_enabled"])
+        self.assertFalse(any(k.startswith("data_only_") for k in cfg))
+        self.assertEqual(cfg["market_requests_priority"], 1)
+        self.assertEqual(cfg["market_requests_ttl_days"], 1)
+        with self.assertRaises(Refused):
+            policy.validate(dict(legacy, market_requests_enabled=False))
+
     def test_pure_data_grants_isolated_from_compute_history_and_execution(self):
         setup = self.setup_exchange()
         before = read(self.cfg.production)
@@ -432,13 +472,13 @@ class Production(unittest.TestCase):
             dict(research_snapshot=False),
             dict(eq_cross_device=False),
             dict(eq_unmetered=False),
-            dict(data_only_in=setup["research_dev"]),
-            dict(data_only_out=setup["research_holdout"]),
-            dict(data_only_out=setup["data_only_in"]),
-            dict(data_only_in="history-only"),
-            dict(data_only_out="second-folder"),
-            dict(data_only_out="test-folder-only"),
-            dict(data_only_enabled=False),
+            dict(market_requests_in=setup["research_dev"]),
+            dict(market_requests_out=setup["research_holdout"]),
+            dict(market_requests_out=setup["market_requests_in"]),
+            dict(market_requests_in="history-only"),
+            dict(market_requests_out="second-folder"),
+            dict(market_requests_out="test-folder-only"),
+            dict(market_requests_enabled=False),
         ):
             with self.subTest(fields=bad), self.assertRaises(Refused):
                 self.update(**{**setup, **bad})
@@ -447,16 +487,18 @@ class Production(unittest.TestCase):
         cfg = policy.current(self.cfg)
         self.assertFalse(cfg["drive_colab_enabled"])
         summary = self.owner.summary()
-        self.assertTrue(summary["data_only_folders"])
+        self.assertTrue(summary["market_requests_folders"])
         self.assertNotIn("synthetic-market", json.dumps(summary))
         private = policy.materialize(self.cfg, cfg, with_research=False)
         spec = json.loads(read(private / "research-snapshot.json"))
         self.assertEqual(
-            spec["data_only"],
+            spec["market_requests"],
             dict(
                 enabled=True,
                 new_history=True,
                 feedback=True,
+                default_priority=1,
+                default_ttl_days=1,
                 inbox="synthetic-market-in",
                 outbox="synthetic-market-out",
             ),
@@ -468,13 +510,13 @@ class Production(unittest.TestCase):
         self.assertNotIn(b"synthetic-market", read(private / "history.conf"))
         self.assertFalse((private / "research.conf").exists())
         self.update(
-            data_only_enabled=False,
-            data_only_new_history=False,
-            data_only_feedback=False,
+            market_requests_enabled=False,
+            market_requests_new_history=False,
+            market_requests_feedback=False,
         )
         private = policy.materialize(self.cfg, policy.current(self.cfg))
         self.assertNotIn(
-            "data_only", json.loads(read(private / "research-snapshot.json"))
+            "market_requests", json.loads(read(private / "research-snapshot.json"))
         )
         self.assertNotIn(b"[market-", read(private / "research-snapshot.conf"))
 
@@ -492,9 +534,9 @@ class Production(unittest.TestCase):
         restored = values["production"]
         for key in policy.DATA_FOLDERS:
             self.assertEqual(restored[key], setup[key])
-        for key in ("data_only_enabled", "data_only_new_history", "data_only_feedback"):
+        for key in ("market_requests_enabled", "market_requests_new_history", "market_requests_feedback"):
             self.assertFalse(restored[key])
-        self.assertTrue(policy.current(self.cfg)["data_only_enabled"])
+        self.assertTrue(policy.current(self.cfg)["market_requests_enabled"])
         policy.validate(restored)
 
     def test_feedback_alone_does_not_request_market_data_or_compute(self):
@@ -503,14 +545,14 @@ class Production(unittest.TestCase):
             research_snapshot=True,
             research_dev="synthetic-dev",
             research_holdout="synthetic-holdout",
-            data_only_feedback=True,
-            data_only_in="synthetic-market-in",
-            data_only_out="synthetic-market-out",
+            market_requests_feedback=True,
+            market_requests_in="synthetic-market-in",
+            market_requests_out="synthetic-market-out",
         )
         cfg = policy.current(self.cfg)
         self.assertFalse(cfg["databento"] or cfg["drive_colab_enabled"])
         private = policy.materialize(self.cfg, cfg)
-        flags = json.loads(read(private / "research-snapshot.json"))["data_only"]
+        flags = json.loads(read(private / "research-snapshot.json"))["market_requests"]
         self.assertTrue(flags["feedback"])
         self.assertFalse(flags["enabled"] or flags["new_history"])
         self.assertFalse((private / "research.conf").exists())
@@ -539,7 +581,7 @@ class Production(unittest.TestCase):
     def test_exchange_summary_rejects_old_or_unscreened_data_and_can_run_without_sdk(
         self,
     ):
-        import production_data_only as market
+        import production_market_requests as market
 
         run = private_dir(self.root / "run/production")
         with patch.object(market, "process", side_effect=ImportError("missing")):
@@ -550,12 +592,12 @@ class Production(unittest.TestCase):
             dict(stats, raw="hidden"),
             dict(stats, blocked=-1),
         ):
-            write(run / "data-only-status.json", policy.encode(row))
+            write(run / "market-requests-status.json", policy.encode(row))
             self.assertEqual(market.summary(run), dict(state="waiting"))
         with patch.object(market, "process", side_effect=OSError("hidden")):
             market.tick(self.root, {}, None, 0, None)
         self.assertEqual(market.summary(run)["state"], "unavailable")
-        self.assertNotIn(b"hidden", read(run / "data-only-status.json"))
+        self.assertNotIn(b"hidden", read(run / "market-requests-status.json"))
 
     def test_drive_colab_and_snapshot_grants_keep_separate_folders_and_profiles(self):
         self.remote()
@@ -1072,6 +1114,8 @@ class Production(unittest.TestCase):
         module.write_text("""
 import json, os
 from pathlib import Path
+class Controller:
+    def drain(self): pass
 def main(argv):
     assert set(os.environ) == {"HOME", "PATH", "LANG"}
     assert Path.cwd() == Path.home() and Path.home().name == "home"
@@ -1438,6 +1482,125 @@ def main(argv):
         self.assertEqual(errors, set())
         self.assertEqual(data["coverage"][0]["archived"], 2)
 
+    def test_databento_controller_uses_the_same_status_for_both_pages(self):
+        self.update(**self.setup_exchange())
+        with sqlite3.connect(self.owner.ledger / "databento-v1.sqlite") as db:
+            db.executescript("""
+                CREATE TABLE definitions(symbol,since,until_day,available);
+                CREATE TABLE received(feed,day,symbol,actual,expected,archive);
+            """)
+            db.execute("INSERT INTO definitions VALUES (?,?,?,?)",
+                       ("SYN", "2024-01-01", "9999-12-31", 1))
+        child = Mock()
+        child.poll.return_value = None
+        with (
+            patch("production_service.subprocess.Popen", return_value=child),
+            patch("production_service.signal_group"),
+            patch("production_service.listening", return_value=False),
+            patch("production_service.market.schedule", return_value="running"),
+            patch.object(self.owner.backfill, "sample"),
+        ):
+            try:
+                self.owner.tick()
+                primary = json.loads(read(self.owner.run / "status.json"))
+                host = self.owner.summary()
+                self.assertIn(
+                    {"component": "databento", "state": host["source_states"]["databento"]},
+                    primary["services"],
+                )
+                self.assertTrue(primary["symbols_known"])
+                self.assertEqual(primary["symbols"], 1)
+                detail = host["databento_status"]
+                self.assertEqual(detail["symbols"], 1)
+                self.assertIn(detail["coverage"], primary["coverage"])
+                self.assertEqual(detail["coverage"]["completed"], 0)
+            finally:
+                self.owner.close()
+
+    def test_databento_only_roster_coverage_and_unknown(self):
+        import production_market as market
+
+        cfg = dict(
+            databento=True,
+            databento_license="synthetic",
+            eq_start="2025-01-01",
+            eq_daily=False,
+            eq_summary=False,
+            eq_mini=True,
+        )
+        ledger = self.owner.ledger
+
+        def snapshot():
+            return observe(ledger, self.root / "cache", 16, cfg=cfg)
+
+        empty, errors = snapshot()
+        self.assertFalse(errors)
+        self.assertFalse(empty["symbols_known"])
+        path = ledger / "databento-v1.sqlite"
+        feed = market.feed_id(cfg, "mini")
+        with sqlite3.connect(path) as db:
+            db.executescript("""
+                CREATE TABLE definitions(symbol,since,until_day,available);
+                CREATE TABLE received(feed,day,symbol,actual,expected,archive);
+                CREATE TABLE archive_review(feed,day,symbol);
+            """)
+            db.executemany(
+                "INSERT INTO definitions VALUES (?,?,?,?)",
+                [("OLD", "2021-01-01", "9999-12-31", 1),
+                 ("OLD", "2021-01-01", "2022-01-01", 2),
+                 ("FUTURE", "2021-01-01", "9999-12-31", 9_000_000_000_000_000_000)],
+            )
+        known, errors = snapshot()
+        self.assertFalse(errors)
+        self.assertTrue(known["symbols_known"])
+        self.assertEqual(known["symbols"], 0)
+        with sqlite3.connect(path) as db:
+            db.execute("INSERT INTO definitions VALUES (?,?,?,?)",
+                       ("PRIVATE", "2025-01-01", "9999-12-31", 1))
+            db.executemany(
+                "INSERT INTO received VALUES (?,?, 'PRIVATE',?,?,?)",
+                [
+                    (feed, "2025-01-02", 390, 390, "private-marker"),
+                    (feed, "2025-01-03", 173, 390, None),
+                    (feed, "2025-01-06", 390, 390, None),
+                    ("retired", "2025-01-07", 390, 390, "retired"),
+                ],
+            )
+            db.execute("INSERT INTO archive_review VALUES (?,'2025-01-06','PRIVATE')", (feed,))
+        status, errors = snapshot()
+        self.assertFalse(errors)
+        self.assertEqual(status["symbols"], 1)
+        self.assertNotIn("private", json.dumps(status).lower())
+        self.assertEqual(
+            status["coverage"],
+            [
+                dict(
+                    product="databento",
+                    first_day="2025-01-02",
+                    last_day="2025-01-06",
+                    completed=1,
+                    pending=1,
+                    gaps=1,
+                    blocked=1,
+                    archived=1,
+                )
+            ],
+        )
+        self.owner.detail = status
+        self.owner.source_states = {"databento": "running"}
+        with patch.object(policy, "summary", return_value={**policy.DEFAULT, **cfg}):
+            host = self.owner.summary()
+            self.assertEqual(
+                host["databento_status"], dict(symbols=1, coverage=status["coverage"][0])
+            )
+            self.assertEqual(host["source_states"]["databento"], "running")
+        with sqlite3.connect(path) as db:
+            db.execute("DROP TABLE received")
+        invalid, errors = snapshot()
+        self.assertEqual(errors, {"databento"})
+        self.assertFalse(invalid["symbols_known"])
+        self.assertEqual(invalid["coverage"], [])
+
     def test_gaps_storage_and_symbols_do_not_include_an_account_or_raw_records(self):
         with sqlite3.connect(self.owner.ledger / "minutes-v1.sqlite") as db:
             db.executescript("""
@@ -1477,6 +1640,47 @@ def main(argv):
         self.assertNotIn("private-digest", json.dumps(detail))
         (self.owner.ledger / "options-v1.sqlite").symlink_to(self.cfg.directory / "web.env")
         self.assertIn("options", observe(self.owner.ledger, cache, 32)[1])
+
+    def test_unified_manual_sampler_uses_the_standalone_writer_directory(self):
+        self.app.strategy.data = self.root / "isolated-market"
+        self.app.strategy.settings["FERTILE_ENABLE_MARKET_RADAR"] = "1"
+        ledger = self.app.strategy.data / "market-radar"
+        self.owner.unified = True
+        with (
+            patch.object(health, "option_pressure", return_value=(True, False)) as pressure,
+            patch.object(self.owner.backfill, "sample") as sample,
+        ):
+            self.owner.manual_sample()
+            pressure.assert_called_once_with(ledger)
+            sample.assert_called_once_with(
+                ledger, self.root / "cache", ibkr=True, theta=True, databento=True, realtime=True
+            )
+
+    def test_full_roster_survives_encrypted_backup_and_restore(self):
+        from host_drive import LIMIT, snapshot_payload
+
+        self.remote()
+        roster = "\n".join(
+            f"ABCD{i:04d},XNYS,stock,2025-01-01,,1735690000000000000,d1" for i in range(580)
+        )
+        self.update(eq_definitions=roster)
+        drive = self.app.drive
+        objects = {}
+
+        def transport(operation, target, *args, body=b""):
+            if operation == "rcat":
+                objects[target] = body
+            return objects[target]
+
+        password = "synthetic passphrase"
+        with patch.object(drive, "run", side_effect=transport):
+            name = drive.backup(password)
+            self.assertGreater(len(objects["setup:" + name]), 32768)
+            with patch.object(drive, "listing", return_value=[name]):
+                payload, _ = drive.preview(name, password)
+            self.assertEqual(payload["production"]["eq_definitions"], roster)
+        with self.assertRaisesRegex(Refused, "snapshot_size"):
+            snapshot_payload({"large": "界" * (LIMIT // 3)})
 
     def test_legacy_manual_options_use_v1_without_starting_collectors(self):
         strategy = self.app.strategy

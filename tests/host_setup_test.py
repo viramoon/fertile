@@ -94,8 +94,7 @@ class Setup(unittest.TestCase):
             with self.assertRaisesRegex(Refused, "ib_retired"):
                 self.invoke("start", auto=True)
             strategy.auto.write_text("prior-binding")
-            with patch.object(strategy, "stamp", return_value="prior-binding"):
-                strategy.resume()
+            strategy.resume()
             self.assertEqual(strategy.failure, "resume")
             self.assertFalse(strategy.children)
             spawn.assert_not_called()
@@ -477,6 +476,8 @@ class Setup(unittest.TestCase):
                 thread.join(timeout=3)
 
     def setup_channel(self, value, *, dedicated=False):
+        sys.path.insert(0, str(REPO / "tests"))
+        from legacy_binding import select
         if not dedicated:
             self.runtime.write_text(
                 "FERTILE_MARKET_SOURCE=ib\nFERTILE_ENABLE_STRATEGY_SYNC=0\n"
@@ -507,68 +508,20 @@ if path.name=='finance-strategies':
     arg('--output').write_bytes(arg('--input').read_bytes())
     arg('--output').chmod(0o600)
     sys.exit(0)
-if path.name=='finance-paper-feed':
-    arg('--replay').touch()
-elif path.name=='finance-decision':
-    db=Path(os.environ['FERTILE_DATA_ROOT'])/'finance-state/decisions/decisions.sqlite3'
-    db.parent.mkdir(parents=True,exist_ok=True)
-    with sqlite3.connect(db) as conn:
-        conn.execute('CREATE TABLE IF NOT EXISTS trial_heartbeat(id,state,plan_sha256,following,at_ns)')
-        conn.execute('DELETE FROM trial_heartbeat')
-        conn.execute("INSERT INTO trial_heartbeat VALUES(1,'following',?,1,?)",
-                     (hashlib.sha256(arg('--plan').read_bytes()).hexdigest(),time.time_ns()))
-    conn.close()
-elif path.name=='finance-collector':
-    assert os.environ['IB_GATEWAY_ADDRESS']=='127.0.0.1:4001'
-    assert os.environ['FINANCE_COLLECTOR_BIND']=='127.0.0.1:8083'
-    assert 'TEST.ARCA' in Path(os.environ['FINANCE_COLLECTOR_CONFIG']).read_text()
-    status=Path(os.environ['FERTILE_DATA_ROOT'])/'finance-state/collector/status.json'
-    status.parent.mkdir(parents=True,exist_ok=True)
-    status.write_text(json.dumps({'source':'ib-realtime'}))
+mode=os.environ["IB_ACCOUNT_MODE"]
+assert "--reconcile-only" in options and "--follow" not in options
+if mode=="live":
+    assert path.name=="finance-execute-live"
+    assert os.environ["IB_LIVE_GATEWAY_ADDRESS"]=="127.0.0.1:4004"
 else:
-    mode=os.environ['IB_ACCOUNT_MODE']
-    if mode=='live':
-        assert path.name=='finance-execute-live'
-        assert os.environ['IB_LIVE_GATEWAY_ADDRESS']=='127.0.0.1:4004'
-        assert 'IB_PAPER_GATEWAY_ADDRESS' not in os.environ
-    else:
-        assert mode=='paper' and path.name=='finance-execute'
-        assert os.environ['IB_PAPER_GATEWAY_ADDRESS']=='127.0.0.1:4003'
-        assert 'IB_LIVE_GATEWAY_ADDRESS' not in os.environ
-    if '--follow' not in options:
-        assert {'--check','--probe','--reconcile-only'}.intersection(options)
-        sys.exit(0)
-    if mode=='live':
-        record=json.loads(sys.stdin.readline())
-        assert record['action']=='authorize_live_orders'
-        assert record['account']==os.environ['IB_ALLOWED_ACCOUNT']
-        for name,opt in (('plan','--minute-plan'), ('policy','--policy')):
-            assert record[name+'_sha256']==hashlib.sha256(arg(opt).read_bytes()).hexdigest()
-        (session/'armed').write_text(mode)
-        assert sys.stdin.read()==''
-        (session/'revoked').touch()
-        sys.exit(0)
-    (session/'armed').write_text(mode)
-time.sleep(120)
+    assert mode=="paper" and path.name=="finance-execute"
+    assert os.environ["IB_PAPER_GATEWAY_ADDRESS"]=="127.0.0.1:4003"
+(session/"reconciled").write_text(mode)
 """
-        for name in (
-            "finance-strategies",
-            "finance-paper-feed",
-            "finance-decision",
-            "finance-execute",
-            "finance-execute-live",
-        ):
+        for name in ("finance-strategies", "finance-execute", "finance-execute-live"):
             path = s.bin / name
             path.write_text(worker)
             path.chmod(0o700)
-        if dedicated:
-            path = self.release / "bin/finance-collector"
-            path.parent.mkdir()
-            path.write_text(worker)
-            path.chmod(0o700)
-            template = self.release / "finance/config/collector/ib-cloudbox.yaml"
-            template.parent.mkdir(parents=True)
-            template.write_text("bind: 127.0.0.1:8082\nsource: ib\ninstruments: []\n")
         python = self.release / "runtime/venv/bin/python"
         python.parent.mkdir(parents=True)
         python.symlink_to(sys.executable)
@@ -581,7 +534,8 @@ time.sleep(120)
             dict(kind="PaperBinding", instruments={"target": "TEST.ARCA"})
         )
         args = dict(binding=binding, grant="{}", asset="etf", policy="")
-        summary = self.invoke("select", **args)["status"]["summary"]
+        select(s, args)
+        summary = s.summary()
         self.assertIsNone(summary["limits"])
         policy = dict(
             plan_sha256=summary["plan"],
@@ -594,112 +548,48 @@ time.sleep(120)
             max_signal_age_seconds=90,
         )
         with self.assertRaisesRegex(Refused, "policy"):
-            self.invoke(
-                "select",
-                **dict(args, policy=json.dumps(dict(policy, plan_sha256="0" * 64))),
-            )
-        self.invoke("select", **dict(args, policy=json.dumps(policy)))
+            select(s, dict(args, policy=json.dumps(dict(policy, plan_sha256="0" * 64))))
+        select(s, dict(args, policy=json.dumps(policy)))
         self.assertEqual(
             self.app.status()["summary"]["limits"]["max_session_buy_usd"], "14.0001"
         )
-        self.invoke("start", auto=True)
-        # Starting signals is asynchronous. Wait for the real heartbeat that
-        # the operator must also see before requesting an execution probe.
-        deadline = time.monotonic() + 10
-        while not self.app.status()["following"]:
-            self.assertLess(time.monotonic(), deadline, "missing decision heartbeat")
-            time.sleep(0.05)
-        self.assertEqual(self.app.status()["orders"], False)
         self.auth = dict(
             mode=value["mode"], account=value["account"], confirm=value["mode"].upper()
         )
         return s
 
-    def test_live_approval_is_session_bound_and_does_not_survive_restart(self):
+    def test_legacy_live_cannot_arm_or_resume_but_can_reconcile(self):
         s = self.setup_channel(LIVE, dedicated=True)
-        self.assertIn("collector", s.children)
-        with self.assertRaisesRegex(Refused, "probe"):
-            self.invoke("orders", key=self.key, **self.auth)
-        with self.assertRaisesRegex(Refused, "account"):
-            self.invoke("probe", **dict(self.auth, mode="paper"))
-        self.invoke("probe", **self.auth)
-        other = self.app.authenticate("login", self.key)
-        with self.assertRaisesRegex(Refused, "probe"):
-            self.app.dispatch(
-                "orders",
-                dict(self.auth, key=self.key),
-                self.app.config.revision(),
-                other,
-            )
-        with self.assertRaisesRegex(Refused, "auth"):
-            self.invoke("orders", key="invalid", **self.auth)
-        self.invoke("orders", key=self.key, **self.auth)
-        self.assertEqual((s.session / "armed").read_text(), "live")
-        with self.assertRaisesRegex(Refused, "busy"):
-            self.invoke("ibkr", value=PAPER)
-        s.stop(shutdown=True)
-        self.assertTrue((s.session / "revoked").exists())
-        self.assertTrue(s.auto.exists())
-        self.console()
-        self.app.strategy.resume()
-        self.assertEqual(
-            set(self.app.strategy.children), {"signals", "feed", "collector"}
-        )
-        self.assertFalse(self.app.status()["probed"])
-        self.invoke("stop")
+        self.check_retired(s)
         self.invoke("strategy-source", enabled=False)
-        self.assertEqual(self.app.strategy.source, "replay")
-        self.assertFalse(s.auto.exists())
+        self.assertEqual(s.source, "replay")
 
-    def test_paper_session_timeout_and_worker_exit(self):
-        s = self.setup_channel(PAPER)
-        self.invoke("probe", **self.auth)
-        s.permit = time.monotonic() - 1
-        with self.assertRaisesRegex(Refused, "probe"):
-            self.invoke("orders", key=self.key, **self.auth)
-        self.invoke("probe", **self.auth)
-        self.invoke("orders", key=self.key, **self.auth)
-        self.assertEqual((s.session / "armed").read_text(), "paper")
-        self.invoke("stop-orders")
-        self.assertEqual(set(s.children), {"signals", "feed"})
+    def test_legacy_paper_cannot_arm_or_resume_but_can_reconcile(self):
+        self.check_retired(self.setup_channel(PAPER))
+
+    def check_retired(self, s):
+        with patch("host_strategy.subprocess.Popen") as spawn:
+            for action in ("probe", "orders", "select", "start"):
+                with self.assertRaisesRegex(Refused, "ib_retired"):
+                    self.invoke(action, key=self.key, **self.auth)
+            write(s.auto, b"previously-authorized")
+            s.resume()
+            spawn.assert_not_called()
+            self.assertFalse(s.children)
+            self.assertFalse(s.auto.exists())
+        with self.assertRaisesRegex(Refused, "confirm"):
+            self.invoke("reconcile", **self.auth)
         self.invoke("reconcile", **dict(self.auth, confirm="RECONCILE"))
-        s.children["feed"].terminate()
-        s.children["feed"].wait(timeout=5)
-        self.app.monitor()
-        self.assertFalse(s.children)
-        self.assertFalse(s.auto.exists())
-
-    def test_replacement_key_revokes_live_pipe_and_signal_restart(self):
-        s = self.setup_channel(LIVE)
-        self.invoke("probe", **self.auth)
-        self.invoke("orders", key=self.key, **self.auth)
-        initialize(self.private, "rotate", Terminal())
-        self.app.monitor()
-        self.assertFalse(s.children)
-        self.assertFalse(s.auto.exists())
-        self.assertTrue((s.session / "revoked").exists())
-
-    def test_host_stops_the_live_channel_at_its_deadline(self):
-        s = self.setup_channel(LIVE)
-        self.invoke("probe", **self.auth)
-        self.invoke("orders", key=self.key, **self.auth)
-        self.assertGreater(self.app.status()["liveMinutes"], 470)
-        s.live_deadline = time.monotonic() - 1
-        self.app.monitor()
-        self.assertFalse(self.app.status()["orders"])
-        self.assertTrue(self.app.status()["signals"])
-        self.assertIsNone(self.app.status()["liveMinutes"])
-        self.assertTrue((s.session / "revoked").exists())
+        self.assertEqual((s.session / "reconciled").read_text(), self.auth["mode"])
 
     def test_invalid_order_confirmations_share_budget_and_do_not_disable_stopping(self):
         s = self.setup_channel(LIVE)
-        self.invoke("probe", **self.auth)
         with patch("builtins.print") as audit:
             for _ in range(8):
                 with self.assertRaisesRegex(Refused, "auth"):
-                    self.invoke("orders", key=API_KEY, **self.auth)
+                    self.invoke("arm-channel-orders", channel="live", key=API_KEY, **self.auth)
             with self.assertRaisesRegex(Refused, "rate"):
-                self.invoke("orders", key=self.key, **self.auth)
+                self.invoke("arm-channel-orders", channel="live", key=self.key, **self.auth)
             with self.assertRaisesRegex(Refused, "rate"):
                 self.app.authenticate("login", self.key)
             self.app.closing = True
@@ -970,7 +860,7 @@ time.sleep(120)
         self.invoke("ibkr", value=LIVE)
         self.assertFalse(self.app.status()["selected"])
         self.assertIsNone(self.app.status()["summary"])
-        with self.assertRaisesRegex(Refused, "rebind"):
+        with self.assertRaisesRegex(Refused, "ib_retired"):
             self.invoke("start", auto=True)
         self.assertFalse(s.children)
         self.assertFalse(s.auto.exists())
@@ -978,7 +868,7 @@ time.sleep(120)
     def test_replay_cannot_execute_or_restore_an_authorization(self):
         self.console()
         self.invoke("ibkr", value=LIVE)
-        with self.assertRaisesRegex(Refused, "ib_source"):
+        with self.assertRaisesRegex(Refused, "ib_retired"):
             self.invoke("start", auto=True)
         with self.assertRaises(Refused):
             self.invoke(

@@ -35,6 +35,7 @@ STORAGE_KEYS = {
     "FERTILE_ENABLE_MARKET_RADAR",
     "FERTILE_ENABLE_OPTION_HISTORY",
     "FERTILE_ENABLE_ACCOUNTS",
+    "FERTILE_MANAGED_ACCOUNTS",
 }
 MOUNTINFO = Path("/proc/self/mountinfo")
 
@@ -214,7 +215,7 @@ def validate_configured_roots(plan, name):
         env = plan["services"][name]["env"]
         enabled = env.get("FERTILE_ENABLE_ACCOUNTS", "0")
         if name == "finance-accounts":
-            enabled = "1" if env.get("FINANCE_ACCOUNTS_FILE") else "0"
+            enabled = "1" if env.get("FINANCE_ACCOUNTS_GENERATION") else "0"
         if enabled != accounts:
             raise ValueError("accounts storage changed. Please reinstall systemd units")
         if accounts == "1" and plan["services"][name].get("accounts_generation") != os.environ.get(
@@ -268,6 +269,8 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
     from runtime_root import (
         RESEARCH_VIEWS_VOLUME,
         account_generation,
+        account_mode,
+        account_root,
         option_generation,
         option_history_enabled,
         service_volumes,
@@ -286,9 +289,11 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
     options = option_generation(root) if option_history_enabled(settings) else None
     if options and not (release / "finance/scripts/finance-options").is_file():
         raise ValueError("selected release has no option history service")
+    mode = account_mode(root, settings, release)
+    accounts = "0" if mode == "off" else "1"
     version = (
-        account_generation(root, settings.get("FERTILE_MARKET_SOURCE", "ib"))
-        if settings.get("FERTILE_ENABLE_ACCOUNTS") == "1"
+        account_generation(root, settings.get("FERTILE_MARKET_SOURCE", "ib"), mode)
+        if accounts == "1"
         else None
     )
     data, research = storage_roots(root, settings)
@@ -298,6 +303,9 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
         root=root,
         release=release,
         data=data,
+        account_data=account_root(root, settings).resolve()
+        if mode in ("managed", "mixed")
+        else data,
         research=research,
         run=root / "run",
         logs=root / "logs",
@@ -308,7 +316,7 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
         for key in ("after", "wants"):
             if names := row.get(key):
                 dependencies.append(f"{key.capitalize()}=" + " ".join(map(service_unit, names)))
-        volumes = service_volumes(row, settings, release=release)
+        volumes = service_volumes(row, settings, release=release, mode=mode)
         paths = dict.fromkeys(
             [
                 root,
@@ -333,9 +341,6 @@ def render(root, commit, user, group, *, include_optional=False, settings=None, 
         if options and name in ("finance-api", "finance-options"):
             storage += f'\nEnvironment="FERTILE_SYSTEMD_OPTION_GENERATION={options}"'
         if name in ("finance-api", "web", "finance-accounts"):
-            accounts = settings.get("FERTILE_ENABLE_ACCOUNTS", "0")
-            if accounts not in {"0", "1"}:
-                raise ValueError("FERTILE_ENABLE_ACCOUNTS must be 0 or 1")
             storage += f'\nEnvironment="FERTILE_SYSTEMD_ACCOUNTS={accounts}"'
             if version:
                 storage += f'\nEnvironment="FERTILE_SYSTEMD_ACCOUNT_GENERATION={version}"'
@@ -757,11 +762,11 @@ def installed_observation(root, unit, name):
         if checked.get("FERTILE_SYSTEMD_OPTION_GENERATION") != options:
             raise ValueError("option history configuration changed. Please reinstall systemd units")
     if name in ("finance-api", "web", "finance-accounts"):
-        configured = settings.get("FERTILE_ENABLE_ACCOUNTS", "0")
-        if (
-            configured not in {"0", "1"}
-            or checked.get("FERTILE_SYSTEMD_ACCOUNTS", "0") != configured
-        ):
+        from runtime_root import account_mode
+
+        mode = account_mode(root, settings, root / "current")
+        configured = "0" if mode == "off" else "1"
+        if checked.get("FERTILE_SYSTEMD_ACCOUNTS", "0") != configured:
             raise ValueError("accounts storage changed. Please reinstall systemd units")
     data, research = storage_roots(root, settings)
     if (checked.get("FERTILE_SYSTEMD_DATA_ROOT"), checked.get("FERTILE_SYSTEMD_RESEARCH_ROOT")) != (
@@ -772,7 +777,7 @@ def installed_observation(root, unit, name):
     if checked.get("FERTILE_SYSTEMD_ACCOUNTS") == "1":
         from runtime_root import account_generation
 
-        version = account_generation(root, settings.get("FERTILE_MARKET_SOURCE", "ib"))
+        version = account_generation(root, settings.get("FERTILE_MARKET_SOURCE", "ib"), mode)
         if checked.get("FERTILE_SYSTEMD_ACCOUNT_GENERATION") != version:
             raise ValueError(
                 "accounts configuration changed. Stop the target and reinstall systemd units"
