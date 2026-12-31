@@ -1,6 +1,8 @@
 """Offline holder actions and supplier independence. No external processes."""
 
 from contextlib import closing
+from datetime import date, timedelta
+from hashlib import sha256
 from itertools import product
 import json
 from pathlib import Path
@@ -13,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import production_test as base
 import production_market as market
 import production_policy as policy
+import production_status as status
 from host_config import Refused, read, write
 
 ROSTER = "EXAMPLE,XNYS,etf,2025-01-01,,1735690000000000000,d1"
@@ -45,6 +48,267 @@ class Sources(unittest.TestCase):
         return self.app.dispatch(
             "market-availability", {**WINDOW, **kw}, self.cfg.revision(), self.session
         )["availability"]
+
+    def equity_ledger(self, **extra):
+        self.remote()
+        self.invoke("databento", value="fixture-api-key")
+        self.policy(**GRANT, eq_start="2025-01-01", eq_unmetered=True, **extra)
+        cfg = policy.current(self.cfg)
+        db = self.enterContext(
+            closing(sqlite3.connect(self.owner.ledger / "databento-v1.sqlite"))
+        )
+        db.execute("""CREATE TABLE received (
+            feed TEXT, day TEXT, symbol TEXT, venue TEXT, asset TEXT, definition TEXT,
+            instrument INTEGER, expected INTEGER, bound_ns INTEGER, actual INTEGER DEFAULT 0,
+            archive TEXT, PRIMARY KEY(feed,day,symbol)) WITHOUT ROWID""")
+        self.owner.source_states = {"databento": "running"}
+        return db, market.feed_id(cfg, "mini")
+
+    def test_current_listing_and_revision_must_match_every_receipt(self):
+        db, feed = self.equity_ledger()
+        with db:
+            db.execute(
+                """INSERT INTO received VALUES (
+                ?, '2025-07-03', 'EXAMPLE', 'XNYS', 'etf', 'd1', 1, 210, 1751580000000000000, 210, NULL)""",
+                (feed,),
+            )
+        self.assertEqual(self.query()[0]["reason"], "observed")
+        for revision in (
+            "EXAMPLE,XNAS,etf,2025-01-01,,1751585000000000000,d1",
+            "EXAMPLE,XNYS,stock,2025-01-01,,1751585000000000000,d1",
+            "EXAMPLE,XNYS,etf,2025-01-01,,1751585000000000000,d2",
+            "EXAMPLE,XNYS,etf,2025-07-03,,1751585000000000000,d1",
+        ):
+            with self.subTest(revision=revision):
+                self.update(eq_definitions=revision + "\n" + ROSTER)
+                item = self.query(start="2025-07-02")[0]
+                self.assertEqual((item["reason"], item["latest"]), ("unknown", None))
+        self.update(eq_definitions=ROSTER)
+        with db:
+            db.execute(
+                """INSERT INTO received VALUES (
+                ?, '2025-07-02', 'EXAMPLE', 'XNAS', 'etf', 'd1', 1, 390, 1751580000000000000, 390, NULL)""",
+                (feed,),
+            )
+        self.assertEqual(self.query(start="2025-07-02")[0]["reason"], "unknown")
+        self.assertEqual(self.query()[0]["reason"], "observed")
+        with db:
+            db.execute("ALTER TABLE received DROP COLUMN venue")
+        self.assertEqual(self.query()[0]["reason"], "unknown")
+        for state, expected in (("running", "missing"), ("offline", "offline")):
+            self.owner.source_states = {"databento": state}
+            item = self.query(start="2025-07-01", end="2025-07-01")[0]
+            self.assertEqual((item["reason"], item["latest"]), (expected, None))
+
+    def test_count_only_receipts_require_an_unambiguous_listing(self):
+        db, feed = self.equity_ledger()
+        with db:
+            db.execute("DROP TABLE received")
+            db.execute("CREATE TABLE received(feed,day,symbol,actual,expected,archive)")
+            db.execute(
+                "INSERT INTO received VALUES(?, '2025-07-03','EXAMPLE',210,210,NULL)",
+                (feed,),
+            )
+        self.assertEqual(self.query()[0]["reason"], "observed")
+        old = "EXAMPLE,XNAS,stock,2024-01-01,2024-12-31,1705000000000000000,d0"
+        self.update(eq_definitions=old + "\n" + ROSTER)
+        self.assertEqual(self.query()[0]["reason"], "observed")
+        revised = "EXAMPLE,XNAS,stock,2025-01-01,,1751585000000000000,d2"
+        self.update(eq_definitions=ROSTER + "\n" + revised)
+        self.assertEqual(self.query()[0]["reason"], "unknown")
+
+    def test_snapshot_reuses_the_verified_partition_and_current_binding(self):
+        db, feed = self.equity_ledger(
+            eq_cross_device=True,
+            research_snapshot=True,
+            research_dev="synthetic-dev",
+            research_holdout="synthetic-holdout",
+        )
+        private = policy.materialize(self.cfg, policy.current(self.cfg))
+        plan = private / "research-snapshot.json"
+        boundary = private / "research-cutoff.json"
+        spec = json.loads(read(plan))
+        state = Path(spec["state_dir"])
+        cutoff = 1751585000000000000
+        write(boundary, policy.encode({"dev_cutoff_ns": cutoff}))
+        binding = sha256(
+            policy.encode(
+                [
+                    spec["sources"]["databento"],
+                    cutoff,
+                    "rclone:research-dev:synthetic-dev",
+                    "rclone:research-holdout:synthetic-holdout",
+                ]
+            )
+        ).hexdigest()
+
+        def mark(instrument, key):
+            identity = sha256(
+                policy.encode([feed, instrument, WINDOW["start"]])
+            ).hexdigest()
+            marker = identity + ":" + "a" * 64
+            stamp = market.publication_stamp(state, marker)
+            write(
+                stamp,
+                policy.encode(
+                    dict(
+                        input="b" * 64, binding=key, published_at="2025-07-04T00:00:00Z"
+                    )
+                ),
+            )
+            with db:
+                db.execute(
+                    """INSERT OR REPLACE INTO received VALUES (
+                    ?, '2025-07-03', 'EXAMPLE', 'XNYS', 'etf', 'd1', 1, 210, ?, 210, ?)""",
+                    (feed, cutoff, marker),
+                )
+            return stamp
+
+        stamp = mark("EXAMPLE.XNYS", binding)
+        with patch.object(
+            status, "_connect_readonly", wraps=status._connect_readonly
+        ) as connect:
+            self.assertEqual(self.query(use="snapshot")[0]["reason"], "published")
+        self.assertEqual(
+            sum(
+                c.args[0].name == "databento-v1.sqlite" for c in connect.call_args_list
+            ),
+            1,
+        )
+        for path, invalid in (
+            (stamp, []),
+            (plan, None),
+            (plan, dict(spec, schema="production-research-snapshot.v2")),
+            (plan, dict(spec, dev_cutoff_ns=cutoff + 1)),
+            (boundary, []),
+            (boundary, {"dev_cutoff_ns": False}),
+            (boundary, {"dev_cutoff_ns": 0}),
+            (boundary, {"dev_cutoff_ns": 2**63 - 1}),
+        ):
+            with self.subTest(path=path.name, value=invalid):
+                prior = read(path)
+                try:
+                    write(path, policy.encode(invalid))
+                    self.assertEqual(self.query(use="snapshot")[0]["reason"], "unknown")
+                finally:
+                    write(path, prior)
+        write(plan, policy.encode(dict(spec, dev_cutoff_ns=cutoff)))
+        self.assertEqual(self.query(use="snapshot")[0]["reason"], "published")
+        write(plan, policy.encode(spec))
+        mark("EXAMPLE.XNAS", binding)
+        self.assertEqual(self.query(use="snapshot")[0]["reason"], "unknown")
+        mark("EXAMPLE.XNYS", "c" * 64)
+        self.assertEqual(self.query(use="snapshot")[0]["reason"], "unpublished")
+        mark("EXAMPLE.XNYS", binding)
+        write(boundary, policy.encode({"dev_cutoff_ns": cutoff + 1}))
+        self.assertEqual(self.query(use="snapshot")[0]["reason"], "unpublished")
+        write(boundary, policy.encode({"dev_cutoff_ns": cutoff}))
+        with db:
+            db.execute("UPDATE received SET venue='XNAS'")
+        self.assertEqual(self.query(use="snapshot")[0]["reason"], "unknown")
+        with db:
+            db.execute("UPDATE received SET venue='XNYS', archive=NULL")
+        self.assertEqual(self.query(use="snapshot")[0]["reason"], "unpublished")
+
+    def test_reference_contract_and_counts_share_a_sqlite_snapshot(self):
+        path = self.owner.ledger / "minutes-v1.sqlite"
+        db = self.enterContext(closing(sqlite3.connect(path)))
+        db.executescript("""PRAGMA journal_mode=WAL;
+            CREATE TABLE jobs(day,symbol,source,con_id,actual,expected,cause,
+                              PRIMARY KEY(day,symbol)) WITHOUT ROWID;""")
+        original = status._connect_readonly
+        reads = []
+
+        def concurrent_write(sql):
+            if "from jobs" in sql.lower():
+                reads.append(sql)
+                if "actual" in sql.lower():
+                    with db:
+                        db.execute(
+                            "INSERT INTO jobs VALUES('2025-07-03','SPX','ibkr',43,210,210,NULL)"
+                        )
+
+        def reader(path):
+            conn = original(path)
+            conn.set_trace_callback(concurrent_write)
+            return conn
+
+        def lookup(contract=42):
+            return market.evidence(
+                self.owner.ledger,
+                {},
+                "reference",
+                "SPX",
+                "2025-07-03",
+                "2025-07-03",
+                contract_id=contract,
+            )
+
+        with patch.object(status, "_connect_readonly", reader):
+            self.assertIn(lookup(), (("unknown", None), ("missing", None)))
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(lookup(), ("unknown", None))
+        self.assertEqual(lookup(43), ("observed", "2025-07-03"))
+        for invalid in (None, 42.0, "42", -1, 0, 2**31):
+            with self.subTest(invalid=invalid):
+                with db:
+                    db.execute("UPDATE jobs SET con_id=?", (invalid,))
+                self.assertEqual(lookup(), ("unknown", None))
+                if invalid is not None:
+                    self.assertEqual(lookup(invalid), ("unknown", None))
+        with db:
+            db.execute("ALTER TABLE jobs DROP COLUMN con_id")
+        self.assertEqual(lookup(), ("unknown", None))
+        self.assertEqual(lookup(None), ("observed", "2025-07-03"))
+
+    def test_symbol_lookup_bounds_work_and_includes_both_date_limits(self):
+        db, feed = self.equity_ledger()
+        days = [(date(2025, 1, 1) + timedelta(days=n)).isoformat() for n in range(40)]
+        symbols = ["EXAMPLE", *(f"X{i}" for i in range(500))]
+        with db:
+            db.executemany(
+                """INSERT INTO received VALUES (
+                ?, ?, ?, 'XNYS', 'etf', 'd1', 1, 390, 1751580000000000000, 390, NULL)""",
+                product((feed,), days, symbols),
+            )
+            db.execute(
+                "UPDATE received SET actual=1 WHERE day=? AND symbol='EXAMPLE'",
+                (days[0],),
+            )
+        original = status._connect_readonly
+        steps = []
+
+        def reader(path):
+            conn = original(path)
+            conn.set_progress_handler(lambda: steps.append(1), 1000)
+            return conn
+
+        # Compare the former range lookup with the holder query, including metadata checks.
+        with closing(reader(self.owner.ledger / "databento-v1.sqlite")) as before:
+            rows = before.execute(
+                """SELECT day,actual,expected,archive FROM received WHERE feed=? AND symbol=?
+                   AND day BETWEEN ? AND ? ORDER BY day DESC""",
+                (feed, "EXAMPLE", days[0], days[-1]),
+            ).fetchall()
+        self.assertEqual([r[0] for r in rows], list(reversed(days)))
+        baseline = len(steps)
+        steps.clear()
+        with patch.object(status, "_connect_readonly", reader):
+            row = self.query(start=days[0], end=days[-1])[0]
+        self.assertEqual((row["reason"], row["latest"]), ("missing", days[-1]))
+        self.assertLess(
+            10 * len(steps), baseline, "single-symbol query scanned unrelated receipts"
+        )
+        with db:
+            db.execute(
+                "UPDATE received SET day='9999-12-31' WHERE day=? AND symbol='EXAMPLE'",
+                (days[-1],),
+            )
+        self.assertEqual(
+            self.query(start="9998-12-30", end="9999-12-31")[0]["latest"], "9999-12-31"
+        )
+        with self.assertRaises(Refused):
+            self.query(start="9998-12-29", end="9999-12-31")
 
     @patch("production_market.market_day", return_value=market.date(2025, 7, 3))
     def test_delisting_precedes_membership_check(self, _):

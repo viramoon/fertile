@@ -697,18 +697,14 @@ def research_snapshot(root: Path) -> None:
             )
 
     if "databento" in sources:
-        from production_market import publish_minutes
+        from production_market import publication_binding, publish_minutes
 
-        binding = hashlib.sha256(
-            encode(
-                [
-                    sources["databento"],
-                    cutoff,
-                    dev_transport.target_identity(),
-                    holdout_transport.target_identity(),
-                ]
-            )
-        ).hexdigest()
+        binding = publication_binding(
+            sources["databento"],
+            cutoff,
+            dev_transport.target_identity(),
+            holdout_transport.target_identity(),
+        )
         publish_minutes(
             spec_path.parent,
             ledger_dir,
