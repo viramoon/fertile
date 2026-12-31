@@ -240,7 +240,28 @@ def verify_research_tools(root, *, checkout=None):
         ("strategy_library.py", b"core.atomic_file", "core/atomic_file.py"),
         ("unified/workspace.py", b"from .panel import", "runtime/unified/panel.py"),
         ("unified/workspace.py", b"from .data_requests import", "runtime/unified/data_requests.py"),
+        ("unified/workspace.py", b"from .mirror import", "runtime/unified/mirror.py"),
+        ("unified/data.py", b"data_layer.history_partitions", "data_layer/history_partitions.py"),
+        (
+            "unified/data_requests.py",
+            b"data_layer.market_requirements",
+            "data_layer/market_requirements.py",
+        ),
+        ("unified/data_requests.py", b"research.data_request", "runtime/research/data_request.py"),
+        ("unified/data_requests.py", b"research.data_only", "runtime/research/data_only.py"),
+        (
+            "unified/data_requests.py",
+            b"research.market_quality",
+            "runtime/research/market_quality.py",
+        ),
+        (
+            "research/data_only.py",
+            b"from .market_inputs import",
+            "runtime/research/market_inputs.py",
+        ),
         ("unified/feedback.py", b"market_reasons", "runtime/research/market_reasons.py"),
+        ("research/events.py", b"from .journal import", "runtime/research/journal.py"),
+        ("research/journal.py", b"from .machine import", "runtime/research/machine.py"),
     ):
         if uses(entry, marker):
             inventory += (dependency,)

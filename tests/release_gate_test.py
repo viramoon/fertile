@@ -605,6 +605,34 @@ class Transport(unittest.TestCase):
                 ("runtime/unified/data_requests.py",),
             ),
             (
+                "runtime/unified/workspace.py",
+                "from .mirror import mirror",
+                ("runtime/unified/mirror.py",),
+            ),
+            (
+                "runtime/unified/data.py",
+                "from ...data_layer.history_partitions import sessions",
+                ("data_layer/history_partitions.py",),
+            ),
+            (
+                "runtime/unified/data_requests.py",
+                "from ...data_layer.market_requirements import requirements\n"
+                "from ..research.data_request import DataPlan\n"
+                "from ..research.data_only import check_receipt\n"
+                "from ..research.market_quality import check_bar",
+                (
+                    "data_layer/market_requirements.py",
+                    "runtime/research/data_request.py",
+                    "runtime/research/data_only.py",
+                    "runtime/research/market_quality.py",
+                ),
+            ),
+            (
+                "runtime/research/data_only.py",
+                "from .market_inputs import MarketPreparer",
+                ("runtime/research/market_inputs.py",),
+            ),
+            (
                 "runtime/unified/feedback.py",
                 "from ..research.market_reasons import REASONS",
                 ("runtime/research/market_reasons.py",),
@@ -623,6 +651,16 @@ class Transport(unittest.TestCase):
                 "runtime/research/colab_dispatcher.py",
                 "execution_trace",
                 ("runtime/research/execution_trace.py", "runtime/research/events.py"),
+            ),
+            (
+                "runtime/research/events.py",
+                "from .journal import _check_results",
+                ("runtime/research/journal.py",),
+            ),
+            (
+                "runtime/research/journal.py",
+                "from .machine import Machine",
+                ("runtime/research/machine.py",),
             ),
             ("runtime/research/colab_dispatcher.py", "neural_shard", identity.NEURAL_SHARD_MODULES),
             ("runtime/unified/__main__.py", "simulate-neural", identity.NEURAL_SIM_MODULES),

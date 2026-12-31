@@ -42,17 +42,22 @@ def summary(work):
 
 
 def lab_root(root):
-    """Never create a lab, use its interpreter or change execution state."""
+    """Return the isolated projection path and whether feedback can be imported."""
     _private = import_module("fertile_finance.runtime.strategy_library")._private
 
     settings = read_settings(root / "config/runtime.env")
     lab = Path(settings["FERTILE_LAB_ROOT"])
     executable = Path(settings["WEB_STRATEGY_LAB_PYTHON"])
-    _private(lab, directory=True)
     check(executable.is_absolute() and not executable.resolve().is_relative_to(lab))
     _, data = market_data(root, settings)
     check(isolated_lab(root, data, lab))
-    return lab
+    try:
+        _private(lab, directory=True)
+    except FileNotFoundError:
+        # The SDK binds terminal retries to the configured path and both
+        # transports. It validates the directory under lock and never creates it.
+        return lab, False
+    return lab, True
 
 
 def _host_policy(private):
@@ -176,10 +181,10 @@ def process(root, spec, publisher, cutoff, license_for, status):
     outbox = snapshot.RcloneScopedDriveTransport("market-out", cfg["outbox"], rclone_config=profile)
     publisher.check_exchange(inbox, outbox)
     snapshot.assert_disjoint_targets(inbox, outbox)
-    lab = None
+    lab, can_import = None, False
     if feedback:
         try:
-            lab = lab_root(root)
+            lab, can_import = lab_root(root)
         except (OSError, ValueError, KeyError):
             status["projection_failed"] += 1
     if enabled:
@@ -194,7 +199,10 @@ def process(root, spec, publisher, cutoff, license_for, status):
         )
         for name in COUNTS:
             status[name] += counts.get(name, 0)
-    if lab:
+    if lab and not can_import:
+        # Count an unavailable receiver even on a tick with no market work.
+        status["projection_failed"] = max(1, status["projection_failed"])
+    if lab and can_import:
         try:
             receive = import_module("fertile_finance.runtime.unified.feedback").receive
             result = receive(lab, inbox)

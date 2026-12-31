@@ -344,6 +344,42 @@ class Owner(unittest.TestCase):
                         self.policy, time_ns(), "synthetic", lambda *args, **kw: published.append(args))
         self.assertEqual(len(published), 1)
 
+    def test_unmounted_lab_retries_only_terminal_progress_on_the_original_route(self):
+        ticket = self.desk.ensure("offline", **stock.line())["ticket"]
+        self.assertEqual(self.tick()["pending"], 1)
+        self.send_feedback(1)
+        saved = self.lab.rename(self.root / "detached")
+        self.deliver()
+        result = self.tick()
+        self.assertEqual((result["ready"], result["projection_failed"], result["imported"]), (1, 1, 0))
+        self.assertEqual(self.desk.resume(ticket)["rows"], 210)
+        self.assertFalse(self.lab.exists())
+        self.assertEqual(dispatch(saved, "feedback", {})["transfers"][0]["state"], "pending")
+
+        # Reading another lab, or disabling feedback during recovery, cannot
+        # consume the marker. A published receipt must never be produced again.
+        config = self.root / "config/runtime.env"
+        settings = read(config)
+        other = Volume(self.root / "other-lab").root
+        with (patch.object(self.outbox, "put_bytes", side_effect=AssertionError()),
+              patch("fertile_finance.runtime.research.data_only.advance", side_effect=AssertionError())):
+            write(config, settings.replace(str(self.lab).encode(), str(other).encode()))
+            self.assertEqual(self.tick()["ready"], 0)
+            self.assertEqual(dispatch(other, "feedback", {})["transfer_count"], 0)
+            write(config, settings)
+            saved.rename(self.lab)
+            self.spec["data_only"]["feedback"] = False
+            self.assertEqual(self.tick()["ready"], 0)
+            self.assertEqual(dispatch(self.lab, "feedback", {})["transfers"][0]["state"], "pending")
+            self.spec["data_only"]["feedback"] = True
+            self.assertEqual(self.tick()["imported"], 1)
+            transfer, = dispatch(self.lab, "feedback", {})["transfers"]
+            self.assertEqual((transfer["request"], transfer["state"], transfer["verified"]),
+                             (ticket, "ready", 1))
+            with patch("fertile_finance.runtime.unified.feedback.transfer") as replay:
+                self.assertEqual(self.tick()["ready"], 0)
+                replay.assert_not_called()
+
     def test_feedback_needs_both_grants_while_market_requests_continue(self):
         self.configure_roster(read(self.private / "definitions.csv").decode(), official=False)
         path = self.private.parent / "production.json"
