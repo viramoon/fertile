@@ -17,6 +17,7 @@ from host_config import write
 from observation_drive import Drive
 from observation_feedback import MemoryDrive
 from observation_inputs import MINUTE, identity, projection, sample, task_summary
+import observation_store
 from observation_store import (
     DAY,
     cleanup,
@@ -262,6 +263,47 @@ class Observations(unittest.TestCase):
             [x["module"] for x in row["incidents"] if x["recovered_ms"] is None],
             ["colab"],
         )
+
+    def test_retry_after_retention_gap_counts_skipped_hours_only_once(self):
+        self.tick(NOW + 3 * MINUTE)
+        restart = NOW + self.conf.retention * DAY + 5 * HOUR
+        with patch("observation_store.stage", side_effect=sqlite3.OperationalError):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.tick(restart)
+        self.reopen()
+        state = self.tick(restart)
+        self.assertEqual(state["unobserved_hours"], 5)
+        self.assertEqual(state["cursor_hour"], NOW // HOUR + 8)
+        self.assertEqual(self.reports("hourly")[-3]["start_ms"], NOW + 5 * HOUR)
+
+    def test_success_bursts_keep_first_recovery_and_last_watermark(self):
+        path = self.sources / f"sources-{NOW // HOUR}.jsonl"
+
+        def line(at, outcome="success", name="ibkr_history"):
+            return encoded(dict(at_ms=NOW + at, source=name, outcome=outcome))
+
+        write(path, line(1, "timeout") + line(2, "network", "colab"))
+        self.tick(NOW + 3 * MINUTE, sources=self.sources)
+        self.reopen()
+        data = (
+            path.read_bytes()
+            + line(3)
+            + line(4, "connect", "colab")
+            + b"".join(line(i) for i in range(5, 4105))
+            + line(4105, "timeout")
+            + line(4106)
+            + line(4107)
+        )
+        write(path, data)
+        with patch("observation_store.incident", wraps=observation_store.incident) as record:
+            self.tick(NOW + 4 * MINUTE, sources=self.sources)
+            self.assertLessEqual(record.call_count, 5)
+        self.reopen()
+        write(path, data + line(4106, "timeout"))
+        self.tick(NOW + HOUR + 2 * MINUTE, sources=self.sources)
+        row = self.reports("hourly")[-1]
+        self.assertEqual(row["invalid_records"], 1)
+        self.assertEqual([e["recovered_ms"] - NOW for e in row["incidents"]], [4106, 4, 3])
 
     def test_conflict_never_overwritten(self):
         self.tick(NOW + 3 * MINUTE)

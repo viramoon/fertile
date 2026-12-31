@@ -267,6 +267,7 @@ def decode_event(raw, stream, hour):
 def reduce_events(db, events, release, watermarks):
     """Keep incident transitions chronological without buffering a whole journal."""
     late = 0
+    resolved = set()
     for event in sorted(events, key=lambda e: e[3]):
         group, code, category, at, trace = event
         key = "/".join(group)
@@ -275,8 +276,16 @@ def reduce_events(db, events, release, watermarks):
             # outage or dismiss a current one on the basis of late evidence.
             late += 1
             continue
-        incident(db, group, code, category, at, trace, release)
         watermarks[key] = at
+        # The first success closes all open faults in this group. Until its
+        # next fault, only the watermark changes, even across other groups.
+        if code is not None:
+            resolved.discard(key)
+        elif key in resolved:
+            continue
+        else:
+            resolved.add(key)
+        incident(db, group, code, category, at, trace, release)
     events.clear()
     return late
 
@@ -453,7 +462,9 @@ def cycle(
             set_value(
                 db, "unobserved_hours", get(db, "unobserved_hours", 0) + cutoff // HOUR - cursor
             )
-        cursor = cutoff // HOUR
+            # A failed first export must not count the same gap on restart.
+            cursor = cutoff // HOUR
+            set_value(db, "cursor", cursor)
     require(cursor <= hour, "clock_regressed")
     for h in range(cursor, min(hour + 1, cursor + 3)):
         end = (h + 1) * HOUR
