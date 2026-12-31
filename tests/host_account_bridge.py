@@ -193,8 +193,13 @@ def main(release, sdk, *, declaration):
         local_sdk.symlink_to(sdk)
         modules = packages(local_sdk)
         modules.mkdir(parents=True)
-        for name in ("ibapi", "google"):
-            (modules / name).symlink_to(packages(sdk) / name)
+        # Mirror only the order SDK, including the metadata checked by paper_gateway._native().
+        source = packages(sdk)
+        for pattern in ("ibapi", "google", "nautilus_ibapi-*.dist-info", "protobuf-*.dist-info"):
+            matches = list(source.glob(pattern))
+            assert len(matches) == 1, f"expected one SDK entry matching {pattern}"
+            entry = matches[0]
+            (modules / entry.name).symlink_to(entry)
 
         def call(action, **args):
             result = invoke(
