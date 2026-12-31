@@ -470,7 +470,7 @@ def storage(cache, budget):
 
 def _databento(path, cfg, now_ns):
     """Observe a single read snapshot. Never infer coverage from a running process."""
-    from production_market import day, feed_id, market_day, selected
+    from production_market import day, feed_id, history_starts, market_day
 
     today = str(market_day())
     with closing(_connect_readonly(path)) as db:
@@ -488,14 +488,14 @@ def _databento(path, cfg, now_ns):
             raise ValueError("ambiguous roster")
         args = ()
         where = ""
+        aliases = {}
         if cfg is not None:
-            if not cfg["eq_start"]:
+            starts = history_starts(cfg)
+            if not starts:
                 return symbols, None
-            feeds = tuple(feed_id(cfg, alias) for alias in selected(cfg))
-            if not feeds:
-                return symbols, None
-            where = "WHERE r.day>=? AND r.feed IN (" + ",".join("?" for _ in feeds) + ")"
-            args = (cfg["eq_start"], *feeds)
+            aliases = {feed_id(cfg, alias): alias for alias in starts}
+            where = "WHERE " + " OR ".join("(r.feed=? AND r.day>=?)" for _ in aliases)
+            args = tuple(v for feed, alias in aliases.items() for v in (feed, starts[alias]))
         held = "0"
         if _columns(db, "archive_review"):
             held = """EXISTS (SELECT 1 FROM archive_review a
@@ -507,7 +507,7 @@ def _databento(path, cfg, now_ns):
             SELECT min(CASE WHEN actual>0 THEN day END),max(CASE WHEN actual>0 THEN day END),
               count(*) FILTER (WHERE actual=expected AND NOT held),
               count(*) FILTER (WHERE actual<expected AND NOT held),
-              count(*) FILTER (WHERE actual>0 AND actual<expected),
+              count(*) FILTER (WHERE actual<expected),
               count(*) FILTER (WHERE held),
               count(*) FILTER (WHERE archive IS NOT NULL AND NOT held),
               count(*) FILTER (WHERE expected<=0 OR actual<0 OR actual>expected
@@ -521,7 +521,7 @@ def _databento(path, cfg, now_ns):
         if first is not None:
             day(first)
             day(last)
-        return symbols, dict(
+        result: dict[str, object] = dict(
             product="databento",
             first_day=first,
             last_day=last,
@@ -531,6 +531,40 @@ def _databento(path, cfg, now_ns):
             blocked=blocked,
             archived=archived,
         )
+        if aliases and _columns(db, "reconciliation"):
+            # A later successful call for a different product cannot clear these
+            # outstanding partitions. Only expose known reasons, never provider text.
+            reasons = {
+                "pending",
+                "missing",
+                "incomplete",
+                "partial",
+                "not_found",
+                "unavailable",
+                "not_entitled",
+                "payment_required",
+                "rate_limited",
+                "split_required",
+                "unreported",
+            }
+            causes = {}
+            retries = []
+            for feed, reason, count, due in db.execute(
+                f"""SELECT r.feed, r.reason, count(*), min(nullif(r.retry_after, 0))
+                    FROM reconciliation r {where}
+                    GROUP BY r.feed, r.reason""",
+                args,
+            ):
+                name = aliases[feed] + "_" + (reason if reason in reasons else "unknown")
+                causes[name] = causes.get(name, 0) + count
+                retry = _format_observed_ns(due, now_ns / 1e9, allow_future_days=1)
+                if retry:
+                    retries.append(retry)
+            if causes:
+                result["backlog_by_cause"] = causes
+            if retries:
+                result["next_retry_at"] = min(retries)
+        return symbols, result
 
 
 def observe(

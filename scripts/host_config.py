@@ -238,7 +238,9 @@ class Config:
         if "smtp" not in values and os.path.lexists(self.smtp):
             values["smtp"] = decode(read(self.smtp, 8192))
         if "production" not in values and self.production.exists():
-            values["production"] = decode(read(self.production))
+            from production_policy import persisted
+
+            values["production"] = persisted(decode(read(self.production)))
         self.validate(values)
         return values
 

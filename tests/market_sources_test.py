@@ -64,6 +64,188 @@ class Sources(unittest.TestCase):
         self.owner.source_states = {"databento": "running"}
         return db, market.feed_id(cfg, "mini")
 
+    def test_mini_first_setup_suggestion_is_not_a_grant_or_upgrade_override(self):
+        self.invoke("databento", value="fixture-api-key")
+        view = policy.summary(self.cfg)
+        self.assertEqual(view["mini_default_start"], "2023-03-28")
+        self.assertFalse(view["databento"] or view["eq_mini"] or view["eq_live"])
+        self.assertFalse(view["eq_start"] or view["eq_archive"] or view["eq_unmetered"])
+        self.remote()
+        self.assertEqual(policy.summary(self.cfg)["mini_default_start"], "2023-03-28")
+        self.policy(**GRANT, eq_start=view["mini_default_start"], eq_unmetered=True)
+        legacy = policy.current(self.cfg)
+        legacy.pop("eq_mini_live_only")
+        for start in ("2023-03-28", "2025-01-01", ""):
+            with self.subTest(start=start):
+                legacy.update(eq_start=start, eq_unmetered=bool(start))
+                raw = policy.encode(legacy)
+                write(self.cfg.production, raw)
+                self.assertEqual(policy.summary(self.cfg)["mini_default_start"], "")
+                cfg = policy.current(self.cfg, collection_only=True)
+                settings = json.loads(read(policy.materialize(self.cfg, cfg) / "equities.json"))
+                self.assertEqual(settings["live"]["series"], "mini")
+                self.assertEqual(settings.get("history_start", {}), {"mini": start} if start else {})
+                self.assertEqual(read(self.cfg.production), raw)
+        self.update(databento=False)
+        self.assertEqual(policy.summary(self.cfg)["mini_default_start"], "")
+
+    def test_only_approved_native_products_reach_the_writer(self):
+        self.remote()
+        self.invoke("databento", value="fixture-api-key")
+        both = dict(**GRANT, eq_daily=True, eq_start="2018-01-01", eq_unmetered=True)
+        for invalid in (
+            dict(eq_summary=True),
+            dict(eq_live=False, eq_mini_live_only=True),
+            dict(eq_daily=False, eq_start="2023-03-27"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(Refused):
+                self.policy(**{**both, **invalid})
+        self.policy(**both)
+        cfg = policy.current(self.cfg)
+        private = policy.materialize(self.cfg, cfg)
+        settings = json.loads(read(private / "equities.json"))
+        self.assertEqual(settings["history_start"], {"mini":"2023-03-28","daily":"2018-01-01"})
+        self.assertEqual(settings["series"], ["mini", "daily"])
+        self.update(eq_mini_live_only=True)
+        cfg = policy.current(self.cfg)
+        policy.materialize(self.cfg, cfg)
+        settings = json.loads(read(private / "equities.json"))
+        self.assertEqual(settings["live"]["series"], "mini")
+        self.assertEqual(settings["history_start"], {"daily":"2018-01-01"})
+        self.assertEqual(set(json.loads(read(private / "history.json"))["series"]), {"mini", "daily"})
+        self.assertEqual(self.query()[0]["reason"], "outside_scope")
+        self.assertEqual(self.query()[1]["kind"], "综合量日线")
+        self.assertNotIn("综合量分钟线", str(self.query()))
+
+        # A standalone reader must not require IB or a Theta subscription.
+        marker = self.root / "compatible/finance/python/fertile_finance/data_layer/equity_products.py"
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        with (
+            patch.object(self.owner, "release", self.root / "compatible"),
+            patch.object(self.owner, "job", return_value="running"),
+            patch.object(self.owner, "radar", return_value="running") as radar,
+            patch("production_market.schedule", return_value="running"),
+        ):
+            states = self.owner.schedule(cfg, private, policy.cache_directory(self.cfg, cfg))
+        self.assertEqual(set(radar.call_args.args[0]), {"mini"})
+        self.assertEqual(states["radar"], "running")
+
+    def test_old_summary_minute_only_does_not_grant_another_product(self):
+        self.remote()
+        self.policy(**GRANT, eq_start="2025-01-01", eq_unmetered=True)
+        legacy = policy.current(self.cfg)
+        legacy.pop("eq_mini_live_only")
+        legacy["eq_summary"] = True
+        legacy["eq_start"] = "2018-01-01"
+        write(self.cfg.production, policy.encode(legacy))
+        migrated = policy.current(self.cfg)
+        self.assertEqual(market.history_starts(migrated), {"mini": "2023-03-28"})
+        legacy.update(eq_mini=False, eq_live=False)
+        write(self.cfg.production, policy.encode(legacy))
+        retired = policy.current(self.cfg)
+        self.assertFalse(retired["databento"])
+        self.assertEqual(market.selected(retired), [])
+        self.assertFalse((policy.materialize(self.cfg, retired) / "equities.json").exists())
+
+    def test_legacy_products_allow_key_rotation_and_backup_without_rewriting_policy(self):
+        self.remote()
+        self.policy(**GRANT, eq_start="2025-01-01", eq_unmetered=True)
+        legacy = policy.current(self.cfg)
+        legacy.pop("eq_mini_live_only")
+        for summary, start in ((True, "2018-01-01"), (False, "2023-03-01")):
+            with self.subTest(summary=summary):
+                legacy.update(eq_summary=summary, eq_start=start)
+                raw = policy.encode(legacy)
+                write(self.cfg.production, raw)
+                key = "fixture-old-key" if summary else "fixture-new-key"
+                self.invoke("databento", value=key)
+                snapshot = self.cfg.export()
+                self.assertEqual(snapshot["databento"], key)
+                exported = snapshot["production"]
+                self.assertFalse(exported["eq_summary"])
+                self.assertEqual(exported["eq_start"], "2023-03-28")
+                self.assertEqual(market.selected(exported), ["mini"])
+                with self.assertRaises(Refused):
+                    self.cfg.save({"production": legacy})
+                self.assertEqual(read(self.cfg.production), raw)
+
+    def test_retired_legacy_exchange_preserves_only_eligible_sources_and_bindings(self):
+        setup = base.Production.setup_exchange(self)
+        self.update(**setup)
+        legacy = {
+            k.replace("market_requests_", "data_only_"): v
+            for k, v in json.loads(read(self.cfg.production)).items()
+            if k not in ("eq_mini_live_only", "market_requests_priority", "market_requests_ttl_days")
+        }
+        legacy.update(eq_summary=True, eq_mini=False, ib_cross_device=True)
+        for archive in (False, True):
+            with self.subTest(archive_ib=archive):
+                legacy["archive_ib"] = archive
+                write(self.cfg.production, policy.encode(legacy))
+                current = policy.current(self.cfg)
+                self.assertFalse(current["databento"] or current["eq_cross_device"])
+                self.assertEqual(current["market_requests_enabled"], archive)
+                self.assertEqual(current["market_requests_new_history"], archive)
+                self.assertTrue(current["market_requests_feedback"])
+                collector = policy.current(self.cfg, collection_only=True)
+                self.assertFalse(collector["market_requests_enabled"])
+                self.assertEqual(self.cfg.export()["production"]["market_requests_enabled"], archive)
+
+        name = "fertile-v1-20000101T010000Z-" + "c" * 24 + ".bin"
+        password = "synthetic restore only"
+        blob = base.seal(name, {"production": dict(legacy, archive_ib=True)}, password)
+        with (
+            patch.object(self.app.drive, "listing", return_value=[name]),
+            patch.object(self.app.drive, "get", return_value=blob),
+        ):
+            values, _ = self.app.drive.preview(name, password)
+        restored = values["production"]
+        self.assertFalse(restored["databento"] or restored["eq_summary"])
+        self.assertFalse(policy.data_exchange(restored) or restored["market_requests_new_history"])
+        for key in policy.DATA_FOLDERS:
+            self.assertEqual(restored[key], setup[key])
+        policy.validate(restored)
+        with self.assertRaises(Refused):
+            policy.persisted(dict(legacy, market_requests_enabled=False))
+
+    def test_missing_and_failed_products_persist_beside_complete_receipts(self):
+        db, mini = self.equity_ledger(eq_daily=True)
+        cfg = policy.current(self.cfg)
+        daily = market.feed_id(cfg, "daily")
+        with db:
+            db.executescript("""
+                CREATE TABLE definitions(symbol,since,until_day,available);
+                CREATE TABLE reconciliation(feed,day,symbol,reason,retry_after);
+            """)
+            db.executemany(
+                """INSERT INTO received VALUES (
+                ?, '2025-07-03', ?, 'XNYS', 'etf', 'd1', ?, ?, 1, ?, ?)""",
+                [(daily, "EXAMPLE", 1, 1, 1, "archived"),
+                 (mini, "EXAMPLE", None, 210, 0, None),
+                 (mini, "SECOND", 2, 210, 209, None),
+                 ("retired", "OLD", None, 210, 0, None)],
+            )
+            db.executemany("INSERT INTO reconciliation VALUES (?, '2025-07-03', ?, ?, 1751580000000000000)",
+                           [(mini, "EXAMPLE", "unavailable"), (mini,"SECOND","incomplete"),
+                            ("retired","OLD","not_found")])
+        self.assertEqual([r["reason"] for r in self.query()[:2]], ["missing", "observed"])
+        def coverage():
+            data, errors = status.observe(self.owner.ledger, self.root / "cache", 16, cfg=cfg)
+            self.assertFalse(errors)
+            return data["coverage"][0]
+        row = coverage()
+        self.assertEqual((row["completed"], row["pending"], row["gaps"]), (1, 2, 2))
+        self.assertEqual(row["backlog_by_cause"], {"mini_unavailable":1, "mini_incomplete":1})
+        self.assertEqual(row["next_retry_at"], "2025-07-03T22:00:00Z")
+        with db:
+            db.execute("UPDATE reconciliation SET reason='private-value' WHERE symbol='EXAMPLE'")
+        self.assertEqual(coverage()["backlog_by_cause"], {"mini_unknown":1, "mini_incomplete":1})
+        cfg["eq_mini_live_only"] = True
+        self.assertEqual(coverage()["gaps"], 0)
+        self.assertNotIn("backlog_by_cause", coverage())
+        self.assertNotIn("next_retry_at", coverage())
+
     def test_current_listing_and_revision_must_match_every_receipt(self):
         db, feed = self.equity_ledger()
         with db:
@@ -359,7 +541,7 @@ class Sources(unittest.TestCase):
             self.assertEqual(self.cfg.databento.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.query()[0]["reason"], "not_entitled")
         self.remote()
-        self.policy(**GRANT, eq_start="2025-01-01", eq_unmetered=True, eq_summary=True)
+        self.policy(**GRANT, eq_start="2025-01-01", eq_unmetered=True, eq_daily=True)
         self.assertEqual(self.query(symbol="OTHER")[0]["reason"], "outside_scope")
         self.assertEqual(self.query()[0]["reason"], "offline")
         self.assertEqual(self.query(use="live")[0]["reason"], "unknown")
@@ -529,6 +711,13 @@ class Sources(unittest.TestCase):
         ))
         self.assertNotIn("must-not-be-displayed", str(details))
         self.assertNotIn("synthetic-private", str(details))
+        write(receipt, policy.encode(dict(
+            completed=8, last_success=stamp, observed=stamp, retry_at=0, reason="success",
+        )))
+        progress = dict(product="databento", completed=1, pending=1,
+                        backlog_by_cause={"mini_unavailable": 1})
+        report = health.status(owner.run, {"coverage": [progress]}, owner.source_states)
+        self.assertEqual(report["databento"]["reason"], "unavailable")
         wait = receipt.with_name("fred.waiting")
         write(wait, policy.encode({"observed": stamp}))
         self.assertEqual(self.app.status()["production"]["history"]["fred"]["reason"], "busy")

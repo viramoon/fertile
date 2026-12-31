@@ -19,7 +19,8 @@ DEFAULTS = dict(
     databento_license="private-equities",
     eq_archive=False,
     eq_mini=False,
-    eq_summary=False,
+    eq_summary=False,  # retired, never grant a replacement product
+    eq_mini_live_only=False,
     eq_daily=False,
     eq_live=False,
     eq_l1=False,
@@ -32,8 +33,7 @@ DEFAULTS = dict(
     references_only=False,
 )
 PRODUCTS = {
-    "mini": ("equs.mini", "bars.1m", "2023-03-01"),
-    "summary": ("equs.summary", "bars.1m", "2018-01-01"),
+    "mini": ("equs.mini", "bars.1m", "2023-03-28"),
     "daily": ("equs.summary", "bars.1d", "2018-01-01"),
 }
 HEADER = "symbol,venue,asset,since,until,available_ns,version"
@@ -85,7 +85,20 @@ def selected(cfg):
     return [name for name in PRODUCTS if cfg["eq_" + name]]
 
 
+def history_starts(cfg):
+    """Historical grants are narrower than the set of locally archived feeds."""
+    if not cfg["eq_start"]:
+        return {}
+    return {
+        alias: max(cfg["eq_start"], PRODUCTS[alias][2])
+        for alias in selected(cfg)
+        if alias != "mini" or not cfg.get("eq_mini_live_only")
+    }
+
+
 def validate(cfg):
+    check(not cfg["eq_summary"], "market_grant")
+    check(not cfg["eq_mini_live_only"] or cfg["eq_live"], "market_grant")
     check(re.fullmatch("[a-z0-9][a-z0-9_.-]{0,63}", cfg["databento_license"]), "license")
     rows = definitions(cfg["eq_definitions"])
     check(not cfg["eq_l1"] or cfg["eq_live"], "license")
@@ -95,11 +108,13 @@ def validate(cfg):
     if cfg["databento"]:
         check(cfg["eq_archive"] and selected(cfg), "market_grant")
         check(rows or cfg.get("eq_official"), "market_range")
-        if cfg["eq_start"] or cfg["eq_summary"] or cfg["eq_daily"] or not cfg["eq_live"]:
+        if cfg["eq_start"] or cfg["eq_daily"] or not cfg["eq_live"]:
             check(cfg["eq_unmetered"] and cfg["eq_start"], "market_grant")
             first = day(cfg["eq_start"])
+            starts = history_starts(cfg)
             check(
-                min(day(PRODUCTS[a][2]) for a in selected(cfg)) <= first <= datetime.now(NY).date(),
+                starts
+                and min(day(PRODUCTS[a][2]) for a in starts) <= first <= datetime.now(NY).date(),
                 "market_range",
             )
 
@@ -179,9 +194,9 @@ def materialize(cfg, private, key, save):
             symbols=live_symbols(rows),
             schemas=["ohlcv-1m", "mbp-1"] if cfg["eq_l1"] else ["ohlcv-1m"],
         )
-    if cfg["eq_start"]:
+    if starts := history_starts(cfg):
         data["unmetered_only"] = True
-        data["history_start"] = {a: max(cfg["eq_start"], PRODUCTS[a][2]) for a in selected(cfg)}
+        data["history_start"] = starts
     save(settings, json.dumps(data, sort_keys=True).encode())
 
 
@@ -433,7 +448,7 @@ def availability(owner, symbol, start, end, asset, use):
             reason = "version"
         elif state == "scope_changed":
             reason = "scope_changed"
-        elif kind in ("summary", "daily") and end >= today:
+        elif kind == "daily" and end >= today:
             reason = "unpublished"
         elif use == "live" and state != "running":
             reason = "unknown" if state == "unknown" else "offline"
@@ -500,15 +515,12 @@ def availability(owner, symbol, start, end, asset, use):
                 permitted = permitted and cfg["eq_live"]
             in_scope = covered
             if use == "history":
-                in_scope = (
-                    in_scope
-                    and bool(cfg["eq_start"])
-                    and start >= max(cfg["eq_start"], PRODUCTS[alias][2])
-                )
+                starts = history_starts(cfg)
+                in_scope = in_scope and alias in starts and start >= starts[alias]
             assess(
                 "databento",
                 alias,
-                {"mini": "盘中分钟线", "summary": "综合量分钟线", "daily": "综合量日线"}[alias],
+                "盘中分钟线" if mini else "综合量日线",
                 "Databento " + PRODUCTS[alias][0].upper(),
                 "Databento API Key",
                 permitted,
@@ -691,20 +703,17 @@ def publish_minutes(private, ledger, state, policy, now, binding, publish):
     scope = visible_definitions(
         definitions(read(roster, 64 * 1024 * 1024).decode(), verified=True), now
     )
-    feeds = {}
-    for alias, feed in (("mini", source.MINI), ("summary", source.SUMMARY)):
-        if alias in history.series:
-            entry = history.series[alias]
-            check(
-                entry.license == policy.license_id
-                and entry.product == PRODUCTS[alias][0]
-                and entry.channel == "bars.1m"
-                and entry.source == "databento",
-                "license",
-            )
-            feeds[entry.identity] = (alias, feed)
-    if not feeds:
+    if "mini" not in history.series:
         return
+    entry = history.series["mini"]
+    check(
+        entry.license == policy.license_id
+        and entry.product == PRODUCTS["mini"][0]
+        and entry.channel == "bars.1m"
+        and entry.source == "databento",
+        "license",
+    )
+    feed = source.MINI
     cursor = state / "equity-cursor.json"
     after = decode(read(cursor))["after"] if cursor.exists() else ["", "", ""]
     with closing(_connect_readonly(path)) as db:
@@ -727,7 +736,7 @@ def publish_minutes(private, ledger, state, policy, now, binding, publish):
         reserved = import_module("fertile_finance.runtime.research.market_quality").reserved
     for identity, session, symbol, venue, asset, marker, received in batch:
         after = [identity, session, symbol]
-        if identity not in feeds or not any(
+        if identity != entry.identity or not any(
             r[:3] == [symbol, venue, asset] and r[3] <= session and (not r[4] or session <= r[4])
             for r in scope
         ):
@@ -739,10 +748,9 @@ def publish_minutes(private, ledger, state, policy, now, binding, publish):
         stamp = publication_stamp(state, marker)
         if stamp.exists() and decode(read(stamp)).get("binding") == binding:
             continue
-        alias, feed = feeds[identity]
         key = symbol + "." + venue
         when = day(session)
-        (part,) = history.window(alias, key, when, when)
+        (part,) = history.window("mini", key, when, when)
         gap = state / ("retry-" + stamp.name)
         try:
             history.verify_copies(part, marker)

@@ -47,6 +47,38 @@ try {
   await page.click('#collectionTab');
   const form=page.locator('#collectForm');
   assert.equal(await form.locator('[name="drive_colab_enabled"]').count(),0);
+  const field=name=>form.locator('[name="'+name+'"]');
+  const provider=field('databento'), start=field('eq_start');
+  assert.ok(!await field('eq_mini').isChecked());
+  assert.equal(await start.inputValue(),'');
+  await provider.check();
+  for(const name of ['eq_mini','eq_live']) assert.ok(await field(name).isChecked());
+  assert.equal(await start.inputValue(),'2023-03-28');
+  for(const name of ['eq_daily','eq_mini_live_only','eq_l1','eq_unmetered','eq_archive','eq_cross_device','eq_hosted_colab']) {
+    assert.ok(!await field(name).isChecked());
+  }
+  await provider.uncheck();
+  assert.equal(await start.inputValue(),'');
+  assert.ok(!await field('eq_live').isChecked());
+  await provider.check();
+  await field('eq_mini_live_only').check();
+  assert.equal(await start.inputValue(),'');
+  await field('eq_daily').check();
+  assert.equal(await start.inputValue(),'2023-03-28');
+  await field('eq_mini_live_only').uncheck();
+  await field('eq_mini').uncheck();
+  assert.ok(!await field('eq_live').isChecked());
+  assert.equal(await start.inputValue(),'2023-03-28');
+  await field('eq_daily').uncheck();
+  await field('eq_mini').check();
+  await start.fill('2025-01-01');
+  await provider.uncheck();
+  await provider.check();
+  assert.equal(await start.inputValue(),'2025-01-01');
+  assert.ok(!await field('eq_live').isChecked());
+  await provider.uncheck();
+  await field('eq_mini').uncheck();
+  await start.fill('');
   const requests=form.locator('[name="market_requests_enabled"]');
   const reserve=form.locator('[name="market_requests_new_history"]');
   assert.ok(await reserve.isDisabled());
@@ -66,6 +98,8 @@ try {
   await requests.uncheck();
   assert.ok(await reserve.isDisabled() && !(await reserve.isChecked()));
   const updated=await submit('#collectForm button','production');
+  assert.ok(!updated.production.databento && !updated.production.eq_mini && !updated.production.eq_live);
+  assert.equal(updated.production.eq_start,'');
   assert.equal(updated.production.market_requests_priority,8);
   assert.equal(updated.production.theta,'standard');
   assert.deepEqual(updated.production.indexes,['VIX']);

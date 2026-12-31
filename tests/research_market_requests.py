@@ -97,8 +97,8 @@ class Owner(unittest.TestCase):
         shutil.copyfile(base / "defs.csv", private / "definitions.csv")
         for file in private.iterdir():
             file.chmod(0o600)
-        self.settings = dict(unmetered_only=True, series=["summary", "daily"],
-                             history_start=dict(summary="2025-01-01", daily="2025-01-01"))
+        self.settings = dict(unmetered_only=True, series=["mini", "daily"],
+                             history_start=dict(mini="2025-01-01", daily="2025-01-01"))
         write(private / "equities.json", owner.encode(self.settings))
         self.inbox = Volume(root / "in")
         self.outbox = Volume(root / "out")
@@ -132,7 +132,7 @@ class Owner(unittest.TestCase):
 
     def deliver(self):
         with patch.object(stock.stock, "CLOSE", time_ns() - 3 * stock.storage.DAY):
-            self.inputs.ingest("summary")
+            self.inputs.ingest("mini")
 
     def send_feedback(self, number):
         clear = dict(status="clear", observation="Checked coverage", impact="", follow_up="")
@@ -151,8 +151,8 @@ class Owner(unittest.TestCase):
             market_requests_enabled=True, market_requests_new_history=True,
             market_requests_in=self.spec["market_requests"]["inbox"], market_requests_out=self.spec["market_requests"]["outbox"],
             databento=True, databento_license=self.policy.license_id, eq_archive=True,
-            eq_summary=True, eq_daily=True, eq_unmetered=True, eq_cross_device=True,
-            eq_start="2025-01-01", eq_mini=live, eq_live=live,
+            eq_daily=True, eq_unmetered=True, eq_cross_device=True,
+            eq_start="2025-01-01", eq_mini=True, eq_live=live,
             eq_official=official, eq_definitions="" if official else text,
         )
         write(host.production, policy.validate(cfg))
@@ -225,7 +225,7 @@ class Owner(unittest.TestCase):
             dict(market_requests_enabled=False, market_requests_new_history=False),
             dict(market_requests_new_history=False),
             dict(eq_start="2025-07-07"),
-            dict(eq_summary=False),
+            dict(eq_mini=False),
         ):
             with self.subTest(update=update):
                 write(path, policy.validate(dict(initial, **update)))
@@ -441,9 +441,9 @@ class Owner(unittest.TestCase):
         self.assertEqual(view["transfers"][0]["state"], "ready")
         self.assertNotIn("EXAMPLE", json.dumps(view))
 
-        # A later routine export may see pre-existing MINI rows. A newly registered
-        # SUMMARY partition must never be exported again, including after opt-out.
-        self.inputs.ingest("mini")
+        # A later routine export can include a different listing, but must
+        # never export the reserved MINI partition again, even after opt-out.
+        self.inputs.ingest("mini", "SECOND")
         published = []
         publish_minutes(self.private, self.inputs.base, self.inputs.base / "publisher",
                         self.policy, time_ns(), "synthetic", lambda *args, **kw: published.append(args))
@@ -572,7 +572,7 @@ class Owner(unittest.TestCase):
             market_requests_enabled=True, market_requests_feedback=True, market_requests_new_history=True,
             market_requests_in=self.spec["market_requests"]["inbox"], market_requests_out=self.spec["market_requests"]["outbox"],
             databento=True, eq_archive=True, eq_unmetered=True, eq_start="2025-01-01",
-            eq_summary=True, eq_cross_device=True,
+            eq_mini=True, eq_cross_device=True,
         )
         write(profile, policy.research_drive_profile(SimpleNamespace(directory=self.private), cfg))
         spec = dict(
@@ -647,7 +647,7 @@ class Owner(unittest.TestCase):
                 ])
 
     def test_out_of_scope_never_prioritizes_the_collector(self):
-        settings = dict(self.settings, history_start=dict(summary="2025-07-07"))
+        settings = dict(self.settings, history_start=dict(mini="2025-07-07"))
         write(self.private / "equities.json", owner.encode(settings))
         ticket = self.desk.ensure("late", **stock.line())["ticket"]
         self.assertEqual(self.tick()["blocked"], 1)

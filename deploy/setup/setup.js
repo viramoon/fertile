@@ -70,6 +70,7 @@ const errors = {
   smtp_manual:"主账号文件格式异常，本页不会覆盖。请先由运维核对。",
   smtp_stop:"请先停用邮件进程，再移除主账号。",
   market_grant:"请核对产品、个人双副本许可和两个历史目录。启用历史还需起始日和免计量许可。",
+  mini_live_only:"只积累实时分钟时，请勾选 MINI 分钟线和实时订阅。若不回补 SUMMARY 日线，请留空历史起点。",
   market_range:"请核对名录代码、有效日期、可用时间和标的范围。实时订阅须有当前有效的标的。",
   theta: "请核对 ThetaData API Key 格式。",
   busy: "有其他操作进行中，或策略尚未停止。请先检查当前状态。",
@@ -302,6 +303,26 @@ $("permissionForm").onsubmit=event=>{
     return operation==="import"?"已保存。实际发布还需当前授权、数据和回读证据。":"已撤销，历史回执保留。";
   });
 };
+function offerMiniDefaults(form, start) {
+  // Stop suggesting products once the holder has saved an equity configuration.
+  form.onchange=null;
+  if(!start) return;
+  const {databento,eq_mini,eq_live,eq_start,eq_daily,eq_mini_live_only}=form.elements;
+  let untouched=true, suggestedDate=false;
+  form.onchange=({target})=>{
+    if(target===databento && untouched) {
+      eq_mini.checked=eq_live.checked=databento.checked;
+      suggestedDate=databento.checked;
+      eq_start.value=suggestedDate?start:"";
+    } else if([eq_mini,eq_live,eq_start,eq_daily,eq_mini_live_only].includes(target)) {
+      if(target===eq_mini && !eq_mini.checked) eq_live.checked=false;
+      untouched=false;
+      if(target===eq_start) suggestedDate=false;
+      const history=eq_daily.checked || (eq_mini.checked && !eq_mini_live_only.checked);
+      if(suggestedDate) eq_start.value=history?start:"";
+    }
+  };
+}
 function renderCollection(s) {
   const cfg=s.production;
   $("collectionTab").hidden=!cfg;
@@ -323,9 +344,19 @@ function renderCollection(s) {
     ["IBKR","ib",cfg.ib,s.ibkr]].map(([label,key,enabled,saved])=>label+" · "+(saved?"已保存":"无凭据")+" · "+
       (enabled?"已启用":"已关闭")+" · "+(states[cfg.source_states?.[key]]||"待核对")).join("；"));
   const observed=cfg.databento_status, history=observed?.coverage;
-  text("databentoStatus",cfg.databento?"Databento · 名录 "+(observed?.symbols??"未知")+
-    (history?" · 历史分区已完成 "+history.completed+"，待处理 "+history.pending+"，缺口 "+history.gaps+
-      "，受限 "+history.blocked+"，已归档 "+history.archived:" · 历史覆盖未知"):"");
+  const reasons={pending:"待核对",missing:"零回执",incomplete:"回执不全",partial:"映射不全",not_found:"无映射",
+    unavailable:"来源暂不可用",not_entitled:"未授权",payment_required:"报价非零",rate_limited:"限流",
+    split_required:"需拆批",unreported:"尚未报告"};
+  const outstanding=Object.entries(history?.backlog_by_cause||{}).map(([cause,n])=>{
+    const [product,...reason]=cause.split("_");
+    return (product==="mini"?"MINI 分钟":"SUMMARY 日线")+" · "+(reasons[reason.join("_")]||"待核对")+" "+n;
+  });
+  const progress=history&&(history.completed||history.pending||history.blocked)
+    ?"已登记历史分区完成 "+history.completed+"，待处理 "+history.pending+"，缺口 "+history.gaps+
+      "，受限 "+history.blocked+"，已归档 "+history.archived
+    :"暂无历史分区回执，覆盖未知";
+  if(history?.next_retry_at) outstanding.push("最早可重试 "+new Date(history.next_retry_at).toLocaleString("zh-CN"));
+  text("databentoStatus",cfg.databento?["Databento · 名录 "+(observed?.symbols??"未知"),progress,...outstanding].join(" ｜ "):"");
   const form=$("collectForm");
   form.querySelector('button:not([type=button])').disabled=!!(s.orders || s.signals || cfg.invalid || cfg.manual);
   const expanded=new Set(Array.from($("marketTasks").querySelectorAll("details[open]"),e=>e.dataset.request));
@@ -342,7 +373,7 @@ function renderCollection(s) {
   const tick=cfg.market_requests_status;
   const grants=cfg.market_request_sources||{};
   text("marketCapabilities",[
-    ["databento","Databento", [cfg.eq_mini&&"MINI 1m",cfg.eq_summary&&"SUMMARY 1m",cfg.eq_daily&&"SUMMARY 1d"].filter(Boolean).join("、")],
+    ["databento","Databento", [cfg.eq_mini&&!cfg.eq_mini_live_only&&"MINI 1m",cfg.eq_daily&&"SUMMARY 1d"].filter(Boolean).join("、")],
     ["ibkr","IBKR","指数和期货分钟线"],["thetadata","ThetaData","期权链、持仓量及订阅内的价格、Greeks、成交报价"]
   ].map(([key,label,scope])=>label+" · "+(grants[key]?scope:"未启用或未授权")).join(" ｜ "));
   const stages={ready:"已验证",pending:"等待",blocked:"受阻"};
@@ -397,6 +428,7 @@ function renderCollection(s) {
       else input.value=cfg[input.name];
     }
   }
+  offerMiniDefaults(form,cfg.mini_default_start);
   const location=form.elements.namedItem('location');
   location.querySelector('[value=keep]').hidden=!cfg.external;
   location.value=cfg.external?"keep":"";
@@ -432,7 +464,8 @@ $("collectForm").onsubmit=event=>{
     for(const key of ["market_requests_priority","market_requests_ttl_days"]) value[key]=Number(value[key]);
     if((value.market_requests_enabled||value.market_requests_feedback)&&!value.research_snapshot) throw new Error("market_requests_grant");
 
-    for(const key of ["databento","eq_official","eq_archive","eq_mini","eq_summary","eq_daily","eq_live","eq_l1","eq_unmetered","eq_cross_device","eq_hosted_colab"]) value[key]=data.has(key);
+    for(const key of ["databento","eq_official","eq_archive","eq_mini","eq_mini_live_only","eq_daily","eq_live","eq_l1","eq_unmetered","eq_cross_device","eq_hosted_colab"]) value[key]=data.has(key);
+    if(value.eq_mini_live_only&&(!value.eq_mini||!value.eq_live||(!value.eq_daily&&value.eq_start))) throw new Error("mini_live_only");
     value.references_only=true;
     value.budget_gib=Number(value.budget_gib);
     const initial=state.production.initial_indexes?.length;

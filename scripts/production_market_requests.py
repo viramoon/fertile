@@ -9,7 +9,7 @@ import time
 
 from host_config import Config, check, decode, fields, private_dir, read, write
 from production_listings import published
-from production_market import definitions, visible_definitions
+from production_market import definitions, history_starts, visible_definitions
 from production_policy import current, encode, market_permissions, option_history_scope
 from runtime_root import isolated_lab, market_data, read_settings
 
@@ -133,6 +133,7 @@ def _active_definitions(private, settings, policy, reserve):
     target = settings.get("definitions", str(manual))
     cfg = _host_policy(private)
     if cfg is not None:
+        permitted = history_starts(cfg)
         check(
             cfg["market_requests_enabled"]
             and (not reserve or cfg["market_requests_new_history"])
@@ -140,9 +141,8 @@ def _active_definitions(private, settings, policy, reserve):
             # Finance writes the entire snapshot license into the development manifest.
             and (not policy.hosted_colab or cfg["eq_hosted_colab"])
             and all(
-                cfg["eq_" + alias] and start >= cfg["eq_start"]
+                alias in permitted and start >= permitted[alias]
                 for alias, start in settings["history_start"].items()
-                if alias in ("mini", "summary", "daily")
             ),
             "market_grant",
         )
@@ -195,7 +195,6 @@ def preparer(private, work, sources, publisher, cutoff, licenses, reserve):
             starts = settings["history_start"]
             for alias, feed in (
                 ("mini", source.MINI),
-                ("summary", source.SUMMARY),
                 ("daily", source.SUMMARY_DAILY),
             ):
                 if alias in starts and alias in settings["series"]:
