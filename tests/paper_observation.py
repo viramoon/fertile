@@ -18,6 +18,7 @@ def verify(folder, receipts, now, symbol, account, held):
     plan = inputs.Account(
         "trial", "ibkr", "paper", "cash", "USD", options={"reconcile_paper": True}
     )
+    assert ibkr.identity(plan) == (account, 4002)
     contract = SimpleNamespace(
         conId=37,
         secType="STK",
@@ -59,6 +60,7 @@ def verify(folder, receipts, now, symbol, account, held):
             json.loads(row[0])
             for row in db.execute("SELECT payload FROM activity_view WHERE kind='order'")
         ]
+    assert "paper_ledger" not in payload["issues"]
     assert payload["reconciliation"] == {
         "orders": len(receipts),
         "confirmed": len(receipts),

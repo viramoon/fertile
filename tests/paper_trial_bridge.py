@@ -60,7 +60,14 @@ def run(release, fixtures):
 
         with (
             TemporaryDirectory() as tmp,
-            patch.dict(os.environ, FERTILE_DATA_ROOT=tmp, FERTILE_RUN_MODE="debug"),
+            # The single-channel reader validates its own endpoint even when
+            # the executions are supplied by the offline SDK fixture.
+            patch.dict(
+                os.environ,
+                FERTILE_DATA_ROOT=tmp,
+                FERTILE_RUN_MODE="debug",
+                IB_GATEWAY_ADDRESS="127.0.0.1:4002",
+            ),
             patch.object(
                 paper_gateway, "_native", return_value=(wrapper, TradingFixture, contract, order)
             ),
