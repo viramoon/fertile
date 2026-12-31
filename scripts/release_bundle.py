@@ -1,7 +1,7 @@
 """Build once from the accepted deployment and native receipts, never from a mutable ref."""
 
 import argparse
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -212,14 +212,60 @@ def validate_upstream(upstream):
         )
 
 
+def current_audit(review):
+    require(review["adverse"] == [], "resolve adverse package statuses before publication")
+    checked = datetime.fromisoformat(review["security"]["checked_at"])
+    require(
+        checked.tzinfo is not None
+        and timedelta(0) <= datetime.now(UTC) - checked < timedelta(days=7),
+        "revalidate stale audit",
+    )
+
+
+def check_audit(review):
+    """Block incomplete or failed scans. A complete scan may still report findings."""
+    current_audit(review)
+    security = review["security"]
+    registry = security.get("registry", {})
+    require(registry.keys() == RUST_LOCKS.keys(), "missing registry coverage")
+    rust, python = security["advisories"], security["python"]
+    finance = review["finance_advisories"]
+    require(
+        isinstance(rust, list)
+        and isinstance(python, list)
+        and isinstance(finance, list)
+        and all(row["id"] and type(row["in_build_tree"]) is bool for row in rust)
+        and all(row["id"] for row in python)
+        and all(finance)
+        and security["in_build_tree"] == sum(row["in_build_tree"] for row in rust)
+        and security["finance_vulnerabilities"] >= len(finance)
+        and bool(security["finance_vulnerabilities"]) == bool(finance)
+        and COMMIT.fullmatch(security["database"]),
+        "incomplete dependency audit",
+    )
+    findings = (
+        rust
+        or python
+        or finance
+        or any(check["yanked"] for check in registry.values())
+        or any(security["warnings"].values())
+        or any(security["finance_warnings"].values())
+    )
+    require(
+        security["status"] == ("review_required" if findings else "no_known_vulnerabilities"),
+        "failed or inconsistent dependency audit",
+    )
+
+
 def audit_summary(folder, identity):
     def report(name):
         return json.loads((folder / (name + ".json")).read_bytes())
 
     security = report("security")
     registry_coverage(security)
-    for project in RUST_LOCKS:
-        raw = report(project + "-rustsec")["warnings"].get("yanked", [])
+    reports = {project: report(project + "-rustsec") for project in RUST_LOCKS}
+    for project, scan in reports.items():
+        raw = scan["warnings"].get("yanked", [])
         require(
             sorted((item["package"]["name"], item["package"]["version"]) for item in raw)
             == sorted(
@@ -227,6 +273,18 @@ def audit_summary(folder, identity):
             ),
             "withdrawals differ from scanner output",
         )
+    python = report("uv-audit")
+    rust = reports["nautilus"]["vulnerabilities"]["list"]
+    require(
+        sorted((r["advisory"]["id"], r["package"]["name"], r["package"]["version"]) for r in rust)
+        == sorted((r["id"], r["package"], r["version"]) for r in security["advisories"])
+        and sorted(
+            (r["id"], r["dependency"]["name"], r["dependency"]["version"])
+            for r in python["vulnerabilities"]
+        )
+        == sorted((r["id"], r["name"], r["version"]) for r in security["python"]),
+        "advisories differ from scanner output",
+    )
     upstream = report("upstream")
     validate_upstream(upstream)
     source = release_notices.nautilus_remote(REPO / "finance")
@@ -238,7 +296,7 @@ def audit_summary(folder, identity):
             all(upstream.get(k) == v for k, v in origins.items()),
             "Nautilus report does not match the declared source and upstream",
         )
-    finance = report("finance-rustsec")["vulnerabilities"]["list"]
+    finance = reports["finance"]["vulnerabilities"]["list"]
     require(
         upstream["pinned"]["commit"] == identity["nautilus_commit"]
         and upstream["auto_upgrade"] is False
@@ -250,10 +308,10 @@ def audit_summary(folder, identity):
             security["locks"][name] == identity["dependency_sha256"]["finance/" + name],
             "reviewed lock mismatch",
         )
-    return {
+    review = {
         "security": security,
         "finance_advisories": sorted({item["advisory"]["id"] for item in finance}),
-        "adverse": report("uv-audit")["adverse_statuses"],
+        "adverse": python["adverse_statuses"],
         "upstream": {
             **origins,
             "pinned": upstream["pinned"],
@@ -262,6 +320,8 @@ def audit_summary(folder, identity):
             "auto_upgrade": upstream["auto_upgrade"],
         },
     }
+    check_audit(review)
+    return review
 
 
 def build(args):

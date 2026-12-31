@@ -95,7 +95,7 @@ jobs:
           name: fertile-observation
           path: ${{ runner.temp }}/observation
           digest-mismatch: error
-      - name: 核对各作业、原始样本、摘要和最新候选，生成待审记录
+      - name: 核对各作业、审计、原始样本和最新候选，生成完整发布确认文本
         env:
           GH_TOKEN: ${{ github.token }}
           FERTILE_CANDIDATES: ${{ vars.FERTILE_CANDIDATES }}

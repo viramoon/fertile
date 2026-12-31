@@ -93,16 +93,22 @@ def inventory(wheel):
     with ZipFile(wheel) as archive:
         (key,) = (n for n in archive.namelist() if n.endswith(".dist-info/METADATA"))
         meta = BytesParser().parsebytes(archive.read(key), headersonly=True)
-        license_text = meta.get("License-Expression") or meta.get("License") or "See wheel METADATA"
+        license_text = meta.get("License-Expression") or meta.get("License") or ""
+        if str(license_text).strip().upper() in ("", "UNKNOWN"):
+            license_text = next(
+                (v for v in meta.get_all("Classifier", []) if v.startswith("License :: ")), ""
+            )
+        license_files = sorted(
+            entry.filename
+            for entry in archive.infolist()
+            if entry.file_size and re.search(r"(?i)(licen[cs]e|notice|copying)", entry.filename)
+        )
+        require(license_text or license_files, f"missing license evidence for {wheel.name}")
         return {
             "name": normalize(meta["Name"]),
             "version": meta["Version"],
-            "license": str(license_text).splitlines()[0],
-            "license_files": sorted(
-                name
-                for name in archive.namelist()
-                if re.search(r"(?i)(licen[cs]e|notice|copying)", name)
-            ),
+            "license": str(license_text or "See wheel license files").strip().splitlines()[0],
+            "license_files": license_files,
         }
 
 
