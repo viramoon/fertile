@@ -633,6 +633,41 @@ class Transport(unittest.TestCase):
                 ("runtime/research/market_inputs.py",),
             ),
             (
+                "data_layer/market_requirements.py",
+                "from .research_bars import Sources\nfrom . import source_plan as plan\n"
+                "from .task_demands import Blocked\nfrom ..core.market_protocol import Kind\n"
+                "from . import *\nif False:\n    from .unused import optional\n"
+                "raise AssertionError('inspection must not run this module')",
+                (
+                    "data_layer/research_bars.py",
+                    "data_layer/source_plan.py",
+                    "data_layer/task_demands.py",
+                    "core/market_protocol.py",
+                ),
+            ),
+            (
+                "data_layer/research_bars.py",
+                "from .history_archive import History\nfrom . import ingest_continuity as feed\n"
+                "from .ingest_index import Index\nfrom .ingest_minutes import ledger\n"
+                "from .market_requirements import shared",
+                (
+                    "data_layer/history_archive.py",
+                    "data_layer/ingest_continuity.py",
+                    "data_layer/ingest_index.py",
+                    "data_layer/ingest_minutes.py",
+                ),
+            ),
+            (
+                "data_layer/task_demands.py",
+                "from .option_history import bars",
+                ("data_layer/option_history/bars.py",),
+            ),
+            (
+                "data_layer/option_history/bars.py",
+                "from ..history_archive import History\nfrom .rows import count",
+                ("data_layer/option_history/rows.py",),
+            ),
+            (
                 "runtime/unified/feedback.py",
                 "from ..research.market_reasons import REASONS",
                 ("runtime/research/market_reasons.py",),

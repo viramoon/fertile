@@ -1,5 +1,6 @@
 """Format 2 deployment identity. Integrity checks here do not replace release signatures."""
 
+import ast
 from datetime import UTC, datetime
 import hashlib
 import json
@@ -206,6 +207,50 @@ def digest(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def _market_dependencies(package: Path, inventory: tuple[str, ...]) -> tuple[str, ...]:
+    """Follow unconditional relative imports of this SDK's market data readers."""
+    pending = {
+        "runtime/research/market_inputs.py",
+        "runtime/research/market_quality.py",
+        "data_layer/market_requirements.py",
+        "data_layer/history_partitions.py",
+    }.intersection(inventory)
+    checked = set()
+    while pending:
+        entry = pending.pop()
+        checked.add(entry)
+        path = package / entry
+        if path.is_symlink() or not path.is_file():
+            continue  # Report the missing file in the inventory check below.
+        try:
+            statements = ast.parse(path.read_bytes()).body
+        except (SyntaxError, ValueError) as error:
+            raise ValueError(f"invalid research component: {entry}") from error
+        # Do not follow conditional, optional or third-party imports. These
+        # SDK package initializers do not re-export objects as module names.
+        parents = Path(entry).parents
+        for item in statements:
+            if not isinstance(item, ast.ImportFrom) or not item.level:
+                continue
+            require(item.level <= len(parents), f"invalid research component: {entry}")
+            base = parents[item.level - 1]
+            module = base.joinpath(*(item.module or "").split("."))
+            if not item.module or module.as_posix() in (
+                "data_layer",
+                "data_layer/option_history",
+                "core",
+            ):
+                targets = [module / alias.name for alias in item.names if alias.name != "*"]
+            else:
+                targets = [module]
+            for target in targets:
+                if target.parts[0] in ("core", "data_layer"):
+                    name = target.with_suffix(".py").as_posix()
+                    if name not in checked:
+                        pending.add(name)
+    return tuple(sorted(checked.difference(inventory)))
+
+
 def verify_research_tools(root, *, checkout=None):
     """Check public files only. Never import or execute a candidate here."""
     declared = json.loads((root / "fertile/deploy/services.yaml").read_bytes())
@@ -297,6 +342,7 @@ def verify_research_tools(root, *, checkout=None):
         or os.path.lexists(package.parent / "core/market_policy.json")
     ):
         inventory += CONTRACT_MODULES
+    inventory += _market_dependencies(package.parent, inventory)
     modules = (f"finance/python/fertile_finance/{name}" for name in inventory)
     for name in (*RESEARCH_TOOLS.values(), *modules):
         path = root / name
