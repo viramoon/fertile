@@ -68,6 +68,11 @@ def plan_for_release(*, dispatcher_only=False):
         and "finance-options" not in names
     ):
         raise ValueError("option history service is missing from this release")
+    if (
+        plan["services"].get("finance-api", {}).get("accounts_generation")
+        and "finance-accounts" not in names
+    ):
+        raise ValueError("account service is missing from this release")
     if tuple(plan["services"]) != names:
         raise ValueError("the release manifest disagrees with the systemd core service order")
     return plan

@@ -32,6 +32,7 @@ from host_config import (
 from host_drive import Drive, profile, folder_id
 from host_strategy import Strategy
 from host_gateway import ManagedGateway
+from host_onboarding import Onboarding
 from host_holder import holder_service, remove_credential
 from host_smtp import MailSetup
 from ibkr_config import load_ibkr
@@ -99,12 +100,12 @@ class Console:
         self.drive = Drive(self.config)
         self.strategy = Strategy(self.config, release)
         self.gateway = ManagedGateway(self.strategy)
+        self.onboarding = Onboarding(self)
         self.lock = threading.Lock()
         self.auth_lock = threading.Lock()
         self.sessions = {}
         self.failures = deque(maxlen=8)
         self.ticket = None
-        self.probed_by = None
         self.channel_probes = {}
         self.closing = False
         self.key = self.current_key()
@@ -148,15 +149,24 @@ class Console:
     def status(self, session=""):
         files = self.config.available()
         mode = None
+        market = self.config.market_channel
+        legacy_mode = None
         if files["ibkr"]:
             try:
                 read(self.config.ib, 8192)
-                mode = load_ibkr(self.root, read=False).mode
+                legacy_mode = load_ibkr(self.root, read=False).mode
+            except (OSError, RuntimeError, ValueError):
+                legacy_mode = "invalid"
+        files["ibkr"] = self.config.market_ib.exists()
+        if files["ibkr"]:
+            try:
+                read(self.config.market_ib, 8192)
+                mode = load_ibkr(self.root, channel=market, read=False).mode
             except (OSError, RuntimeError, ValueError):
                 mode = "invalid"
         strategy = self.strategy.status()
-        strategy["probed"] = strategy["probed"] and self.probed_by == digest(session)
         for ch, status in strategy["channels"].items():
+            status["onboarding"] = self.onboarding.status(ch, status["configured"])
             status["probed"] = status["probed"] and self.channel_probes.get(ch) == digest(session)
             if not status["probed"]:
                 status["probeTargetAccountId"] = None
@@ -170,7 +180,9 @@ class Console:
             "library": (self.config.directory / "paper-strategies.conf").exists(),
             "manualSync": self.strategy.manual_sync_allowed(),
             "source": self.strategy.source,
-            "gateway": self.gateway.state(),
+            "gateway": self.gateway.channel_state(market) if market else self.gateway.state(),
+            "marketChannel": market,
+            "legacyMode": legacy_mode,
             "channelGateways": self.gateway.dual_states(),
             "revision": self.config.revision(),
             **strategy,
@@ -204,7 +216,6 @@ class Console:
                 check(not (location / "process.json").exists(), "gateway")
                 self.config.save(values)
             self.strategy.auto.unlink(missing_ok=True)
-            self.strategy.permit = None
         else:
             self.config.save(values)
         if self.production and values.keys() & self.config.market_paths.keys():
@@ -324,16 +335,34 @@ class Console:
             fields(args, "channel")
             s.subaccounts.disarm_channel(args["channel"])
             self.gateway.stop_channel(args["channel"])
+            self.onboarding.stop(args["channel"])
         elif action == "login-channel-gateway":
+            check(s.subaccounts.channel_access, "accounts_disabled")
             fields(args, "channel", *(["retry"] if "retry" in args else []))
             check(type(args.get("retry", False)) is bool, "gateway")
-            self.gateway.login_channel(args["channel"], args.get("retry", False))
+            ch = args["channel"]
+            check(ch in ("paper", "live"), "account")
+            if self.gateway.available() or not self.onboarding.enabled or args.get("retry", False):
+                self.gateway.login_channel(ch, args.get("retry", False))
+            self.onboarding.request(ch)
         elif action == "probe-channel":
             fields(args, "channel", *(["target"] if "target" in args else []))
-            s.subaccounts.record_channel_probe(
-                args["channel"], self.gateway, target=args.get("target", "")
-            )
-            self.channel_probes[args["channel"]] = digest(session)
+            ch = args["channel"]
+            check(ch in ("paper", "live") and isinstance(args.get("target", ""), str), "account")
+            check(s.subaccounts.channel_access, "accounts_disabled")
+            if not s.subaccounts.simulated and not args.get("target"):
+                check(not s.subaccounts.armed_channels[ch], "busy")
+                check(self.gateway.channel_state(ch) == "ready", "probe")
+                self.channel_probes.pop(ch, None)
+                s.subaccounts._forget_probe(ch)
+                if self.onboarding.enabled:
+                    self.onboarding.request(ch)
+                else:
+                    # A manual read-only check on an older SDK cannot issue a permit.
+                    self.gateway.probe_channel(ch)
+            else:
+                s.subaccounts.record_channel_probe(ch, self.gateway, target=args.get("target", ""))
+                self.channel_probes[ch] = digest(session)
         elif action == "arm-channel-orders":
             key = args.pop("key", None)
             check(isinstance(key, str), "auth")
@@ -368,12 +397,31 @@ class Console:
             fields(args, "channel", "routes")
             s.subaccounts.configure_routes(args["channel"], args["routes"])
             self.channel_probes.pop(args["channel"], None)
+        elif action == "ibkr-channel" and "market" in args:
+            fields(args, "channel", "market")
+            ch = args["channel"]
+            if self.production is None:
+                raise Refused("production")
+            check(args["market"] is True and self.onboarding.enabled, "production")
+            self.gateway.channel_credentials(ch)
+            if self.gateway.processes:
+                check(self.gateway.collection, "busy")
+                self.gateway.stop_legacy()
+            write(self.config.market_selection, (ch + "\n").encode())
+            self.onboarding.request(ch)
+            self.production.allow_gateway()
+            self.production.changed()
         elif action == "ibkr-channel":
             fields(args, "channel", "value")
             ch = args["channel"]
             check(ch in ("paper", "live"), "account")
             check(not self.gateway.channels[ch]["processes"], "gateway")
             s.subaccounts.save_channel_profile(ch, args["value"])
+            self.channel_probes.pop(ch, None)
+            self.onboarding.stop(ch)
+            self.onboarding.request(ch)
+            if self.production and self.config.market_channel == ch:
+                self.production.changed()
         elif action in RESEARCH_ACTIONS:
             check(self.production is not None, "production")
             if action in ("research-save", "research-enable"):
@@ -384,35 +432,22 @@ class Console:
             return self.research_manager.apply(action, args)
         elif action == "stop-gateway":
             fields(args)
-            check(not s.children, "busy")
             if self.production:
                 self.production.pause_gateway()
-            self.gateway.stop()
+            self.gateway.stop_legacy()
         elif action in ("login-gateway", "retry-gateway"):
             fields(args, "mode")
+            check(not self.config.market_channel, "ib_retired")
             if self.production and self.production.collect_ib():
                 self.gateway.login(args["mode"], action == "retry-gateway", collection=True)
                 self.production.allow_gateway()
             else:
                 self.gateway.login(args["mode"], action == "retry-gateway")
-        elif action in ("probe", "orders", "reconcile"):
-            if action == "orders":
-                key = args.pop("key", None)
-                check(isinstance(key, str), "auth")
-                with self.auth_lock:
-                    self.verify_key(digest(key), time.monotonic())
-                check(self.probed_by == digest(session), "probe")
-                self.probed_by = None
-            s.orders(action, args)
-            if action == "probe":
-                self.probed_by = digest(session)
-        elif action == "start":
-            fields(args, "auto")
-            check(not self.gateway.processes or self.gateway.state() == "ready", "gateway")
-            check(not any(slot["processes"] for slot in self.gateway.channels.values()), "gateway")
-            s.start(args["auto"])
+        elif action == "reconcile":
+            s.reconcile(args)
+        elif action in ("select", "start", "probe", "orders"):
+            raise Refused("ib_retired")
         else:
-            check(not s.children, "busy")
             if action in ("ibkr", "theta", "databento"):
                 fields(args, "value")
                 self.save({action: args["value"]})
@@ -519,8 +554,6 @@ class Console:
                     "changed",
                 )
                 self.save(values)
-            elif action == "select":
-                s.select(args)
             elif action == "strategy-source":
                 fields(args, "enabled")
                 check(not self.gateway.processes, "gateway")
@@ -528,6 +561,7 @@ class Console:
                 s.configure_source(args["enabled"])
             elif action == "sdk":
                 fields(args)
+                check(not self.onboarding.install or self.onboarding.install.done(), "busy")
                 s.sdk_install()
             elif action == "pull":
                 fields(args)
@@ -542,6 +576,7 @@ class Console:
         if self.production and not shutdown:
             self.production.request_shutdown()
         try:
+            self.onboarding.close()
             self.strategy.subaccounts.workers.close()
             self.strategy.stop(shutdown=shutdown)
             self.gateway.stop()
@@ -561,6 +596,8 @@ class Console:
                     return
                 self.gateway.poll()
                 self.strategy.poll()
+                if not self.closing and not (self.root / "run/restore-journal.json").exists():
+                    self.onboarding.monitor()
                 if self.production:
                     self.production.monitor()
             finally:

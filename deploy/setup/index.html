@@ -37,27 +37,34 @@
 <div>策略信号<strong id="signals">—</strong></div>
 <div>委托通道<strong id="orders">—</strong></div>
 </div>
-<nav aria-label="配置分区"><button data-tab="connections" aria-pressed="true">连接与凭据</button><button id="collectionTab" data-tab="collection" aria-pressed="false" hidden>采集与存储</button><button id="v4Tab" data-tab="v4" aria-pressed="false" hidden>研究调度</button><button data-tab="history" aria-pressed="false">备份与恢复</button><button data-tab="channels" aria-pressed="false">双通道与停单</button><button id="strategyTab" data-tab="strategy" aria-pressed="false">策略执行</button></nav>
+<nav aria-label="配置分区"><button data-tab="connections" aria-pressed="true">连接与凭据</button><button id="collectionTab" data-tab="collection" aria-pressed="false" hidden>采集与存储</button><button id="v4Tab" data-tab="v4" aria-pressed="false" hidden>研究调度</button><button data-tab="history" aria-pressed="false">备份与恢复</button><button data-tab="channels" aria-pressed="false">双通道与停单</button><button id="strategyTab" data-tab="strategy" aria-pressed="false">策略库与旧账</button></nav>
 <section id="connections" class="panel">
 <div id="removeRow" hidden><h2>移除凭据</h2>
 <p>先停用相关采集、委托和网关。仅移除所选连接的本机凭据，历史备份和账本保留。</p>
 <form id="removeCredential" method="post"><label>选择连接<select name="source" required>
 <option value="">请选择</option><option value="drive">配置盘</option><option value="library">策略库</option>
-<option value="databento">Databento</option><option value="theta">ThetaData</option><option value="ibkr">IBKR 行情</option>
+<option value="databento">Databento</option><option value="theta">ThetaData</option><option value="ibkr">IBKR 旧版独立行情凭据</option>
 <option value="smtp">SMTP 草稿与本页设置的邮件主账号</option>
 <option value="paper">Paper</option><option value="live">Live</option>
 </select></label><button class="danger">移除所选凭据</button></form></div>
 <div class="row"><div><h2>rclone · Google Drive <span id="drive" class="state"></span></h2>
 <p>连接私有配置文件夹后，可在「备份与恢复」选择已有快照。请使用只含一个 Drive 后端的配置文件，包含文件夹 ID 和 OAuth 授权。</p></div>
 <form id="connect" method="post" autocomplete="off"><label>配置盘授权文件<input type="file" name="profile" required></label><button class="primary">连接并查找历史配置</button></form></div>
-<div class="row"><div><h2>IBKR <span id="ibkr" class="state"></span></h2>
-<p>账户类型决定可用的委托通道。已启用采集时，保存后会联系只读网关。受管行情网关始终只读。</p><p>更换账户前，先停策略、对账并关闭原网关。已保存的密码不会回显。</p></div>
+<div class="row"><div><h2>IBKR 行情 <span id="ibkr" class="state"></span></h2>
+<p id="marketSource"></p>
+<p>到「双通道与停单」分别保存 Paper、Live 账户。需要 IBKR 行情时，选择一个已保存的通道，再到「采集与存储」配置订阅。</p>
+<button id="openChannels">接入 IBKR Paper / Live</button></div>
+<div id="marketGateway"><h2>行情网关 <span id="gatewayState" class="state"></span></h2>
+<p id="gatewayHelp"></p>
+<div class="actions" id="gatewayControl"><button id="gatewayLogin">登录只读网关</button><button id="gatewayStop">停止网关</button></div></div></div>
+<div class="row" id="legacyBroker" hidden><div><h2>旧计划维护 · 仅限本机</h2>
+<p>更换旧计划所用的单账户会解除原有绑定。请先停止策略、完成对账并关闭网关。新账户请在「双通道与停单」接入。</p></div>
 <form id="broker" method="post" autocomplete="off">
 <fieldset><legend>账户类型</legend><div class="switch"><label><input type="radio" name="mode" value="paper" required>Paper · 模拟</label><label><input type="radio" name="mode" value="live" required>Live · 实盘</label></div></fieldset>
-<label>允许的唯一账号<input name="account" type="password" placeholder="Paper 用 DU 加数字，Live 用 U 加数字" required autocomplete="off"></label>
+<label>允许的唯一账号<input name="account" type="password" placeholder="Paper 用 DU 加英文字母或数字，Live 用 U 加数字" required autocomplete="off"></label>
 <div class="pair"><label>登录用户名<input name="username" type="password" autocomplete="off" required></label>
 <label>登录密码<input type="password" name="password" autocomplete="new-password" required></label></div>
-<button class="primary">保存 IBKR 凭据</button>
+<button class="primary">更新旧计划的账户凭据</button>
 </form></div>
 <div class="row" id="eqConnection" hidden><div><h2>Databento <span id="eqKey" class="state"></span></h2>
 <p>只保存 API Key。产品、名录与独立启停在「采集与存储」设置。</p></div>
@@ -87,7 +94,7 @@
 <div id="historyStatus" hidden><h2>历史补数</h2>
 <p>实时采集优先。等待时保留进度，条件恢复后常驻进程会继续。进度按已完成分片或成功请求批次计。</p>
 <ul id="historySources"></ul></div>
-<div class="row"><div><h2>按标的核对行情</h2><p id="sourceStates"></p>
+<div class="row"><div><h2>按标的核对行情</h2><p id="sourceStates"></p><p id="databentoStatus"></p>
 <small>只查本机账本，查询不会开户、换源或修改订阅。日期按纽约时间，最长 367 天。连接与实际收数分开核对。</small></div>
 <form id="marketQuery" method="post" autocomplete="off">
 <label>标的<input name="symbol" value="AAPL" maxlength="24" required></label>
@@ -145,7 +152,7 @@
 <div class="notice" id="collectHelp">只启用已获准的用途。保存后将自动连接相应数据源，申请或购买订阅仍须在供应商处完成。</div>
 <div class="row"><div><h2>IBKR 参考行情</h2>
 <p>三源版通过只读 Gateway 接收指定合约。换源前版本仍使用原有股票名录，不支持扩展清单。</p>
-<p>首次登录时请留意手机验证。需要暂停或重试时，前往「策略执行」中的只读 Gateway。</p></div>
+<p>在「双通道与停单」选择行情通道并核对只读登录状态。旧版独立行情网关仍在「连接与凭据」中管理。</p></div>
 <div><label class="check"><input type="checkbox" name="ib">启用 IBKR 只读行情采集</label>
 <small>请确认所选产品的显示、记录、名录和非展示计算许可。历史范围与可用行情以券商返回为准。</small>
 <div id="initialReferences" hidden>
@@ -259,7 +266,7 @@
 <label>独立恢复口令<input name="password" type="password" autocomplete="off" minlength="16" required></label>
 <button class="primary">预览并确认恢复</button></form></div>
 <div class="row"><div><h2>创建加密快照</h2>
-<p>备份已保存的 IBKR 凭据、账户类型、Databento 和 ThetaData 密钥、SMTP 草稿，以及本机采集设置和历史归档密钥。恢复 SMTP 草稿后须重新测试并设为主账号。管理员密钥、云盘授权、策略、委托权限与账本均留在本机。</p><p>请单独保管恢复口令，遗失后无法解密。</p></div>
+<p>备份旧版独立 IBKR 行情凭据、Databento 和 ThetaData 密钥、SMTP 草稿，以及本机采集设置和历史归档密钥。恢复 SMTP 草稿后须重新测试并设为主账号。Paper 和 Live 通道凭据、行情通道选择、管理员密钥、云盘授权、策略、委托权限与账本均留在本机。</p><p>请单独保管恢复口令，遗失后无法解密。</p></div>
 <form id="backup" method="post" autocomplete="off">
 <label>新恢复口令<input type="password" name="password" placeholder="至少 16 位，请勿复用管理员密钥" minlength="16" autocomplete="new-password" required></label>
 <label>重复恢复口令<input type="password" name="repeat" minlength="16" autocomplete="new-password" required></label>
@@ -268,17 +275,26 @@
 </section>
 <section id="channels" class="panel" hidden>
 <div class="notice" id="channelNotice"></div>
-<div class="row"><div><h2>Paper 与 Live</h2>
-<p id="paperChannel"></p><p id="liveChannel"></p>
-<p>两个通道须用不同的 IBKR 用户名。各自的登录凭据只保存在本机，不随单账户快照恢复。</p></div>
+<div class="row"><div><h2>IBKR 账户接入</h2>
+<p>可只接入一个通道。Paper 和 Live 须用不同的 IBKR 用户名，凭据仅保存在本机，不随旧单账户快照恢复。</p>
+<div class="channelStatus"><strong id="paperProgress" role="status"></strong><p id="paperChannel"></p></div>
+<div class="channelStatus"><strong id="liveProgress" role="status"></strong><p id="liveChannel"></p></div>
+<a id="openAccounts" hidden href="/portfolio?portfolio=subaccounts">查看账户与资金分配 ↗</a></div>
 <div><label>当前操作通道<select id="channel"><option value="paper">Paper · 模拟</option><option value="live">Live · 实盘</option></select></label>
 <form id="channelProfile" method="post" autocomplete="off">
 <label>允许的唯一账号<input type="password" name="account" required autocomplete="off"></label>
 <div class="pair"><label>登录用户名<input type="password" name="username" required autocomplete="off"></label>
 <label>登录密码<input type="password" name="password" required autocomplete="new-password"></label></div>
-<button id="channelSave">保存所选通道</button></form></div></div>
+<button class="primary" id="channelSave">保存所选通道</button></form>
+<p id="channelHelp"></p>
+<div class="actions"><button id="channelLogin">重新登录只读网关</button><button id="channelRetry">重新核验并建账</button><button id="channelLogout">停止网关</button></div>
+</div></div>
+<div class="row"><div><h2>IBKR 参考行情</h2>
+<p id="marketChannel"></p></div>
+<div><button id="setMarketChannel">选择行情通道</button>
+<p>仅复用该通道的只读连接。行情品种、许可与采集开关仍在「采集与存储」单独设置。</p></div></div>
 <div class="row"><div><h2>账户绑定</h2>
-<p>先在账户管理绑定已审核的策略版本和参数。按绑定监听目标与依赖，不会扩大订阅范围。切换计划后需重新检查与授权。</p>
+<p>以下设置仅用于执行策略。建账后可在账户管理分配资金并绑定已审核的策略版本和参数。切换计划后须重新检查与授权。</p>
 </div><div><label>绑定该通道的实体别名<select id="channelTarget" name="target" form="channelGrant"></select></label>
 <p id="channelBindings" aria-live="polite"></p></div></div>
 <div class="row" id="routeRow" hidden><div><h2>交易合约</h2>
@@ -294,7 +310,7 @@
 <div class="row"><div><h2 id="channelTitle">本机许可</h2>
 <p>只读检查通过后，90 秒内重新验证管理员身份。Live 许可一小时有效。更换凭据、停止网关或重启后须重新验证。</p>
 <p id="permissionHelp">许可不会更改实体及子账户的执行开关。</p>
-<div class="actions"><button id="channelLogin">登录只读网关</button><button id="channelLogout">停止网关</button></div></div>
+</div>
 <form id="channelGrant" method="post" autocomplete="off">
 <button type="button" id="channelProbe">只读检查</button>
 <label>再次输入允许的唯一账号<input type="password" name="account" required autocomplete="off"></label>
@@ -313,34 +329,24 @@
 </form></div></section>
 <section id="strategy" class="panel" hidden>
 <div class="notice" id="strategyInfo"></div>
-<div class="row" id="sourceRow"><div><h2>只读 IB 行情</h2>
-<p id="sourceHelp">保留主服务的回放数据。使用独立的实时目录，开启信号时才启动采集。请先准备只读网关和所需订阅。</p></div>
-<div class="actions"><button id="strategySource">为策略启用 IB 行情</button></div></div>
-<div class="row"><div><h2>只读 Gateway <span id="gatewayState" class="state"></span></h2>
-<p id="gatewayHelp">登录后请在手机确认二次验证。只管理本页启动的网关，端口固定为 Paper 4002、Live 4001。</p></div>
-<div class="actions" id="gatewayControl"><button id="gatewayLogin">登录只读网关</button><button id="gatewayStop">停止网关</button></div></div>
-<div class="row" id="legacyPlan"><div><h2>策略库与计划 <span id="selected" class="state"></span></h2><p id="legacyHelp">使用独立策略文件夹。先拉取已发布策略，再导入与历史回测匹配的 v2 绑定和行情授权。只运行信号可以不提供委托限额。</p>
-<p>更换计划要先完成对账和窗口切换。已有行情流不能直接切换计划。</p>
+<div class="row" id="sourceRow" hidden><div><h2>旧策略行情</h2>
+<p>请先停止策略和网关，核对未结委托与持仓。本机账本将保留。</p></div>
+<div class="actions"><button id="strategySource">停用策略专用 IB 行情</button></div></div>
+<div class="row" id="legacyPlan"><div><h2>策略库与旧计划 <span id="selected" class="state"></span></h2>
 <p id="syncMode" hidden></p>
 <div id="planInfo" hidden><strong id="target"></strong><p>计划 SHA-256</p><code id="planDigest"></code><p id="risk"></p></div></div>
 <div><form id="libraryForm" method="post"><label>策略库 rclone 文件<input type="file" name="profile" required></label><div class="actions"><button>保存策略库连接</button><button type="button" id="pull">只读拉取策略</button></div></form>
-<form class="second" id="selectPlan" method="post"><label>目标资产<select name="asset"><option value="etf">ETF</option><option value="stock">股票</option></select></label>
-<label>绑定文件 · PaperBinding<input type="file" name="binding" required></label>
-<label>行情授权 · grant.json<input type="file" name="grant" required></label>
-<label>委托限额 · policy.json（可选）<input type="file" name="policy"></label>
-<button>核验并固定计划</button></form></div></div>
-<div class="row" id="legacySignals"><div><h2>策略信号</h2><p>读取实时收盘分钟柱，生成目标仓位。停止信号会先停委托，不会撤销已发送订单或自动平仓。</p></div>
-<div><label class="check"><input type="checkbox" id="auto">主机重启后恢复信号计算</label>
-<div class="actions"><button id="start" class="primary">开启信号</button><button id="stop">停止全部策略进程</button></div></div></div>
-<div class="row" id="legacyOrders"><div><h2 id="orderTitle">委托授权</h2>
-<p id="legacyOrderHelp">需独立网关和单账户对账。只读检查通过后 90 秒内可确认启用。Live 仅执行新信号，授权最长 8 小时。重启不会恢复任何委托授权。</p>
+</div></div>
+<div class="row" id="legacySignals"><div><h2>旧策略信号</h2><p>停止信号会先停委托，不会撤销已发送订单或自动平仓。</p></div>
+<div class="actions"><button id="stop">停止全部旧策略进程</button></div></div>
+<div class="row" id="legacyOrders"><div><h2>旧委托对账</h2>
+<p>对账会更新本机未决记录，不会新增委托。请先核对券商端记录。</p>
 <button id="sdk">安装锁定版执行 SDK</button></div>
 <form id="orderForm" method="post" autocomplete="off">
 <label>再次输入允许的唯一账号<input name="account" type="password" required autocomplete="off"></label>
-<div class="actions"><button id="probe" type="button">只读检查账户与报价</button><button id="reconcile" type="button">仅对账</button></div>
-<label id="confirmLabel">确认委托通道<input name="confirm" id="confirm" autocomplete="off" required></label>
-<label id="legacyKey">重新验证管理员密钥<input name="key" type="password" required autocomplete="off"></label>
-<div class="actions"><button class="danger" id="arm">授权委托</button><button type="button" id="stopOrders">停止委托</button></div></form></div>
+<div class="actions"><button id="reconcile">仅对账</button><button type="button" id="stopOrders">停止委托</button></div></form></div>
+<div class="row" id="retiredControls" hidden><div><h2>旧单账户操作已停用</h2><p>新计划请在账户管理中按账户绑定。</p></div>
+<div class="actions"><button id="start" disabled>开启信号</button><button id="probe" disabled>检查账户与报价</button><button id="arm" disabled>授权委托</button></div></div>
 </section>
 </div>
 <p id="message" role="status" aria-live="polite" hidden></p>

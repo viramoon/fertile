@@ -1482,6 +1482,125 @@ def main(argv):
         self.assertEqual(errors, set())
         self.assertEqual(data["coverage"][0]["archived"], 2)
 
+    def test_databento_controller_uses_the_same_status_for_both_pages(self):
+        self.update(**self.setup_exchange())
+        with sqlite3.connect(self.owner.ledger / "databento-v1.sqlite") as db:
+            db.executescript("""
+                CREATE TABLE definitions(symbol,since,until_day,available);
+                CREATE TABLE received(feed,day,symbol,actual,expected,archive);
+            """)
+            db.execute("INSERT INTO definitions VALUES (?,?,?,?)",
+                       ("SYN", "2024-01-01", "9999-12-31", 1))
+        child = Mock()
+        child.poll.return_value = None
+        with (
+            patch("production_service.subprocess.Popen", return_value=child),
+            patch("production_service.signal_group"),
+            patch("production_service.listening", return_value=False),
+            patch("production_service.market.schedule", return_value="running"),
+            patch.object(self.owner.backfill, "sample"),
+        ):
+            try:
+                self.owner.tick()
+                primary = json.loads(read(self.owner.run / "status.json"))
+                host = self.owner.summary()
+                self.assertIn(
+                    {"component": "databento", "state": host["source_states"]["databento"]},
+                    primary["services"],
+                )
+                self.assertTrue(primary["symbols_known"])
+                self.assertEqual(primary["symbols"], 1)
+                detail = host["databento_status"]
+                self.assertEqual(detail["symbols"], 1)
+                self.assertIn(detail["coverage"], primary["coverage"])
+                self.assertEqual(detail["coverage"]["completed"], 0)
+            finally:
+                self.owner.close()
+
+    def test_databento_only_roster_coverage_and_unknown(self):
+        import production_market as market
+
+        cfg = dict(
+            databento=True,
+            databento_license="synthetic",
+            eq_start="2025-01-01",
+            eq_daily=False,
+            eq_summary=False,
+            eq_mini=True,
+        )
+        ledger = self.owner.ledger
+
+        def snapshot():
+            return observe(ledger, self.root / "cache", 16, cfg=cfg)
+
+        empty, errors = snapshot()
+        self.assertFalse(errors)
+        self.assertFalse(empty["symbols_known"])
+        path = ledger / "databento-v1.sqlite"
+        feed = market.feed_id(cfg, "mini")
+        with sqlite3.connect(path) as db:
+            db.executescript("""
+                CREATE TABLE definitions(symbol,since,until_day,available);
+                CREATE TABLE received(feed,day,symbol,actual,expected,archive);
+                CREATE TABLE archive_review(feed,day,symbol);
+            """)
+            db.executemany(
+                "INSERT INTO definitions VALUES (?,?,?,?)",
+                [("OLD", "2021-01-01", "9999-12-31", 1),
+                 ("OLD", "2021-01-01", "2022-01-01", 2),
+                 ("FUTURE", "2021-01-01", "9999-12-31", 9_000_000_000_000_000_000)],
+            )
+        known, errors = snapshot()
+        self.assertFalse(errors)
+        self.assertTrue(known["symbols_known"])
+        self.assertEqual(known["symbols"], 0)
+        with sqlite3.connect(path) as db:
+            db.execute("INSERT INTO definitions VALUES (?,?,?,?)",
+                       ("PRIVATE", "2025-01-01", "9999-12-31", 1))
+            db.executemany(
+                "INSERT INTO received VALUES (?,?, 'PRIVATE',?,?,?)",
+                [
+                    (feed, "2025-01-02", 390, 390, "private-marker"),
+                    (feed, "2025-01-03", 173, 390, None),
+                    (feed, "2025-01-06", 390, 390, None),
+                    ("retired", "2025-01-07", 390, 390, "retired"),
+                ],
+            )
+            db.execute("INSERT INTO archive_review VALUES (?,'2025-01-06','PRIVATE')", (feed,))
+        status, errors = snapshot()
+        self.assertFalse(errors)
+        self.assertEqual(status["symbols"], 1)
+        self.assertNotIn("private", json.dumps(status).lower())
+        self.assertEqual(
+            status["coverage"],
+            [
+                dict(
+                    product="databento",
+                    first_day="2025-01-02",
+                    last_day="2025-01-06",
+                    completed=1,
+                    pending=1,
+                    gaps=1,
+                    blocked=1,
+                    archived=1,
+                )
+            ],
+        )
+        self.owner.detail = status
+        self.owner.source_states = {"databento": "running"}
+        with patch.object(policy, "summary", return_value={**policy.DEFAULT, **cfg}):
+            host = self.owner.summary()
+            self.assertEqual(
+                host["databento_status"], dict(symbols=1, coverage=status["coverage"][0])
+            )
+            self.assertEqual(host["source_states"]["databento"], "running")
+        with sqlite3.connect(path) as db:
+            db.execute("DROP TABLE received")
+        invalid, errors = snapshot()
+        self.assertEqual(errors, {"databento"})
+        self.assertFalse(invalid["symbols_known"])
+        self.assertEqual(invalid["coverage"], [])
+
     def test_gaps_storage_and_symbols_do_not_include_an_account_or_raw_records(self):
         with sqlite3.connect(self.owner.ledger / "minutes-v1.sqlite") as db:
             db.executescript("""
@@ -1521,6 +1640,47 @@ def main(argv):
         self.assertNotIn("private-digest", json.dumps(detail))
         (self.owner.ledger / "options-v1.sqlite").symlink_to(self.cfg.directory / "web.env")
         self.assertIn("options", observe(self.owner.ledger, cache, 32)[1])
+
+    def test_unified_manual_sampler_uses_the_standalone_writer_directory(self):
+        self.app.strategy.data = self.root / "isolated-market"
+        self.app.strategy.settings["FERTILE_ENABLE_MARKET_RADAR"] = "1"
+        ledger = self.app.strategy.data / "market-radar"
+        self.owner.unified = True
+        with (
+            patch.object(health, "option_pressure", return_value=(True, False)) as pressure,
+            patch.object(self.owner.backfill, "sample") as sample,
+        ):
+            self.owner.manual_sample()
+            pressure.assert_called_once_with(ledger)
+            sample.assert_called_once_with(
+                ledger, self.root / "cache", ibkr=True, theta=True, databento=True, realtime=True
+            )
+
+    def test_full_roster_survives_encrypted_backup_and_restore(self):
+        from host_drive import LIMIT, snapshot_payload
+
+        self.remote()
+        roster = "\n".join(
+            f"ABCD{i:04d},XNYS,stock,2025-01-01,,1735690000000000000,d1" for i in range(580)
+        )
+        self.update(eq_definitions=roster)
+        drive = self.app.drive
+        objects = {}
+
+        def transport(operation, target, *args, body=b""):
+            if operation == "rcat":
+                objects[target] = body
+            return objects[target]
+
+        password = "synthetic passphrase"
+        with patch.object(drive, "run", side_effect=transport):
+            name = drive.backup(password)
+            self.assertGreater(len(objects["setup:" + name]), 32768)
+            with patch.object(drive, "listing", return_value=[name]):
+                payload, _ = drive.preview(name, password)
+            self.assertEqual(payload["production"]["eq_definitions"], roster)
+        with self.assertRaisesRegex(Refused, "snapshot_size"):
+            snapshot_payload({"large": "界" * (LIMIT // 3)})
 
     def test_legacy_manual_options_use_v1_without_starting_collectors(self):
         strategy = self.app.strategy

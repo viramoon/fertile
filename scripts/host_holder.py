@@ -17,7 +17,6 @@ from ibkr_config import CHANNEL_SECRETS
 
 
 SENSITIVE = {
-    "ibkr",
     "ibkr-channel",
     "theta",
     "databento",
@@ -46,12 +45,8 @@ ALLOWED = SENSITIVE | {
     "retry-gateway",
     "stop-gateway",
     "pull",
-    "select",
     "sdk",
-    "start",
     "stop",
-    "probe",
-    "orders",
     "stop-orders",
     "reconcile",
     "research-status",
@@ -71,7 +66,6 @@ def remove_credential(app, args):
         app.mail.remove()
         return
     strategy = app.strategy
-    check(not strategy.children, "busy")
     from production_policy import current, remote_enabled, research_snapshot_enabled
 
     settings = current(cfg)
@@ -82,9 +76,12 @@ def remove_credential(app, args):
         check(strategy.source != "ib", "ib_source")
         with strategy.reconciled():
             unlink_secret(cfg.ib)
-            strategy.permit = None
     elif target in CHANNEL_SECRETS:
         check(not app.gateway.channels[target]["processes"], "busy")
+        if cfg.market_channel == target:
+            check(not settings["ib"], "busy")
+            unlink_secret(cfg.market_selection)
+        app.onboarding.stop(target)
         strategy.subaccounts.disarm_channel(target)
         app.channel_probes.pop(target, None)
         unlink_secret(cfg.directory / CHANNEL_SECRETS[target])

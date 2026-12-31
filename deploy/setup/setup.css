@@ -84,3 +84,9 @@ input:is([type=checkbox],[type=radio]){accent-color:var(--green);width:17px;heig
 #intentPanel .actions{margin:16px 0 12px}
 #intentPanel :is(#intentCoverage,#intentStatus){color:#203f35;font-weight:600}
 #permissionForm .actions{margin-top:16px}
+.channelStatus{border-left:3px solid var(--line);padding-left:12px;overflow-wrap:anywhere}
+.channelStatus:has(.ready){border-color:var(--green)}
+.channelStatus strong{font-size:16px}
+.channelStatus .ready,#openAccounts{color:var(--green)}
+.channelStatus p{margin-top:4px;font-size:13px}
+#channelHelp,#channelLogin,#channelRetry,#channelLogout{margin-top:12px}

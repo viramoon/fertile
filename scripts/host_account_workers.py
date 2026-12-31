@@ -15,7 +15,11 @@ from typing import Any
 from host_config import Refused, check, decode, fields, private_dir, read, sync, write
 from ibkr_config import PORTS
 from production_references import cash_candidate
-from runtime_root import isolated_lab, read_settings, restored_strategy_data
+from runtime_root import (
+    isolated_lab,
+    read_settings,
+    restored_strategy_data,
+)
 
 
 COMMAND = {"paper": "finance-execute", "live": "finance-execute-live"}
@@ -63,15 +67,17 @@ def contracts(value):
 class AccountWorkers:
     """One reader per channel. Only a fresh, explicit grant can replace it with a writer."""
 
-    def __init__(self, strategy, ledger: Path):
+    def __init__(self, strategy, ledger: Path, *, enabled: bool, requested: bool):
         self.s = strategy
         self.ledger = ledger
         self.routes = {ch: ledger.parent / f"routes-{ch}.json" for ch in PORTS}
-        self.enabled = strategy.settings.get("FERTILE_ENABLE_ACCOUNTS") == "1"
+        self.enabled = enabled
         self.lab = Path(strategy.settings.get("FERTILE_LAB_ROOT", ""))
         self.grant = self.lab / "execution-grant.json"
-        self.requested = strategy.base[0] != "replay" and bool(
-            strategy.settings.keys() & {"FERTILE_LAB_ROOT", "WEB_STRATEGY_LAB_PYTHON"}
+        self.requested = (
+            enabled
+            and requested
+            and bool(strategy.settings.keys() & {"FERTILE_LAB_ROOT", "WEB_STRATEGY_LAB_PYTHON"})
         )
         self.booted = False
         self.children: dict[str, subprocess.Popen] = {}
@@ -95,7 +101,7 @@ class AccountWorkers:
         lab = self.lab
         python = Path(self.s.settings.get("WEB_STRATEGY_LAB_PYTHON", ""))
         check(
-            isolated_lab(self.s.root, self.s.base[1], lab)
+            isolated_lab(self.s.root, self.ledger.parent.parent, lab)
             and lab.is_dir()
             and python.is_absolute()
             and python.is_file()
@@ -110,7 +116,7 @@ class AccountWorkers:
             and not self.ledger.parent.is_relative_to(lab),
             "lab",
         )
-        check(self.booted and not self.s.children, "busy")
+        check(self.booted, "busy")
 
     def _quote(self):
         try:
@@ -234,7 +240,7 @@ class AccountWorkers:
         execute = envelope is not None
         env = dict(
             self.s.env,
-            FERTILE_DATA_ROOT=str(self.s.base[1]),
+            FERTILE_DATA_ROOT=str(self.ledger.parent.parent),
             FERTILE_ENABLE_ACCOUNTS="1",
             FERTILE_LAB_ROOT=str(self.lab),
         )

@@ -84,13 +84,16 @@ def set_origin(origin):
     sync(CONFIG.parent)
 
 
-def init():
+def init(role=None):
+    require(role in (None, "production"), "invalid initial deployment role")
     for name in ("releases", "tools", "tools/production", "logs", "run", "config", "data", "cache"):
         directory(ROOT / name)
     for name in ("secrets", "backups"):
         directory(ROOT / name, 0o700)
     for path, contents, mode in (
-        (CONFIG, ENV, 0o640),
+        # The production marker is created by the console only after first
+        # boot. Select the private account mounts before rendering that boot.
+        (CONFIG, ENV + ("FERTILE_MANAGED_ACCOUNTS=1\n" if role else ""), 0o640),
         (ROOT / "env.sh", f'source "{ROOT}/current/runtime/env.sh"\n', 0o640),
     ):
         if not os.path.lexists(path):
@@ -208,6 +211,9 @@ def upgrade_safety():
                 "secrets/.setup-rollback",
                 "secrets/ibkr-live-channel.env",
                 "secrets/ibkr-paper-channel.env",
+                "data/private-accounts/channels.json",
+                "run/ibgateway-live/process.json",
+                "run/ibgateway-paper/process.json",
                 "run/ibgateway/process.json",
                 "run/production/radar.sock",
                 "data/research-dispatcher/console-enabled",
@@ -1512,7 +1518,7 @@ def main():
     os.umask(0o027)
     action, *args = sys.argv[1:]
     if action == "init":
-        init()
+        init(*args)
     elif action == "origin":
         set_origin(*args)
     elif action == "offline":

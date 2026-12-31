@@ -81,6 +81,144 @@ class Services(unittest.TestCase):
     def plan(self, **values):
         return ctl.build_plan(settings_overrides=values)["services"]
 
+    def managed_release(self):
+        from runtime_root import MANAGED_ACCOUNTS_MODULE
+
+        module = self.release / MANAGED_ACCOUNTS_MODULE
+        module.parent.mkdir(parents=True, exist_ok=True)
+        module.write_text("# present\n")
+        module.with_name("__main__.py").write_text("--managed")
+        module.with_name("sdk_worker.py").write_text("--onboard")
+        module.with_name("ibkr.py").write_text("def onboarding(): pass\n")
+        (module.parent.parent / "subaccount_coordinator.py").write_text("def onboard_ibkr(): pass\n")
+        (self.release / "finance/scripts/finance-accounts").chmod(0o700)
+        (self.release / "fertile/scripts/host_setup.py").touch()
+
+    def test_incomplete_sdk_keeps_only_explicit_manual_accounts(self):
+        from runtime_root import MANAGED_ACCOUNTS_MODULE
+
+        self.managed_release()
+        options = dict(FERTILE_DATA_ROOT=str(self.data / "replay"), FERTILE_MANAGED_ACCOUNTS="1")
+        self.assertIn("--managed", self.plan(**options)["finance-accounts"]["command"])
+        (self.release / MANAGED_ACCOUNTS_MODULE).with_name("sdk_worker.py").write_text("# legacy\n")
+        self.assertEqual(self.plan(**options)["finance-accounts"]["skip"], "disabled")
+        manual = self.plan(**options, FERTILE_ENABLE_ACCOUNTS="1")
+        poller = manual["finance-accounts"]
+        self.assertFalse(poller["skip"])
+        self.assertNotIn("--managed", poller["command"])
+        self.assertEqual(ctl.local_environment(poller)["FINANCE_ACCOUNTS_FILE"], str(self.config))
+        self.assertNotIn("FINANCE_ACCOUNTS_ROOT", manual["finance-api"]["env"])
+
+    def test_production_boot_before_any_credentials_and_channel_hot_discovery(self):
+        import install_runtime as installer
+        from runtime_root import read_settings
+
+        self.managed_release()
+        self.config.unlink()
+        file = self.root / "config/runtime.env"
+        with patch.object(installer, "ROOT", self.root), patch.object(installer, "CONFIG", file):
+            installer.init("production")
+            self.assertEqual(read_settings(file)["FERTILE_MANAGED_ACCOUNTS"], "1")
+            self.assertEqual(installer.settings()["FERTILE_MARKET_SOURCE"], "replay")
+            installer.upgrade_safety()
+        with patch.dict(os.environ, {"PATH": os.defpath}, clear=True):
+            plan = self.plan()
+            poller = plan["finance-accounts"]
+            api = plan["finance-api"]
+            web = plan["web"]
+            replay = self.data / "replay"
+            account_dir = self.data / "private-accounts"
+            ledger = str(self.data / "private-subaccounts")
+            for item in (api, web, poller):
+                self.assertFalse(item["skip"])
+                self.assertEqual(item["account_mode"], "managed")
+                self.assertNotIn("FINANCE_ACCOUNTS_FILE", ctl.local_environment(item))
+                self.assertEqual(item["accounts_generation"], poller["accounts_generation"])
+            self.assertEqual(api["env"]["FERTILE_DATA_ROOT"], str(replay))
+            self.assertEqual(api["env"]["FINANCE_ACCOUNTS_ROOT"], str(self.data))
+            self.assertEqual(web["env"]["FERTILE_ENABLE_ACCOUNTS"], "1")
+            self.assertNotIn("FINANCE_ACCOUNTS_ROOT", web["env"])
+            self.assertEqual(poller["env"]["FERTILE_DATA_ROOT"], str(self.data))
+            self.assertEqual(poller["command"][1:], ["--follow", "--managed"])
+            self.assertEqual(poller["env"]["FINANCE_ACCOUNTS_SDK"],
+                             str(self.root / "strategy-session" / ("sdk-" + self.release.name) / "bin/python"))
+            self.assertEqual(api["volumes"][str(account_dir)], "ro")
+            self.assertEqual(poller["volumes"][str(account_dir)], "rw")
+            self.assertEqual(plan["host-setup"]["volumes"][str(account_dir)], "rw")
+            gateways = [
+                self.root / path
+                for channel in ("paper", "live")
+                for path in (f"run/ibgateway-{channel}", f"data/ibgateway-{channel}-channel",
+                             f"logs/ibgateway-{channel}")
+            ]
+            for path in gateways:
+                self.assertEqual(plan["host-setup"]["volumes"][str(path)], "rw")
+            for name in ("finance-api", "host-setup"):
+                self.assertEqual(plan[name]["volumes"][ledger], "rw")
+            with patch.object(ctl.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+                ctl.preflight_account_worker({"services": plan})
+                self.assertEqual(run.call_args.args[0][1:], ["--managed", "--check"])
+            units_dir = self.root / "units"
+            units_dir.mkdir()
+            rendered = units.render(self.root, self.release.name, "trader", "trading", mounts=set())
+            host = rendered[units.service_unit("host-setup")]
+            for path in (*gateways, ledger, account_dir):
+                self.assertIn(f'"{path}"', host)
+            self.assertNotIn("ProtectSystem=strict", host)
+            self.assertNotIn("ReadOnlyPaths=", host)
+            account_dir.mkdir(mode=0o700)
+            channels = account_dir / "channels.json"
+            channels.write_text('{"paper":{"account":"DU123456"}}')
+            channels.chmod(0o600)
+            self.secret("production.enabled", "production-v1\n")
+            self.secret("ibkr-paper-channel.env", "synthetic-private")
+            self.assertNotIn("DU123456", json.dumps(plan))
+            self.assertNotIn("synthetic-private", json.dumps(plan))
+            self.assertEqual(self.plan()["finance-accounts"], poller)
+            with patch.object(units, "UNIT_DIR", units_dir):
+                for name in ("finance-accounts", "finance-api", "web"):
+                    unit = units.service_unit(name)
+                    (units_dir / unit).write_text(rendered[unit])
+                    guards = units.installed_observation(self.root, unit, name)
+                    with patch.dict(os.environ, guards):
+                        units.validate_configured_roots({"services": plan, "data": str(replay)}, name)
+                    self.assertFalse(ctl.account_plan_changed(plan[name]))
+            with patch.object(installer, "ROOT", self.root), patch.object(installer, "CONFIG", file):
+                self.assertRaises(ValueError, installer.upgrade_safety)
+
+    def test_replay_stays_isolated_and_explicit_disable_wins_on_production_upgrade(self):
+        self.managed_release()
+        replay = str(self.data / "replay")
+        disabled = self.plan(FERTILE_DATA_ROOT=replay)
+        self.assertEqual(disabled["finance-accounts"]["skip"], "disabled")
+        static = self.plan(FERTILE_DATA_ROOT=replay, FERTILE_ENABLE_ACCOUNTS="1")
+        self.assertNotIn("--managed", static["finance-accounts"]["command"])
+        self.assertNotIn("FINANCE_ACCOUNTS_ROOT", static["finance-api"]["env"])
+        self.secret("production.enabled", "production-v1\n")
+        migrated = self.plan(FERTILE_DATA_ROOT=replay)
+        self.assertIn("--managed", migrated["finance-accounts"]["command"])
+        self.assertNotIn("FINANCE_ACCOUNTS_FILE", migrated["finance-accounts"]["env"])
+        off = self.plan(FERTILE_DATA_ROOT=replay, FERTILE_ENABLE_ACCOUNTS="0")
+        self.assertEqual(off["finance-accounts"]["skip"], "disabled")
+        self.assertNotIn("FERTILE_ENABLE_ACCOUNTS", off["web"]["env"])
+        self.assertRaisesRegex(ValueError, "separate replay storage", self.plan)
+
+    def test_manual_account_attachments_and_channels_share_one_writer(self):
+        self.managed_release()
+        data = self.root / "external"
+        data.mkdir(mode=0o700)
+        plan = self.plan(FERTILE_ENABLE_ACCOUNTS="1", FERTILE_MARKET_SOURCE="ib",
+                         FERTILE_DATA_ROOT=str(data), FINANCE_ACCOUNTS_PYTHON=sys.executable)
+        poller = plan["finance-accounts"]
+        self.assertEqual(poller["account_mode"], "mixed")
+        self.assertIn("--managed", poller["command"])
+        self.assertEqual(ctl.local_environment(poller)["FINANCE_ACCOUNTS_FILE"], str(self.config))
+        self.assertNotIn("FINANCE_ACCOUNTS_SDK", poller["env"])
+        self.assertEqual(plan["finance-api"]["env"]["FINANCE_ACCOUNTS_ROOT"], str(data))
+        self.config.write_text("changed")
+        self.assertTrue(ctl.account_plan_changed(poller))
+        self.assertRaisesRegex(ValueError, "configuration changed", ctl.local_environment, poller)
+
     def test_pinned_worker_rechecks_version_and_writes_private_evidence(self):
         if not ACCOUNT_WORKER.exists():
             self.skipTest("requires the finance submodule")

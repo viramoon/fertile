@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(REPO / "scripts"), str(REPO / "finance/python")]
+sys.path[:0] = [str(REPO / "scripts"), str(REPO / "finance/python"), str(REPO / "tests")]
 from fertile_finance.runtime.subaccount_coordinator import (
     CoordinatorError,
     IsolatedBrokerTestDouble,
@@ -463,16 +463,25 @@ if sys.argv[3]=="check":
     (folder/"checked").touch()
     sys.exit(0)
 if sys.argv[3]=="run":
-    (folder/"state.json").write_text(json.dumps({"state":"ready"}))
-    (folder/"state.json").chmod(0o600)
+    state=folder/"state.tmp"
+    state.write_text(json.dumps({"state":"ready"}))
+    state.chmod(0o600)
+    os.utime(state, ns=(time.time_ns(), time.time_ns()))
+    state.replace(folder/"state.json")
 time.sleep(120)
 """)
         gateway.bin.chmod(0o700)
         self.addCleanup(gateway.stop)
         self.invoke("login-channel-gateway", channel="live")
+        deadline = time.monotonic() + 5
+        while gateway.channel_state("live") != "ready" and time.monotonic() < deadline:
+            time.sleep(0.02)
         self.invoke("probe-channel", channel="live")
+        # A targetless check schedules read-only enrollment. It cannot arm an account.
+        gateway.probe_channel("live")
         self.assertTrue((gateway.channel_dir("live") / "checked").exists())
-        self.assertFalse(self.arm("live")["simulated"])
+        with self.assertRaisesRegex(Refused, "probe"):
+            self.arm("live")
         write(gateway.channel_dir("live") / "state.json", b'{"state":"startup"}')
         gateway.poll()
         self.assertFalse(self.app.status()["channels"]["live"]["armed"])
@@ -595,8 +604,10 @@ assert sys.stdin.buffer.read() == b""
             self.assertEqual(state[channel]["worker"]["mode"], "execute")
             self.assertFalse(state[channel]["entities"][0]["enabled"])
             self.assertIsNotNone(started[channel].poll())
+        with self.assertRaisesRegex(Refused, "ib_retired"):
+            self.call("probe", mode="live", account="", confirm="")
         with self.assertRaisesRegex(Refused, "busy"):
-            self.app.strategy.orders("probe", dict(mode="live", account="", confirm=""))
+            self.call("reconcile", mode="live", account="", confirm="RECONCILE")
         state = self.call("stop-channel-orders", channel="paper")
         self.assertFalse(state["paper"]["armed"])
         self.assertTrue((self.root / "paper.closed").exists())
@@ -787,6 +798,197 @@ assert sys.stdin.buffer.read() == b""
         self.assertIsNotNone(paper.poll())
         self.assertFalse(self.pool.executing)
         self.assertFalse(any(self.deps.armed_channels.values()))
+
+
+requires_enrollment = unittest.skipUnless(
+    hasattr(SubAccountCoordinator, "onboard_ibkr"), "pinned Finance predates managed IBKR accounts",
+)
+
+
+class ProductionChannels(unittest.TestCase):
+    """Browser holder RPC through the real monitor, ledger and hot-reloaded manifest."""
+
+    def setUp(self):
+        from production_test import Production
+        from unittest.mock import Mock
+
+        Production.setUp(self)
+        self.addCleanup(self.app.stop_services, shutdown=True)
+        self.subs = self.app.strategy.subaccounts
+        self.app.strategy.resume()
+        self.flow = self.app.onboarding
+        self.gateway = self.app.gateway
+        self.phase = dict(paper="stopped", live="stopped")
+        self.accounts = dict(paper="DU11023", live="U11023")
+        self.logins = []
+
+        def login(ch, retry=False):
+            self.logins.append(ch)
+            slot = self.gateway.channels[ch]
+            slot.update(version=self.gateway.channel_credentials(ch).secret_version,
+                        started_ns=time.time_ns())
+            self.phase[ch] = "waiting_for_2fa" if ch == "live" else "ready"
+
+        self.gateway.available = lambda: True
+        self.gateway.login_channel = login
+        self.gateway.channel_state = self.phase.get
+        self.gateway.stop_channel = lambda ch: self.phase.update({ch: "stopped"})
+        self.gateway.probe_channel = Mock()
+        self.flow.verify = Mock(side_effect=self.evidence)
+        self.app.strategy.sdk.parent.mkdir(parents=True)
+        self.app.strategy.sdk.touch()
+
+    def call(self, action, **args):
+        from host_holder import invoke
+        result = invoke(self.app, dict(
+            binding="f" * 64, action=action, args=args, revision=self.cfg.revision(),
+            confirmation=self.key if action in ("ibkr-channel", "remove-credential") else None,
+        ))["status"]
+        for value in (*self.accounts.values(), "synthetic-only", "login-paper", "login-live"):
+            self.assertNotIn(value, json.dumps(result))
+        return result
+
+    def save(self, ch):
+        return self.call("ibkr-channel", channel=ch, value=dict(
+            account=self.accounts[ch], mode=ch, username="login-"+ch, password="synthetic-only",
+        ))
+
+    def evidence(self, ch, account):
+        from fertile_finance.domain.accounting import token
+        return dict(
+            mode=ch, subject=token("ibkr", account), at_ms=time.time_ns() // 1_000_000,
+            read_only=True, currency="USD", account_type="cash" if ch=="paper" else None,
+            verified_capital="100.25" if ch=="paper" else None,
+        )
+
+    def tick(self):
+        self.app.monitor()
+        for _, pending in self.flow.pending.values():
+            pending.result(timeout=5)
+        self.app.monitor()
+        return self.call("status")["channels"]
+
+    def test_prior_release_does_not_enroll_or_arm_without_managed_poller(self):
+        # The normal CI lock exercises the real old SDK. Also cover a missing SDK after a bump.
+        if hasattr(SubAccountCoordinator, "onboard_ibkr"):
+            self.app = Console(self.root, self.root / "legacy")
+            self.addCleanup(self.app.stop_services, shutdown=True)
+        flow = self.app.onboarding
+        subs = self.app.strategy.subaccounts
+        self.assertFalse(flow.enabled or subs.simulated)
+        with patch.object(self.app.gateway, "login_channel") as login, \
+                patch.object(self.app.strategy, "sdk_install") as install:
+            for ch in self.accounts:
+                state = self.save(ch)["channels"][ch]
+                self.assertEqual(state["onboarding"]["state"], "disabled")
+                self.assertFalse(state["armed"] or state["probed"] or flow.marker(ch).exists())
+                with self.assertRaisesRegex(Refused, "production"):
+                    self.call("ibkr-channel", channel=ch, market=True)
+                for action in ("login-channel-gateway", "probe-channel"):
+                    with self.assertRaisesRegex(Refused, "accounts_disabled"):
+                        self.call(action, channel=ch)
+            self.app.monitor()
+            login.assert_not_called()
+            install.assert_not_called()
+        self.assertFalse(flow.pending or subs.permits or subs.workers.executing)
+        self.assertFalse(subs.path.exists() or flow.manifest.exists())
+
+    @requires_enrollment
+    def test_empty_ledger_two_channels_2fa_and_no_implicit_grant(self):
+        from fertile_finance.runtime.accounts.managed import selections
+
+        self.assertFalse(self.subs.path.exists())
+        for ch in self.accounts:
+            result = self.save(ch)
+            self.assertEqual(result["channels"][ch]["onboarding"]["state"], "saved")
+        self.app.monitor()
+        states = self.tick()
+        self.assertEqual(sorted(self.logins), ["live", "paper"])
+        self.assertEqual(states["live"]["onboarding"]["state"], "waiting_for_2fa")
+        self.assertEqual(states["paper"]["onboarding"]["state"], "ready")
+        self.assertFalse(states["live"]["entities"])
+        self.phase["live"] = "ready"
+        states = self.tick()
+        self.assertEqual(states["live"]["onboarding"]["state"], "reconciliation_required")
+        self.assertEqual(self.subs.path, default_subaccounts_db_path(self.root / "data"))
+        self.assertFalse((self.root / "data/replay/private-subaccounts").exists())
+        self.assertEqual(self.flow.manifest.stat().st_mode & 0o777, 0o600)
+        _, plans, failed = selections(self.root / "data", [])
+        self.assertFalse(failed)
+        self.assertEqual({p.mode: p.ibkr_account for p in plans}, self.accounts)
+        self.assertEqual({p.kind for p in plans}, {"cash", "unknown"})
+        for ch, state in states.items():
+            self.assertFalse(state["armed"] or state["probed"] or state["simulated"])
+            self.assertEqual(state["entities"], [dict(
+                id=state["onboarding"]["alias"], enabled=False, children=[],
+            )])
+        for ch in self.accounts:
+            self.assertEqual(self.call("ibkr-channel", channel=ch, market=True)["marketChannel"], ch)
+            self.tick()
+            self.call("probe-channel", channel=ch)
+            self.assertEqual(self.tick()[ch]["onboarding"], states[ch]["onboarding"])
+        self.assertEqual(len(self.logins), 2)
+        self.assertFalse(self.cfg.ib.exists())
+        self.cfg.save({"theta": "test-secret"})
+        self.assertEqual(self.cfg.export(), {"theta": "test-secret"})
+        self.assertFalse(self.subs.grant or self.subs.permits or self.subs.workers.executing)
+
+    @requires_enrollment
+    def test_stop_during_verification_then_rotate_and_remove_independently(self):
+        self.save("paper")
+        self.app.monitor()
+        self.app.monitor()
+        self.assertIn("paper", self.flow.pending)
+        self.call("stop-channel-gateway", channel="paper")
+        self.tick()
+        self.assertFalse(self.subs.path.exists())
+        self.assertEqual(self.logins, ["paper"])
+        self.save("paper")
+        self.app.monitor()
+        first = self.tick()["paper"]["onboarding"]["alias"]
+        self.call("stop-channel-gateway", channel="paper")
+        self.assertFalse(self.flow.manifest.exists())
+        self.accounts["paper"] = "DU90012"
+        self.save("paper")
+        self.app.monitor()
+        second = self.tick()["paper"]["onboarding"]["alias"]
+        self.assertTrue(first and second and first != second)
+        self.call("stop-channel-gateway", channel="paper")
+        self.call("remove-credential", source="paper")
+        self.assertFalse(self.flow.manifest.exists())
+        self.assertEqual(len(self.tick()["paper"]["entities"]), 2)
+        self.assertNotIn("paper", load_dual_channels(self.root))
+
+    @requires_enrollment
+    def test_rejected_evidence_never_registers_or_leaks_a_permit(self):
+        for changes in (dict(mode="live"), dict(read_only=False), dict(at_ms=1),
+                        dict(currency=None), dict(subject="0"*32)):
+            with self.subTest(changes=changes):
+                self.flow.verify.side_effect = None
+                self.flow.verify.return_value = {**self.evidence("paper", self.accounts["paper"]), **changes}
+                self.save("paper")
+                self.app.monitor()
+                self.assertEqual(self.tick()["paper"]["onboarding"]["state"], "retry")
+                self.call("stop-channel-gateway", channel="paper")
+                self.assertFalse(self.subs.path.exists() or self.flow.manifest.exists())
+                self.assertFalse(self.subs.permits)
+
+    def test_plain_replay_and_explicit_disable_do_not_install_or_login(self):
+        for settings, expected in (("", "replay"), ("FERTILE_ENABLE_ACCOUNTS=0\n", "disabled")):
+            runtime = self.root / "config/runtime.env"
+            runtime.write_text("FERTILE_MARKET_SOURCE=" + ("ib" if settings else "replay") + "\n" + settings)
+            (self.secrets / "production.enabled").unlink(missing_ok=True)
+            app = Console(self.root, REPO)
+            self.addCleanup(app.stop_services, shutdown=True)
+            session = app.authenticate("login", self.key)
+            app.dispatch("ibkr-channel", dict(channel="paper", value=dict(
+                account="DU100", mode="paper", username="offline", password="synthetic",
+            )), app.config.revision(), session)
+            with patch.object(app.gateway, "login_channel") as login:
+                app.monitor()
+                self.assertEqual(app.status()["channels"]["paper"]["onboarding"]["state"], expected)
+                login.assert_not_called()
+                self.assertFalse(app.onboarding.manifest.exists())
 
 
 if __name__ == "__main__":

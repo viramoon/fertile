@@ -84,15 +84,17 @@ v1 的固定文档与 v2 的角色模板都按同一套规范字节和摘要同�
 
 ## 只读账户与诊断
 
-`FERTILE_ENABLE_ACCOUNTS=1` 启用独立采集进程和管理员接口。只读输入放在 `secrets/accounts.json`。IBKR 需设置 `FINANCE_ACCOUNTS_PYTHON` 和单一允许账号。`FERTILE_RUN_MODE` 支持 normal、observation、debug。`FERTILE_LOG_REMOTE` 非空时独立归档结构化诊断。前两项默认关闭或 normal，日志远端默认空。私有配置和恢复见[只读账户与诊断归档](../ops/accounts-diagnostics.md)。
+配套生产版本用 `FERTILE_MANAGED_ACCOUNTS=1` 或已有的生产机标记启用账户服务。无凭据时等待。显式设置 `FERTILE_ENABLE_ACCOUNTS=0` 会关闭服务。手工维护的其他来源需显式设置 `FERTILE_ENABLE_ACCOUNTS=1` 并提供 `secrets/accounts.json`，与双通道共用同一采集进程。`FERTILE_RUN_MODE` 支持 normal、observation、debug。`FERTILE_LOG_REMOTE` 非空时独立归档结构化诊断。运行模式默认 normal，日志远端默认空。私有配置和恢复见[只读账户与诊断归档](../ops/accounts-diagnostics.md)。
 
 ## IBKR 账户模式
 
-运行账户在 `$FERTILE_ROOT/secrets/ibkr.env` 填写以下设置。新文件存在时优先使用。纸面实例仍可用旧版 `secrets/ibkr-paper.env`，其中仅填写两项登录凭据。使用 `FERTILE_MARKET_SOURCE=ib` 的旧单通道配置每个实例只使用一个账户模式。准备 live 专用第二用户名、开通权限及回退步骤见 [Gateway 运维](../ops/ibgateway.md)。
+生产机通过 Web 分别保存 `secrets/ibkr-paper-channel.env` 和 `secrets/ibkr-live-channel.env`。主机核验后更新 `private-accounts/channels.json`，`finance-accounts --managed` 动态读取。文件均为 0600，不能外传。两路只读网关分别使用 4002 和 4001，专用委托会话分别使用 4003 和 4004。注册与交易授权独立。生产行情可由持有者选用其中一个只读通道。
+
+仅旧行情和旧账本对账沿用 `$FERTILE_ROOT/secrets/ibkr.env`。新文件存在时优先使用。纸面实例仍可用旧版 `secrets/ibkr-paper.env`，其中仅填写两项登录凭据。使用 `FERTILE_MARKET_SOURCE=ib` 的旧单通道配置每个实例只使用一个账户模式。准备 live 专用第二用户名、开通权限及回退步骤见 [Gateway 运维](../ops/ibgateway.md)。
 
 [双通道与停单](../ops/host-setup.md#双通道与执行账本的许可核对)和旧单通道受管网关互斥。Paper 和 Live 分别登录。先核对只读网关、实体别名、绑定摘要和交易合约，再按实体重验管理员身份并授权。回放只演练许可。配置保存、策略同步与观察均不发单。执行开关、预检、持仓、余额、报价和限额仍分别核对。过期、断连或重启后必须重新检查。
 
-配套 Finance 支持账户模式后，在同一受管实例配置 `FERTILE_ENABLE_ACCOUNTS=1`、非回放数据根及[私有实验室](../ops/host-setup.md#私有策略实验室)的两项路径。重建服务计划，重新生成使用这些挂载的 systemd 单元。启用账户服务后，仅 Finance API 和主机配置服务声明 `$FERTILE_DATA_ROOT/private-subaccounts` 读写卷。主机随原有子账本启动按绑定监听的进程。没有实验室设置或发布缺少模块时不会启动该进程。交易标准、用途许可和配置回退见[执行进程说明](../ops/host-setup.md#运行和检查执行进程)。
+配套 Finance 支持账户模式后，在同一受管实例配置[私有实验室](../ops/host-setup.md#私有策略实验室)的两项路径。重建服务计划，重新生成使用这些挂载的 systemd 单元。启用账户服务后，仅 Finance API 和主机配置服务声明账户根下的 `private-subaccounts` 读写卷。生产机使用回放行情时账户根为 `$FERTILE_ROOT/data`，与回放数据隔离。主机随原有子账本启动按绑定监听的进程。没有实验室设置或发布缺少模块时不会启动该进程。交易标准、用途许可和配置回退见[执行进程说明](../ops/host-setup.md#运行和检查执行进程)。
 
 `stop-new-orders` 可选择全局、实体或子账户。主机与 Finance 通过 `private-subaccounts/subaccounts.sqlite3` 的同一持久围栏同步，在资金预留后、送单前再次复核。停单不撤在途单、不平仓，需在 `/portfolio` 和 `/portfolio/risk` 核对剩余风险。Paper 与 Live 的账户范围、凭据和许可分别验证。
 

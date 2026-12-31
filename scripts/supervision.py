@@ -111,6 +111,7 @@ OBSERVATION_SETTINGS = {
 }
 ENABLE_SETTINGS = {
     "FERTILE_ENABLE_ACCOUNTS",
+    "FERTILE_MANAGED_ACCOUNTS",
     "FERTILE_ENABLE_FINANCE_HYPERLIQUID",
     "FERTILE_ENABLE_FINANCE_PROJECTOR",
     "FERTILE_ENABLE_MARKET_RADAR",
@@ -624,21 +625,26 @@ def local_environment(service):
     # reassign the account writer. The public plan selects both.
     if base_url := service["env"].get("FINANCE_BASE_URL"):
         env["FINANCE_BASE_URL"] = base_url
+    for key in ("FINANCE_ACCOUNTS_ROOT", "FINANCE_ACCOUNTS_SDK", "FINANCE_ACCOUNTS_PYTHON"):
+        env.pop(key, None)
+        if key in service["env"]:
+            env[key] = service["env"][key]
     env.pop("FINANCE_ACCOUNTS_GENERATION", None)
     env.pop("FINANCE_ACCOUNTS_FILE_VERSION", None)
     env.pop("FINANCE_ACCOUNTS_FILE", None)
     env.pop("FERTILE_ENABLE_ACCOUNTS", None)
     if service["env"].get("FERTILE_ENABLE_ACCOUNTS") == "1":
         env["FERTILE_ENABLE_ACCOUNTS"] = "1"
-    if service.get("accounts_version") is not None:
+    if service.get("accounts_generation"):
         from runtime_root import account_generation
 
         path = ROOT / "secrets/accounts.json"
+        mode = service.get("account_mode", "manual")
         if (
-            check_secret(path)
-            or service["accounts_version"] != radar_version(path)
-            or service.get("accounts_generation")
-            != account_generation(ROOT, service["env"]["FERTILE_MARKET_SOURCE"])
+            mode != "managed"
+            and (check_secret(path) or service["accounts_version"] != radar_version(path))
+        ) or service.get("accounts_generation") != account_generation(
+            ROOT, service["env"]["FERTILE_MARKET_SOURCE"], mode
         ):
             raise ValueError("private accounts configuration changed. Rebuild the service plan")
         if digest := service["env"].get("FINANCE_ACCOUNTS_GENERATION"):
@@ -806,6 +812,8 @@ def preflight_observer(name, service):
     else:
         option = "--check" if name == "finance-accounts" else "check"
         argv = [service["command"][0], option]
+        if name == "finance-accounts" and "--managed" in service["command"]:
+            argv.insert(1, "--managed")
     try:
         result = subprocess.run(
             argv,
@@ -872,18 +880,21 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         and "finance-strategy-sync" not in rows
     ):
         raise ValueError("selected release has no strategy sync service")
-    accounts = settings.get("FERTILE_ENABLE_ACCOUNTS", "0")
+    from runtime_root import account_mode, account_root
+
+    mode = account_mode(ROOT, settings, None if custom else release)
+    managed = mode in ("managed", "mixed")
+    accounts = "0" if mode == "off" else "1"
     run_mode = settings.get("FERTILE_RUN_MODE", "normal")
     sync = bool(settings.get("FERTILE_LOG_REMOTE"))
     account_path = ROOT / "secrets/accounts.json"
-    account_problem = check_secret(account_path) if accounts == "1" else ""
+    manual_accounts = mode in ("manual", "mixed")
+    account_problem = check_secret(account_path) if manual_accounts else ""
     account_version = None
-    if accounts == "1" and not account_problem:
+    if manual_accounts and not account_problem:
         account_version = radar_version(account_path)
         if account_path.resolve() != account_path or account_path.lstat().st_nlink != 1:
             account_problem = "invalid_credentials_permissions"
-    if accounts not in ("0", "1"):
-        raise ValueError("FERTILE_ENABLE_ACCOUNTS must be 0 or 1")
     if run_mode not in ("normal", "observation", "debug"):
         raise ValueError("FERTILE_RUN_MODE must be normal, observation or debug")
     if not custom:
@@ -911,6 +922,7 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
     if profile not in ("cloudbox", "stable"):
         raise ValueError("unsupported profile")
     source, data = market_data(settings)
+    account_data = account_root(ROOT, settings) if managed else data
     ib_config, ib_error = None, ""
     if source == "ib":
         try:
@@ -940,6 +952,7 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
     fields = dict(
         root=str(ROOT),
         data=str(data),
+        account_data=str(account_data),
         research=str(research),
         run=str(RUN),
         logs=str(LOGS),
@@ -1005,6 +1018,11 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
         pin = pinned_release(ROOT, pins[name]) if name in pins else None
         service_release = pin or release
         if service_release != release:
+            if (
+                name in ("finance-api", "finance-accounts", "web")
+                and account_mode(ROOT, settings, service_release) != mode
+            ):
+                raise ValueError("pinned release has incompatible account storage")
             if service_release not in selected_rows:
                 selected_rows[service_release] = manifest_rows(
                     service_release / "fertile/deploy/services.yaml"
@@ -1131,7 +1149,7 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             if strategy == "publish":
                 cmd.pop()
         elif not skip and setting:
-            value = settings.get(setting, "0")
+            value = accounts if setting == "FERTILE_ENABLE_ACCOUNTS" else settings.get(setting, "0")
             if name == "finance-research-dispatcher" and setting not in settings:
                 # An explicit runtime disable still wins. A paused console role
                 # stays installed for reconciliation, without new allocations.
@@ -1149,6 +1167,10 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             env["FERTILE_RUN_MODE"] = run_mode
         if name == "healthwatch":
             env["FERTILE_ACCOUNTS_PROBE"] = accounts
+            if mode == "managed":
+                env["FERTILE_ACCOUNTS_CHANNELS"] = str(
+                    account_data / "private-accounts/channels.json"
+                )
             env["FERTILE_OPTION_PROBE"] = "1" if options else "0"
             env["FERTILE_LOG_PROBE"] = "1" if sync else "0"
         if name == "diagnostics":
@@ -1175,16 +1197,26 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                 skip = "accounts_" + account_problem
             else:
                 env["FERTILE_ENABLE_ACCOUNTS"] = "1"
+                if name == "finance-api" and managed:
+                    env["FINANCE_ACCOUNTS_ROOT"] = str(account_data)
         if name == "finance-accounts" and not skip:
             path = account_path
             if account_problem:
                 skip = "accounts_" + account_problem
             else:
-                env["FINANCE_ACCOUNTS_FILE"] = str(path)
+                if manual_accounts:
+                    env["FINANCE_ACCOUNTS_FILE"] = str(path)
+                if managed:
+                    cmd.append("--managed")
+                    env["FERTILE_DATA_ROOT"] = str(account_data)
                 if python := settings.get("FINANCE_ACCOUNTS_PYTHON"):
                     if not Path(python).is_absolute():
                         raise ValueError("FINANCE_ACCOUNTS_PYTHON must be absolute")
                     env["FINANCE_ACCOUNTS_PYTHON"] = python
+                elif managed:
+                    env["FINANCE_ACCOUNTS_SDK"] = str(
+                        ROOT / "strategy-session" / f"sdk-{service_release.name}/bin/python"
+                    )
         if name == "finance-options" and not skip:
             if not options or not row.get("options_volume") or not option_version:
                 skip = "invalid_option_history_configuration"
@@ -1194,7 +1226,9 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                     ("FINANCE_OPTION_RADAR_VERSION", "market-radar.yaml"),
                 ):
                     env[key] = ":".join(map(str, radar_version(ROOT / "secrets" / file)))
-        ib_client = name in {"finance-api", "finance-collector", "finance-accounts"}
+        ib_client = name in {"finance-api", "finance-collector"} or (
+            name == "finance-accounts" and mode != "managed"
+        )
         ib_gateway = row.get("ib")
         ib_selected = None
         if ib_client or ib_gateway:
@@ -1284,7 +1318,7 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
             or not 1 <= stop_seconds <= MAX_STOP_SECONDS
         ):
             raise ValueError(f"{name}: invalid service limits")
-        paths = service_volumes(metadata, settings, release=service_release)
+        paths = service_volumes(metadata, settings, release=service_release, mode=mode)
         volumes = {expand(p): mode for p, mode in paths.items()}
         env.pop(RESEARCH_VIEWS, None)
         if name == "finance-api" and paths.get(RESEARCH_VIEWS_VOLUME) == "ro":
@@ -1371,18 +1405,24 @@ def build_plan(*, release=None, names=None, use_pins=None, settings_overrides=No
                 if key in os.environ or key in (settings_overrides or {})
             }
         if name in ("finance-accounts", "finance-api", "web"):
+            services[name]["account_mode"] = mode
             # Status may be called with healthwatch's derived environment.
             # Preserve only actual startup overrides, never the probe's.
             services[name]["account_overrides"] = {
                 key: settings[key]
-                for key in ("FERTILE_ENABLE_ACCOUNTS", "FERTILE_MARKET_SOURCE", "FERTILE_DATA_ROOT")
+                for key in (
+                    "FERTILE_ENABLE_ACCOUNTS",
+                    "FERTILE_MANAGED_ACCOUNTS",
+                    "FERTILE_MARKET_SOURCE",
+                    "FERTILE_DATA_ROOT",
+                )
                 if key in os.environ or key in (settings_overrides or {})
             }
-        if "FINANCE_ACCOUNTS_FILE" in env or env.get("FERTILE_ENABLE_ACCOUNTS") == "1":
+        if (name == "finance-accounts" and not skip) or env.get("FERTILE_ENABLE_ACCOUNTS") == "1":
             from runtime_root import account_generation
 
             services[name]["accounts_version"] = account_version
-            services[name]["accounts_generation"] = account_generation(ROOT, source)
+            services[name]["accounts_generation"] = account_generation(ROOT, source, mode)
             if name in ("finance-api", "finance-accounts"):
                 env["FINANCE_ACCOUNTS_GENERATION"] = services[name]["accounts_generation"]
         if ib_selected is not None:
@@ -2070,6 +2110,8 @@ def check_observer_restart(name, service, plan):
                 "FERTILE_LOG_PROBE",
                 "FINANCE_ACCOUNTS_GENERATION",
                 "FINANCE_ACCOUNTS_FILE",
+                "FINANCE_ACCOUNTS_ROOT",
+                "FINANCE_ACCOUNTS_SDK",
                 "FERTILE_DATA_ROOT",
                 "FERTILE_RESEARCH_ROOT",
                 "FERTILE_MARKET_SOURCE",
@@ -2108,6 +2150,13 @@ def preflight_account_worker(plan):
     writer = plan["services"].get("finance-accounts")
     if not writer or writer.get("skip") or not writer["env"].get("FINANCE_ACCOUNTS_GENERATION"):
         raise ValueError("private accounts worker unavailable")
+    api = plan["services"].get("finance-api")
+    if api and api["env"].get("FERTILE_ENABLE_ACCOUNTS") == "1":
+        env = api["env"]
+        if env.get("FINANCE_ACCOUNTS_ROOT", env["FERTILE_DATA_ROOT"]) != writer["env"][
+            "FERTILE_DATA_ROOT"
+        ] or api.get("accounts_generation") != writer.get("accounts_generation"):
+            raise ValueError("private account service plans disagree")
     preflight_observer("finance-accounts", writer)
 
 
@@ -2231,23 +2280,31 @@ def option_plan_changed(service):
 
 def account_plan_changed(service):
     """Compare active, pinned account readers and writer with current settings."""
-    from runtime_root import account_generation, read_settings
+    from runtime_root import account_generation, account_mode, account_root, read_settings
 
     try:
         settings = read_settings(ROOT / "config/runtime.env")
         settings.update(service.get("account_overrides", {}))
-        enabled = settings.get("FERTILE_ENABLE_ACCOUNTS", "0")
+        mode = account_mode(ROOT, settings, Path(service["release"]))
         pinned = service.get("accounts_generation")
-        if enabled != "1":
-            return enabled != "0" or pinned is not None
+        if mode == "off":
+            return pinned is not None
         source, data = market_data(settings)
         env = service["env"]
+        managed = mode in ("managed", "mixed")
+        if managed:
+            root = str(account_root(ROOT, settings))
+            if "FINANCE_ACCOUNTS_ROOT" in env and env["FINANCE_ACCOUNTS_ROOT"] != root:
+                return True
+            if "--managed" in service["command"]:
+                data = Path(root)
         return (
             not pinned
-            or pinned != account_generation(ROOT, source)
+            or mode != service.get("account_mode", "manual")
+            or pinned != account_generation(ROOT, source, mode)
             or env.get("FERTILE_MARKET_SOURCE") != source
             or env.get("FERTILE_DATA_ROOT", str(data)) != str(data)
-            or bool(check_secret(ROOT / "secrets/accounts.json"))
+            or (mode != "managed" and bool(check_secret(ROOT / "secrets/accounts.json")))
         )
     except (OSError, ValueError, KeyError):
         return True
@@ -2474,9 +2531,11 @@ def rollback(ref, switch_only=False):
     # on a release predating its writer or diagnostics contract.
     settings = runtime_settings()
     strategy = current.get("services", {}).get("finance-strategy-sync", {})
+    account_writer = current.get("services", {}).get("finance-accounts", {})
     auto_pull = strategy.get("strategy_mode") == "auto_pull" and strategy["skip"] != "disabled"
     if (
-        settings.get("FERTILE_ENABLE_ACCOUNTS") == "1"
+        account_writer.get("accounts_generation")
+        or settings.get("FERTILE_ENABLE_ACCOUNTS") == "1"
         or settings.get("FERTILE_ENABLE_OPTION_HISTORY") == "1"
         or settings.get("FERTILE_ENABLE_STRATEGY_SYNC") == "1"
         or auto_pull
@@ -2484,6 +2543,10 @@ def rollback(ref, switch_only=False):
         or settings.get("FERTILE_RUN_MODE", "normal") != "normal"
     ):
         candidate = build_plan(release=target, use_pins=True)
+        if account_writer.get("account_mode") in ("managed", "mixed") and candidate["services"].get(
+            "finance-accounts", {}
+        ).get("account_mode") not in ("managed", "mixed"):
+            raise ValueError("selected release lacks managed account support")
         if auto_pull and (
             candidate["services"].get("finance-strategy-sync", {}).get("strategy_mode")
             != "auto_pull"

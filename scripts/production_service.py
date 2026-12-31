@@ -229,6 +229,13 @@ class Production:
 
                 result["market_requests_status"] = summary(self.run)
             result["source_states"] = dict(self.source_states)
+            if result.get("databento") and "symbols_known" in self.detail:
+                result["databento_status"] = dict(
+                    symbols=self.detail["symbols"] if self.detail["symbols_known"] else None,
+                    coverage=next(
+                        (r for r in self.detail["coverage"] if r["product"] == "databento"), None
+                    ),
+                )
             if result.get("eq_official"):
                 with suppress(ValueError, OSError, KeyError):
                     head = decode(read(self.data / "universe/head.json"))
@@ -420,7 +427,7 @@ class Production:
         self.dirty.set()
 
     def collect_ib(self):
-        if self.manual or not self.config.ib.exists():
+        if self.manual or not self.config.market_ib.exists():
             return False
         cfg = policy.current(self.config, collection_only=True)
         return cfg["ib"] and (not cfg["references_only"] or market.supported(self.release))
@@ -443,19 +450,20 @@ class Production:
                     policy.current(self.config, collection_only=True)
                 )
             if not desired:
-                if gateway.collection and gateway.processes and not self.app.strategy.children:
-                    gateway.stop()
+                if gateway.collection and gateway.processes:
+                    gateway.stop_legacy()
                 self.gateway_status = "disabled" if self.paused.exists() else "unconfigured"
             elif not self.gateway_installed:
                 self.gateway_status = "starting"
-            elif not gateway.processes:
+            elif not self.config.market_channel and not gateway.processes:
                 self.gateway_status = "waiting"
-                if time.monotonic() >= self.gateway_due and not self.app.strategy.children:
+                if time.monotonic() >= self.gateway_due:
                     self.gateway_due = time.monotonic() + 300
                     cfg = gateway.credentials(True)
                     gateway.login(cfg.mode, False, collection=True)
             else:
-                state = gateway.state()
+                channel = self.config.market_channel
+                state = gateway.channel_state(channel) if channel else gateway.state()
                 self.gateway_status = {
                     "ready": "running",
                     "startup": "starting",
@@ -666,7 +674,7 @@ class Production:
             states["gateway"] = self.gateway_status
         equities = market.schedule(self, cfg, private)
         old_ib = cfg["ib"] and cfg["references_only"] and not market.supported(self.release)
-        ib = cfg["ib"] and self.config.ib.exists() and not old_ib
+        ib = cfg["ib"] and self.config.market_ib.exists() and not old_ib
         theta = cfg["theta"] != "off" and self.config.theta.exists()
         if self.done("install-terminal"):
             states["terminal"] = "unconfigured"
@@ -830,7 +838,7 @@ class Production:
             # Bad or rotated IB credentials must not block an independent
             # Theta history stream (or the ongoing Drive publications).
             try:
-                connection = load_ibkr(self.root, read=False)
+                connection = load_ibkr(self.root, channel=self.config.market_channel, read=False)
                 ib_ready = bool(connection.allowed_account)
             except (OSError, ValueError, RuntimeError):
                 ib_ready = False
@@ -946,6 +954,10 @@ class Production:
                 )
                 if result == "retrying":
                     states["options"] = result
+        if cfg["databento"] and "symbols_known" in self.detail:
+            states["databento"] = (
+                "attention" if equities in ("version", "scope_changed") else equities
+            )
         for key in self.errors:
             states[key] = "attention"
         if old_ib:
@@ -953,7 +965,7 @@ class Production:
         self.source_states = {
             "ib": "version" if old_ib else states["ibkr"],
             "theta": states["theta"],
-            "databento": equities,
+            "databento": "attention" if "databento" in self.errors else equities,
         }
         self.sample_history(cfg, cache, states, equities)
         states["research"] = self.research(cfg, cache, jobs, states)
@@ -964,7 +976,7 @@ class Production:
         dirty = self.dirty.is_set()
         self.dirty.clear()
         generation = {}
-        for name, path in self.config.market_paths.items():
+        for name, path in {**self.config.market_paths, "ibkr": self.config.market_ib}.items():
             try:
                 info = path.lstat()
                 generation[name] = (info.st_ino, info.st_ctime_ns)
@@ -1014,8 +1026,16 @@ class Production:
             self.cfg = cfg
         cache = policy.cache_directory(self.config, self.cfg)
         if time.monotonic() >= self.refresh:
+            # A saved grant alone does not provision a collector. Include
+            # its status once credentials or a durable ledger are present.
+            observed = self.cfg
+            if (
+                not self.config.databento.exists()
+                and not (self.ledger / "databento-v1.sqlite").exists()
+            ):
+                observed = dict(self.cfg, databento=False)
             self.detail, self.errors = observe(
-                self.ledger, cache, self.cfg["budget_gib"], run_dir=self.run
+                self.ledger, cache, self.cfg["budget_gib"], cfg=observed, run_dir=self.run
             )
             if (
                 self.cfg["macro_source"]
@@ -1083,10 +1103,10 @@ class Production:
     def manual_sample(self):
         # The standalone writers own their connections and check the actual
         # grants, pacing and live lane locally. Never launch duplicate owners.
+        ledger = self.app.strategy.data / "market-radar"
+        current, backlog = health.option_pressure(ledger)
         if not self.unified:
-            # The standalone options writer consumes v1, which has no realtime flag.
-            ledger = self.app.strategy.data / "market-radar"
-            current, backlog = health.option_pressure(ledger)
+            # Standalone v1 has no distinct realtime flag.
             self.backfill.sample(
                 ledger,
                 self.root / "cache",
@@ -1094,9 +1114,8 @@ class Production:
                 theta=current and not backlog and not self.app.strategy.failure,
             )
             return
-        current, backlog = health.option_pressure(self.ledger)
         self.backfill.sample(
-            self.ledger,
+            ledger,
             self.root / "cache",
             ibkr=self.app.strategy.settings.get("FERTILE_ENABLE_MARKET_RADAR") == "1",
             theta=current,
