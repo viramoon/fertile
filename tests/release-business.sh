@@ -33,6 +33,7 @@ uv venv --python "$python" "$sdk"
 uv pip install --python "$sdk/bin/python" -r "$release/finance/scripts/requirements-paper.txt"
 "$sdk/bin/python" -B tests/paper_trial_bridge.py --release "$release"
 "$python" -I -B tests/host_strategy_bridge.py "$release" "$sdk/bin/python"
+node tests/ibkr-onboarding-browser.mjs
 if [[ -f "$release/finance/python/fertile_finance/runtime/account_execution.py" ]]; then
     "$python" -I -B tests/host_account_bridge.py "$release" "$sdk/bin/python"
 fi

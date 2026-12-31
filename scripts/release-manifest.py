@@ -239,6 +239,13 @@ def main():
             if not os.access(root / "finance/scripts" / name, os.X_OK):
                 raise ValueError(f"missing host console executable: {name}")
         runtime = root / "finance/python/fertile_finance/runtime"
+        if b"host_onboarding" in console:
+            from runtime_root import require_managed_accounts
+
+            path = scripts / "host_onboarding.py"
+            if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                raise ValueError(f"missing host console account component: {path.name}")
+            require_managed_accounts(root)
         if not (runtime / "live_execution.py").is_file():
             raise ValueError("missing dedicated execution module")
         # Check the packaged imports, not the controller's Finance revision.

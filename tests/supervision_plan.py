@@ -20,6 +20,7 @@ from urllib.request import AbstractHTTPHandler
 from urllib.response import addinfourl
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+sys.path.insert(1, str(Path(__file__).resolve().parent))
 import supervision as ctl
 import service_releases
 import supervisor_drill as drill
@@ -201,6 +202,25 @@ class FinanceReleaseArtifacts(unittest.TestCase):
             runtime.mkdir(parents=True)
             (runtime / "live_execution.py").touch()
 
+            (runtime / "accounts").mkdir()
+            for path in (scripts / "host_onboarding.py", runtime / "accounts/managed.py",
+                         runtime / "accounts/sdk_worker.py"):
+                missing(path.name)
+                path.write_text("# present\n")
+            self.assertIn("missing deployment executable: finance-accounts", manifest_error())
+            (commands / "finance-accounts").touch(mode=0o700)
+            self.assertIn("missing managed account poller", manifest_error())
+            (runtime / "accounts/__main__.py").write_text("--managed")
+            self.assertIn("missing managed account SDK worker", manifest_error())
+            (runtime / "accounts/sdk_worker.py").write_text("--onboard")
+            self.assertIn("missing managed IBKR verification", manifest_error())
+            (runtime / "accounts/ibkr.py").write_text("def onboarding(): pass\n")
+            self.assertIn("missing managed IBKR enrollment", manifest_error())
+            (runtime / "subaccount_coordinator.py").write_text("def onboard_ibkr(): pass\n")
+            (runtime / "accounts/sdk_worker.py").write_text("from .errors import category\n# --onboard\n")
+            missing("errors.py")
+            (runtime / "accounts/errors.py").write_text("def category(error): pass\n")
+
             # Both original commands are a complete legacy pair.
             host_complete()
             (commands / "finance-execute").write_text("--subaccounts")
@@ -211,7 +231,6 @@ class FinanceReleaseArtifacts(unittest.TestCase):
                 missing(name)
                 (runtime / name).touch()
             host_complete()
-            (runtime / "accounts").mkdir()
             reports = runtime / "ibkr_reports.py"
             for name, statement in (
                 ("accounts/ibkr.py", "from ..ibkr_reports import identity"),
@@ -219,9 +238,10 @@ class FinanceReleaseArtifacts(unittest.TestCase):
                 ("account_gateway.py", "from .ibkr_reports import milliseconds"),
             ):
                 consumer = runtime / name
-                consumer.write_text(statement + "\n")
+                initial = consumer.read_text() if consumer.exists() else ""
+                consumer.write_text(initial + statement + "\n")
                 missing(reports.name)
-                consumer.write_text("")
+                consumer.write_text(initial)
             host_complete()
             (runtime / "account_gateway.py").write_text("from .ibkr_reports import milliseconds\n")
             reports.touch()

@@ -701,7 +701,10 @@ def operation(args):
         if args.action == "install":
             host.prepare_root(host.ROOT, account)
             if not trx.PENDING.exists():
-                host.helper("init")
+                if getattr(args, "role", None) == "production":
+                    host.helper("init", "production")
+                else:
+                    host.helper("init")
             if not ROOT_RECORD.exists():
                 host.save(ROOT_RECORD, {"root": str(host.ROOT), "role": "production"})
         with host.lock(host.ROOT / "run/control.lock", service=True) as service_fd:

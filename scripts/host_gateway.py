@@ -77,62 +77,45 @@ class ManagedGateway:
         check(self.channel_state(channel) == "ready", "probe")
 
     def login(self, mode, retry, *, collection=False):
+        """Compatibility for the old read-only collector. It cannot start a strategy."""
         check(not any(slot["processes"] for slot in self.channels.values()), "gateway")
-        check(not self.s.children and self.available(), "gateway")
         collection = self.collection if retry else collection
         cfg = self.credentials(collection)
         check(cfg.mode == mode, "account")
-        if retry:
-            check(self.state() in ("needs_attention", "waiting_for_2fa"), "gateway")
-            command([self.bin, "reset"], self.s.env, "gateway")
-            return
-        check(not self.processes, "gateway")
-        path = private_dir(self.directory)
-        with exclusive(path / "launcher.lock", create=True):
-            check(not (path / "process.json").exists(), "gateway")
-        self.collection = collection
-        self.version = cfg.secret_version
-        self.started_ns = time.time_ns()
-        try:
-            for action in ("xvfb", "run"):
-                self.processes.append(
-                    subprocess.Popen(
-                        [self.bin, action],
-                        env=self.s.env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
-                )
-                time.sleep(0.35)
-                check(all(p.poll() is None for p in self.processes), "gateway")
-        except Exception:
-            self.stop()
-            raise
+        self._launch(None, cfg, retry, collection=collection)
 
     def login_channel(self, channel: str, retry: bool = False):
-        check(channel in ("paper", "live") and self.available(), "gateway")
         check(not self.s.subaccounts.simulated, "ib_source")
-        check(not self.processes and not self.s.children, "gateway")
-        cfg = self.channel_credentials(channel)
-        slot = self.channels[channel]
+        check(not self.processes, "gateway")
+        self._launch(channel, self.channel_credentials(channel), retry)
+
+    def _launch(self, channel, cfg, retry, *, collection=False):
+        check(self.available(), "gateway")
+        slot = self.channels[channel] if channel else None
+        processes = slot["processes"] if slot else self.processes
+        argv = [self.bin, "--channel", channel] if channel else [self.bin]
         if retry:
-            check(self.channel_state(channel) in ("needs_attention", "waiting_for_2fa"), "gateway")
-            self.s.subaccounts.disarm_channel(channel)
-            command([self.bin, "--channel", channel, "reset"], self.s.env, "gateway")
+            state = self.channel_state(channel) if channel else self.state()
+            check(state in ("needs_attention", "waiting_for_2fa"), "gateway")
+            if channel:
+                self.s.subaccounts.disarm_channel(channel)
+            command([*argv, "reset"], self.s.env, "gateway")
             return
-        check(not slot["processes"], "gateway")
-        path = private_dir(self.channel_dir(channel))
+        check(not processes, "gateway")
+        path = private_dir(self.channel_dir(channel) if channel else self.directory)
         with exclusive(path / "launcher.lock", create=True):
             check(not (path / "process.json").exists(), "gateway")
-        slot["version"] = cfg.secret_version
-        slot["started_ns"] = time.time_ns()
+        if slot:
+            slot.update(version=cfg.secret_version, started_ns=time.time_ns())
+        else:
+            self.collection = collection
+            self.version = cfg.secret_version
+            self.started_ns = time.time_ns()
         try:
             for action in ("xvfb", "run"):
-                slot["processes"].append(
+                processes.append(
                     subprocess.Popen(
-                        [self.bin, "--channel", channel, action],
+                        [*argv, action],
                         env=self.s.env,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
@@ -141,9 +124,12 @@ class ManagedGateway:
                     )
                 )
                 time.sleep(0.35)
-                check(all(p.poll() is None for p in slot["processes"]), "gateway")
+                check(all(p.poll() is None for p in processes), "gateway")
         except Exception:
-            self.stop_channel(channel)
+            if channel:
+                self.stop_channel(channel)
+            else:
+                self.stop_legacy()
             raise
 
     @staticmethod
@@ -167,9 +153,13 @@ class ManagedGateway:
         self._terminate_list(slot["processes"])
         slot["version"] = None
 
-    def stop(self):
+    def stop_legacy(self):
         self._terminate_list(self.processes)
         self.version = None
+        self.collection = False
+
+    def stop(self):
+        self.stop_legacy()
         for ch in ("paper", "live"):
             if self.channels[ch]["processes"]:
                 self.s.subaccounts.disarm_channel(ch)
@@ -180,12 +170,8 @@ class ManagedGateway:
             try:
                 check(self.credentials(self.collection).secret_version == self.version)
                 check(all(p.poll() is None for p in self.processes))
-                if self.s.children and self.state() != "ready":
-                    self.s.stop()
-                    self.s.failure = "gateway"
             except Exception:
-                self.s.stop()
-                self.stop()
+                self.stop_legacy()
                 self.s.failure = "gateway"
         for ch, slot in self.channels.items():
             if not slot["processes"]:

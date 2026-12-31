@@ -1,6 +1,7 @@
 """Local Paper and Live permits and the Finance API's durable sub-account fences."""
 
 from contextlib import closing
+import hashlib
 from importlib import import_module
 import os
 from pathlib import Path
@@ -12,6 +13,8 @@ import time
 from typing import Any
 
 from host_account_workers import AccountWorkers
+from host_onboarding import subject
+from runtime_root import account_mode, account_root, managed_accounts
 from host_config import Refused, check, fields, ibkr_values, private_dir, write
 from ibkr_config import (
     CHANNEL_SECRETS,
@@ -30,11 +33,18 @@ class DualChannelSubAccountSupervisor:
         self.s = strategy
         self.root: Path = strategy.root
         self.secrets: Path = strategy.config.directory
-        # The API uses the configured data root, even with a strategy-only IB feed.
-        self.data: Path = strategy.base[1]
-        self.simulated = strategy.base[0] == "replay"
+        # The host, API and poller must agree on SDK capability and ledger location.
+        mode = account_mode(self.root, strategy.settings, strategy.release)
+        requested = managed_accounts(self.root, strategy.settings)
+        production = (self.secrets / "production.enabled").exists()
+        self.managed = mode in ("managed", "mixed")
+        self.data = account_root(self.root, strategy.settings) if self.managed else strategy.base[1]
+        self.simulated = strategy.base[0] == "replay" and not production and not requested
+        self.channel_access = self.managed or self.simulated or (requested and not production)
         self.path = self.data / "private-subaccounts/subaccounts.sqlite3"
-        self.workers = AccountWorkers(strategy, self.path)
+        self.workers = AccountWorkers(
+            strategy, self.path, enabled=mode != "off", requested=requested
+        )
         self.pins: dict[str, tuple] = {}
         if self.workers.requested and self.workers.lab.is_absolute():
             strategy.config.execution_files = (*self.workers.routes.values(), self.workers.grant)
@@ -116,7 +126,7 @@ class DualChannelSubAccountSupervisor:
             )
             check(not self.armed_channels[channel], "busy")
             alias = routes["account_id"]
-            check(self._target(channel, alias)[0][0] == "USD", "route")
+            check(self._target(channel, alias, before_probe=True)[0][0] == "USD", "route")
             self.workers.save(channel, alias, routes["contracts"])
             self._forget_probe(channel)
         self.workers.failures.pop(channel, None)
@@ -135,22 +145,39 @@ class DualChannelSubAccountSupervisor:
         self.disarm_channel(channel)
         write(self.secrets / CHANNEL_SECRETS[channel], payload)
 
-    def _target(self, channel: str, alias: str) -> tuple:
+    def _target(self, channel: str, alias: str, *, before_probe=False) -> tuple:
         """Pin funding, risk, and plan identities, excluding changing cash and mode fields."""
         check(isinstance(alias, str) and alias and self.path.exists(), "target")
         path = self.ledger_path(channel)
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
             db.execute("BEGIN")
+            enrolled = False
+            # No alias from a previous broker login may authorize the new one.
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ibkr_entity_bindings'"
+            ).fetchone():
+                bound = db.execute(
+                    """SELECT b.account_id, b.subject FROM ibkr_entity_bindings b
+                       JOIN entity_accounts e USING(account_id) WHERE e.environment=?""",
+                    (channel,),
+                ).fetchall()
+                if bound:
+                    cfg = load_ibkr(self.root, channel=channel, read=False)
+                    check((alias, subject(cfg.allowed_account)) in bound, "target")
+                    enrolled = True
+            if (self.secrets / "production.enabled").exists() and not self.simulated:
+                check(enrolled, "target")
             parent = db.execute(
                 """SELECT e.currency,e.verified_capital,e.risk_profile_digest,c.preflight_digest
                    FROM entity_accounts e JOIN entity_connection_status c USING(account_id)
                    WHERE e.account_id=? AND e.environment=? AND e.reconciliation_clean=1
                    AND e.external_quarantined=0 AND c.read_only_market_gateway=1
                    AND e.risk_profile_digest IS NOT NULL
-                   AND (e.environment!='live' OR c.preflight_passed=1)
+                   AND (e.environment!='live' OR c.preflight_passed=1
+                        OR (? AND c.preflight_at_ns IS NULL AND c.preflight_digest IS NULL))
                    AND NOT EXISTS (SELECT 1 FROM stop_new_orders_fences f WHERE f.active=1
                        AND (f.scope='global' OR (f.scope='entity' AND f.account_id=e.account_id)))""",
-                (alias, channel),
+                (alias, channel, before_probe and enrolled),
             ).fetchone()
             check(parent, "target")
             children = tuple(
@@ -220,9 +247,20 @@ class DualChannelSubAccountSupervisor:
                 cfg.secret_version == gateway.channel_credentials(channel).secret_version, "changed"
             )
         if target:
-            identity = self._target(channel, target)
+            initial = not self.simulated and self.workers.requested and channel == "live"
+            identity = self._target(channel, target, before_probe=initial)
             if self.workers.requested:
-                self.pins[channel] = self.workers.pin(channel, target)
+                pin = self.workers.pin(channel, target)
+                if initial and identity[0][3] is None:
+                    # Only an explicit, targeted check of a freshly enrolled account,
+                    # including the strategy, route, quote grant and risk profile, can
+                    # complete initial preflight. Never replace a failed preflight.
+                    digest = hashlib.sha256(repr((identity, pin, cfg.secret_version)).encode())
+                    self._coordinator().record_preflight_check(
+                        target, passed=True, preflight_digest=digest.hexdigest()
+                    )
+                    identity = self._target(channel, target)
+                self.pins[channel] = pin
                 self.workers.failures.pop(channel, None)
             self.probe_targets[channel] = (target, identity)
         self.versions[channel] = cfg.secret_version
@@ -252,7 +290,6 @@ class DualChannelSubAccountSupervisor:
         if self.workers.requested:
             check(bound and pin, "target")
             check(pin == self.workers.pin(channel, target), "changed")
-        check("orders" not in self.s.children, "busy")
         self._forget_probe(channel)
         if bound:
             check(bound[1] == self._target(channel, target), "changed")
