@@ -41,6 +41,8 @@ gh workflow run candidate-route.yml --ref main -f tag="$TAG" -f candidate="$SHA"
 
 ## 验证与回退
 
+[单通道 Paper 回放](../tests/paper_trial_bridge.py)在禁网环境中使用合成账户和成交。[只读对账](../tests/paper_observation.py)先核对账户、Paper 模式和 `IB_GATEWAY_ADDRESS=127.0.0.1:4002`，再按本地委托回执逐笔检查成交、费用、净盈亏与诊断链。若出现 `read_only_required` 或 `paper_ledger`，先核对演练进程的只读配置和账户对应的账本。该地址只在演练作用域内设置，无需启动实际网关或开放交易权限。
+
 [离线账户演练](../tests/host_account_bridge.py)使用合成账户和本地网关替身。若启用模拟委托时报 `worker_start`，先检查[演练脚本](../tests/release-business.sh)创建的 SDK 环境。执行进程需要同一环境中的 `ibapi`、`google` 和 `nautilus-ibapi`、`protobuf` 各自唯一的 `.dist-info` 目录，Finance 会读取其中的版本。监听进程不加载执行 SDK。排查时保持禁网，不使用真实账户或凭据。
 
 在仓库根目录进入配置好静态检查依赖的 Python 3.12 环境，执行以下离线检查。
