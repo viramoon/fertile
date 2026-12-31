@@ -29,6 +29,8 @@ LAB="$FERTILE_ROOT/current/fertile/scripts/strategy-lab-python"
 
 `receive-round`、`bind` 和 `extend` 都要求逐次传入 `--approved-sha256`。接收研究结论不会安装策略或启用交易。旧版目录和本机面板仍可读，新绑定从批准的数据域重建计算。只允许向后追加相同前缀和价格口径的行情。重绑后需要重新选择参数。原始价格、完整中间序列和权重不会逐份复制进目录 JSON。
 
+在没有 `catalog.json` 的接收机上，可先用同一入口的 `studies` 核对获准轮次。全新接收根的 `scope` 为空，不会因此创建绑定或启用执行。配套的策略实验室研究页允许管理员只读查看这些记录。目录恢复后还要核对数据域、策略和因子版本，符合条件才能载入参数。不要创建空目录文件或扩大行情展示许可来恢复阅读。
+
 小规模开发优先在本机执行。超过资源预算时先评估缩小范围，再确认跨机与托管许可。需要实际托管时走下一节。授权本机代跑用[模拟流程](hosted-neural.md)，与托管回执明确分开。不要用模拟结果申请真实交易。
 
 联测用 `"$FERTILE_ROOT/current/runtime/venv/bin/python" -I -B tests/research_unified.py --release "$FERTILE_ROOT/current"`。当前检出和已安装的 Finance 版本须匹配，使用临时合成数据。检查发布版的导入、一次试算、按摘要重试、管理员读回与默认禁用信号。配套版本还核对[基准展示许可与输入失效](research-operations.md#策略净值可读买入持有基准缺失)。只给合成正例的主源授予展示许可，禁止为通过验收修改真实数据的许可。

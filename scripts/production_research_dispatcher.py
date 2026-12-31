@@ -665,6 +665,24 @@ def _poll_plans(
     return outcomes, skipped
 
 
+def _dispatch_scope(outcomes, *, offline: bool) -> str:
+    """Summarize verified programs only, without publishing arbitrary plan text."""
+    if offline:
+        return "validation_only"
+    purposes = {
+        outcome.result_manifest.purpose for outcome in outcomes if outcome.route != "blocked"
+    }
+    if not purposes:
+        return "recovery_only"
+    if purposes == {"column_sum"}:
+        return "managed_column"
+    if purposes == {"neural_training"}:
+        return "managed_neural"
+    if purposes == {"column_sum", "neural_training"}:
+        return "managed_mixed"
+    return "managed_unknown"
+
+
 def run_once(
     config_path: Path,
     *,
@@ -712,11 +730,7 @@ def run_once(
             "dispatched_plans": dispatched,
             "held_plans": len(held),
             "held_reasons": dict(Counter(o.status for o in held)),
-            "scope": "validation_only"
-            if offline
-            else "managed_column"
-            if dispatched
-            else "recovery_only",
+            "scope": _dispatch_scope(outcomes, offline=offline),
             "skipped_plans": skipped,
             "outcomes": [
                 {

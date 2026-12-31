@@ -582,6 +582,24 @@ class Transport(unittest.TestCase):
             ("runtime/strategy_lab.py", "study-curve", identity.LAB_VIEW_MODULES),
             ("runtime/research/colab_dispatcher.py", "dispatch_views", identity.RESEARCH_VIEW_MODULES),
             ("runtime/research/task_storage.py", "market_policy", identity.CONTRACT_MODULES),
+            (
+                "runtime/research/colab_bootstrap.py",
+                "colab_session_worker.py",
+                ("runtime/research/colab_session_worker.py",),
+            ),
+            (
+                "runtime/research/colab_dispatcher.py",
+                "shard_compute",
+                ("runtime/research/shard_compute.py", "runtime/research/shard_worker.py"),
+            ),
+            (
+                "runtime/research/colab_dispatcher.py",
+                "execution_trace",
+                ("runtime/research/execution_trace.py", "runtime/research/events.py"),
+            ),
+            ("runtime/research/colab_dispatcher.py", "neural_shard", identity.NEURAL_SHARD_MODULES),
+            ("runtime/unified/__main__.py", "simulate-neural", identity.NEURAL_SIM_MODULES),
+            ("runtime/research/neural_shard.py", "market_identity", identity.MARKET_IDENTITY_MODULES),
         ):
             for target in (release, checkout):
                 (target / package / entry).write_text(marker)

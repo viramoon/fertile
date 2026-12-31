@@ -109,6 +109,25 @@ RESEARCH_VIEW_MODULES = (
     "runtime/research/study_observations.py",
     "runtime/research/study_reviews.py",
 )
+# Neural dispatch, local rehearsal and the shared catalog parser arrived
+# separately. Require the files used by the entry points in this release.
+NEURAL_SHARD_MODULES = (
+    "core/history_paths.py",
+    "core/source_events.py",
+    "domain/hosted_neural.py",
+    "domain/hosted_neural_kernel.py",
+    "runtime/research/neural_local.py",
+    "runtime/research/neural_probe.py",
+    "runtime/research/neural_shard.py",
+    "runtime/research/storage.py",
+)
+NEURAL_SIM_MODULES = (
+    "runtime/research/neural_sim.py",
+    "runtime/unified/effects.py",
+    "runtime/unified/forecast_reports.py",
+    "runtime/unified/neural.py",
+)
+MARKET_IDENTITY_MODULES = ("core/market_identity.py", "core/epoch.py")
 # The packaged controller, offline backtest and cash-order checks import
 # the same contract policy. Its JSON is a release asset, never a host setting.
 CONTRACT_MODULES = (
@@ -214,8 +233,31 @@ def verify_research_tools(root, *, checkout=None):
         or uses("unified/ledger.py", b"reading_projection")
     ):
         inventory += LAB_VIEW_MODULES
+    if uses("research/colab_bootstrap.py", b"colab_session_worker.py"):
+        inventory += ("runtime/research/colab_session_worker.py",)
+    if uses("research/colab_dispatcher.py", b"shard_compute"):
+        inventory += ("runtime/research/shard_compute.py", "runtime/research/shard_worker.py")
+    if uses("research/colab_dispatcher.py", b"execution_trace"):
+        inventory += ("runtime/research/execution_trace.py", "runtime/research/events.py")
+    simulation = uses("unified/__main__.py", b"simulate-neural") or uses(
+        "unified/neural.py", b"neural_sim"
+    )
+    if simulation:
+        inventory += NEURAL_SIM_MODULES
     if (
-        uses("research/task_storage.py", b"market_policy")
+        simulation
+        or uses("research/colab_dispatcher.py", b"neural_shard")
+        or uses("research/neural_sim.py", b"neural_shard")
+    ):
+        inventory += NEURAL_SHARD_MODULES
+    catalog_identity = uses("research/neural_shard.py", b"market_identity") or uses(
+        "unified/data.py", b"market_identity"
+    )
+    if catalog_identity:
+        inventory += MARKET_IDENTITY_MODULES
+    if (
+        catalog_identity
+        or uses("research/task_storage.py", b"market_policy")
         or uses("execution.py", b"market_policy")
         or uses("subaccount_coordinator.py", b"market_policy")
         or uses("portfolio_backtest.py", b"contract_backtest")

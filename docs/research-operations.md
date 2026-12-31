@@ -6,6 +6,10 @@
 
 研究 Agent 按[课题与计算索引](research-index.md)分开核对课题修订、v4 计划、分片和重试，生产机不读取私有档案。
 
+核对发行包时，按该版实际引用检查会话工作进程、分片、执行轨迹、神经计算、本地演练和标的身份模块。发现缺件时恢复同版完整包再验收，不能从另一版单独补文件。文件检查不启动会话，也不能证明已经取得托管许可。
+
+生产机隔离调度器的单轮摘要 `scope` 按本轮已核验回执区分列计算 `managed_column`、神经训练 `managed_neural` 和两者并存的 `managed_mixed`。遇到未知用途记为 `managed_unknown`，查对应计划和回执。离线检查为 `validation_only`，没有已核验派单为 `recovery_only`。被暂扣的计划另看 `held_reasons`，会话释放和费用仍须分别对账。
+
 | 对象与入口 | 粒度、版本、精度 | 谁持有，如何恢复 |
 | --- | --- | --- |
 | 阅读，Web `scripts/research_library.py` | `library-sources.v2` 用文件身份、页签、修订和区间定位。每一来源在独立 `library-access.v1` 核实展示与派生许可和 UTC 截止。卡用研究 ID、版本和 `card_digest` 追踪 | 资料管理员独占写入，Web 只读。v1 单文件独立保留。v2 的 `DEST`、`DEST.readable`、`DEST.versions/index.json`、归档、标记和锁作为整体放在同一私有目录。只允许通过[资料工具](https://github.com/viramoon/web/blob/main/docs/library.md)核验、回退或撤权 |
