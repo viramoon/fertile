@@ -10,7 +10,7 @@ import time
 from host_config import Config, check, decode, fields, private_dir, read, write
 from production_listings import published
 from production_market import definitions, visible_definitions
-from production_policy import current, encode, market_permissions
+from production_policy import current, encode, market_permissions, option_history_scope
 from runtime_root import isolated_lab, market_data, read_settings
 
 
@@ -205,16 +205,25 @@ def preparer(private, work, sources, publisher, cutoff, licenses, reserve):
 
     if "ibkr" in licenses:
         grant(source.TRADES, licenses["ibkr"])
-    if "thetadata" in licenses and sources.options is not None:
+    # The current host policy and the collector file can be at different
+    # revisions during a subscription change. Never expand either one.
+    tier = None
+    if (
+        "thetadata" in licenses
+        and sources.options is not None
+        and (cfg is None or market_permissions(cfg)["thetadata"])
+    ):
         options = sources.options
+        if cfg is not None:
+            tier = option_history_scope(cfg["theta"])
         streams = ["chain", "open_interest"]
         if options.ohlc != "off":
             streams.append("ohlc")
-        if options.daily_greeks:
+        if options.daily_greeks and (tier is None or tier["daily_greeks"]):
             streams.append("greeks_eod")
-        if options.minutes:
+        if options.minutes and (tier is None or tier["minutes"]):
             streams.append("greeks_second_order")
-        if options.trade_quotes:
+        if options.trade_quotes and (tier is None or tier["trade_quotes"]):
             streams.append("trade_quote")
         for stream in streams:
             grant(source.Feed("thetadata", "options", stream), licenses["thetadata"])
@@ -225,6 +234,12 @@ def preparer(private, work, sources, publisher, cutoff, licenses, reserve):
         def resolve(self, part, rule, *, as_of_ns, now_ns, data_only=False):
             resolve = super().resolve
             args = dict(as_of_ns=as_of_ns, now_ns=now_ns, data_only=data_only)
+            if (
+                part.asset.kind == "option"
+                and tier is not None
+                and str(part.day) < tier["history_start"]
+            ):
+                raise Blocked("outside_lifecycle")
             if part.asset.kind not in ("stock", "etf"):
                 return resolve(part, rule, **args)
             day = str(part.day)

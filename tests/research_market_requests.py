@@ -232,6 +232,89 @@ class Owner(unittest.TestCase):
                 with self.assertRaisesRegex(Refused, "market_grant"):
                     self.catalog()
 
+    def test_option_request_scope_intersects_host_tier_and_collector(self):
+        import test_option_requests as theta
+        from fertile_finance.core.object_ref import LicensePolicy
+
+        case = theta.ThetaRequest()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        grant = LicensePolicy(case.cfg.license, True, False, False, True)
+        grants = {"thetadata": grant}
+        original = case.cfg
+
+        def load(tier, settings):
+            if tier is not None:
+                path = self.private.parent / "production.json"
+                write(path, policy.validate(dict(
+                    decode(read(path)), theta=tier, archive_theta=True,
+                    theta_cross_device=True, theta_license=grant.license_id,
+                )))
+            case.sources.options = settings
+            case.catalog = owner.preparer(
+                self.private, self.work, case.sources, self.inputs.publisher,
+                self.cutoff, grants, True,
+            ).catalog
+
+        # A standalone collector is still governed by its own settings.
+        load(None, original)
+        case.binding("option_greeks_second_order")
+        self.configure_roster(read(self.private / "definitions.csv").decode())
+        for tier, expected in (("pro", (True, True, True)), ("value", (False, False, False)),
+                               ("standard", (True, True, False)), ("pro", (True, True, True))):
+            load(tier, original)
+            for product in ("option_chain", "option_oi"):
+                case.binding(product)
+            for product, allowed in zip(
+                ("option_trade_quote", "option_greeks", "option_greeks_second_order"),
+                expected, strict=True,
+            ):
+                with self.subTest(tier=tier, product=product):
+                    if allowed:
+                        case.binding(product)
+                    else:
+                        with self.assertRaises(Blocked):
+                            case.binding(product)
+        # A production change never grants a feed disabled on the collector.
+        low = replace(original, daily_greeks=False, minutes=False, trade_quotes=False)
+        load("pro", low)
+        case.binding("option_chain")
+        for stream in ("option_greeks", "option_greeks_second_order", "option_trade_quote"):
+            with self.assertRaises(Blocked):
+                case.binding(stream)
+        self.assertEqual(case.sources.options, low)
+
+    def test_current_option_history_limit_applies_to_stale_collector(self):
+        import test_option_requests as theta
+        from fertile_finance.core.object_ref import LicensePolicy
+        from fertile_finance.data_layer.market_requirements import Rule, requirements
+
+        case = theta.ThetaRequest()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        self.configure_roster(read(self.private / "definitions.csv").decode())
+        path = self.private.parent / "production.json"
+        write(path, policy.validate(dict(
+            decode(read(path)), theta="value", archive_theta=True,
+            theta_cross_device=True, theta_license=case.cfg.license,
+        )))
+        grant = LicensePolicy(case.cfg.license, True, False, False, True)
+        def resolve(start, day):
+            case.sources.options = replace(case.cfg, history_start=start)
+            desk = owner.preparer(self.private, self.work, case.sources, self.inputs.publisher,
+                                  self.cutoff, {"thetadata": grant}, True)
+            part, = requirements([dict(
+                instrument_id="option:TEMP:OPRA", dataset="option_chain", frequency="1d",
+                start_date=day, end_date=day,
+            )], strict=True)
+            return desk.catalog.resolve(part, Rule(), as_of_ns=case.now, now_ns=case.now, data_only=True)
+
+        with self.assertRaises(Blocked):
+            resolve("2016-01-01", "2019-12-31")
+        resolve("2016-01-01", "2020-01-02")
+        with self.assertRaises(Blocked):
+            resolve("2025-11-01", "2020-01-02")
+
     def test_snapshot_cannot_publish_revoked_hosted_rights(self):
         self.configure_roster(read(self.private / "definitions.csv").decode())
         path = self.private.parent / "production.json"

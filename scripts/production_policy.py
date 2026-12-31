@@ -192,6 +192,16 @@ def check_data_exchange(cfg):
         check(any(market_permissions(cfg).values()), "market_requests_market")
 
 
+def option_history_scope(tier):
+    """Use the same subscription bounds for the collector and research requests."""
+    return dict(
+        history_start=START[tier],
+        trade_quotes=tier != "value",
+        daily_greeks=tier != "value",
+        minutes=tier == "pro",
+    )
+
+
 def market_permissions(cfg):
     """A source needs its own archive, development grant and historical coverage."""
     return {
@@ -662,10 +672,7 @@ def materialize(config, raw_cfg, *, with_research=True):
             all_details=True,
             ohlc="all",
             intraday_ohlc=focus,
-            history_start=START[tier],
-            trade_quotes=tier != "value",
-            daily_greeks=tier != "value",
-            minutes=tier == "pro",
+            **option_history_scope(tier),
         )
         if cfg["archive_theta"]:
             settings["archive_config"] = str(history)
