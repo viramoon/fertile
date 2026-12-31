@@ -11,9 +11,10 @@ const errors = {
   gateway: "请先停止原网关，核对端口、账户采集和未结订单。",
   drive_config: "需专用 Drive 配置，含 root_folder_id、token 和刷新令牌。",
   drive_folder: "配置盘、历史主目录、副本、策略库、研究 dev/holdout、研究交换目录及 Drive 任务的三个目录须分别使用不同的专用 Drive 文件夹。",
-  data_only_grant: "补采和反馈需要先启用研究快照并绑定独立目录。划入新历史还需开启纯数据计划。",
-  data_only_market: "请核对 EQUS.SUMMARY 分钟或日线、历史起始日、双副本、免计量和跨机许可。",
-  research_grant: "研究调度需要明确授权明文保存和托管执行，至少一个行情源须获准双副本归档。",
+  market_requests_grant: "补采和反馈需要先启用研究快照并绑定独立目录。划入新历史还需开启数据需求接收。",
+  market_requests_market: "至少一个来源须启用历史归档和跨机许可。Databento 还需历史起始日和免计量授权。",
+  market_request: "请求不存在或已完成，请刷新进度。",
+  market_defaults: "优先级应为 0 至 9，有效期应为 1 至 7 天。",
   colab: "请填写专用研究账号的 64 位小写 SHA-256 摘要，以及隔离 CLI 环境的目录名。",
   production: "请检查生产机组件及采集设置。",
   archive_exists: "历史目录已有内容。请恢复原加密快照或导入旧版历史配置，勿为已有数据创建新密钥。",
@@ -321,8 +322,10 @@ function renderCollection(s) {
     ["IBKR","ib",cfg.ib,s.ibkr]].map(([label,key,enabled,saved])=>label+" · "+(saved?"已保存":"无凭据")+" · "+
       (enabled?"已启用":"已关闭")+" · "+(states[cfg.source_states?.[key]]||"待核对")).join("；"));
   const form=$("collectForm");
-  form.querySelector('button').disabled=!!(s.orders || s.signals || cfg.invalid || cfg.manual);
-  if(cfg.manual || cfg.invalid) text("dataOnlyStatus","");
+  form.querySelector('button:not([type=button])').disabled=!!(s.orders || s.signals || cfg.invalid || cfg.manual);
+  const expanded=new Set(Array.from($("marketTasks").querySelectorAll("details[open]"),e=>e.dataset.request));
+  $("marketTasks").replaceChildren();
+  if(cfg.manual || cfg.invalid) text("marketRequestsStatus","");
   if(cfg.manual) {
     text("collectHelp",errors.manual_collection);
     return;
@@ -331,10 +334,42 @@ function renderCollection(s) {
     text("collectHelp","本机配置无法通过校验。请核对权限或从加密快照恢复。");
     return;
   }
-  const tick=cfg.data_only_status;
+  const tick=cfg.market_requests_status;
+  const grants=cfg.market_request_sources||{};
+  text("marketCapabilities",[
+    ["databento","Databento", [cfg.eq_mini&&"MINI 1m",cfg.eq_summary&&"SUMMARY 1m",cfg.eq_daily&&"SUMMARY 1d"].filter(Boolean).join("、")],
+    ["ibkr","IBKR","指数和期货分钟线"],["thetadata","ThetaData","期权链、持仓量及订阅内的价格、Greeks、成交报价"]
+  ].map(([key,label,scope])=>label+" · "+(grants[key]?scope:"未启用或未授权")).join(" ｜ "));
+  const stages={ready:"已验证",pending:"等待",blocked:"受阻"};
+  for(const task of tick?.tasks||[]){
+    const box=document.createElement("details"), heading=document.createElement("summary");
+    const progress=r=>[r.verified+"/"+r.required,stages[r.state]||r.state,r.code].filter(Boolean).join(" · ");
+    heading.textContent=task.request.slice(0,12)+" · "+progress(task);
+    box.dataset.request=task.request;
+    box.open=expanded.has(task.request);
+    box.append(heading);
+    for(const row of task.datasets){
+      const line=document.createElement("p");
+      line.textContent=[row.instrument_id,row.source,row.product,row.dataset,row.frequency,row.version,progress(row)].filter(Boolean).join(" · ");
+      box.append(line);
+    }
+    if(task.state==="pending"){
+      const button=document.createElement("button");
+      button.type="button";
+      button.disabled=task.cancelling;
+      button.textContent=task.cancelling?"正在取消":"取消此请求";
+      button.onclick=()=>run(async()=>{
+        if(!confirm("取消请求 "+task.request.slice(0,12)+"？已采集数据和其他请求将保留。"))return;
+        await request("production",{cancel_market_request:task.request});
+        return "已登记取消，将在下一轮检查时撤销提级。";
+      });
+      box.append(button);
+    }
+    $("marketTasks").append(box);
+  }
   const messages={waiting:"等待持有机检查",version:"当前版本缺少补采组件",unavailable:"核对通道配置和采集授权"};
   const feedback=tick?.imported?" · 导入反馈 "+tick.imported:"";
-  text("dataOnlyStatus",!tick?"":tick.state==="checked"?
+  text("marketRequestsStatus",!tick?"":tick.state==="checked"?
     "本次检查 · 就绪 "+tick.ready+" · 等待 "+tick.pending+" · 受阻 "+tick.blocked+
     " · 待检查 "+tick.remaining+" · 导入反馈 "+tick.imported+
     " · 异常 "+(tick.invalid+tick.unavailable+tick.projection_failed+tick.invalid_feedback):
@@ -370,22 +405,15 @@ function renderCollection(s) {
   $("historySaved").hidden=!cfg.remote;
   $("researchFolders").hidden=!!cfg.research_folders;
   $("researchSaved").hidden=!cfg.research_folders;
-  $("dataOnlyFolders").hidden=!!cfg.data_only_folders;
-  $("dataOnlySaved").hidden=!cfg.data_only_folders;
-  const needs=form.elements.namedItem("data_only_enabled");
-  const designate=form.elements.namedItem("data_only_new_history");
+  $("marketRequestsFolders").hidden=!!cfg.market_requests_folders;
+  $("marketRequestsSaved").hidden=!cfg.market_requests_folders;
+  const needs=form.elements.namedItem("market_requests_enabled");
+  const designate=form.elements.namedItem("market_requests_new_history");
   needs.onchange=()=>{
     designate.disabled=!needs.checked;
     if(!needs.checked) designate.checked=false;
   };
   needs.onchange();
-  const enabled=form.elements.namedItem("drive_colab_enabled");
-  enabled.onchange=()=>{
-    const settings=$("researchSettings");
-    settings.disabled=settings.hidden=!enabled.checked;
-    if(!enabled.checked) form.elements.namedItem("approved_research_data").checked=false;
-  };
-  enabled.onchange();
 }
 $("collectForm").onsubmit=event=>{
   event.preventDefault();
@@ -393,12 +421,12 @@ $("collectForm").onsubmit=event=>{
     const data=new FormData($("collectForm"));
     const value=Object.fromEntries(data);
     for(const key of ["ib","vx","archive_ib","archive_theta","news_text","research_snapshot",
-      "data_only_enabled","data_only_new_history","data_only_feedback",
+      "market_requests_enabled","market_requests_new_history","market_requests_feedback",
       "ib_cross_device","ib_hosted_colab","theta_cross_device","theta_hosted_colab",
-      "macro_cross_device","macro_hosted_colab","drive_colab_enabled","approved_research_data"]) value[key]=data.has(key);
-    for(const key of ["research_in","research_data","research_out","colab_account_sha256","colab_env"]) value[key]=(value[key] || "").trim();
-    if((value.data_only_enabled||value.data_only_feedback)&&!value.research_snapshot) throw new Error("data_only_grant");
-    if(value.drive_colab_enabled && !(value.archive_ib||value.archive_theta)) throw new Error("research_grant");
+      "macro_cross_device","macro_hosted_colab"]) value[key]=data.has(key);
+    for(const key of ["market_requests_priority","market_requests_ttl_days"]) value[key]=Number(value[key]);
+    if((value.market_requests_enabled||value.market_requests_feedback)&&!value.research_snapshot) throw new Error("market_requests_grant");
+
     for(const key of ["databento","eq_official","eq_archive","eq_mini","eq_summary","eq_daily","eq_live","eq_l1","eq_unmetered","eq_cross_device","eq_hosted_colab"]) value[key]=data.has(key);
     value.references_only=true;
     value.budget_gib=Number(value.budget_gib);

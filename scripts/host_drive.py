@@ -197,4 +197,11 @@ class Drive:
         for key in ("data_only_enabled", "data_only_feedback", "data_only_new_history"):
             if key in production:
                 production[key] = False
+        for key in (
+            "market_requests_enabled",
+            "market_requests_feedback",
+            "market_requests_new_history",
+        ):
+            if key in production:
+                production[key] = False
         return values, hashlib.sha256(blob).hexdigest()

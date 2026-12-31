@@ -187,21 +187,6 @@
 <label>原历史归档连接<input type="file" id="legacyRemotes" accept=".conf"></label></details></div>
 <p id="historySaved" hidden>已绑定两个历史目录。关闭归档会保留远端数据和密钥。</p>
 </div></div>
-<div class="row"><div><h2>Drive 研究任务与 Colab</h2>
-<p>此处为旧版任务兼容配置。三源版本的股票数据只走 Databento，期权只走 ThetaData。宏观资料单独维护。</p>
-<p>至少为一个行情源启用双副本归档。研究使用独立明文数据池，核验所需分区后才能启动 Colab。当前版本缺少协调器时保持等待。</p></div>
-<div><label class="check"><input name="drive_colab_enabled" type="checkbox">在本机独占监听并调度研究任务</label>
-<fieldset id="researchSettings" hidden disabled>
-<legend>三个独立 Drive 文件夹</legend>
-<p>不得与配置盘、策略库、两个历史目录、开发及留出快照、隔离调度器或旧交换目录重合。已保存的值不会回显，留空沿用原绑定。</p>
-<label>任务入口 · research-in<input name="research_in" placeholder="Google Drive 文件夹链接或 ID"></label>
-<label>明文数据池 · research-data<input name="research_data" placeholder="Google Drive 文件夹链接或 ID"></label>
-<label>回执与产出 · research-out<input name="research_out" placeholder="Google Drive 文件夹链接或 ID"></label>
-<label>专用研究账号邮箱的 SHA-256 摘要<input name="colab_account_sha256" pattern="[a-f0-9]{64}" placeholder="64 位小写十六进制，请勿输入邮箱"></label>
-<label>独立 CLI 环境目录名<input name="colab_env" maxlength="96" placeholder="tools/colab 下的子目录名"></label>
-<small>由管理员在本机预先安装工具并登录专用账号。请先核对研究账号的可见范围和算力预算。</small>
-<label class="check"><input name="approved_research_data" type="checkbox" required>已获准将所选历史行情明文存入研究盘，并由专用 Colab 账号托管执行任务，可能产生费用。</label>
-</fieldset></div></div>
 <div class="row"><div><h2>宏观、日历和新闻</h2>
 <p>可选。每次只读取一个已授权来源。财报来源读取配置盘的 fundamentals/来源标识/，仅在目录不存在时回退到 macro/来源标识/。其他来源只读取 macro/来源标识/。许可到期自动停止，保留可用时间和修订记录。</p></div>
 <div><label>宏观来源标识<input name="macro_source" placeholder="留空停用"></label>
@@ -214,16 +199,20 @@
 <div id="researchFolders"><label>研究开发目录（dev）<input name="research_dev" placeholder="独立 Google Drive 文件夹链接或 ID"></label>
 <label>独立留出目录（holdout）<input name="research_holdout" placeholder="另一个物理隔离文件夹链接或 ID"></label></div>
 <p id="researchSaved" hidden>已绑定物理隔离的 dev 与 holdout 研究目录。关闭快照会保留已发布分区。</p>
-<fieldset class="permissions"><legend>研究补采与反馈</legend>
-<p>复用已授权的开发区和采集器，独立于 Colab。补采只覆盖获准名录内、已确认免计量的 EQUS.SUMMARY 股票和 ETF 分钟线与日线。</p>
-<label class="check"><input type="checkbox" name="data_only_enabled">接收纯数据计划，优先补采缺少的交易日</label>
-<label class="check"><input type="checkbox" name="data_only_new_history">允许将事先登记且从未收录的历史缺口划入开发区</label>
+<fieldset class="permissions"><legend>数据需求与补采</legend>
+<p>研究计划和纯数据请求共用采集器。按已保存的归档与跨机授权显示能力，实际权限和覆盖范围以各项回执为准。</p>
+<p id="marketCapabilities"></p>
+<label class="check"><input type="checkbox" name="market_requests_enabled">接收请求，优先补采缺少的交易日</label>
+<div class="pair"><label>默认优先级（0–9，8 以上紧急）<input type="number" name="market_requests_priority" min="0" max="9" required></label>
+<label>默认有效期（天）<input type="number" name="market_requests_ttl_days" min="1" max="7" required></label></div>
+<label class="check"><input type="checkbox" name="market_requests_new_history">允许将事先登记且从未收录的历史缺口划入开发区</label>
 <p>保留真实到达时间。既有留出不变，迟收数据不能用于当时的交易模拟。</p>
-<label class="check"><input type="checkbox" name="data_only_feedback">将研究反馈与补采进度导入已配置的私有策略实验室</label>
-<div id="dataOnlyFolders"><label>请求目录（market-in）<input name="data_only_in" placeholder="专用 Drive 文件夹链接或 ID"></label>
-<label>回执目录（market-out）<input name="data_only_out" placeholder="另一独立文件夹链接或 ID"></label></div>
-<p id="dataOnlySaved" hidden>两个独立目录已绑定。关闭后保留已发布的回执和记录。</p>
-<p id="dataOnlyStatus" role="status"></p>
+<label class="check"><input type="checkbox" name="market_requests_feedback">将研究反馈与补采进度导入已配置的私有策略实验室</label>
+<div id="marketRequestsFolders"><label>请求目录（market-in）<input name="market_requests_in" placeholder="专用 Drive 文件夹链接或 ID"></label>
+<label>回执目录（market-out）<input name="market_requests_out" placeholder="另一独立文件夹链接或 ID"></label></div>
+<p id="marketRequestsSaved" hidden>两个独立目录已绑定。关闭后保留已发布的回执和记录。</p>
+<p id="marketRequestsStatus" role="status"></p>
+<div id="marketTasks"></div>
 </fieldset>
 <fieldset class="permissions"><legend>按数据源授权跨机研究与托管 Colab</legend>
 <label class="check"><input name="ib_cross_device" type="checkbox">IBKR 允许跨机研究</label>

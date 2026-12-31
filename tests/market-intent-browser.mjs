@@ -26,7 +26,7 @@ try {
     if(url.pathname==='/manage/production/action'){
       const json=request.postDataJSON();
       assert.equal(request.headers()['x-csrf-token'],'fixture');
-      assert.ok(['status','list','market-intent','market-permission'].includes(json.action));
+      assert.ok(['status','list','market-intent','market-permission','production'].includes(json.action));
       if(!['status','list'].includes(json.action)) assert.ok(json.confirmation===key);
       const reply=await new Promise((resolve,reject)=>{
         const socket=createConnection(holder);
@@ -35,7 +35,7 @@ try {
         socket.end(JSON.stringify({confirmation:null,...json,binding}));
       });
       assert.ok(![key,'private-proof-example','fixture-folder','fake-token'].some(s=>reply.includes(s)));
-      assert.ok(JSON.parse(reply).status);
+      assert.ok(JSON.parse(reply).status, JSON.parse(reply).error);
       return route.fulfill({contentType:'application/json',body:reply});
     }
     const asset=url.pathname.replace(/^\/manage\/production\//,'');
@@ -53,7 +53,7 @@ try {
   await view.goto(origin+'/manage/production/');
   await view.click('#collectionTab');
   await view.locator('#intentPanel').waitFor();
-  assert.match(await view.textContent('#dataOnlyStatus'), /核对通道配置和采集授权.*导入反馈 1/);
+  assert.match(await view.textContent('#marketRequestsStatus'), /核对通道配置和采集授权.*导入反馈 1/);
   assert.match(await view.textContent('#intentDiff'), /移除 6E 6J/);
   assert.match(await view.textContent('#intentStatus'), /删行/);
   assert.ok(!await view.isVisible('#initialReferences'));
@@ -65,6 +65,10 @@ try {
     await view.setViewportSize({width,height:844});
     assert.ok(await view.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   }
+  await view.click('#marketTasks summary');
+  assert.match(await view.textContent('#marketTasks'),/option_greeks.*1\/3.*missing/);
+  await confirm('#marketTasks button');
+  assert.ok(await view.locator('#marketTasks button').isDisabled());
   await confirm('#intentRollback');
   await view.locator('#intentStatus').filter({hasText:'已回退'}).waitFor();
   assert.ok(await view.isDisabled('#intentActivate'));

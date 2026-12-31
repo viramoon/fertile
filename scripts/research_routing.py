@@ -127,7 +127,7 @@ class OwnedSessions:
 def admitted_controller(
     api: Any, authority: Authority, journal, pool, inbox, outbox, machine, health, stop
 ):
-    """Preserve Finance's journal, recovery, remote claim, input checks and cancellation."""
+    """Only an existing lease can be settled. No new allocation is possible."""
 
     def target(task):
         # The pinned colab-task.v1 maps underlying symbols to IBKR and option roots to Theta.
@@ -142,83 +142,9 @@ def admitted_controller(
         )
         return HostedTarget(route, frozenset(sources))
 
-    def admission(task, *, running=False):
-        try:
-            row = authority.status(bundle(task), now=api.clock(), target=target(task))
-            if running and row["state"] != "started":
-                return "unavailable"
-            return "expired" if row["expired"] else row["control"]
-        except Refused as exc:
-            return "permission" if str(exc) == "hosted_use_mismatch" else "unavailable"
-        except (OSError, sqlite3.Error):
-            return "unavailable"
-
-    class ReviewedData:
-        """Finance's owner thread alone accesses the pool. Recheck even between pointer and body."""
-
-        task: Any = None
-
-        def check(self):
-            if (
-                self.task is None
-                or api.clock() >= self.task.expires
-                or admission(self.task) != "enabled"
-            ):
-                raise RuntimeError("admission_pending")
-
-        def fetch_file(self, name, limit):
-            self.check()
-            return pool.remote.fetch_file(name, limit)
-
-        def store_file(self, name, data):
-            self.check()
-            return pool.remote.store_file(name, data)
-
-    data = ReviewedData()
-
-    class ReviewedMachine:
-        """Keep Finance's recovery path independent of approval, even after revocation."""
-
-        local = machine.local
-        recover = machine.recover
-
-        @property
-        def account(self):
-            return machine.account
-
-        @account.setter
-        def account(self, value):
-            machine.account = value
-
-        def run(self, task, name, manifest, payload, cancel, verify_result):
-            class LiveGrant:
-                def is_set(self):
-                    # The remote claim and idle check can both outlive the grant.
-                    # Finance checks this signal before allocation, uploads and exec.
-                    if stop.is_set() or admission(task, running=True) != "enabled":
-                        cancel.set()
-                    return cancel.is_set()
-
-                def wait(self, timeout):
-                    return cancel.wait(timeout) or self.is_set()
-
-            signal = LiveGrant()
-            if signal.is_set():
-                raise InterruptedError
-            return machine.run(task, name, manifest, payload, signal, verify_result)
-
     class AdmissionLedger(api.Ledger):
-        def claim(self, task, name, body, now):
-            try:
-                lease = authority.claim(
-                    bundle(task), "drive", name, now=now, ttl=60, target=target(task)
-                )
-                authority.start(lease, now=api.clock())
-            except Refused as exc:
-                # A second consumer, paused grant or exhausted balance is a wait, not
-                # a malformed manifest. No machine request precedes both durable claims.
-                raise RuntimeError("admission_pending") from exc
-            super().claim(task, name, body, now)
+        def claim(self, *args, **kwargs):
+            raise RuntimeError("retired_coordinator")
 
         def finish(self, task, state, reason, now, *, released=False, result=None):
             super().finish(task, state, reason, now, released=released, result=result)
@@ -241,38 +167,37 @@ def admitted_controller(
 
     class AdmissionController(api.Controller):
         def _cancelled(self, task):
-            # Also consulted by the live-machine reaper while Drive is unavailable.
-            return admission(task) != "enabled" or super()._cancelled(task)
-
-        def advance(self, task, row):
-            current = admission(task)
-            if current == "permission":
-                self.ledger.finish(task, "BLOCKED", "permission", api.clock())
-                return
-            if current in ("paused", "unavailable") and api.clock() < task.expires:
-                if super()._cancelled(task):
-                    self.ledger.finish(task, "CANCELLED", "cancelled", api.clock())
-                return
-            data.task = task
+            if super()._cancelled(task):
+                return True
             try:
-                super().advance(task, row)
-            finally:
-                data.task = None
+                row = authority.status(bundle(task), now=api.clock(), target=target(task))
+            except (Refused, OSError, sqlite3.Error) as exc:
+                # A damaged grant cannot authorize migration or erase a pending item.
+                raise OSError("admission_unavailable") from exc
+            if row["control"] == "paused":
+                raise OSError("admission_paused")
+            return row["expired"] or row["control"] != "enabled"
 
     return AdmissionController(
-        AdmissionLedger(journal.db),
-        api.Pool(data, pool.sources),
-        inbox,
-        outbox,
-        ReviewedMachine(),
-        health,
-        stop,
+        AdmissionLedger(journal.db), pool, inbox, outbox, machine, health, stop
     )
 
 
-def run_drive(root: Path, api: Any, private: Path, cfg):
+def settle(controller, api, private, cfg):
+    """An older pinned runtime can still recover a lease, but cannot claim work."""
+    if not hasattr(controller, "drain"):
+        controller.reap()
+        controller.flush()
+        return
+    destination = None
+    if cfg.get("market_requests_enabled"):
+        destination = api.market_inbox(private / "research-snapshot.json")
+    controller.drain(destination)
+
+
+def run_drive(root: Path, api: Any, private: Path, cfg, *, enrolled=True):
     """Production-only loop for the enrolled, locked release. Same cleanup as Finance."""
-    authority = installation(root)
+    authority = installation(root) if enrolled else None
     account = cfg["colab_account_sha256"]
     require(api.HEX.fullmatch(account), "invalid_research_identity")
     local = api.Local(api.external(root / "data/research") / "drive-colab")
@@ -283,7 +208,7 @@ def run_drive(root: Path, api: Any, private: Path, cfg):
     def shutdown(*_):
         if not stop.is_set():
             stop.set()
-            if controller:
+            if controller and hasattr(controller, "cancel"):
                 controller.cancel.set()
 
     try:
@@ -296,9 +221,7 @@ def run_drive(root: Path, api: Any, private: Path, cfg):
             options = api.Settings.load(private / "options.json") if cfg["archive_theta"] else None
             sources = api.Sources(api.radar_root(root / "data"), history, options)
             inbox, data, outbox = api.folders(local, private / "research.conf", history)
-            controller = admitted_controller(
-                api,
-                authority,
+            args = (
                 journal,
                 api.Pool(data, sources),
                 inbox,
@@ -307,10 +230,15 @@ def run_drive(root: Path, api: Any, private: Path, cfg):
                 api.external(root / "run/production/backfill.json"),
                 stop,
             )
+            controller = (
+                admitted_controller(api, authority, *args)
+                if authority is not None
+                else api.Controller(*args)
+            )
             try:
                 while not stop.is_set():
                     try:
-                        controller.poll()
+                        settle(controller, api, private, cfg)
                     except api.TRANSIENT:
                         pass
                     if stop.wait(10):

@@ -282,6 +282,18 @@ class Console:
             return {"availability": availability(self.production, **args)}
         if action == "status":
             fields(args)
+        elif action == "production" and "cancel_market_request" in args:
+            from production_market_requests import cancel
+            from production_policy import current
+
+            fields(args, "cancel_market_request")
+            if self.production is None or self.production.manual:
+                raise Refused("production")
+            check(current(self.config)["market_requests_enabled"], "market_requests_grant")
+            cancel(self.production.run, args["cancel_market_request"])
+            task = self.production.jobs.get("research-snapshot")
+            if task:
+                task.next = 0
         elif action == "production" and "smtp" in args:
             # A separate, strict production settings variant. Never mix mail and market changes.
             check(self.production is not None and session.startswith("web:"), "auth")
@@ -409,7 +421,13 @@ class Console:
                 if self.production is None:
                     raise Refused("production")
                 check(not self.production.manual, "manual_collection")
-                from production_policy import prepare, current
+                from production_policy import prepare, current, RESEARCH
+
+                if session.startswith("web:"):
+                    check(
+                        type(args["value"]) is dict and not args["value"].keys() & RESEARCH.keys(),
+                        "production",
+                    )
 
                 if self.production.intent:
                     previous = current(self.config)
