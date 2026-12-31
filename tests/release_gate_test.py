@@ -606,6 +606,36 @@ class Transport(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid research component: .*workspace.py"):
             identity.verify_research_tools(release)
 
+    def test_option_reader_follows_workspace_data_and_evidence_imports(self):
+        package = self.base / "runtime"
+        unified = package / "unified"
+        unified.mkdir(parents=True)
+        old = (
+            "# from . import option_observations\n"
+            "from ..elsewhere import option_observations\n"
+            "raise RuntimeError('never import a candidate')\n"
+        )
+        entries = [unified / name for name in ("workspace.py", "data.py", "evidence.py")]
+        for entry in entries:
+            entry.write_text(old)
+        self.assertEqual(identity._workspace_dependencies(package), ())
+        reader = "runtime/unified/option_observations.py"
+        for entry, statement in zip(entries, (
+            "from . import option_observations",
+            "from . import (bindings,\n option_observations as options,)",
+            "def audit():\n    from .option_observations import read as observe",
+        )):
+            with self.subTest(entry=entry.name):
+                entry.write_text(old + statement)
+                self.assertEqual(identity._workspace_dependencies(package), (reader,))
+                entry.write_text("from . import (")
+                with self.assertRaisesRegex(ValueError, "invalid research component: .*" + entry.name):
+                    identity._workspace_dependencies(package)
+                entry.write_text(old)
+        for entry in entries:
+            entry.write_text("from . import option_observations")
+        self.assertEqual(identity._workspace_dependencies(package), (reader,))
+
     def test_research_tools_are_complete_executable_and_same_revision(self):
         release = self.base / "release"
         checkout = self.base / "checkout"
@@ -677,6 +707,16 @@ class Transport(unittest.TestCase):
                 "runtime/unified/workspace.py",
                 "from .mirror import mirror",
                 ("runtime/unified/mirror.py",),
+            ),
+            (
+                "runtime/unified/evidence.py",
+                "def inspect():\n    from . import option_observations as options",
+                ("runtime/unified/option_observations.py",),
+            ),
+            (
+                "runtime/unified/option_observations.py",
+                "from ...data_layer.option_history.products import PRODUCTS",
+                ("data_layer/option_history/products.py",),
             ),
             (
                 "runtime/unified/data.py",

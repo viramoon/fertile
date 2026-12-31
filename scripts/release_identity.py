@@ -210,6 +210,7 @@ def digest(path):
 def _market_dependencies(package: Path, inventory: tuple[str, ...]) -> tuple[str, ...]:
     """Follow unconditional relative imports of this SDK's market data readers."""
     pending = {
+        "runtime/unified/option_observations.py",
         "runtime/research/market_inputs.py",
         "runtime/research/market_requests.py",
         "runtime/research/data_request.py",
@@ -258,24 +259,31 @@ def _market_dependencies(package: Path, inventory: tuple[str, ...]) -> tuple[str
 
 def _workspace_dependencies(package: Path) -> tuple[str, ...]:
     """Check version-specific local study tools, including method-local imports."""
-    entry = "unified/workspace.py"
-    path = package / entry
-    if path.is_symlink() or not path.is_file():
-        return ()  # The reader inventory checks the entry itself.
-    try:
-        tree = ast.parse(path.read_bytes())
-    except (SyntaxError, ValueError) as error:
-        raise ValueError(f"invalid research component: runtime/{entry}") from error
-    # The workspace imports siblings both as modules and as individual functions.
-    # Match their original names even with aliases, comments or wrapped import lists.
+    # Workspace, catalog and audit can each import a reader independently.
+    # Inspect original names so aliases and wrapped imports work as well.
     imported = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.level == 1:
-            if node.module is None:
-                imported.update(item.name for item in node.names)
-            else:
-                imported.add(node.module)
-    optional = ("data_requests", "declarations", "mirror", "panel", "validation")
+    for entry in ("unified/workspace.py", "unified/data.py", "unified/evidence.py"):
+        path = package / entry
+        if path.is_symlink() or not path.is_file():
+            continue  # The reader inventory checks the entry itself.
+        try:
+            tree = ast.parse(path.read_bytes())
+        except (SyntaxError, ValueError) as error:
+            raise ValueError(f"invalid research component: runtime/{entry}") from error
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.level == 1:
+                if node.module is None:
+                    imported.update(item.name for item in node.names)
+                else:
+                    imported.add(node.module)
+    optional = (
+        "data_requests",
+        "declarations",
+        "mirror",
+        "option_observations",
+        "panel",
+        "validation",
+    )
     return tuple(f"runtime/unified/{name}.py" for name in optional if name in imported)
 
 
