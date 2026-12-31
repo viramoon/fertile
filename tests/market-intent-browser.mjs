@@ -53,6 +53,9 @@ try {
   await view.goto(origin+'/manage/production/');
   await view.click('#collectionTab');
   await view.locator('#intentPanel').waitFor();
+  assert.equal(await view.locator('[name=eq_summary]').count(),0);
+  assert.ok(await view.isChecked('[name=eq_mini]'));
+  assert.match(await view.textContent('#marketCapabilities'),/MINI 1m/);
   assert.match(await view.textContent('#marketRequestsStatus'), /核对通道配置和采集授权.*导入反馈 1/);
   assert.match(await view.textContent('#intentDiff'), /移除 6E 6J/);
   assert.match(await view.textContent('#intentStatus'), /删行/);
@@ -91,6 +94,13 @@ try {
   assert.ok(await view.isDisabled('#intentRollback'));
   assert.ok(await view.isDisabled('#intentActivate'));
   assert.match(await view.textContent('#intentDiff'), /停用前 ES 6E/);
+  for (const name of ['eq_daily','eq_live','eq_mini_live_only']) {
+    await view.check('[name='+name+']');
+  }
+  await confirm('#collectForm button.primary.wide');
+  await view.locator('#marketCapabilities').filter({hasText:'SUMMARY 1d'}).waitFor();
+  assert.doesNotMatch(await view.textContent('#marketCapabilities'),/MINI 1m|SUMMARY 1m/);
+  assert.ok(await view.isChecked('[name=eq_mini_live_only]'));
   assert.equal(await view.evaluate(()=>localStorage.length+sessionStorage.length),0);
   assert.deepEqual(errors,[]);
   console.log('PASS private root preview, rollback, grant, revoke and disable on desktop and mobile');

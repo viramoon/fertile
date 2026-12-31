@@ -900,7 +900,13 @@ class Production:
                 ib_ready = False
                 ib_blocked = True
         settings = policy.radar(radar_cfg, ib_ready, theta_ready, contracts)
-        if self.intent and theta_ready and cfg["databento"] and cfg["eq_mini"]:
+        # Only a compatible radar accepts a standalone, read-only MINI policy.
+        mini_reader = self.release / "finance/python/fertile_finance/data_layer/equity_products.py"
+        if (
+            (mini_reader.is_file() or (self.intent and theta_ready))
+            and cfg["databento"]
+            and cfg["eq_mini"]
+        ):
             settings["mini"] = dict(
                 **policy.LOCAL,
                 source="databento",
@@ -909,7 +915,7 @@ class Production:
                 backup_personal_drive=False,
             )
         states["radar"] = self.radar({} if cold else settings, private, cfg, connection)
-        if not ib and not theta:
+        if not ib and not theta and "mini" not in settings:
             states["radar"] = "unconfigured"
         states["ibkr"] = (
             "unconfigured"

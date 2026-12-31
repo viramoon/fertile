@@ -272,6 +272,13 @@ def status(run, detail, states):
             reason = "not_entitled"
         elif row.get("backlog_by_cause", {}).get("pacing"):
             reason = "rate_limited"
+        elif key == "databento":
+            # The latest provider call can succeed for a different product.
+            causes = row.get("backlog_by_cause", {})
+            for failure in ("not_entitled", "payment_required", "rate_limited", "unavailable"):
+                if any(causes.get(f"{alias}_{failure}") for alias in ("mini", "daily")):
+                    reason = failure
+                    break
         result[source] = dict(
             reason=reason,
             completed=row.get("completed", event.get("completed", 0)),

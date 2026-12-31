@@ -337,7 +337,7 @@ scanner:
 
    | 来源 | 历史数据和限制 |
    | --- | --- |
-   | Databento | 名录内股票与 ETF。SUMMARY 日线、分钟线或 MINI 历史分钟。需要明确的免计量范围和起始日，产品不自动互换 |
+   | Databento | 名录内股票与 ETF。SUMMARY 日线或 MINI 历史分钟。回补需要明确的免计量范围和起始日。[MINI 只积累实时分钟](../ops/market-sources.md#产品和范围)时可单独回补日线 |
    | IBKR | 核验过身份的指数、期货分钟。临时需求不改变实时订阅清单 |
    | ThetaData | 按订阅和生效日期处理 OHLC、链、持仓量、日 Greeks、分钟二阶 Greeks、成交配对报价。独立授权时可单独接收请求 |
 

@@ -209,9 +209,8 @@ def market_permissions(cfg):
             cfg["databento"]
             and cfg["eq_cross_device"]
             and cfg["eq_archive"]
-            and cfg["eq_start"]
             and cfg["eq_unmetered"]
-            and (cfg["eq_summary"] or cfg["eq_daily"] or cfg["eq_mini"])
+            and market.history_starts(cfg)
         ),
         "ibkr": bool(cfg["ib"] and cfg["ib_cross_device"] and cfg["archive_ib"]),
         "thetadata": bool(
@@ -370,11 +369,35 @@ def validate(raw_cfg):
     return encode(cfg)
 
 
+def persisted(cfg):
+    """Retire old product grants on disk or in backups, never on a new submission."""
+    check(type(cfg) is dict, "production")
+    if "eq_mini_live_only" in cfg or not (cfg.get("eq_summary") or cfg.get("eq_mini")):
+        return cfg
+    # Rename data_only_* before revoking any request grants. A cross-device
+    # flag alone does not establish that another archive can serve requests.
+    cfg = upgrade(cfg)
+    if cfg["eq_summary"] is True:
+        cfg["eq_summary"] = False
+        if not (cfg["eq_mini"] or cfg["eq_daily"]):
+            cfg.update(
+                databento=False,
+                eq_cross_device=False,
+                eq_hosted_colab=False,
+                eq_start="",
+                eq_unmetered=False,
+            )
+            if not any(market_permissions({**DEFAULT, **cfg}).values()):
+                cfg.update(market_requests_enabled=False, market_requests_new_history=False)
+    if cfg["databento"] and cfg["eq_mini"] and not cfg["eq_daily"] and cfg["eq_start"]:
+        cfg["eq_start"] = max(str(market.day(cfg["eq_start"])), market.PRODUCTS["mini"][2])
+    return cfg
+
+
 def current(config, *, collection_only=False) -> dict:
     if not config.production.exists():
         return dict(DEFAULT, key="", password="")
-    cfg = decode(read(config.production))
-    check(type(cfg) is dict, "production")
+    cfg = persisted(decode(read(config.production)))
     if collection_only:
         cfg = upgrade(cfg)
         cfg.update(RESEARCH)

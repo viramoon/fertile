@@ -420,7 +420,7 @@ class Production(unittest.TestCase):
             eq_archive=True,
             eq_unmetered=True,
             eq_start="2024-01-01",
-            eq_summary=True,
+            eq_mini=True,
             eq_cross_device=True,
             eq_definitions="EXAMPLE,XNYS,etf,2024-01-01,,1710000000000000000,d1",
         )

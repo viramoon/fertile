@@ -195,6 +195,10 @@ class Drive:
         check(isinstance(name, str) and NAME.fullmatch(name) and name in self.listing(), "snapshot")
         blob = self.get(name)
         values = unseal(name, blob, password)
+        if type(values) is dict and "production" in values:
+            from production_policy import persisted
+
+            values["production"] = persisted(values["production"])
         self.config.validate(values)
         if values.get("production", {}).get("drive_colab_enabled"):
             # A snapshot transfers bindings, never authority to run code or spend
