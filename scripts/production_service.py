@@ -225,9 +225,9 @@ class Production:
         try:
             result: dict = policy.summary(self.config)
             if policy.data_exchange(result):
-                from production_data_only import summary
+                from production_market_requests import summary
 
-                result["data_only_status"] = summary(self.run)
+                result["market_requests_status"] = summary(self.run)
             result["source_states"] = dict(self.source_states)
             if result.get("eq_official"):
                 with suppress(ValueError, OSError, KeyError):
@@ -509,7 +509,7 @@ class Production:
             if (
                 self.research_stopping
                 and not self.unified
-                and not self.cfg.get("data_only_enabled")
+                and not self.cfg.get("market_requests_enabled")
             ):
                 self.backfill.reset()
 
@@ -617,13 +617,15 @@ class Production:
         except Exception:
             self.required.discard("drive-colab")
             self.research_pending = True
-            if not self.unified and not cfg.get("data_only_enabled"):
+            if not self.unified and not cfg.get("market_requests_enabled"):
                 self.backfill.reset()
             return "attention"
 
     def sample_history(self, cfg, cache, states, equities):
         # Older releases only consume v1 for Drive and pure data requests.
-        if not self.unified and not (cfg["drive_colab_enabled"] or cfg.get("data_only_enabled")):
+        if not self.unified and not (
+            cfg["drive_colab_enabled"] or cfg.get("market_requests_enabled")
+        ):
             return
         ib = (
             (self.unified or cfg["archive_ib"])

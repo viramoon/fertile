@@ -697,6 +697,19 @@ class Transport(unittest.TestCase):
                 ),
             ),
             (
+                "runtime/unified/data_requests.py",
+                "from ...data_layer.market_requirements import requirements\n"
+                "from ..research.data_request import MarketRequest\n"
+                "from ..research.market_requests import check_receipt",
+                (
+                    "runtime/research/market_requests.py",
+                    "data_layer/option_history/market.py",
+                    "data_layer/option_history/daily_evidence.py",
+                    "data_layer/option_history/demands.py",
+                    "data_layer/reference_demand.py",
+                ),
+            ),
+            (
                 "runtime/research/data_only.py",
                 "from .market_inputs import MarketPreparer",
                 ("runtime/research/market_inputs.py",),

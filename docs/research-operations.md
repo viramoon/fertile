@@ -22,7 +22,7 @@
 | 宏观和财报，Finance `scripts/finance-macro` | `macro-config.v1` 区分来源。`macro.v1` 按来源、序列、指标、期间和事件版本保留原单位、空值和修订。公告号可对应多行。`available_ns` 是有证据的可见时刻，`recorded_ns` 是首次收录。`public` 受前者约束，`recorded` 同时受两者约束 | 种子只作核账和导入。核验每个流、双副本与外存检查点后才可使用。重放保留首次收录。按[归档恢复](https://github.com/viramoon/finance/blob/main/docs/macro-history.md)处理损坏。滚动日历、调查和事后回查不代表真实首报 |
 | 计划，Finance `research_plans/`、`core/study_request.py` | `Q/research-v2/requests.sqlite` 存确认过的计划和修订。`research.v2` 绑定 `daily-ridge-v1`。`research.v3` 以精确文本绑定模板、卡、成本、样本、冻结和输入。矩阵 `research.v4` 记录对象引用与分片证据 | Web 和 CLI 只回读已存在的请求。控制流水以原摘要和对应修订为准。收件箱独立冷备 |
 | 双协议主机准入 | `data/research-dispatcher/admission-v1` 以身份摘要、协议、代次、到期 UTC 秒及整数微 CU 绑定授权与尝试。V1 另存托管路线及逐来源批准摘要，身份或目录变更时在同步前阻断 | [登记、控制与回退](research-acceptance.md)。已启动尝试持续占用预留，须同时核对释放和计量。主机所有者独占写入 |
-| `colab-task.v1` 旧 Drive 任务，按原许可 | 专用 `research-in` 接收不可变清单与载荷。Finance 使用本机 `Q/drive-colab/colab-tasks-v1.sqlite` 记录身份、缺口、会话和回执，按摘要与任务身份防重 | 每个入口仅由一台生产机消费，控制根 0700，SQLite 只留本地。停机后另行保护原账本及锁对应的完整目录。配置快照不能重建活动会话和认领历史 |
+| `colab-task.v1` 存量 | 已停止接收和新认领。原账本负责释放和回执 | 核对收尾和有效需求的迁移记录 |
 | 投影与证据，Finance `runtime/research/` | `projection-grant.v1` 核准设计和输入。规范 JSONL 依 `(decision_ns, ref)` 严格递增。实验绑定计划、版本、输入、分片、选择和回执。`study-evidence.v2` 是日线证据，`event-evidence.v1` 是事件报告 | 开发、留出和最终报告分根。发布前核实许可，撤权后停发。评价者从 `report-<摘要>.json` 逐字节复核报告及其请求，再按请求、卡和来源反查。Web 只读批准的有限统计 |
 | 因子，Finance `runtime/research/factor_store.py`、`domain/factor_dag.py` | `factor-review.v1` 记录定义、版本、状态和证据。`factor-publication.v1` 批准一次增量发布，绑定外存 head、旧摘要和逐项许可。读端 `S/factor-research/read-v1.json`。`factor_definition`、`factor_panel`、`factor_corr_matrix` 与 `model_artifact` 统一采用不可变 `ObjectRef`（`fertile://<kind>/<id>@<version>#sha256:<digest>`）与血缘信封 | 审核者私有目录与 API 读目录分离。按[因子手册](https://github.com/viramoon/finance/blob/main/docs/factor-research.md)恢复同一代目录、外部 head 和报告，复核旧项后原子发布。撤权先隔离读服务 |
 | Drive 研究快照与七类目录，Finance `data_layer/research_drive_snapshot.py`、`drive_library_migration.py` | 目录索引覆盖七大逻辑类别（行情、期权衍生品、宏观与财报事件、研究资料、因子、研究计划与结果、策略），强制精确 `Decimal` 与 PIT `first_available_ts_ns`，按时点与许可将 `dev` 与 `holdout` 分发至两个物理隔离 Drive 文件夹 | 生产机 `production_jobs.py research-snapshot` 独占增量发布，绝不写入 `catalog_key`；研究端仅持 `dev` 只读凭据按需拉取并逐分区校验 SHA-256。旧批次通过 `rehearse-migration` 在隔离目录验证后原子切换指针 |
@@ -44,7 +44,7 @@
 | --- | --- |
 | 因子、筛选与相关性 | Finance 的 `finance-state/factor-research`。按期限看滚动 IC，按组看净值，各逻辑序列分别保留最近 1,500 个真实点。超过范围时查 `series_truncated`，即使不足请求条数也要按 `next_cursor` 翻页。筛选明细同时指定因子、版本、股票池。`GET /api/v1/factors/correlations` 用 URL 编码的完整矩阵引用，轴号从零计，单页最多 64。未授权或已撤销时停读 |
 | 计划、算力与成果 | `GET /api/v1/research/plans` 按协议、外层状态或课题筛选，用 `next_cursor` 续读。对照计划摘要、分片、阶段时间、阻断原因、租约和算力快照。结果分布、头部试验与训练损失均须有真实回执。采信状态另查独立审核，不能按任务成功自动采信 |
-| 数据与研究反馈 | 旧任务进度和实验室 `data_only` 回执分开核对。逐来源列需求数、已验数、状态和原因。无法验证的覆盖范围保持未知 |
+| 数据与研究反馈 | 旧任务进度和实验室 `market-request.v2` 回执分开核对。逐来源列需求数、已验数、状态和原因。无法验证的覆盖范围保持未知 |
 | 策略实验室 | 主机启动器只向获准的 Web 会话提供阅读结果。每条策略曲线最多 1,500 点，核对起点、验证分界与末点。同一课题可跨多页，按 `next_cursor` 续读并核对轮次、摘要和父轮次。多策略摘要受限时，持有者按 `study`、`number`、`digest` 和从零计的 `trial` 查询 `GET /api/v1/strategy-lab/study-curve`。旧轮次无分界沿用原验证段。分钟点按精确 UTC 时刻排序，基准缺失不补零。模型损失、重要性与校准仅在可核实时显示 |
 | 血缘与期权 | 版本化目录的邻接指标按完整对象引用核对。已订阅期权只取同一分钟当时可见的期限结构和实测波动率，不开启新订阅 |
 | 账户与缺口 | 只读账户已获准时逐账户核对估值、净现金流及时间加权收益，逐子账户核对每日归因。各序列支持 1,500 个真实点，同日多次估值不合并。账户回执按通道、实体、子账户、版本、摘要及修订核对。`submitted` 仅表示已提交，实际成交和费用仍查原账本。缺口按 UTC 左闭右开区间及有据原因显示 |

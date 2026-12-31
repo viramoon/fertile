@@ -405,8 +405,8 @@ jobs:
           if [[ -f finance/python/fertile_finance/data_layer/backfill.py ]]; then
             PYTHONPATH="$PWD/finance/python" "$FERTILE_ROOT/current/runtime/venv/bin/python" -B tests/history_candidate.py
           fi
-          if [[ -f finance/python/fertile_finance/runtime/research/data_only.py ]]; then
-            PYTHONPATH="$PWD/finance/python:$PWD/finance/tests" "$FERTILE_ROOT/current/runtime/venv/bin/python" -B tests/research_data_only.py
+          if [[ -f finance/python/fertile_finance/runtime/research/market_requests.py ]]; then
+            PYTHONPATH="$PWD/finance/python:$PWD/finance/tests" "$FERTILE_ROOT/current/runtime/venv/bin/python" -B tests/research_market_requests.py
           fi
           python3 -B tests/research_acceptance.py --release "$FERTILE_ROOT/current" --browser
           (cd frontend && pnpm exec vitest run src/testing/study-plans.test.tsx)

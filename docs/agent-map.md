@@ -11,11 +11,11 @@
 | 网关、资料发布、授权、提醒和托管 | Web 校验请求和返回值，按用途读 PostgreSQL、资料目录或 Finance HTTP | [Web 地图](https://github.com/viramoon/web/blob/main/docs/agent-map.md)、[资料手册](https://github.com/viramoon/web/blob/main/docs/library.md)、`src/lib.rs::check_access`、`src/auth.rs`、`src/research/`、`migrations/` |
 | 页面、会话、数据加载和退出 | 前端 `src/app` 路由 → `src/features` → `src/api` → 同源 Web | [前端地图](https://github.com/viramoon/frontend/blob/main/docs/agent-map.md)、[前端文档](https://github.com/viramoon/frontend/blob/main/docs/README.md)、`src/testing/routes.test.tsx`、`research-library.test.tsx`、`study-plans.test.tsx` |
 | 一个想法能否用现有数据检验 | 研究 Agent → 内部开发数据和指标函数 → 对照、反馈与下一轮 → 管理员看研究记录 | [统一研究入口](research-workflow.md#开发研究和交接)、[神经训练](hosted-neural.md)、[主机启动脚本](../scripts/strategy-lab-python) |
-| 查目录、恢复补数、跨机看研究结果 | Agent 私有目录与 Finance 开发镜像 → 受控补数与复验 → 按摘要交接 → 实验室与研究页 | [目录和试验](research-workflow.md#目录与开发试验)、[主机接线](configuration.md#持有者研究视图)、[读回核对](research-operations.md#持有者读回核对)、`tests/research_data_only.py`、`tests/research_unified.py` |
+| 查目录、恢复补数、跨机看研究结果 | Agent 私有目录与 Finance 开发镜像 → 受控补数与复验 → 按摘要交接 → 实验室与研究页 | [目录和试验](research-workflow.md#目录与开发试验)、[主机接线](configuration.md#持有者研究视图)、[读回核对](research-operations.md#持有者读回核对)、`tests/research_market_requests.py`、`tests/research_unified.py` |
 | 从阅读复核到独立实验 | 资料管理员 → 预览和确认 → 发布、计算、独立评价 → Web 或离线读者 | [研究流程](research-workflow.md)、[数据字典和任务清单](research-operations.md)、[旧计划与 Paper](distributed-research.md) |
 | 两种任务会否重复扣费 | 生产机与隔离控制器 → 同一私有准入库 → 分协议日志和回收 | [研究验收](research-acceptance.md)、`scripts/research_control.py`、`tests/research_routing_test.py` |
 | `research.v4` 返回 `published` 后如何核对 | 本地登记 → Drive 读回 → 隔离调度器 → 分片与结果核验 | [研究任务入口](research-workflow.md#研究任务入口)、[调度器准入与回收](configuration.md#研究快照和生产机调度器) |
-| `colab-task.v1` 旧任务为什么还在等 | 生产机配置 → 负载信号与两路采集 → Finance 协调器 → 研究数据池 → Colab | [入口与前置条件](research-workflow.md#drive-研究任务)、[本机设置](../ops/host-setup.md#配置-drive-研究任务)、[决策](adr/ADR-009-production-drive.md) |
+| `colab-task.v1` 收尾 | 旧会话 → 资源释放和回执 → 有效需求迁移 | [主机配置](configuration.md#生产机-drive-研究调度) |
 
 下文“可用”指已有入口及合成验证。“需配置”还要求资源或明确授权。“实验”指隔离样本或未默认启用的集成模板。“计划”指没有可执行交付链的目标。合成测试、获准资料复算、外部互通和生产验收分别留证，任何一项均不替代另一项。
 
@@ -41,7 +41,7 @@
 | `healthwatch`、`diagnostics`，按环境配置 | `healthwatch.py`、`http_deadline.py`、`http_origin.py` 执行有时限的本机和外部探测。`diagnostics.py`、`diagnostic_events.py`、`diagnostic_archive.py` 管理 `D/private-diagnostics` 与独立加密归档 | `tests/healthwatch_test.py`、`tests/diagnostics_test.py`、[诊断手册](../ops/accounts-diagnostics.md)。探测未运行与实际失败要区分 |
 | 旧实例的研究四角色与 24h 节点 | `research_service.py` 独立控制有限步循环，默认关闭，不属于主生产启动目标，受管节点由 `fertile-research.service` 与 `node_worker.py` 运行，支持 `--grant-policy` / `--revoke-policy`（`study-policy-grant.v1`）一次性策略自动授权及 `gpu_capabilities` / `node_selfcheck` 能力自检，兼容逐请求 `study-grant.v2`。读写权限见[角色表](research-operations.md#角色和隔离) | `tests/node_install_test.py`、`tests/research_service_test.py`、`tests/research_service_acceptance.py`。状态根和最终揭示账本需单独冷备 |
 | [后台历史请求](../ops/market-sources.md#历史调度与等待原因) | `production_service.py` 和 `production_backfill.py` 在生产监管循环中采样，`production_market.py`、`production_macro.py` 和 `supervision.py` 传递同一私有信号 | `tests/market_sources_test.py`、`tests/production_test.py`、`tests/macro_schedule_test.py` 和两仓联测 `tests/history_candidate.py` |
-| 旧 `colab-task.v1`，主机可配置 | `production_policy.py` 隔离三个 Drive 目录。`production_service.py` 管理单个 `production_jobs.py drive-colab` 子进程。Finance 负责账本、分源补数、云端核验与会话回收 | `tests/production_test.py`、`tests/host_setup_test.py`。默认关闭。发布缺少协调入口时 `research` 显示 `waiting`。不向生产状态文件增加组件、任务或路径 |
+| 旧 `colab-task.v1` 收尾 | `research_routing.py` 禁止新认领，核对旧会话与回执。有效行情需求迁入统一通道 | `tests/research_routing_test.py` |
 
 ## 总仓代码定位
 

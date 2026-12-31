@@ -194,8 +194,8 @@ def main():
                 ):
                     if not (scripts / name).is_file():
                         raise ValueError(f"missing host console component: {name}")
-            if b"production_data_only" in supervisor:
-                for name in ("production_jobs.py", "production_data_only.py"):
+            if b"production_market_requests" in supervisor:
+                for name in ("production_jobs.py", "production_market_requests.py"):
                     if not (scripts / name).is_file():
                         raise ValueError(f"missing host console component: {name}")
             if b"production_intent" in supervisor:

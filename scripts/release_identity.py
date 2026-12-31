@@ -211,6 +211,11 @@ def _market_dependencies(package: Path, inventory: tuple[str, ...]) -> tuple[str
     """Follow unconditional relative imports of this SDK's market data readers."""
     pending = {
         "runtime/research/market_inputs.py",
+        "runtime/research/market_requests.py",
+        "runtime/research/data_request.py",
+        "data_layer/option_history/market.py",
+        "data_layer/option_history/daily_evidence.py",
+        "data_layer/reference_demand.py",
         "runtime/research/market_quality.py",
         "data_layer/market_requirements.py",
         "data_layer/history_partitions.py",
@@ -314,6 +319,12 @@ def verify_research_tools(root, *, checkout=None):
             "data_layer/market_requirements.py",
         ),
         ("unified/data_requests.py", b"research.data_request", "runtime/research/data_request.py"),
+        (
+            "unified/data_requests.py",
+            b"research.market_requests",
+            "runtime/research/market_requests.py",
+        ),
+        ("research/market_requests.py", b"market_inputs", "runtime/research/market_inputs.py"),
         ("unified/data_requests.py", b"research.data_only", "runtime/research/data_only.py"),
         (
             "unified/data_requests.py",
@@ -331,6 +342,14 @@ def verify_research_tools(root, *, checkout=None):
     ):
         if uses(entry, marker):
             inventory += (dependency,)
+    if uses("unified/data_requests.py", b"research.market_requests"):
+        # These providers are loaded only after the corresponding grant.
+        inventory += (
+            "data_layer/option_history/market.py",
+            "data_layer/option_history/daily_evidence.py",
+            "data_layer/option_history/demands.py",
+            "data_layer/reference_demand.py",
+        )
     if uses("research/colab_bootstrap.py", b"colab_session_worker.py"):
         inventory += ("runtime/research/colab_session_worker.py",)
     if uses("research/colab_dispatcher.py", b"shard_compute"):

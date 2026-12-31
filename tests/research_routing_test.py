@@ -271,242 +271,48 @@ class Routing(unittest.TestCase):
             threading.Event(),
         )
 
-    def blocked_without_pool_access(self, controller):
-        try:
-            self.f.sample()
-            controller.poll()
-        finally:
-            controller.close()
-        status = self.f.tasks.status(self.task.sha)
-        self.assertEqual((status["state"], status["reason"]), ("BLOCKED", "permission"))
-        self.assertEqual(self.f.data.reads, [])
-        self.assertEqual(self.f.data.items, {})
-        self.assertFalse((self.f.root / "calls").exists())
-        self.assertEqual(self.owner.balance(now=api.clock()).held_micro_cu, 0)
-        self.assertEqual(self.status(), "unclaimed")
+    def test_old_pinned_controller_is_only_reaped_and_flushed(self):
+        legacy = Mock(spec=["reap", "flush", "poll", "launch"])
+        routing.settle(legacy, api, self.f.root, {})
+        legacy.reap.assert_called_once_with()
+        legacy.flush.assert_called_once_with()
+        legacy.poll.assert_not_called()
+        legacy.launch.assert_not_called()
 
-    def test_account_change_stops_before_pool_synchronization(self):
-        self.publish()
-        controller = self.controller()
-        controller.machine.account = "b" * 64
-        self.blocked_without_pool_access(controller)
-
-    def test_changed_drive_folder_cannot_inherit_an_approval(self):
-        self.publish()
-        self.f.data.folder_id = "synthetic_replacement"
-        self.blocked_without_pool_access(self.controller())
-
-    def test_partial_symbols_cannot_waive_the_second_provider(self):
-        self.f.inbox.items.clear()
-        self.task = self.f.submit(option_roots=["SYN"], allow_partial_symbols=True)
-        self.req = routing.bundle(self.task)
-        self.assertTrue(self.task.options and self.task.symbols)
-        self.publish()
-        self.blocked_without_pool_access(self.controller())
-
-    def test_theta_only_target_uses_the_licensed_option_path_without_an_ibkr_grant(
-        self,
-    ):
-        self.f.inbox.items.clear()
-        self.task = self.f.submit(asset_type="option")
-        self.req = routing.bundle(self.task)
-        self.publish(thetadata="e" * 64)
-        controller = self.controller()
-        try:
-            self.f.sample(theta_ready=False)
-            controller.poll()
-        finally:
-            controller.close()
-        self.assertTrue(self.f.data.reads)
-        self.assertTrue(
-            all(k.startswith("thetadata.options.") for k in self.f.data.reads)
-        )
-        self.assertEqual(self.f.tasks.status(self.task.sha)["reason"], "resources")
-        self.assertFalse((self.f.root / "calls").exists())
-
-    def test_reviewed_pair_checks_both_sources_and_does_not_run_on_missing_quotes(self):
-        self.f.inbox.items.clear()
-        self.task = self.f.submit(option_roots=["SYN"])
-        self.req = routing.bundle(self.task)
-        self.publish(ibkr="d" * 64, thetadata="e" * 64)
-        controller = self.controller()
-        try:
-            self.f.sample(theta_ready=False)
-            controller.poll()
-        finally:
-            controller.close()
-        self.assertEqual(
-            {name.split(".")[0] for name in self.f.data.reads}, {"ibkr", "thetadata"}
-        )
-        self.assertEqual(self.f.tasks.status(self.task.sha)["verified"], 1)
-        self.assertEqual(self.status(), "unclaimed")
-        self.assertFalse((self.f.root / "calls").exists())
-
-    def test_revoke_after_metadata_prevents_the_object_body_upload(self):
-        self.publish()
-        controller = self.controller()
-        original = self.f.data.store_file
-
-        def revoke(name, body):
-            saved = original(name, body)
-            self.owner.control(self.req, "revoke", now=api.clock())
-            return saved
-
-        self.f.data.store_file = revoke
-        try:
-            self.f.sample()
-            controller.poll()
-            controller.poll()
-        finally:
-            controller.close()
-        self.assertEqual(len(self.f.data.items), 1)
-        self.assertTrue(next(iter(self.f.data.items)).endswith(".json"))
-        self.assertEqual(self.f.tasks.status(self.task.sha)["state"], "CANCELLED")
-        self.assertEqual(self.owner.balance(now=api.clock()).held_micro_cu, 0)
-        self.assertFalse((self.f.root / "calls").exists())
-
-    def test_published_once_only_consume_after_resume_and_verify_release(self):
-        f = self.f
-        c = self.controller()
-        c.poll()
-        self.assertFalse((f.root / "calls").exists())
-        self.publish()
-        self.owner.control(self.req, "pause", now=api.clock())
-        c.poll()
-        self.assertEqual(self.status(), "unclaimed")
-        self.assertFalse((f.root / "calls").exists())
-        self.owner.control(self.req, "resume", now=api.clock())
-        f.sample()
-        c.poll()
-        c.close()
-        receipt = f.outbox.items[f"receipt-{self.task.sha}.json"]
-        self.assertEqual(api.document(receipt)["state"], "COMPLETED")
-        self.assertEqual(self.status(), "released")
-        self.assertEqual(self.owner.balance(now=api.clock()).held_micro_cu, 1_000_000)
-        self.owner.settle(
-            self.req,
-            1,
-            now=api.clock(),
-            receipt_sha=sha256(receipt).hexdigest(),
-            meter_sha="a" * 64,
-            charged="0.5",
-        )
-        c = self.controller()
-        c.poll()
-        c.close()
-        calls = (f.root / "calls").read_text().splitlines()
-        self.assertEqual((calls.count("new"), calls.count("stop")), (1, 1))
-        self.assertEqual(
-            self.owner.balance(now=api.clock()), a.Balance(2_000_000, 0, 500_000)
-        )
-
-    def test_restart_unknown_release_and_withdrawal_cannot_reallocate(self):
-        f = self.f
-        self.publish()
-        (f.root / "stop-blocked").touch()
-        f.sample()
-        c = self.controller()
-        c.poll()
-        c.executor.shutdown(wait=True)
-        self.assertIsNotNone(f.tasks.active())
-        self.assertEqual(self.status(), "started")
-        self.owner.control(self.req, "revoke", now=api.clock())
-        c = self.controller()
-        c.poll()
-        self.assertEqual(self.status(), "started")
-        self.assertEqual(f.tasks.status(self.task.sha)["reason"], "verifying_release")
-        (f.root / "stop-blocked").unlink()
-        c.poll()
-        c.close()
-        self.assertEqual(self.status(), "released")
-        self.assertIsNone(f.tasks.active())
-        self.assertEqual((f.root / "calls").read_text().splitlines().count("new"), 1)
-        self.assertEqual(
-            self.owner.status(self.req, now=api.clock())["control"], "revoked"
-        )
-
-    def test_failed_remote_claim_consumes_generation_without_machine(self):
-        self.f.outbox.refuse = "claim-"
+    def test_remote_manifest_cannot_be_claimed_even_with_a_fully_approved_account(self):
         self.publish()
         c = self.controller()
-        self.f.sample()
-        c.poll()
-        c.close()
-        self.assertEqual(self.status(), "released")
-        self.assertNotIn("new", (self.f.root / "calls").read_text().splitlines())
-        self.assertEqual(self.f.tasks.status(self.task.sha)["state"], "FAILED")
+        self.addCleanup(c.close)
+        for action in (None, "pause", "resume", "revoke"):
+            if action:
+                self.owner.control(self.req, action, now=api.clock())
+            routing.settle(c, api, self.f.root, {})
+            self.assertFalse(self.f.tasks.known(self.task.sha))
+            self.assertIsNone(self.f.tasks.active())
+            self.assertFalse((self.f.root / "calls").exists())
+            self.assertEqual(self.owner.balance(now=api.clock()).held_micro_cu, 0)
+        with self.assertRaisesRegex(RuntimeError, "retired_coordinator"):
+            c.ledger.claim(self.task, "forbidden", b"claimed", api.clock())
 
-    def test_revoke_during_claim_write_prevents_allocation_and_keeps_receipt(self):
+    def test_journaled_request_needs_a_new_grant_and_does_not_restart_compute(self):
         self.publish()
-        controller = self.controller()
-        original = self.f.outbox.put
-
-        def revoke(name, body):
-            result = original(name, body)
-            if name.startswith("claim-"):
-                self.owner.control(self.req, "revoke", now=api.clock())
-            return result
-
-        self.f.outbox.put = revoke
-        self.f.sample()
-        try:
-            # Do not let the next poll hide the race between claim and machine start.
-            controller.discover()
-            (row,) = self.f.tasks.tasks()
-            controller.advance(self.task, row)
-        finally:
-            controller.close()
-        calls = (self.f.root / "calls").read_text().splitlines()
-        self.assertFalse({"new", "upload", "exec"} & set(calls))
-        self.assertEqual(self.status(), "released")
-        receipt = self.f.outbox.items[f"receipt-{self.task.sha}.json"]
-        self.assertEqual(api.document(receipt)["state"], "CANCELLED")
-        self.assertEqual(
-            self.owner.balance(now=api.clock()), a.Balance(2_000_000, 1_000_000, 0)
-        )
-
-    def test_revoke_during_allocation_prevents_upload_and_releases_once(self):
-        from fertile_finance.runtime.research import machine
-
-        self.publish()
-        controller = self.controller()
-        original = machine._colab
-
-        def revoke(local, command, *args, **kwargs):
-            result = original(local, command, *args, **kwargs)
-            if command == "new":
-                self.owner.control(self.req, "revoke", now=api.clock())
-            return result
-
-        self.f.sample()
-        with patch.object(machine, "_colab", revoke):
-            try:
-                controller.discover()
-                (row,) = self.f.tasks.tasks()
-                controller.advance(self.task, row)
-            finally:
-                controller.close()
-        calls = (self.f.root / "calls").read_text().splitlines()
-        self.assertEqual((calls.count("new"), calls.count("stop")), (1, 1))
-        self.assertFalse({"upload", "exec"} & set(calls))
-        self.assertIsNone(self.f.tasks.active())
-        self.assertEqual(self.status(), "released")
-        self.assertEqual(self.f.tasks.status(self.task.sha)["state"], "CANCELLED")
-
-    def test_drive_cancellation_while_paused_is_terminal(self):
-        self.publish()
+        raw = self.f.inbox.get("manifest-" + self.task.sha + ".json", 65536)
+        self.f.tasks.discover(self.task, raw, api.clock())
+        c = self.controller()
+        self.addCleanup(c.close)
+        routing.settle(c, api, self.f.root, {})
+        self.assertEqual(len(self.f.tasks.tasks()), 1)
         self.owner.control(self.req, "pause", now=api.clock())
         self.f.inbox.put(
             f"cancel-{self.task.sha}.json",
-            api.canonical(
-                dict(schema="colab-cancel.v1", manifest_sha256=self.task.sha)
-            ),
+            fixture.canonical(dict(schema="colab-cancel.v1", manifest_sha256=self.task.sha)),
         )
-        c = self.controller()
-        c.poll()
-        c.close()
-        self.assertEqual(self.f.tasks.status(self.task.sha)["state"], "CANCELLED")
+        if hasattr(c, "drain"):
+            routing.settle(c, api, self.f.root, {})
+            self.assertEqual(self.f.tasks.status(self.task.sha)["state"], "CANCELLED")
         self.assertFalse((self.f.root / "calls").exists())
+        self.assertIsNone(self.f.tasks.active())
+        self.assertEqual(self.owner.balance(now=api.clock()).held_micro_cu, 0)
 
     def test_managed_real_branch_never_runs_the_synthetic_dispatcher(self):
         local, *_ = build_synthetic_v4_pair("factor_mining")
