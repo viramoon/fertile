@@ -12,11 +12,12 @@ from zipfile import ZipFile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import candidate_flow as flow
 import release_approval as approval
-from release_control import REPOSITORY, archive_name, checksums
+from release_control import REPOSITORY, VERSION, archive_name, checksums
 from release_identity import COMMIT, DIGEST, digest, require
 from release_observe import verify_observation
 
 PREFIX = "/fertile-publish\n"
+EVIDENCE_TRAILER = "Fertile-Dependency-Review"
 # GitHub prefixes nested reusable workflow jobs with the calling job name.
 MANDATORY = {
     "preflight",
@@ -79,6 +80,7 @@ def context(record, *, preparing=False):
     require(
         COMMIT.fullmatch(sha)
         and re.fullmatch(r"[1-9][0-9]*", number)
+        and type(record["attempt"]) is int
         and record["attempt"] == 1
         and DIGEST.fullmatch(record["sha256sums"]),
         "malformed approval target",
@@ -189,10 +191,30 @@ def inspect(folder, record, obs):
     approval.decision(
         metadata, record["sha256sums"], record | {"observation": summary}, candidate=True
     )
-    require(
-        all(record.get(key) == summary[key] for key in ("samples_sha256", "seconds", "stress")),
-        "different observation or replay",
+
+
+def comparison(record):
+    """Reference earlier evidence in the summary only, never as authorization."""
+    tags = flow.git(
+        "tag",
+        "--merged",
+        "HEAD",
+        "--sort=-version:refname",
+        "--format=%(refname:strip=2) %(objecttype) "
+        f"%(trailers:key={EVIDENCE_TRAILER},valueonly,separator=%2C)",
+        "v*",
     )
+    for line in tags.splitlines():
+        tag, kind, *values = line.split()
+        if not VERSION.fullmatch(tag) or tag == record["publish"]:
+            continue
+        if kind == "tag" and values == [record["dependency_sha256"]]:
+            return (
+                f"本次依赖、扫描结果和许可材料与 [{tag}]"
+                f"(https://github.com/{REPOSITORY}/releases/tag/{tag}) 一致，可参考该次记录。"
+            )
+        break
+    return "没有一致的上版依据，请核对本次审计和许可材料。"
 
 
 def draft(folder, observation):
@@ -200,30 +222,24 @@ def draft(folder, observation):
     for name in ("manifest.json", "RELEASE-NOTES.md"):
         require(digest(folder / name) == sums[name], "review copy checksum mismatch")
     metadata = json.loads((folder / "manifest.json").read_bytes())
-    record = approval.intent(metadata, digest(folder / "SHA256SUMS")) | {"attempt": 1}
+    checksum = digest(folder / "SHA256SUMS")
+    target = approval.intent(metadata, checksum) | {"attempt": 1}
     require(
-        record["commit"] == os.environ["GITHUB_SHA"]
-        and record["validation_run"] == os.environ["GITHUB_RUN_ID"]
+        target["commit"] == os.environ["GITHUB_SHA"]
+        and target["validation_run"] == os.environ["GITHUB_RUN_ID"]
         and metadata["release"]["build_source"]["github_run_attempt"] == "1",
         "different build",
     )
-    _, obs, pr = context(record, preparing=True)
+    _, obs, pr = context(target, preparing=True)
     summary = verify_observation(
         metadata, observation, started_at=obs["started_at"], completed_at=obs["completed_at"]
     )
     approval.observation(metadata, summary, candidate=True)
-    require(not metadata["review"]["adverse"], "adverse audit")
-    record.update(
-        samples_sha256=summary["samples_sha256"],
-        seconds=summary["seconds"],
-        stress=summary["stress"],
-        license_review="",
-        security_review="",
-        advisories={
-            item: {"decision": "", "reason": ""}
-            for item in approval.expected_issues(metadata["review"])
-        },
-    )
+    record = approval.candidate_confirmation(metadata, checksum, summary)
+    review = metadata["review"]
+    security = review["security"]
+    withdrawals = sum(len(r["yanked"]) for r in security["registry"].values())
+    previous = comparison(record)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as log:
         print(f"## {record['publish']} 生产验收\n", file=log)
         print(
@@ -232,8 +248,18 @@ def draft(folder, observation):
             file=log,
         )
         print(
-            f"核对同次制品、许可与安全报告。全部检查成功后由所有者填完空字段，复制代码块到"
-            f"[版本 PR](https://github.com/{REPOSITORY}/pull/{pr}) 新评论。"
+            f"本次审计记录了 Nautilus Rust 公告 {len(security['advisories'])} 条"
+            f"（其中构建树内 {security['in_build_tree']} 条）、"
+            f"Finance Rust 公告 {len(review['finance_advisories'])} 条、"
+            f"Python 公告 {len(security['python'])} 条和撤回版本 {withdrawals} 个。"
+            f"已核对 {len(metadata['wheelhouse'])} 份 Wheel 的许可清单及 Nautilus 对应源码。\n\n"
+            f"{previous}详情见同次 `fertile-candidate-review` 中的 `manifest.json`。"
+            "普通公告和撤回记录保留在清单中，需随制品一起确认。\n",
+            file=log,
+        )
+        print(
+            "全部检查成功后，如批准本次制品及上述审计结果，由所有者将以下代码块原样复制到"
+            f"[版本 PR](https://github.com/{REPOSITORY}/pull/{pr}) 的一条新评论中。"
             "该评论将授权打标签并公开发布。\n",
             file=log,
         )
@@ -244,11 +270,17 @@ def draft(folder, observation):
 
 
 def message(record, comment):
-    return (
+    text = (
         f"Fertile {record['publish']}\n\n{record['commit']}\n"
         f"SHA256SUMS {record['sha256sums']}\n"
         f"validation {record['validation_run']}/1\napproval {comment}"
     )
+    # Protected main also handles approvals for older, already-frozen candidates.
+    if "dependency_sha256" in record:
+        evidence = record["dependency_sha256"]
+        require(DIGEST.fullmatch(evidence), "invalid dependency evidence")
+        text += f"\n\n{EVIDENCE_TRAILER}: {evidence}"
+    return text
 
 
 def tag_object(record, comment, *, create=False):

@@ -29,7 +29,7 @@ import release_observe_test as observations
 from release_control import REPOSITORY, archive_name
 from release_identity import digest
 from release_observe import OBSERVATION_PLATFORM, summarize
-from release_wheels import compatible_platform
+from release_wheels import compatible_platform, inventory as wheel_inventory
 import verify_candidate as candidate
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,18 +61,32 @@ class Approval(unittest.TestCase):
             "release": {
                 "fertile": SHA,
                 "fertile_version": "1.0.0",
+                "finance_commit": "f" * 40,
+                "target": {"os": "Linux", "arch": "x86_64"},
+                "dependency_sha256": {"finance/Cargo.lock": SUM},
                 "release_id": SUM,
                 "nautilus": {"sha256": WHEEL},
                 "build_source": {"github_run_id": "314"},
             },
             "sha256": SUM,
             "acceptance": {"result_sha256": SUM},
+            "files": {
+                "notices/" + name: {"size": 10, "sha256": SUM}
+                for name in ("third-party.json", "NOTICE", "GPL-3", "LGPL-3")
+            },
+            "wheelhouse": [{"sha256": WHEEL, "license": "MIT", "license_files": []}],
             "review": {
                 "adverse": [],
                 "finance_advisories": ["RUSTSEC-TEST"],
                 "security": {
                     "checked_at": datetime.now(UTC).isoformat(),
-                    "advisories": [{"id": "RUSTSEC-TEST"}],
+                    "database": "b" * 40,
+                    "status": "review_required",
+                    "in_build_tree": 1,
+                    "finance_vulnerabilities": 1,
+                    "finance_warnings": {},
+                    "warnings": {},
+                    "advisories": [{"id": "RUSTSEC-TEST", "in_build_tree": True}],
                     "python": [{"id": "PYSEC-TEST"}],
                     "registry": {
                         "finance": {"registry_packages": 1, "yanked": []},
@@ -118,6 +132,27 @@ class Approval(unittest.TestCase):
         del scan["finance"]
         with self.assertRaisesRegex(ValueError, "coverage"):
             approval.expected_issues(self.metadata["review"])
+
+    def test_wheel_license_needs_real_files_or_metadata(self):
+        wheel = Path(self.enterContext(TemporaryDirectory())) / "sample.whl"
+
+        def inspect(declaration, content=b""):
+            with ZipFile(wheel, "w") as archive:
+                archive.writestr(
+                    "sample.dist-info/METADATA", f"Name: sample\nVersion: 1.0\n{declaration}\n"
+                )
+                archive.writestr("sample.dist-info/licenses/", b"")
+                archive.writestr("sample.dist-info/licenses/COPYING", content)
+            return wheel_inventory(wheel)
+
+        self.assertEqual(inspect("License-Expression: Apache-2.0")["license"], "Apache-2.0")
+        self.assertIn("MIT", inspect("Classifier: License :: OSI Approved :: MIT License")["license"])
+        self.assertEqual(
+            inspect("", b"license")["license_files"], ["sample.dist-info/licenses/COPYING"]
+        )
+        for missing in ("", "License: UNKNOWN", "Classifier: Programming Language :: Python"):
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "missing license"):
+                inspect(missing)
 
     def test_registry_coverage_is_bound_to_each_real_package_version_and_lock(self):
         with TemporaryDirectory() as temp, patch.object(bundle, "REPO", Path(temp)):
@@ -247,8 +282,17 @@ class Approval(unittest.TestCase):
 
     def test_manual_and_candidate_evidence_cannot_be_interchanged(self):
         report = self.replay_summary()
-        replay = self.decision | {"observation": report}
+        replay = approval.candidate_confirmation(self.metadata, SUM, report) | {
+            "observation": report
+        }
         approval.decision(self.metadata, SUM, replay, candidate=True)
+        with self.assertRaises(ValueError):
+            approval.decision(
+                self.metadata,
+                SUM,
+                self.decision | {"observation": report},
+                candidate=True,
+            )
         with self.assertRaises(ValueError):
             approval.decision(self.metadata, SUM, self.decision, candidate=True)
         with patch.dict(os.environ, FERTILE_CANDIDATES="enabled"):
@@ -257,6 +301,76 @@ class Approval(unittest.TestCase):
         for extra in ({"stress": report["stress"]}, {"completed_4h": True}):
             with self.assertRaises(ValueError):
                 approval.observation(self.metadata, self.observation | extra)
+
+    def test_confirmation_cannot_turn_incomplete_or_failed_checks_into_approval(self):
+        report = self.replay_summary()
+        record = approval.candidate_confirmation(self.metadata, SUM, report)
+        review = self.metadata["review"]
+        scan = review["security"]
+        now = datetime.now(UTC)
+        for target, override in (
+            (review, {"adverse": [{"name": "example"}]}),
+            (scan, {"checked_at": (now - timedelta(days=7)).isoformat()}),
+            (scan, {"checked_at": (now + timedelta(hours=1)).isoformat()}),
+            (scan, {"checked_at": "2026-01-01T00:00:00"}),
+            (scan, {"registry": {"finance": scan["registry"]["finance"]}}),
+            (scan, {"in_build_tree": 0}),
+            (scan, {"status": "failed"}),
+            (scan, {"status": "no_known_vulnerabilities"}),
+            (scan, {"database": "bad"}),
+            (scan, {"finance_vulnerabilities": 0}),
+            (self.metadata, {"files": {}}),
+            (self.metadata, {"wheelhouse": []}),
+            (self.metadata, {"wheelhouse": [{"license": " ", "license_files": []}]}),
+        ):
+            with self.subTest(override=override), patch.dict(target, override):
+                with self.assertRaises(ValueError):
+                    approval.candidate_confirmation(self.metadata, SUM, report)
+                with self.assertRaises(ValueError):
+                    approval.decision(
+                        self.metadata,
+                        SUM,
+                        record | {"observation": report},
+                        candidate=True,
+                    )
+
+    def test_unchanged_evidence_does_not_reuse_approval(self):
+        scan = self.metadata["review"]["security"]
+        scan["python"].append({"id": "GHSA-TEST"})
+        report = self.replay_summary()
+        previous = approval.candidate_confirmation(self.metadata, SUM, report)
+        scan["checked_at"] = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+        scan["python"].reverse()
+        current = approval.candidate_confirmation(self.metadata, SUM, report)
+        self.assertEqual(previous["dependency_sha256"], current["dependency_sha256"])
+        self.assertNotEqual(previous["review_sha256"], current["review_sha256"])
+        with self.assertRaises(ValueError):
+            approval.decision(
+                self.metadata, SUM, previous | {"observation": report}, candidate=True
+            )
+        for target, change in (
+            (scan, {"database": SHA}),
+            (scan, {"python": [{"id": "GHSA-NEW"}]}),
+            (
+                self.metadata["release"],
+                {"dependency_sha256": {"finance/Cargo.lock": WHEEL}},
+            ),
+            (self.metadata["release"]["nautilus"], {"sha256": SUM}),
+            (self.metadata["files"]["notices/NOTICE"], {"sha256": WHEEL}),
+            (self.metadata["wheelhouse"][0], {"license": "Apache-2.0"}),
+        ):
+            with self.subTest(change=change), patch.dict(target, change):
+                self.assertNotEqual(
+                    approval.dependency_evidence(self.metadata),
+                    current["dependency_sha256"],
+                )
+                with self.assertRaises(ValueError):
+                    approval.decision(
+                        self.metadata,
+                        SUM,
+                        current | {"observation": report},
+                        candidate=True,
+                    )
 
     def test_retired_48h_replay_is_ineligible_even_with_four_real_hours(self):
         report = self.replay_summary()
@@ -319,6 +433,10 @@ class Approval(unittest.TestCase):
 
     def test_candidate_draft_and_publication_bind_recomputed_evidence(self):
         folder = Path(self.enterContext(TemporaryDirectory()))
+        security = self.metadata["review"]["security"]
+        security["registry"]["nautilus"]["yanked"] = [{"name": "example", "version": "1.0"}]
+        security["warnings"]["yanked"] = 1
+        original = copy.deepcopy(self.metadata["review"])
         self.metadata["release"]["build_source"]["github_run_attempt"] = "1"
         timeline = observations.Observation()
         timeline.setUp()
@@ -348,11 +466,16 @@ class Approval(unittest.TestCase):
         draft = output.read_text()
         self.assertIn("4 小时真实压测", draft)
         self.assertIn("60 倍速回放 10 天的合成报价", draft)
+        self.assertIn("撤回版本 1 个", draft)
+        self.assertNotIn("填完空字段", draft)
+        self.assertEqual(self.metadata["review"], original)
         record = json.loads(draft.split(publish.PREFIX)[1].split("~~~")[0])
         for key in ("samples_sha256", "seconds", "stress"):
             self.assertEqual(record[key], report[key])
         for key in ("license_review", "security_review", "advisories"):
-            record[key] = self.decision[key]
+            self.assertNotIn(key, record)
+        self.assertEqual(record["review_sha256"], identity.fingerprint(original))
+        self.assertEqual(record["dependency_sha256"], approval.dependency_evidence(self.metadata))
 
         def extract(number, sha, directory):
             self.assertEqual((number, sha), ("314", SHA))
@@ -365,6 +488,15 @@ class Approval(unittest.TestCase):
             patch.object(publish, "extract_observation", side_effect=extract),
         ):
             publish.inspect(folder, record, job)
+            for change in (
+                {"review_sha256": WHEEL},
+                {"dependency_sha256": SUM},
+                {"license_review": "unbound"},
+                {"advisories": {}},
+                {"attempt": 2},
+            ):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    publish.inspect(folder, record | change, job)
             for change in (
                 {"samples_sha256": WHEEL},
                 {"seconds": 14401},
