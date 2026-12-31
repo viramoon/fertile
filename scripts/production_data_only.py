@@ -1,12 +1,15 @@
 """Owner-only market preparation. The existing writer remains the sole collector."""
 
+from collections import defaultdict
 from importlib import import_module
+import os
 from pathlib import Path
 import time
 
-from host_config import check, decode, fields, private_dir, read, write
+from host_config import Config, check, decode, fields, private_dir, read, write
+from production_listings import published
 from production_market import definitions, visible_definitions
-from production_policy import encode
+from production_policy import current, encode
 from runtime_root import isolated_lab, market_data, read_settings
 
 
@@ -52,14 +55,47 @@ def lab_root(root):
     return lab
 
 
+def _active_definitions(private, settings, policy, reserve):
+    """Only the host may select a roster. The collector path must agree with that choice."""
+    manual = private / "definitions.csv"
+    target = settings.get("definitions", str(manual))
+    cfg = None
+    if os.path.lexists(private.parent / "production.json"):
+        root = private.parents[1]
+        cfg = current(Config(root))
+        check(
+            cfg["data_only_enabled"]
+            and (not reserve or cfg["data_only_new_history"])
+            and cfg["databento_license"] == policy.license_id
+            # Finance writes the entire snapshot license into the development manifest.
+            and (not policy.hosted_colab or cfg["eq_hosted_colab"])
+            and all(
+                cfg["eq_" + alias] and start >= cfg["eq_start"]
+                for alias, start in settings["history_start"].items()
+                if alias in ("summary", "daily")
+            ),
+            "market_grant",
+        )
+        if cfg["eq_official"]:
+            path, text, _ = published(root, cfg)
+            check(target == str(path), "market_range")
+            return definitions(text, verified=True)
+
+    # Legacy settings may omit the path. Never open a path supplied by equities.json.
+    check(target == str(manual), "market_range")
+    rows = definitions(read(manual).decode())
+    if cfg is not None:
+        check(rows == definitions(cfg["eq_definitions"]), "market_range")
+    return rows
+
+
 def preparer(private, work, sources, publisher, cutoff, policy, reserve):
     source = import_module("fertile_finance.data_layer.source_plan")
     Catalog = import_module("fertile_finance.data_layer.market_requirements").Catalog
     Blocked = import_module("fertile_finance.data_layer.task_demands").Blocked
     MarketPreparer = import_module("fertile_finance.runtime.research.market_inputs").MarketPreparer
 
-    settings = decode(read(private / "equities.json"))
-    scope = definitions(read(private / "definitions.csv").decode())
+    settings = decode(read(private / "equities.json", 1024 * 1024))
     starts = settings["history_start"]
     check(settings["unmetered_only"] is True and type(reserve) is bool)
     access = [
@@ -68,6 +104,10 @@ def preparer(private, work, sources, publisher, cutoff, policy, reserve):
         if alias in settings["series"] and alias in starts
     ]
     check(access, "market_grant")
+    # Preserve all listing dates and revisions until the request's as-of time is known.
+    scope = defaultdict(list)
+    for row in _active_definitions(private, settings, policy, reserve):
+        scope[row[0]].append(row)
 
     class ScopedCatalog(Catalog):
         def resolve(self, part, rule, *, as_of_ns, now_ns, data_only=False):
@@ -76,7 +116,7 @@ def preparer(private, work, sources, publisher, cutoff, policy, reserve):
             day = str(part.day)
             allowed = {
                 r[6]
-                for r in visible_definitions(scope, as_of_ns)
+                for r in visible_definitions(scope.get(part.asset.symbol, ()), as_of_ns)
                 if r[:3] == [part.asset.symbol, part.asset.venue, part.asset.kind]
                 and r[3] <= day
                 and (not r[4] or day <= r[4])

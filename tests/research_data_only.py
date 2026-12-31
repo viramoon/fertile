@@ -4,6 +4,7 @@ from configparser import ConfigParser
 from contextlib import nullcontext
 from dataclasses import replace
 from decimal import Decimal
+from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
@@ -18,13 +19,15 @@ from unittest.mock import patch
 BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE / "scripts"))
 import production_data_only as owner
+import production_market as market
 import production_policy as policy
-from host_config import write
+from host_config import Config, Refused, decode, read, write
 from production_jobs import research_snapshot
 from production_market import publish_minutes
 
 import test_research_market_inputs as stock
 from fertile_finance.data_layer import research_drive_snapshot as snap
+from fertile_finance.data_layer.task_demands import Blocked
 from fertile_finance.runtime.strategy_lab import dispatch
 from fertile_finance.runtime.unified import Evaluation, Workspace, Source
 from fertile_finance.runtime.unified.feedback import record
@@ -130,6 +133,178 @@ class Owner(unittest.TestCase):
     def deliver(self):
         with patch.object(stock.stock, "CLOSE", time_ns() - 3 * stock.storage.DAY):
             self.inputs.ingest("summary")
+
+    def configure_roster(self, text, *, official=True, live=False):
+        self.private.parent.chmod(0o700)
+        host = Config(self.root)
+        cfg = dict(
+            policy.DEFAULT, key="a" * 64, password="offline-only" * 2,
+            primary="offline-primary", backup="offline-backup", research_snapshot=True,
+            research_dev="offline-development", research_holdout="offline-holdout",
+            data_only_enabled=True, data_only_new_history=True,
+            data_only_in=self.spec["data_only"]["inbox"], data_only_out=self.spec["data_only"]["outbox"],
+            databento=True, databento_license=self.policy.license_id, eq_archive=True,
+            eq_summary=True, eq_daily=True, eq_unmetered=True, eq_cross_device=True,
+            eq_start="2025-01-01", eq_mini=live, eq_live=live,
+            eq_official=official, eq_definitions="" if official else text,
+        )
+        write(host.production, policy.validate(cfg))
+        if official:
+            grant = policy.encode(dict(
+                schema="listing-grant.v1", license=self.policy.license_id, official_pair=True,
+                definitions=True, extend_scope=True, evidence="offline", expires_ns=time_ns() + stock.storage.DAY,
+            ))
+            write(host.directory / "universe-policy.json", grant)
+            directory = self.root / "data/universe"
+            generation = sha256(b"manifest:" + text.encode()).hexdigest()
+            roster = directory / "listings" / generation / "definitions.csv"
+            roster.parent.mkdir(mode=0o700, parents=True)
+            directory.chmod(0o700)
+            write(roster, text.encode())
+            write(directory / "head.json", policy.encode(dict(
+                generation=generation, binding=sha256(grant).hexdigest(),
+                license=self.policy.license_id, sha256=sha256(text.encode()).hexdigest(),
+            )))
+        market.materialize(cfg, self.private, host.databento, policy.save)
+
+    def catalog(self):
+        return owner.preparer(
+            self.private, self.work, self.inputs.sources, self.inputs.publisher,
+            self.cutoff, self.policy, True,
+        ).catalog
+
+    def test_official_only_large_roster_limits_revision_scan_to_one_symbol(self):
+        manual = self.private / "definitions.csv"
+        text = read(manual).decode()
+        manual.unlink()
+        text += "".join(
+            f"TEST{i},XNYS,etf,2025-01-01,,{stock.stock.SESSION.opens},d1\n" for i in range(7000)
+        )
+        self.configure_roster(text, live=True)
+        self.assertGreater((self.private / "equities.json").stat().st_size, 65536)
+        self.assertFalse(manual.exists())
+        ticket = self.desk.ensure("official", **stock.line())["ticket"]
+        with patch.object(owner, "visible_definitions", wraps=market.visible_definitions) as visible:
+            self.assertEqual(self.tick()["pending"], 1)
+        self.assertEqual([len(call.args[0]) for call in visible.call_args_list], [1])
+        self.assertEqual(len(self.inputs.interests()), 1)
+        self.deliver()
+        self.assertEqual(self.tick()["ready"], 1)
+        self.assertEqual(self.desk.resume(ticket)["rows"], 210)
+
+    def test_official_switch_never_falls_back_to_previous_or_manual_roster(self):
+        manual = self.private / "definitions.csv"
+        self.configure_roster(read(manual).decode())
+        self.catalog()
+        settings = self.private / "equities.json"
+        previous = read(settings)
+        self.configure_roster(f"SECOND,XNAS,stock,2025-01-01,,{stock.stock.SESSION.opens},d1\n")
+        active = read(settings)
+        write(settings, previous)
+        with self.assertRaises(Refused):
+            self.catalog()
+        write(settings, active)
+        self.assertIn(b"EXAMPLE", read(manual))
+        ticket = self.desk.ensure("removed", **stock.line())["ticket"]
+        self.assertEqual(self.tick()["blocked"], 1)
+        self.assertEqual(self.desk.resume(ticket)["code"], "unlisted")
+        self.assertFalse(self.inputs.interests())
+
+    def test_stale_collector_cannot_restore_a_narrowed_host_grant(self):
+        self.configure_roster(read(self.private / "definitions.csv").decode())
+        path = self.private.parent / "production.json"
+        initial = decode(read(path))
+        for update in (
+            dict(data_only_enabled=False, data_only_new_history=False),
+            dict(data_only_new_history=False),
+            dict(eq_start="2025-07-07"),
+            dict(eq_summary=False),
+        ):
+            with self.subTest(update=update):
+                write(path, policy.validate(dict(initial, **update)))
+                with self.assertRaisesRegex(Refused, "market_grant"):
+                    self.catalog()
+
+    def test_snapshot_cannot_publish_revoked_hosted_rights(self):
+        self.configure_roster(read(self.private / "definitions.csv").decode())
+        path = self.private.parent / "production.json"
+        cross_device_only = read(path)
+        write(path, policy.validate(dict(decode(cross_device_only), eq_hosted_colab=True)))
+        self.catalog()  # A narrower snapshot remains valid without hosted rights.
+        self.policy = replace(self.policy, hosted_colab=True)
+        self.catalog()
+        write(path, cross_device_only)
+        with self.assertRaisesRegex(Refused, "market_grant"):
+            self.catalog()
+
+    def test_official_requires_current_grant_generation_and_contents(self):
+        manual = self.private / "definitions.csv"
+        self.configure_roster(read(manual).decode())
+        settings = self.private / "equities.json"
+        active = decode(read(settings))
+        for target in (str(manual), str(self.root / "other.csv"), None):
+            with self.subTest(target=target):
+                stale = dict(active, definitions=target)
+                if target is None:
+                    stale.pop("definitions")
+                write(settings, policy.encode(stale))
+                with self.assertRaises(Refused):
+                    self.catalog()
+        write(settings, policy.encode(active))
+        roster = Path(active["definitions"])
+        write(roster, read(manual).replace(b"EXAMPLE", b"OTHER"))
+        with self.assertRaises(Refused):
+            self.catalog()
+        write(roster, read(manual))
+        grant = self.private.parent / "universe-policy.json"
+        head = self.root / "data/universe/head.json"
+        expired = policy.encode(dict(decode(read(grant)), expires_ns=1))
+        write(grant, expired)
+        write(head, policy.encode(dict(decode(read(head)), binding=sha256(expired).hexdigest())))
+        with self.assertRaises(Refused):
+            self.catalog()
+        self.assertFalse(self.inputs.interests())
+
+    def test_revision_precedes_venue_kind_day_and_version_checks(self):
+        initial = read(self.private / "definitions.csv").decode()
+        t = self.cutoff
+        self.configure_roster(initial + (
+            f"EXAMPLE,XNAS,etf,2025-01-01,,{t + 1},d1\n"
+            f"EXAMPLE,XNYS,stock,2025-01-01,,{t + 2},d1\n"
+            f"EXAMPLE,XNYS,etf,2025-01-01,2025-07-02,{t + 3},d1\n"
+            f"EXAMPLE,XNYS,etf,2025-07-03,,{t + 4},d2\n"
+            f"EXAMPLE,XNYS,etf,2025-07-03,,{t + 5},d1\n"
+            f"EXAMPLE,XNAS,etf,2025-01-01,2025-07-02,{t + 6},d3\n"
+        ))
+        catalog = self.catalog()
+        part, = stock.requirements([stock.line()])
+
+        def resolve(when):
+            return catalog.resolve(part, stock.Rule(), as_of_ns=when, now_ns=time_ns(), data_only=True)
+
+        self.assertEqual(resolve(t).definition, "d1")
+        for when in (t + 1, t + 2, t + 3):
+            with self.subTest(when=when), self.assertRaisesRegex(Blocked, "unlisted"):
+                resolve(when)
+        with self.assertRaisesRegex(Blocked, "permission"):
+            resolve(t + 4)
+        self.assertEqual(resolve(t + 6).definition, "d1")
+        self.assertEqual(resolve(t).definition, "d1")
+
+    def test_explicit_manual_roster_rejects_other_files(self):
+        manual = self.private / "definitions.csv"
+        self.configure_roster(read(manual).decode(), official=False)
+        self.catalog()
+        settings = self.private / "equities.json"
+        other = self.root / "other.csv"
+        write(other, read(manual))
+        write(manual, read(other).replace(b"EXAMPLE", b"OTHER"))
+        with self.assertRaises(Refused):
+            self.catalog()
+        write(manual, read(other))
+        write(settings, policy.encode(dict(decode(read(settings)), definitions=str(other))))
+        with self.assertRaises(Refused):
+            self.catalog()
 
     def test_request_collect_resume_and_feedback_without_compute(self):
         ticket = self.desk.ensure("idea", **stock.line())["ticket"]
