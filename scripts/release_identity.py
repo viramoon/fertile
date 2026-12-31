@@ -240,6 +240,7 @@ def verify_research_tools(root, *, checkout=None):
         ("strategy_library.py", b"core.atomic_file", "core/atomic_file.py"),
         ("unified/workspace.py", b"from .panel import", "runtime/unified/panel.py"),
         ("unified/workspace.py", b"from .data_requests import", "runtime/unified/data_requests.py"),
+        ("unified/feedback.py", b"market_reasons", "runtime/research/market_reasons.py"),
     ):
         if uses(entry, marker):
             inventory += (dependency,)
