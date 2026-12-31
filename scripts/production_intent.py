@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import sys
 import time
 from typing import TypedDict
@@ -152,16 +153,33 @@ class Intent:
         self.ledger = private_dir(config.root / "data/market-radar")
         self.path = self.ledger / "intent-v1.sqlite"
         self.lock = self.ledger / "intent.lock"
-        if not self.path.exists():
-            self.path.touch(mode=0o600)
+        self._opened = False
+        self._load()
+
+    def _load(self, *, create=False):
+        # Older readers treat the file itself as a migration marker. A
+        # status request must not create it. Look again on each read since
+        # the sync worker and the holder run in different processes.
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            check(not self._opened, "intent_digest")
+            if not create:
+                return False
+            try:
+                self.path.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                pass
+            info = self.path.lstat()
         check(
-            not self.path.is_symlink()
-            and self.path.is_file()
-            and self.path.stat().st_uid == os.getuid()
-            and self.path.stat().st_nlink == 1
-            and self.path.stat().st_mode & 0o077 == 0,
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == os.getuid()
+            and info.st_nlink == 1
+            and info.st_mode & 0o077 == 0,
             "unsafe",
         )
+        if self._opened:
+            return True
         with closing(self.connect()) as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS generations(id TEXT PRIMARY KEY,body BLOB,created INTEGER);
@@ -171,9 +189,13 @@ class Intent:
                 INSERT OR IGNORE INTO state VALUES(1,NULL,NULL,NULL,NULL,'shadow','intent_pending',0,0,NULL);
                 CREATE TABLE IF NOT EXISTS changes(sequence INTEGER PRIMARY KEY,version TEXT,kind TEXT,at INTEGER);
             """)
+        self._opened = True
+        return True
 
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=1, isolation_level="IMMEDIATE")
+        db = sqlite3.connect(
+            self.path.as_uri() + "?mode=rw", uri=True, timeout=1, isolation_level="IMMEDIATE"
+        )
         db.row_factory = sqlite3.Row
         return db
 
@@ -228,6 +250,7 @@ class Intent:
 
     def synchronize(self):
         with exclusive(self.lock, create=True):
+            self._load(create=True)
             # Never hold a DB transaction over the network. The holder can
             # stop, roll back or approve even while a remote read is blocked.
             with closing(self.connect()) as db:
@@ -301,6 +324,7 @@ class Intent:
 
     def command(self, operation, version):
         check(operation in ("preview", "activate", "rollback", "disable"), "intent_action")
+        check(self._load(create=operation == "preview"), "intent_changed")
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             old = self.state(db)
@@ -342,6 +366,17 @@ class Intent:
             )
 
     def status(self):
+        if not self._load():
+            return dict(
+                mode="shadow",
+                reason="intent_pending",
+                active=None,
+                preview=None,
+                checked=0,
+                applied=0,
+                can_rollback=False,
+                roots={},
+            )
         with closing(self.connect()) as db:
             db.execute("BEGIN")
             state = self.state(db)
@@ -363,6 +398,8 @@ class Intent:
         return result
 
     def effective(self):
+        if not self._load():
+            return None
         with closing(self.connect()) as db:
             state = self.state(db)
             current = self.fetch(db, state["active"])
