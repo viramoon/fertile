@@ -13,6 +13,15 @@ Web 的 `GET /api/v1/research/library` 由生成的前端客户端读取，沿�
 
 接口示例、生成快照及客户端测试输入适用 [四仓数据发布政策](../docs/data-policy.md)。行情 fixture 可复现并登记合成来源，CI 报告只发布获准公开的摘要。
 
+## 1.1.1 的采集状态与研究反馈
+
+相对 1.1.0，Finance 的 HTTP 快照与六份读流文件保持不变。Web 沿用原有路径和必填字段，增加以下响应值。升级时将 Web 与前端按[版本记录](../RELEASES.md)配套切换，避免旧客户端拒绝新增的枚举值。
+
+- 持有者在「接口设置 → 生产机」查看「名录标的」时，`ProductionDetail.symbols_known` 为 `false` 表示数量未知。旧主机省略该字段且数量为零时也显示「未知」。只有数量已核实才显示零。组件与产品枚举均支持 `databento`，实际采集范围仍以[主机许可和回执](../ops/market-sources.md)为准。
+- 策略实验室的交付反馈在 `LabMarketTransfer.coverage_unit` 为 `partition` 时按请求分区核对 `verified` 与 `required`。同一天可以有多个分区。频率新增 `event` 和 `mixed`。逐源核对计数和等待原因，不能据分区数推算已覆盖的交易日数。
+
+数据库迁移终点仍为 `20261228000000`。回退时按[整套升级与回滚流程](../deploy/installation.md#升级故障恢复和回滚)保留升级后的数据与回执，恢复配套的服务和静态资源。
+
 ## 1.0.5 的接口兼容与换绑
 
 [#256](https://github.com/viramoon/fertile/issues/256) 按 Finance → Web → 前端的顺序生成和验证。三项完整提交号见[版本记录](../RELEASES.md)。相对 1.0.4，Finance 和 Web 新增因子相关性读取，Web 另增策略实验室的账户策略与研究曲线读取。受管主机上的回测与复盘需要管理身份。期权权利金缺少计价证据时可能为空或缺省，不能按零值显示。定月期货按已核实的最后交易时刻结束分钟覆盖。
