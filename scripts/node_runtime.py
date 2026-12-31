@@ -30,7 +30,8 @@ DATA = set(
     "historical_records historical_factors history_archive history_partitions history_storage "
     "ingest_minutes ingest_universe "
     # History.study verifies the signed index and uses the shared SQLite schemas.
-    "ingest_archive ingest_continuity ingest_index ingest_snapshots "
+    # ingest_snapshots imports backfill.dispatch even when only its schema is read.
+    "ingest_archive ingest_continuity ingest_index ingest_snapshots backfill "
     "macro_dataset watermark_io "
     "macro_archive macro_partitions macro_seed portfolio_inputs research_catalog "
     "research_drive_snapshot research_snapshot "

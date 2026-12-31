@@ -63,6 +63,20 @@ class Runtime(unittest.TestCase):
 
 
 class Events(Runtime):
+    def test_gateway_errors_keep_later_records_without_confirming_execution(self):
+        errors = ("gateway_backlog", "invalid_gateway_message")
+        self.add(
+            dict(RECORD, phase="indicator", code="warmup"),
+            *(dict(RECORD, phase="execution", code=code) for code in errors),
+            RECORD,
+        )
+        summary = logs.report(self.conf, 1, TRIAL, NOW)
+        self.assertEqual((summary["invalid_segments"], summary["records"]), (0, 4))
+        for code in errors:
+            self.assertEqual(summary["counts"]["execution:" + code], 1)
+        self.assertEqual(summary["events"][-1], RECORD)
+        self.assertFalse(events.finance_evidence(self.conf, NOW, decision_start=AT)["complete"])
+
     def test_mixed_minute_records_require_publication_and_keep_later_evidence(self):
         wait = dict(RECORD, phase="feed", code="paper_reference_wait")
         published = dict(RECORD, phase="feed", code="published")

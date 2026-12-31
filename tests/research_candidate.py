@@ -82,6 +82,7 @@ lib = Path(sys.argv[1])
 sys.path.insert(0, str(lib))
 for name in (
     "domain.research_coverage", "domain.option_replay",
+    "data_layer.ingest_continuity",
     "data_layer.research_validity", "data_layer.research_drive_snapshot",
     "runtime.strategy_backtest", "runtime.portfolio_backtest",
     "runtime.research.agent_sdk", "runtime.research.worker",

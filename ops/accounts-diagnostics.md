@@ -106,6 +106,7 @@ Paper 的指标、决策与执行证据须来自同一追踪号，可以跨小�
 | `target=flat` | 查看 `gates` 及各子策略 `reason`，核对提前收盘、跳空、振幅、回撤锁定或退出投票。另查账户余仓。 |
 | `order=position_value_limit`、`session_buy_count` 或 `session_buy_budget` | 该次买入被挡，核对限价估值、纽约交易日内已预留次数和金额。保留当日账本，继续检查后续减仓。 |
 | `order=pending`、`attempt=order_unconfirmed` 或 `attempt=execution_unavailable` | 暂停发送。在原账户和账本完成只读核对，先排除未知成交。不要通过修改版本、清空数据根或重启来重发。 |
+| `gateway_backlog`、`invalid_gateway_message` | 前者表示网关消息积压超限，后者表示上一条消息未完成解码。两者都会中止本次会话。保留同一追踪号的后续记录，先在原账户核对未决委托与成交，不能据此判定委托成功或重发。 |
 | `probe=probe_offline` | 查看后续探测是否恢复，保留同一条信号的尝试与订单状态。探测掉线无法说明委托成败。 |
 
 ### 同步与固定版本的日志

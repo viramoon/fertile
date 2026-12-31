@@ -158,10 +158,14 @@ class ResearchInstall(unittest.TestCase):
     def test_stage_includes_archive_converter_without_download_or_retired_reader(self):
         modules = (
             "macro_dataset", "macro_archive", "watermark_io", "research_drive_snapshot",
+            "ingest_continuity", "ingest_snapshots", "backfill",
             "download_yahoo_daily", "yahoo_daily", "official_sources", "fred_collector",
             "historical_pull", "paid_history", "databento_history",
         )
-        expected = {"macro_dataset", "macro_archive", "watermark_io", "research_drive_snapshot"}
+        expected = {
+            "macro_dataset", "macro_archive", "watermark_io", "research_drive_snapshot",
+            "ingest_continuity", "ingest_snapshots", "backfill",
+        }
         layer = Path("finance/python/fertile_finance/data_layer")
         checkout = self.root / "source"
         stage = self.root / "stage"
@@ -238,6 +242,7 @@ class ResearchInstall(unittest.TestCase):
             "release/bin/finance-api",
             "platform/postgres/bin/postgres",
             "release/fertile/scripts/production_service.py",
+            "release/fertile/scripts/production_backfill.py",
             "release/fertile/scripts/research_managed.py",
             "release/fertile/scripts/research_index.py",
             "release/fertile/scripts/ibgateway.py",
