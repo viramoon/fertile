@@ -111,6 +111,56 @@ class Events(Runtime):
                 summary = logs.report(self.conf, 1, TRIAL, NOW)
                 self.assertEqual(summary["counts"][phase + ":" + code], 1)
 
+    def test_finance_tail_keeps_aligned_account_and_skips_partial_record(self):
+        # Fixed-size JSON lines put the only account event exactly on the boundary.
+        def line(row):
+            return events.encoded(row).rstrip(b"\n").ljust(255) + b"\n"
+
+        filler = line(RECORD)
+        account = line(dict(RECORD, phase="account", code="checked"))
+        tail = account + filler * 2047
+        self.assertEqual(len(tail), 512 * 1024)
+        for data, expected in (
+            (tail, True),
+            (filler + tail, True),
+            (filler + tail + events.encoded(RECORD), False),
+        ):
+            self.put(self.path, data)
+            result = events.finance_evidence(self.conf, NOW, account_start=AT)
+            self.assertEqual(result["account_recorded"], expected)
+            self.assertEqual(result["complete"], expected)
+
+        # A complete invalid row at the boundary cannot be quietly dropped.
+        bad = line(dict(RECORD, code="unknown-code"))
+        self.put(self.path, filler + bad + account + filler * 2046)
+        with self.assertRaisesRegex(events.EvidenceError, "invalid_record"):
+            events.finance_evidence(self.conf, NOW, account_start=AT)
+
+    def test_gateway_failures_preserve_later_records_without_confirming_execution(self):
+        self.add(
+            dict(RECORD, phase="execution", code="gateway_backlog"),
+            dict(RECORD, phase="execution", code="invalid_gateway_message"),
+            dict(RECORD, phase="indicator", code="warmup"),
+            RECORD,
+        )
+        summary = logs.report(self.conf, 1, TRIAL, NOW)
+        self.assertEqual((summary["invalid_segments"], summary["records"]), (0, 4))
+        self.assertEqual(summary["counts"]["execution:gateway_backlog"], 1)
+        self.assertEqual(summary["counts"]["execution:invalid_gateway_message"], 1)
+        self.assertEqual(summary["events"][-1], RECORD)
+        evidence = events.finance_evidence(self.conf, NOW, decision_start=AT)
+        self.assertFalse(evidence["paper_recorded"])
+
+    def test_paper_evidence_crosses_hours_only_with_matching_trace(self):
+        self.add(dict(RECORD, phase="indicator", code="warmup"), RECORD)
+        path = self.directory / "finance-500001.jsonl"
+        for trace, expected in (("0" * 32, False), (TRIAL, True)):
+            row = dict(RECORD, at_ms=AT + HOUR, phase="execution", code="checked", trace=trace)
+            self.put(path, events.encoded(row))
+            result = events.finance_evidence(self.conf, NOW, decision_start=AT)
+            self.assertEqual(result["paper_recorded"], expected)
+            self.assertEqual(result["complete"], expected)
+
     def test_check_verifies_local_archive_and_lock_without_taking_it(self):
         directory = events.secure_dir(self.directory / "archive", create=True)
         directory.chmod(0o755)
