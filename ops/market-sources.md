@@ -29,6 +29,10 @@
 
 凭据缺失时到连接页录入，未授权时核对产品和用途，超出范围时复查名录日期和起点。离线时看对应进程和版本。尚未发布时等供应商或本地快照到达。区间缺失时核对对应产品的账本。参考合约按日核对，某一天确认无成交不能覆盖其他日期的缺口。实时服务状态尚未回报时显示暂时无法核对。已有收数记录只证明实际见过行，无法单独证明实时新鲜度或全区间完整。自选、图表焦点和 Web 连接不参与生产名录配置。
 
+「按标的核对行情」按所选日期和代码查本机账本，包含首尾两天，起止日最多相差 366 天。受管参考合约的合约编号和收数状态取自同一批记录。股票和 ETF 还会逐条比对当前名录的市场、资产类型和定义版本。若名录重叠、回执身份冲突或身份字段残缺，页面显示暂时无法核对。仅有计数的旧表在该区间能唯一确定名录身份时仍可核对。
+
+查询 EQUS 研究快照时，主机只核对上述记录中的分区标记和本地发布凭据。分区须匹配数据源、代码、市场和交易日。只有开发区发布时间、现行许可、固定时间边界与目标目录均核对通过，才显示已有开发区发布记录。查询不会打开开发区或留出区。
+
 旧版总仓 `0908523` 锁定换源前的 Finance `45b776a`。该版本可保存设置，不能启动 EQUS 或新版 IBKR 清单。未迁移的旧配置沿用原版口径。先核对实际发布版本与授权，再启用三源采集。持有者 HTTPS 管理入口由 [Fertile #175](https://github.com/viramoon/fertile/issues/175) 接入。报价检查见 [Finance #300](https://github.com/viramoon/finance/issues/300)。
 
 ## 离线验证
@@ -37,6 +41,7 @@
 
 运行 `python -I -B tests/market_sources_test.py` 核对零到三个行情源的八种组合及缺口。使用含三源支持的 Finance 环境运行 `PYTHONPATH=finance/python python -B tests/market_candidate.py`。该测试使用合成的 210 根分钟线和两个本地副本，验证开发与留出目录隔离和重复发布，不访问券商、Drive 或任何收费市场接口。
 
+运行 `python -I -B tests/market_sources_test.py Sources.test_symbol_lookup_bounds_work_and_includes_both_date_limits` 可复核单标的查询的读取量。测试在同一张含 40 天、501 个代码的合成账本上，按每千条 SQLite 虚拟机指令计数，对比日期区间扫描和使用现有联合主键按日定位的查询，并核对首日缺口与末日记录。
 
 核对采集启动时，在总仓运行 `python -B tests/market_sources_test.py`、`python -B tests/production_test.py`、`python -B tests/macro_schedule_test.py` 和 `python -B tests/supervision_plan.py`。先用正式 gitlink 跑 `PYTHONPATH=finance/python python -B tests/market_candidate.py`。再将 `PYTHONPATH` 指向单独检出的候选 Finance 的 `python` 目录，运行同一命令及 `python -B tests/history_candidate.py`。后者通过监管器启动真实期权子进程，使用合成主机观测和本地 Terminal 替身，验证未启用研究时高负载零请求、恢复后同进程续拉。
 

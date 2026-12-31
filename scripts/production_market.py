@@ -285,38 +285,79 @@ def schedule(owner, cfg, private):
         return "attention"
 
 
-def evidence(ledger, cfg, kind, symbol, start, end, *, contract_id=None):
+def _days(start, end):
+    """Bind each calendar date so SQLite can use the entire (feed, day, symbol) key."""
+    first, last = day(start).toordinal(), day(end).toordinal()
+    check(0 <= last - first <= 366, "market_range")
+    return tuple(date.fromordinal(n).isoformat() for n in range(first, last + 1))
+
+
+def _equity_rows(db, feed, symbol, days, listing, allow_counts):
+    columns = {r[1].lower() for r in db.execute("PRAGMA table_info(received)")}
+    identity = {"venue", "asset", "definition"}
+    extra = ",venue,asset,definition" if identity <= columns else ""
+    rows = db.execute(
+        f"""SELECT day,actual,expected,archive{extra} FROM received
+            WHERE feed=? AND symbol=? AND day IN ({",".join("?" for _ in days)})
+            ORDER BY day DESC""",
+        (feed, symbol, *days),
+    ).fetchall()
+    if rows:
+        check(listing is not None)
+        if extra:
+            check(all(row[4:] == listing for row in rows))
+        else:
+            # A partially populated identity must never take the count-only fallback.
+            check(allow_counts and not columns & identity)
+    return rows
+
+
+def evidence(
+    ledger,
+    cfg,
+    kind,
+    symbol,
+    start,
+    end,
+    *,
+    contract_id=None,
+    listing=None,
+    allow_counts=False,
+    snapshot=None,
+):
     """A day containing rows is evidence of receipt, never proof of full range coverage."""
     from production_status import _connect_readonly
     from production_references import settlement, sparse_fields
 
+    days = _days(start, end)
     if kind in PRODUCTS:
         path = ledger / "databento-v1.sqlite"
-        query = "SELECT day,actual,expected,archive FROM received WHERE feed=? AND symbol=? AND day BETWEEN ? AND ? ORDER BY day DESC"
-        args = (feed_id(cfg, kind), symbol, start, end)
     elif kind == "chain":
         path = ledger / "option-days-v1.sqlite"
-        query = "SELECT day,chain_count,chain_ns,NULL FROM snapshots WHERE root=? AND day BETWEEN ? AND ? ORDER BY day DESC"
-        args = (symbol, start, end)
     else:
         path = ledger / "minutes-v1.sqlite"
-        query = None
-        args = (symbol, start, end)
     if not path.exists():
         return "no_ledger", None
     try:
         with closing(_connect_readonly(path)) as db:
-            if query is None:
-                query = f"""SELECT day,actual,expected,cause,{sparse_fields(db)} FROM jobs
-                    WHERE source='ibkr' AND symbol=? AND day BETWEEN ? AND ? ORDER BY day DESC"""
-            if contract_id is not None:
-                if db.execute(
-                    """SELECT 1 FROM jobs WHERE source='ibkr' AND symbol=? AND day BETWEEN ? AND ?
-                       AND (con_id IS NULL OR con_id<>?) LIMIT 1""",
-                    (*args, contract_id),
-                ).fetchone():
-                    return "unknown", None
-            rows = db.execute(query, args).fetchall()
+            db.execute("BEGIN")
+            if kind in PRODUCTS:
+                rows = _equity_rows(db, feed_id(cfg, kind), symbol, days, listing, allow_counts)
+            else:
+                params = ",".join("?" for _ in days)
+                if kind == "chain":
+                    query = f"""SELECT day,chain_count,chain_ns,NULL FROM snapshots
+                        WHERE root=? AND day IN ({params}) ORDER BY day DESC"""
+                else:
+                    # A second read could observe receipts from a different contract.
+                    contract = "con_id" if contract_id is not None else "NULL"
+                    query = f"""SELECT day,actual,expected,cause,{contract},{sparse_fields(db)}
+                        FROM jobs WHERE source='ibkr' AND symbol=? AND day IN ({params})
+                        ORDER BY day DESC"""
+                rows = db.execute(query, (symbol, *days)).fetchall()
+                if kind == "reference" and contract_id is not None:
+                    check(type(contract_id) is int and 0 < contract_id < 2**31)
+                    check(all(type(r[4]) is int and r[4] == contract_id for r in rows))
     except (OSError, sqlite3.Error, ValueError):
         return "unknown", None
     latest = next((row[0] for row in rows if row[1]), None)
@@ -328,7 +369,7 @@ def evidence(ledger, cfg, kind, symbol, start, end, *, contract_id=None):
         partial = False
         remaining = []
         for row in rows:
-            status = settlement(symbol, *row[4:])
+            status = settlement(symbol, *row[5:])
             if status == "settled_sparse":
                 partial = True
             elif status != "no_trade":
@@ -348,6 +389,10 @@ def evidence(ledger, cfg, kind, symbol, start, end, *, contract_id=None):
         complete = all(r[1] == r[2] for r in rows)
     if not rows or not complete or not latest:
         return "missing", latest
+    if snapshot is not None and kind in PRODUCTS and listing is not None:
+        return snapshot_evidence(
+            snapshot, cfg, feed_id(cfg, kind), symbol, listing[0], rows
+        ), latest
     return "observed", latest
 
 
@@ -369,11 +414,8 @@ def availability(owner, symbol, start, end, asset, use):
     cfg = current(owner.config)
     today = str(market_day())
     states = getattr(owner, "source_states", {})
-    rows = visible_definitions(
-        getattr(owner, "official_definitions", [])
-        if cfg.get("eq_official")
-        else definitions(cfg["eq_definitions"])
-    )
+    listing = None
+    allow_counts = False
     items = []
 
     def assess(key, kind, label, source, credential, permitted, in_scope, usable=True):
@@ -410,11 +452,12 @@ def availability(owner, symbol, start, end, asset, use):
                 start,
                 end,
                 contract_id=reference if kind == "reference" else None,
+                listing=listing,
+                allow_counts=allow_counts,
+                snapshot=owner.config if use == "snapshot" else None,
             )
             if reason in ("no_ledger", "missing") and state != "running":
                 reason = "offline"
-            elif use == "snapshot" and reason == "observed":
-                reason = snapshot_evidence(owner, cfg, kind, symbol, start, end)
             elif use == "live" and reason == "observed":
                 reason = "observed_only"
         items.append(
@@ -429,6 +472,25 @@ def availability(owner, symbol, start, end, asset, use):
         )
 
     if asset == "equity":
+        roster = (
+            getattr(owner, "official_definitions", [])
+            if cfg.get("eq_official")
+            else definitions(cfg["eq_definitions"])
+        )
+        matches = [r for r in roster if r[0] == symbol]
+        rows = [
+            r for r in visible_definitions(matches) if r[3] <= end and (not r[4] or r[4] >= start)
+        ]
+        covered = any(r[3] <= start and (not r[4] or r[4] >= end) for r in rows)
+        if covered and len(rows) == 1:
+            row = rows[0]
+            listing = (row[1], row[2], row[6])
+            # Count-only ledgers cannot distinguish revisions with a different identity.
+            allow_counts = all(
+                (r[1], r[2], r[6]) == listing
+                for r in matches
+                if r[3] <= end and (not r[4] or r[4] >= start)
+            )
         for alias in PRODUCTS:
             mini = alias == "mini"
             permitted = cfg["databento"] and cfg["eq_" + alias]
@@ -436,9 +498,7 @@ def availability(owner, symbol, start, end, asset, use):
                 permitted = permitted and cfg["eq_cross_device"] and cfg["research_snapshot"]
             if use == "live":
                 permitted = permitted and cfg["eq_live"]
-            in_scope = any(
-                r[0] == symbol and r[3] <= start and (not r[4] or r[4] >= end) for r in rows
-            )
+            in_scope = covered
             if use == "history":
                 in_scope = (
                     in_scope
@@ -537,25 +597,73 @@ def publication_stamp(state, marker):
     return state / ("equity-" + sha256(marker.encode()).hexdigest() + ".json")
 
 
-def snapshot_evidence(owner, cfg, kind, symbol, start, end):
-    from production_status import _connect_readonly
-    from production_policy import cache_directory
+def publication_binding(source, cutoff, dev, holdout):
+    from production_policy import encode
+
+    return sha256(encode([source, cutoff, dev, holdout])).hexdigest()
+
+
+def _current_binding(config, cfg):
+    from host_config import decode
+
+    private = config.directory / "production"
+    spec = decode(read(private / "research-snapshot.json"))
+    check(spec.get("schema") == "production-research-snapshot.v1")
+    cutoff = decode(read(private / "research-cutoff.json"))["dev_cutoff_ns"]
+    check(
+        type(cutoff) is int
+        and 0 < cutoff <= time.time_ns()
+        and spec.get("dev_cutoff_ns", cutoff) == cutoff
+    )
+    source = spec["sources"]["databento"]
+    check(
+        source["license_id"] == cfg["databento_license"]
+        and source["cross_device"] is True
+        and source["hosted_colab"] is cfg["eq_hosted_colab"]
+        and spec["dev_folder_id"] == cfg["research_dev"]
+        and spec["holdout_folder_id"] == cfg["research_holdout"]
+    )
+    # Match Finance's target_identity() locally. A lookup never opens either target.
+    if "local_dev_dir" in spec and "local_holdout_dir" in spec:
+        dev = f"local:{spec['local_dev_dir']}"
+        holdout = f"local:{spec['local_holdout_dir']}"
+    else:
+        dev = f"rclone:{spec['dev_remote']}:{spec['dev_folder_id']}"
+        holdout = f"rclone:{spec['holdout_remote']}:{spec['holdout_folder_id']}"
+    return publication_binding(source, cutoff, dev, holdout)
+
+
+def snapshot_evidence(config, cfg, feed, symbol, venue, rows):
+    from production_policy import cache_directory, encode
+    from production_status import _parse_valid_rfc3339
     from host_config import decode
 
     try:
-        state = cache_directory(owner.config, cfg) / "research-snapshot"
-        with closing(_connect_readonly(owner.ledger / "databento-v1.sqlite")) as db:
-            markers = db.execute(
-                """SELECT archive FROM received WHERE feed=? AND symbol=? AND day BETWEEN ? AND ?
-                   AND actual=expected AND archive IS NOT NULL ORDER BY day DESC""",
-                (feed_id(cfg, kind), symbol, start, end),
-            ).fetchall()
-        for (marker,) in markers:
+        state = cache_directory(config, cfg) / "research-snapshot"
+        binding = None
+        for row in rows:
+            marker = row[3]
+            if marker is None:
+                continue
+            # Partition.key includes the exact feed, venue-qualified instrument and session.
+            key = sha256(encode([feed, symbol + "." + venue, row[0]])).hexdigest()
+            check(isinstance(marker, str))
+            partition, _, digest = marker.partition(":")
+            check(partition == key and re.fullmatch("[0-9a-f]{64}", digest))
             stamp = publication_stamp(state, marker)
-            if stamp.is_file() and decode(read(stamp)).get("published_at"):
+            if not stamp.is_file():
+                continue
+            proof = decode(read(stamp))
+            if proof.get("published_at") is None:
+                continue
+            if binding is None:
+                binding = _current_binding(config, cfg)
+            if proof.get("binding") == binding and _parse_valid_rfc3339(
+                proof["published_at"], time.time()
+            ):
                 return "published"
         return "unpublished"
-    except (OSError, sqlite3.Error, ValueError):
+    except (OSError, ValueError, KeyError, TypeError):
         return "unknown"
 
 
