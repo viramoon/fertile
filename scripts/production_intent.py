@@ -17,13 +17,9 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from host_config import Config, Refused, check, decode, exclusive, private_dir, read, write
 from host_drive import Drive, folder_id
+from production_policy import INTENT_FILES as FILES
 
-
-FILES = {
-    "futures": "futures-roots.csv",
-    "indexes": "index-roots.csv",
-    "focus": "option-focus-underlyings.csv",
-}
+LEGACY_DATA_DIRS = frozenset({"macro", "fundamentals"})
 ROOT = re.compile(r"[A-Z0-9][A-Z0-9.-]{0,15}")
 LIMIT = 32768
 DIGEST = re.compile("[0-9a-f]{64}")
@@ -61,23 +57,17 @@ class Manifest(TypedDict):
     files: dict[str, ObjectVersion]
 
 
-def listing(drive) -> Manifest:
-    directory = folder_id(read(drive.path)).decode().split(" = ")[1]
-    raw = drive.run(
-        "lsjson", "setup:", "--max-depth", "1", "--hash", "--metadata", "--drive-skip-shortcuts"
-    )
-    check(len(raw) <= 1024 * 1024, "intent_size")
-    rows = json.loads(raw)
-    check(type(rows) is list, "intent_missing")
+def _validate_manifest_files(rows: list, directory: str) -> Manifest:
     result: dict[str, ObjectVersion] = {}
     for key, name in FILES.items():
-        matches = [v for v in rows if v.get("Name") == name]
+        matches = [v for v in rows if isinstance(v, dict) and v.get("Name") == name]
         check(len(matches) == 1, "intent_duplicate" if matches else "intent_missing")
         item = matches[0]
+        mime = str(item.get("MimeType", "")).split(";", 1)[0].strip()
         check(
             item.get("Path") == name
             and item.get("IsDir") is False
-            and item.get("MimeType") == "text/csv"
+            and mime == "text/csv"
             and type(item.get("Size")) is int
             and 0 < item["Size"] <= LIMIT
             and re.fullmatch(r"[a-zA-Z0-9_-]{8,200}", item.get("ID", "")),
@@ -94,6 +84,67 @@ def listing(drive) -> Manifest:
         )
     check(len(set(v["id"] for v in result.values())) == len(FILES), "intent_duplicate")
     return Manifest(folder=directory, files=result)
+
+
+def _resolve_listing(drive) -> tuple[str, str, str | None, Manifest]:
+    root_id = folder_id(read(drive.path)).decode().split(" = ")[1]
+    raw = drive.run(
+        "lsjson", "setup:", "--max-depth", "1", "--hash", "--metadata", "--drive-skip-shortcuts"
+    )
+    check(len(raw) <= 1024 * 1024, "intent_size")
+    rows = json.loads(raw)
+    check(type(rows) is list, "intent_missing")
+    config_entries = [v for v in rows if isinstance(v, dict) and v.get("Name") == "config"]
+    root_csvs = [v for v in rows if isinstance(v, dict) and v.get("Name") in FILES.values()]
+    data_dirs = [
+        v
+        for v in rows
+        if isinstance(v, dict) and v.get("IsDir") is True and v.get("Name") == "data"
+    ]
+    legacy_data_dirs = [
+        v
+        for v in rows
+        if isinstance(v, dict) and v.get("IsDir") is True and v.get("Name") in LEGACY_DATA_DIRS
+    ]
+    if config_entries:
+        check(not root_csvs and len(config_entries) == 1, "intent_duplicate")
+        cfg_dir = config_entries[0]
+        cfg_id = cfg_dir.get("ID", "")
+        check(
+            cfg_dir.get("Path") == "config"
+            and cfg_dir.get("IsDir") is True
+            and isinstance(cfg_id, str)
+            and re.fullmatch(r"[a-zA-Z0-9_-]{8,200}", cfg_id),
+            "intent_type",
+        )
+        sub_raw = drive.run(
+            "lsjson",
+            "setup:config",
+            "--max-depth",
+            "1",
+            "--hash",
+            "--metadata",
+            "--drive-skip-shortcuts",
+        )
+        check(len(sub_raw) <= 1024 * 1024, "intent_size")
+        sub_rows = json.loads(sub_raw)
+        check(type(sub_rows) is list, "intent_missing")
+        return "setup:config/", "standard", None, _validate_manifest_files(sub_rows, cfg_id)
+    if root_csvs:
+        check(not data_dirs and not legacy_data_dirs, "setup_root_ambiguous")
+        return (
+            "setup:",
+            "legacy_config",
+            "setup_root_config_only",
+            _validate_manifest_files(rows, root_id),
+        )
+    if legacy_data_dirs and not data_dirs:
+        raise Refused("setup_root_data_only")
+    raise Refused("intent_missing")
+
+
+def listing(drive) -> Manifest:
+    return _resolve_listing(drive)[3]
 
 
 def parse(raw, key, policy):
@@ -188,6 +239,8 @@ class Intent:
                    reason TEXT,checked INTEGER,applied INTEGER,binding TEXT);
                 INSERT OR IGNORE INTO state VALUES(1,NULL,NULL,NULL,NULL,'shadow','intent_pending',0,0,NULL);
                 CREATE TABLE IF NOT EXISTS changes(sequence INTEGER PRIMARY KEY,version TEXT,kind TEXT,at INTEGER);
+                CREATE TABLE IF NOT EXISTS layout(id INTEGER PRIMARY KEY CHECK(id=1),kind TEXT,notice TEXT);
+                INSERT OR IGNORE INTO layout VALUES(1,NULL,NULL);
             """)
         self._opened = True
         return True
@@ -204,6 +257,11 @@ class Intent:
         return dict(db.execute("SELECT * FROM state WHERE id=1").fetchone())
 
     @staticmethod
+    def layout(db) -> tuple[str | None, str | None]:
+        row = db.execute("SELECT kind,notice FROM layout WHERE id=1").fetchone()
+        return (row[0], row[1]) if row else (None, None)
+
+    @staticmethod
     def fetch(db, version):
         if not version:
             return None
@@ -211,19 +269,19 @@ class Intent:
         check(row and sha256(row[0]).hexdigest() == version, "intent_digest")
         return decode(row[0])
 
-    def stage(self):
+    def _stage_with_layout(self):
         value = release_policy(self.release)
         if value is None:
             raise Refused("ib_version")
         policy, policy_id = value
-        first = listing(self.drive)
+        prefix, layout_kind, notice, first = _resolve_listing(self.drive)
         rows, bad, checksums = {}, {}, {}
         for key, name in FILES.items():
             # The only permitted remote object names are constants. Re-list
             # before commit to detect a rename, duplicate or concurrent edit.
             raw = self.drive.run(
                 "cat",
-                "setup:" + name,
+                prefix + name,
                 "--count",
                 str(LIMIT + 1),
                 "--drive-skip-shortcuts",
@@ -237,16 +295,27 @@ class Intent:
             )
             rows[key], bad[key] = parse(raw, key, policy)
             checksums[key] = sha256(raw).hexdigest()
-        check(listing(self.drive) == first, "intent_changed")
-        check(len(rows["futures"]) + len(rows["indexes"]) <= 128, "intent_size")
-        return dict(
-            metadata=first,
-            roots=rows,
-            quarantine=bad,
-            sha256=checksums,
-            policy=policy_id,
-            focus=focus(policy, rows["focus"]),
+        second_prefix, second_kind, second_notice, second = _resolve_listing(self.drive)
+        check(
+            (second_prefix, second_kind, second_notice, second)
+            == (prefix, layout_kind, notice, first),
+            "intent_changed",
         )
+        check(len(rows["futures"]) + len(rows["indexes"]) <= 128, "intent_size")
+        return (
+            dict(
+                metadata=first,
+                roots=rows,
+                quarantine=bad,
+                sha256=checksums,
+                policy=policy_id,
+                focus=focus(policy, rows["focus"]),
+            ),
+            (layout_kind, notice),
+        )
+
+    def stage(self):
+        return self._stage_with_layout()[0]
 
     def synchronize(self):
         with exclusive(self.lock, create=True):
@@ -257,8 +326,8 @@ class Intent:
                 expected = self.state(db)
             for attempt in range(2):
                 try:
-                    staged = self.stage()
-                    return self.commit(staged, expected)
+                    staged, layout_info = self._stage_with_layout()
+                    return self.commit(staged, expected, layout_info=layout_info)
                 except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
                     code = str(error) if isinstance(error, Refused) else "intent_format"
                     if code == "intent_changed" and attempt == 0:
@@ -272,9 +341,20 @@ class Intent:
                             "UPDATE state SET reason=?,checked=?,approved=NULL,preview=NULL WHERE id=1",
                             (code, time.time_ns()),
                         )
+                        if code == "setup_root_data_only":
+                            db.execute(
+                                "UPDATE layout SET kind='legacy_data',notice='setup_root_data_only' WHERE id=1"
+                            )
+                        elif code == "setup_root_ambiguous":
+                            db.execute(
+                                "UPDATE layout SET kind='ambiguous',notice='setup_root_ambiguous' WHERE id=1"
+                            )
+                        elif code != "drive":
+                            db.execute("UPDATE layout SET kind=NULL,notice=NULL WHERE id=1")
                     return code
+        return "intent_changed"
 
-    def commit(self, staged, expected):
+    def commit(self, staged, expected, *, layout_info: tuple[str, str | None] = ("standard", None)):
         now = time.time_ns()
         version = digest(staged)
         meta = staged["metadata"]
@@ -320,6 +400,10 @@ class Intent:
             elif old["mode"] in ("paused", "disabled"):
                 reason = "intent_" + old["mode"]
             db.execute("UPDATE state SET reason=? WHERE id=1", (reason,))
+            db.execute(
+                "UPDATE layout SET kind=?,notice=? WHERE id=1",
+                (layout_info[0], layout_info[1]),
+            )
             return reason
 
     def command(self, operation, version):
@@ -380,6 +464,7 @@ class Intent:
         with closing(self.connect()) as db:
             db.execute("BEGIN")
             state = self.state(db)
+            _, notice = self.layout(db)
             current = self.fetch(db, state["active"])
             preview = self.fetch(db, state["preview"])
         result = {
@@ -387,6 +472,8 @@ class Intent:
         }
         result["can_rollback"] = state["mode"] != "disabled" and bool(state["prior"])
         result["roots"] = current["roots"] if current else {}
+        if notice:
+            result["root_notice"] = notice
         if preview:
             result["quarantine"] = preview["quarantine"]
             result["focus"] = preview["focus"]

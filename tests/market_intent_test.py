@@ -18,9 +18,7 @@ from production_intent import FILES, Intent, parse
 
 POLICY = dict(
     version="market-policy.v1",
-    futures={
-        key: dict(depth=n) for key, n in [("ES", 4), ("6E", 6), ("6J", 2), ("VXM", 0)]
-    },
+    futures={key: dict(depth=n) for key, n in [("ES", 4), ("6E", 6), ("6J", 2), ("VXM", 0)]},
     indexes={"SPX": "CBOE", "VIX": "CBOE"},
     aliases={"SPXW": "SPX", "VIXW": "VIX"},
     legacy_indexes={"TICK-NYSE": "NYSE"},
@@ -41,32 +39,84 @@ class MockDrive:
             "focus": b"root\nSPY\nSPX\nVIX\n",
         }
         self.ids = {k: "synthetic-" + k for k in FILES}
+        self.config_folder_id = "fixture-folder"
+        self.layout = "legacy_config"
         self.mutate = None
         self.calls = []
+
+    def _csv_rows(self):
+        rows = [
+            dict(
+                ID=self.ids[k],
+                Path=name,
+                Name=name,
+                MimeType="text/csv",
+                ModTime="fixture",
+                IsDir=False,
+                Size=len(self.objects[k]),
+                Hashes=dict(md5=md5(self.objects[k], usedforsecurity=False).hexdigest()),
+            )
+            for k, name in FILES.items()
+        ]
+        return self.mutate(rows) if self.mutate else rows
 
     def run(self, cmd, target, *args):
         self.calls.append(cmd)
         if cmd == "lsjson":
-            rows = [
-                dict(
-                    ID=self.ids[k],
-                    Path=name,
-                    Name=name,
-                    MimeType="text/csv",
-                    ModTime="fixture",
-                    IsDir=False,
-                    Size=len(self.objects[k]),
-                    Hashes=dict(
-                        md5=md5(self.objects[k], usedforsecurity=False).hexdigest()
-                    ),
-                )
-                for k, name in FILES.items()
-            ]
-            return json.dumps(self.mutate(rows) if self.mutate else rows).encode()
+            if self.layout == "standard":
+                if target == "setup:":
+                    return json.dumps(
+                        [
+                            dict(
+                                ID=self.config_folder_id,
+                                Path="config",
+                                Name="config",
+                                MimeType="inode/directory",
+                                ModTime="fixture",
+                                IsDir=True,
+                                Size=-1,
+                            ),
+                            dict(
+                                ID="fixture-data-dir",
+                                Path="data",
+                                Name="data",
+                                MimeType="inode/directory",
+                                ModTime="fixture",
+                                IsDir=True,
+                                Size=-1,
+                            ),
+                        ]
+                    ).encode()
+                if target == "setup:config":
+                    return json.dumps(self._csv_rows()).encode()
+                raise AssertionError(f"unexpected lsjson target: {target}")
+            if self.layout == "legacy_data":
+                return json.dumps(
+                    [
+                        dict(
+                            ID="fixture-macro-dir",
+                            Path="macro",
+                            Name="macro",
+                            MimeType="inode/directory",
+                            ModTime="fixture",
+                            IsDir=True,
+                            Size=-1,
+                        ),
+                        dict(
+                            ID="fixture-fundamentals-dir",
+                            Path="fundamentals",
+                            Name="fundamentals",
+                            MimeType="inode/directory",
+                            ModTime="fixture",
+                            IsDir=True,
+                            Size=-1,
+                        ),
+                    ]
+                ).encode()
+            return json.dumps(self._csv_rows()).encode()
         if cmd == "cat":
-            return self.objects[
-                next(k for k, v in FILES.items() if "setup:" + v == target)
-            ]
+            prefix = "setup:config/" if self.layout == "standard" else "setup:"
+            return self.objects[next(k for k, v in FILES.items() if prefix + v == target)]
         raise AssertionError("unexpected Drive write")
 
 
@@ -364,6 +414,61 @@ class Sync(unittest.TestCase):
                 )
                 self.assertEqual(owner.summary()["initial_indexes"], [])
             owner.stop(*owner.jobs)
+
+
+    def test_shared_fertile_root_migration_and_rollback_preserve_intent_binding(self):
+        self.assertEqual(self.intent.synchronize(), "intent_preview")
+        legacy_status = self.intent.status()
+        self.assertEqual(legacy_status["root_notice"], "setup_root_config_only")
+        gen1 = legacy_status["preview"]
+        self.intent.command("activate", gen1)
+        self.assertEqual(self.intent.synchronize(), "ok")
+        self.assertEqual(self.intent.status()["active"], gen1)
+
+        # Migrate setup-rclone.conf to shared fertile/ root while keeping config/ folder ID intact.
+        shared_conf = (
+            b"[setup]\ntype = drive\nroot_folder_id = fertile-shared-root\n"
+            + b'token = {"access_token":"example","refresh_token":"fake-token"}\n'
+        )
+        write(self.drive.path, shared_conf)
+        self.drive.layout = "standard"
+        self.assertEqual(self.intent.synchronize(), "ok")
+        migrated_status = self.intent.status()
+        self.assertEqual(migrated_status["active"], gen1)
+        self.assertNotIn("root_notice", migrated_status)
+
+        # Additive edit under fertile/config/ auto-applies without breaking binding.
+        self.drive.objects["futures"] = b"root\nES\n6E\n6J\n"
+        self.assertEqual(self.intent.synchronize(), "ok")
+        gen2 = self.intent.status()["active"]
+        self.assertNotEqual(gen2, gen1)
+        self.assertEqual(self.intent.effective()["roots"]["futures"], ["ES", "6E", "6J"])
+
+        # Rollback setup-rclone.conf to legacy fertile/config preserves binding & active generation.
+        legacy_conf = (
+            b"[setup]\ntype = drive\nroot_folder_id = fixture-folder\n"
+            + b'token = {"access_token":"example","refresh_token":"fake-token"}\n'
+        )
+        write(self.drive.path, legacy_conf)
+        self.drive.layout = "legacy_config"
+        self.assertEqual(self.intent.synchronize(), "ok")
+        rolled_back = self.intent.status()
+        self.assertEqual(rolled_back["active"], gen2)
+        self.assertEqual(rolled_back["root_notice"], "setup_root_config_only")
+
+        # Legacy fertile/data-only binding reports setup_root_data_only, keeps active gen2, never modifies conf.
+        data_conf = (
+            b"[setup]\ntype = drive\nroot_folder_id = fixture-data-dir\n"
+            + b'token = {"access_token":"example","refresh_token":"fake-token"}\n'
+        )
+        write(self.drive.path, data_conf)
+        self.drive.layout = "legacy_data"
+        self.assertEqual(self.intent.synchronize(), "setup_root_data_only")
+        data_only = self.intent.status()
+        self.assertEqual(data_only["reason"], "setup_root_data_only")
+        self.assertEqual(data_only["root_notice"], "setup_root_data_only")
+        self.assertEqual(data_only["active"], gen2)
+        self.assertEqual(self.drive.path.read_bytes(), data_conf)
 
 
 class IntegratedScope(unittest.TestCase):

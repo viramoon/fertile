@@ -89,6 +89,53 @@ CHANNELS = {
 DEFAULT.update(market.DEFAULTS)
 
 
+INTENT_FILES = {
+    "futures": "futures-roots.csv",
+    "indexes": "index-roots.csv",
+    "focus": "option-focus-underlyings.csv",
+}
+AUTO_MACRO_SOURCE = "auto"
+# Only these sources moved. Do not infer a folder from prefixes or Drive listings.
+FUNDAMENTALS_SOURCES = frozenset(
+    {
+        "earnings_archive_analyst_counts",
+        "earnings_archive_surprise_pct",
+        "earnings_github",
+        "earnings_nasdaq",
+        "earnings_nasdaq_unpaired_actuals",
+        "eps_archive",
+        "nasdaq",
+        "nasdaq_fields",
+        "sec_eps",
+        "sec_facts",
+        "sec_filings",
+        "sec_issuers",
+    }
+)
+MACRO_SOURCES = frozenset(
+    {
+        "alfred",
+        "bea",
+        "bea-calendar",
+        "bls",
+        "bls-calendar",
+        "calendar",
+        "calendar_live",
+        "cleveland",
+        "fed",
+        "fomc",
+        "fomc-calendar",
+        "fred",
+        "fred-alfred",
+        "news",
+        "nyfed",
+        "sec",
+        "spf",
+    }
+)
+SUPPORTED_DRIVE_SOURCES = FUNDAMENTALS_SOURCES | MACRO_SOURCES
+
+
 def encode(value):
     return json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
 
@@ -668,14 +715,29 @@ def materialize(config, raw_cfg, *, with_research=True):
     if cfg["macro_source"]:
         until = (date.fromisoformat(cfg["macro_until"]) + timedelta(days=1) - date(1970, 1, 1)).days
         macro_expires_ns = str(until * 86400 * 10**9)
-        grant = dict(
-            **REMOTE,
-            source=cfg["macro_source"],
-            license=cfg["macro_license"],
-            version="v1",
-            expires_ns=macro_expires_ns,
-            retain_news_text=cfg["news_text"],
-        )
+        if cfg["macro_source"] == AUTO_MACRO_SOURCE:
+            series = {
+                src: dict(
+                    **REMOTE,
+                    source=src,
+                    license=cfg["macro_license"],
+                    version="v1",
+                    expires_ns=macro_expires_ns,
+                    retain_news_text=cfg["news_text"],
+                )
+                for src in sorted(SUPPORTED_DRIVE_SOURCES)
+            }
+        else:
+            series = {
+                "events": dict(
+                    **REMOTE,
+                    source=cfg["macro_source"],
+                    license=cfg["macro_license"],
+                    version="v1",
+                    expires_ns=macro_expires_ns,
+                    retain_news_text=cfg["news_text"],
+                )
+            }
         save(
             macro,
             encode(
@@ -684,7 +746,7 @@ def materialize(config, raw_cfg, *, with_research=True):
                     schema="macro-config.v1",
                     cache=str(cache / "macro"),
                     max_bytes=macro_budget,
-                    series={"events": grant},
+                    series=series,
                 )
             ),
         )
@@ -792,6 +854,10 @@ def materialize(config, raw_cfg, *, with_research=True):
     for key, path in tracked.items():
         if not path.exists() or old[key] != read(path):
             clear_projection(config.directory.parent, key)
+            if key == "macro":
+                import_status = config.directory.parent / "run/production/macro-import-status.json"
+                check(import_status.parent.resolve() == import_status.parent, "unsafe")
+                import_status.unlink(missing_ok=True)
     if with_research:
         materialize_research(config, cfg)
     return private

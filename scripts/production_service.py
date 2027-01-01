@@ -251,6 +251,22 @@ class Production:
                             "cloud",
                         )
                     }
+            if result.get("macro_source"):
+                with suppress(ValueError, OSError, KeyError):
+                    macro_status = decode(read(self.run / "macro-import-status.json"))
+                    if macro_status.get("schema") == "macro-import-status.v1":
+                        result["macro_import_status"] = {
+                            k: macro_status[k]
+                            for k in (
+                                "checked_at",
+                                "mode",
+                                "layout",
+                                "root_notice",
+                                "state",
+                                "sources",
+                                "anomalies",
+                            )
+                        }
             if self.unified:
                 result["history"] = self.history_status()
             if not self.config.production.exists():
@@ -714,6 +730,14 @@ class Production:
         states["macro"] = "disabled"
         if cfg["macro_source"]:
             states["macro"] = self.job("macro", [*jobs, "macro"], 300)
+            if states["macro"] == "running":
+                with suppress(OSError, ValueError, KeyError):
+                    import_status = decode(read(self.run / "macro-import-status.json"))
+                    if import_status.get("schema") == "macro-import-status.v1" and (
+                        import_status.get("root_notice")
+                        or import_status.get("state") not in ("imported", "no_new_packages")
+                    ):
+                        states["macro"] = "attention"
         # Private source workers are independent of Drive, Web and each other.
         try:
             feeds = production_macro.schedule(self.root)

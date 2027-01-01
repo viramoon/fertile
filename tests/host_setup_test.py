@@ -908,5 +908,100 @@ time.sleep(120)
         self.assertEqual(load_ibkr(self.root).mode, "paper")
 
 
+    def test_migrated_shared_root_lists_and_restores_legacy_subdirectory_snapshots_and_auto_macro(
+        self,
+    ):
+        import production_policy as policy
+
+        (self.root / "cache").mkdir()
+        initialize(self.private, "production", Terminal())
+        self.console()
+        self.invoke("theta", value=API_KEY)
+        fertile_root = self.root / "fertile-drive"
+        (fertile_root / "config").mkdir(parents=True)
+        (fertile_root / "data").mkdir(parents=True)
+        active_target = {"dir": fertile_root / "config"}
+        real = subprocess.run
+
+        def transport(command, **options):
+            self.assertEqual(command[0], "/usr/bin/rclone")
+            local = [shutil.which("rclone"), *command[1:]]
+            local[2] = "/dev/null"
+            return real(
+                [
+                    str(active_target["dir"] / arg[6:])
+                    if isinstance(arg, str) and arg.startswith("setup:")
+                    else arg
+                    for arg in local
+                ],
+                **options,
+            )
+
+        def save_macro_policy(src):
+            cfg = dict(
+                policy.DEFAULT,
+                primary="folder-history-main",
+                backup="folder-history-copy",
+                macro_source=src,
+                macro_license="licensed" if src else "",
+                macro_until="2099-12-31" if src else "",
+            )
+            with (
+                patch(
+                    "production_policy.subprocess.run",
+                    return_value=unittest.mock.Mock(stdout=b"a" * 45),
+                ),
+                patch("production_restore.empty_folders"),
+            ):
+                self.invoke("production", value=cfg)
+
+        with (
+            patch.object(self.app.production, "tick"),
+            patch("host_drive.subprocess.run", side_effect=transport),
+        ):
+            self.invoke("drive", profile=DRIVE.replace("test-folder-only", "folder-config-only"))
+            save_macro_policy("fed")
+            snap_cfg = self.invoke("backup", password=PASSWORD)["saved"]
+            self.assertTrue((fertile_root / "config" / snap_cfg).is_file())
+
+            active_target["dir"] = fertile_root / "data"
+            self.invoke("drive", profile=DRIVE.replace("test-folder-only", "folder-data-only"))
+            save_macro_policy("nasdaq")
+            snap_data = self.invoke("backup", password=PASSWORD)["saved"]
+            self.assertTrue((fertile_root / "data" / snap_data).is_file())
+
+            # Migrate setup once to shared fertile/ root: both legacy snapshots remain listable & restorable.
+            active_target["dir"] = fertile_root
+            listed = self.invoke(
+                "drive",
+                profile=DRIVE.replace("test-folder-only", "folder-fertile-root"),
+            )["snapshots"]
+            self.assertIn(snap_cfg, listed)
+            self.assertIn(snap_data, listed)
+
+            for snap_name, expected_source in (
+                (snap_cfg, "fed"),
+                (snap_data, "nasdaq"),
+            ):
+                preview = self.invoke("preview", name=snap_name, password=PASSWORD)["preview"]
+                self.invoke(
+                    "restore",
+                    name=snap_name,
+                    password=PASSWORD,
+                    ticket=preview["ticket"],
+                )
+                self.assertEqual(policy.current(self.app.config)["macro_source"], expected_source)
+
+            # New auto multi-source policy backs up to shared root top-level and restores identically.
+            save_macro_policy("auto")
+            snap_root = self.invoke("backup", password=PASSWORD)["saved"]
+            self.assertTrue((fertile_root / snap_root).is_file())
+            save_macro_policy("bls")
+            self.assertEqual(policy.current(self.app.config)["macro_source"], "bls")
+            preview = self.invoke("preview", name=snap_root, password=PASSWORD)["preview"]
+            self.invoke("restore", name=snap_root, password=PASSWORD, ticket=preview["ticket"])
+            self.assertEqual(policy.current(self.app.config)["macro_source"], "auto")
+
+
 if __name__ == "__main__":
     unittest.main()

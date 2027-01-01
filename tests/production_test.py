@@ -42,6 +42,81 @@ RESEARCH = dict(
 )
 
 
+def _make_seed_zip(
+    source: str,
+    *,
+    edition: str = "2026-01-01",
+    stream_source: str | None = None,
+    row_source: str | None = None,
+    csv_source: str | None = None,
+    schema: str = "macro-seed.v1",
+) -> tuple[str, bytes]:
+    from io import BytesIO
+    from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+    s_src = stream_source or source
+    r_src = row_source or s_src
+    c_src = csv_source or s_src
+    cat = "earnings" if r_src in jobs.FUNDAMENTALS_SOURCES else "macro"
+    row = {
+        "schema": "macro.v1",
+        "source": r_src,
+        "series": "SYNTHETIC",
+        "measure": "level",
+        "period": "2026-01",
+        "release_id": f"{edition}-r1",
+        "kind": "first",
+        "evidence": "published",
+        "available_ns": "1767225600000000000",
+        "value": "42.50",
+        "previous": "42.00",
+        "unit": "USD",
+        "details": {"category": cat},
+    }
+    stream_bytes = json.dumps(row, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+    stream_sha = hashlib.sha256(stream_bytes).hexdigest()
+    pkg = f"{s_src}-{edition}"
+    manifest = {
+        "schema": schema,
+        "edition": edition,
+        "rows": 1,
+        "streams": {
+            s_src: {
+                "source": s_src,
+                "path": f"streams/{s_src}.jsonl",
+                "package": pkg,
+                "bytes": len(stream_bytes),
+                "rows": 1,
+                "counts": {"first": 1},
+                "evidence": {"published": 1},
+                "sha256": stream_sha,
+                "first_ns": "1767225600000000000",
+                "last_ns": "1767225600000000000",
+                "skipped": {},
+            }
+        },
+    }
+    header = "source,package,rows,first_utc,last_utc\n"
+    stamp = "2026-01-01T00:00:00Z"
+    sources_csv = (header + f"{c_src},{pkg},1,{stamp},{stamp}\n").encode()
+    buf = BytesIO()
+    with ZipFile(buf, "w", compression=ZIP_DEFLATED) as zf:
+        for member, content in (
+            (
+                "manifest.json",
+                json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode(),
+            ),
+            ("sources.csv", sources_csv),
+            (f"streams/{s_src}.jsonl", stream_bytes),
+        ):
+            info = ZipInfo(member)
+            info.compress_type = ZIP_DEFLATED
+            info.external_attr = 0o100600 << 16
+            zf.writestr(info, content)
+    raw = buf.getvalue()
+    return hashlib.sha256(raw).hexdigest(), raw
+
+
 class MacroInbox(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -54,6 +129,7 @@ class MacroInbox(unittest.TestCase):
         repo.active.return_value = None
         self.archive.import_seed.return_value = {"status": "unchanged"}
         self.drive = self.enterContext(patch.object(jobs.subprocess, "run"))
+        self.top_listing = b"config/\ndata/\n"
 
     def paths(self):
         paths = []
@@ -64,12 +140,17 @@ class MacroInbox(unittest.TestCase):
             paths.extend(str(arg) for arg in args if str(arg).startswith("setup:"))
         return paths
 
+    def status_report(self):
+        return json.loads(read(self.root / "run/production/macro-import-status.json"))
+
     def test_radar_projection_follows_current_checkpoint_and_retires(self):
         from contextlib import closing
 
         (self.root / "data").mkdir()
         self.archive.source.return_value = "example"
-        self.drive.return_value.stdout = b""
+        self.drive.side_effect = lambda args, **_: Mock(
+            stdout=self.top_listing if args[args.index("lsf") + 1] == "setup:" else b""
+        )
         repo = self.archive._open.return_value
         source = repo.root / "current.sqlite"
         repo.active.return_value = "verified"
@@ -114,79 +195,133 @@ class MacroInbox(unittest.TestCase):
             "sec_issuers",
         }
         self.assertEqual(jobs.FUNDAMENTALS_SOURCES, moved)
-        self.drive.return_value.stdout = b""
-        for source in sorted(moved | {"nyfed", "sec_other", "nasdaq_fields_2", "earnings"}):
-            with self.subTest(source=source):
-                self.archive.source.return_value = source
-                self.drive.reset_mock()
-                jobs.macro(self.root)
-                parent = "fundamentals" if source in moved else "macro"
-                self.assertEqual(self.paths(), [f"setup:{parent}/{source}"])
+        for root_entries, prefix, expected_notice in (
+            (b"config/\ndata/\n", "setup:data/", None),
+            (b"fundamentals/\nmacro/\n", "setup:", "setup_root_data_only"),
+        ):
+            self.drive.side_effect = lambda args, _top=root_entries, **_: Mock(
+                stdout=_top if args[args.index("lsf") + 1] == "setup:" else b""
+            )
+            for source in sorted(moved | {"nyfed", "sec_other", "nasdaq_fields_2", "earnings"}):
+                with self.subTest(prefix=prefix, source=source):
+                    self.archive.source.return_value = source
+                    self.drive.reset_mock()
+                    jobs.macro(self.root)
+                    parent = "fundamentals" if source in moved else "macro"
+                    self.assertEqual(self.paths(), ["setup:", f"{prefix}{parent}/{source}"])
+                    report = self.status_report()
+                    self.assertEqual(report["state"], "no_new_packages")
+                    self.assertEqual(report["root_notice"], expected_notice)
         self.archive.import_seed.assert_not_called()
 
     def test_copy_uses_only_the_successfully_listed_folder(self):
         self.archive.source.return_value = "sec_filings"
-        for fallback in (False, True):
-            with self.subTest(fallback=fallback):
-                payload = b"old evidence" if fallback else b"new evidence"
-                digest = hashlib.sha256(payload).hexdigest()
-                filename = digest + ".zip"
-                primary = "setup:fundamentals/sec_filings"
-                legacy = "setup:macro/sec_filings"
-                selected = legacy if fallback else primary
+        for root_entries, prefix in (
+            (b"config/\ndata/\n", "setup:data/"),
+            (b"fundamentals/\nmacro/\n", "setup:"),
+        ):
+            for fallback in (False, True):
+                with self.subTest(prefix=prefix, fallback=fallback):
+                    edition = (
+                        f"2026-01-0{'2' if fallback else '1'}"
+                        if prefix == "setup:data/"
+                        else f"2026-02-0{'2' if fallback else '1'}"
+                    )
+                    digest, payload = _make_seed_zip("sec_filings", edition=edition)
+                    filename = digest + ".zip"
+                    primary = f"{prefix}fundamentals/sec_filings"
+                    legacy = f"{prefix}macro/sec_filings"
+                    selected = legacy if fallback else primary
 
-                def drive(args, **_):
-                    if "lsf" in args:
-                        if fallback and primary in args:
-                            raise subprocess.CalledProcessError(3, args)
-                        return Mock(stdout=(filename + "\n").encode())
-                    self.assertIn("copyto", args)
-                    Path(args[args.index("copyto") + 2]).write_bytes(payload)
-                    return Mock()
+                    def drive(
+                        args,
+                        _top=root_entries,
+                        _primary=primary,
+                        _file=filename,
+                        _raw=payload,
+                        **_,
+                    ):
+                        if "lsf" in args:
+                            target = args[args.index("lsf") + 1]
+                            if target == "setup:":
+                                return Mock(stdout=_top)
+                            if fallback and target == _primary:
+                                raise subprocess.CalledProcessError(3, args)
+                            return Mock(stdout=(_file + "\n").encode())
+                        self.assertIn("copyto", args)
+                        Path(args[args.index("copyto") + 2]).write_bytes(_raw)
+                        return Mock()
 
-                self.drive.reset_mock()
-                self.archive.import_seed.reset_mock()
-                self.drive.side_effect = drive
-                jobs.macro(self.root)
-                self.assertEqual(
-                    self.paths(),
-                    [primary] + ([legacy] if fallback else []) + [selected + "/" + filename],
-                )
-                self.archive.import_seed.assert_called_once()
-                self.assertEqual(self.archive.import_seed.call_args.args[0], "events")
-                self.assertEqual(
-                    self.archive.import_seed.call_args.kwargs["archive_sha256"], digest
-                )
+                    self.drive.reset_mock()
+                    self.archive.import_seed.reset_mock()
+                    self.drive.side_effect = drive
+                    jobs.macro(self.root)
+                    self.assertEqual(
+                        self.paths(),
+                        ["setup:", primary]
+                        + ([legacy] if fallback else [])
+                        + [selected + "/" + filename],
+                    )
+                    self.archive.import_seed.assert_called_once()
+                    self.assertEqual(self.archive.import_seed.call_args.args[0], "events")
+                    self.assertEqual(
+                        self.archive.import_seed.call_args.kwargs["archive_sha256"],
+                        digest,
+                    )
+                    report = self.status_report()
+                    self.assertEqual(report["state"], "imported")
+                    self.assertEqual(report["sources"]["sec_filings"]["legacy_fallback"], fallback)
 
     def test_missing_both_paths_is_idle_and_not_a_switch_to_another_source(self):
-        self.drive.side_effect = subprocess.CalledProcessError(3, "lsf")
+        def missing_subpaths(args, **_):
+            if args[args.index("lsf") + 1] == "setup:":
+                return Mock(stdout=self.top_listing)
+            raise subprocess.CalledProcessError(3, args)
+
+        self.drive.side_effect = missing_subpaths
         self.archive.source.return_value = "nasdaq"
         jobs.macro(self.root)
-        self.assertEqual(self.paths(), ["setup:fundamentals/nasdaq", "setup:macro/nasdaq"])
+        self.assertEqual(
+            self.paths(),
+            ["setup:", "setup:data/fundamentals/nasdaq", "setup:data/macro/nasdaq"],
+        )
+        self.assertEqual(self.status_report()["state"], "directory_missing")
         self.drive.reset_mock()
         self.archive.source.return_value = "calendar_live"
         jobs.macro(self.root)
-        self.assertEqual(self.paths(), ["setup:macro/calendar_live"])
+        self.assertEqual(self.paths(), ["setup:", "setup:data/macro/calendar_live"])
+        self.assertEqual(self.status_report()["state"], "directory_missing")
         self.archive.import_seed.assert_not_called()
 
     def test_listing_and_download_errors_never_trigger_a_second_directory(self):
         self.archive.source.return_value = "sec_eps"
-        folder = "setup:fundamentals/sec_eps"
+        folder = "setup:data/fundamentals/sec_eps"
         for code in (1, 4, 5, 7):
             self.drive.reset_mock()
-            self.drive.side_effect = subprocess.CalledProcessError(code, "lsf")
+
+            def fail_listing(args, _code=code, **_):
+                if args[args.index("lsf") + 1] == "setup:":
+                    return Mock(stdout=self.top_listing)
+                raise subprocess.CalledProcessError(_code, "lsf")
+
+            self.drive.side_effect = fail_listing
             with self.assertRaises(subprocess.CalledProcessError):
                 jobs.macro(self.root)
-            self.assertEqual(self.paths(), [folder])
+            self.assertEqual(self.paths(), ["setup:", folder])
+            self.assertEqual(
+                self.status_report()["state"],
+                "permission_denied" if code == 7 else "transport_error",
+            )
         self.drive.reset_mock()
         filename = "a" * 64 + ".zip"
         self.drive.side_effect = [
+            Mock(stdout=self.top_listing),
             Mock(stdout=filename.encode()),
             subprocess.CalledProcessError(3, "copyto"),
         ]
         with self.assertRaises(subprocess.CalledProcessError):
             jobs.macro(self.root)
-        self.assertEqual(self.paths(), [folder, folder + "/" + filename])
+        self.assertEqual(self.paths(), ["setup:", folder, folder + "/" + filename])
         self.archive.import_seed.assert_not_called()
 
 
@@ -1891,6 +2026,657 @@ def main(argv):
             now += 9999
             self.assertEqual(job.tick({}, self.root, ["synthetic"], interval=0), "running")
             self.assertEqual(spawn.call_count, 2)
+
+
+class _VirtualSetupDrive:
+    """Shared virtual Drive hierarchy serving both Intent (lsjson/cat) and macro (lsf/copyto)."""
+
+    def __init__(self, tree: dict[str, dict], bound_subpath: str = ""):
+        self.tree = tree
+        self.bound_subpath = bound_subpath.strip("/")
+        self.denied: dict[str, tuple[int, bytes]] = {}
+        self.rclone_calls: list[list[str]] = []
+
+    def _resolve_node(self, rel: str):
+        parts = [p for p in (self.bound_subpath + "/" + rel).split("/") if p]
+        node: object = self.tree
+        for part in parts:
+            if not isinstance(node, dict) or "children" not in node:
+                return None
+            node = node["children"].get(part)
+            if node is None:
+                return None
+        return node
+
+    def _full_rel(self, rel: str) -> str:
+        return "/".join(p for p in (self.bound_subpath + "/" + rel).split("/") if p)
+
+    def drive_run(self, cmd: str, target: str, *args):
+        assert ".." not in target and all(".." not in str(a) for a in args)
+        assert target.startswith("setup:")
+        rel = target[6:].strip("/")
+        node = self._resolve_node(rel)
+        if cmd == "lsjson":
+            if node is None or "children" not in node:
+                raise Refused("drive")
+            rows = []
+            for name, item in sorted(node["children"].items()):
+                if "children" in item:
+                    rows.append(
+                        dict(
+                            ID=item["id"],
+                            Path=name,
+                            Name=name,
+                            MimeType="inode/directory",
+                            ModTime="2026-01-01T00:00:00Z",
+                            IsDir=True,
+                            Size=-1,
+                        )
+                    )
+                else:
+                    body = item["bytes"]
+                    rows.append(
+                        dict(
+                            ID=item["id"],
+                            Path=name,
+                            Name=name,
+                            MimeType=item.get("mime", "text/csv; charset=utf-8"),
+                            ModTime="2026-01-01T00:00:00Z",
+                            IsDir=False,
+                            Size=len(body),
+                            Hashes=dict(md5=hashlib.md5(body, usedforsecurity=False).hexdigest()),
+                        )
+                    )
+            return json.dumps(rows).encode()
+        if cmd == "cat":
+            if node is None or "bytes" not in node:
+                raise Refused("drive")
+            return node["bytes"]
+        raise AssertionError(f"unexpected Drive command: {cmd}")
+
+    def subprocess_run(self, argv, **_):
+        args = [str(a) for a in argv]
+        assert all(".." not in a for a in args)
+        self.rclone_calls.append(args)
+        if "lsf" in args:
+            target = args[args.index("lsf") + 1]
+            assert target.startswith("setup:")
+            rel = target[6:].strip("/")
+            full = self._full_rel(rel)
+            if full in self.denied:
+                code, stderr = self.denied[full]
+                raise subprocess.CalledProcessError(code, args, stderr=stderr)
+            node = self._resolve_node(rel)
+            if node is None or "children" not in node:
+                raise subprocess.CalledProcessError(3, args, stderr=b"directory not found")
+            files_only = "--files-only" in args
+            dirs_only = "--dirs-only" in args
+            include_zip = "/*.zip" in args
+            lines = []
+            for name, item in sorted(node["children"].items()):
+                is_dir = "children" in item
+                if files_only and is_dir:
+                    continue
+                if dirs_only and not is_dir:
+                    continue
+                if include_zip and (is_dir or not name.endswith(".zip")):
+                    continue
+                lines.append(name + ("/" if is_dir else ""))
+            out = ("\n".join(lines) + ("\n" if lines else "")).encode()
+            return Mock(stdout=out, stderr=b"")
+        if "copyto" in args:
+            idx = args.index("copyto")
+            target, dest = args[idx + 1], Path(args[idx + 2])
+            assert target.startswith("setup:")
+            rel = target[6:].strip("/")
+            full = self._full_rel(rel)
+            if full in self.denied:
+                code, stderr = self.denied[full]
+                raise subprocess.CalledProcessError(code, args, stderr=stderr)
+            node = self._resolve_node(rel)
+            if node is None or "bytes" not in node:
+                raise subprocess.CalledProcessError(3, args, stderr=b"object not found")
+            dest.write_bytes(node["bytes"])
+            return Mock(stdout=b"", stderr=b"")
+        raise AssertionError(f"unexpected rclone argv: {args}")
+
+
+class SharedSetupRootIntegration(unittest.TestCase):
+    def setUp(self):
+        self.release = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        fin_pkg = self.release / "finance/python/fertile_finance"
+        for sub in ("core", "runtime"):
+            (fin_pkg / sub).mkdir(parents=True)
+        (fin_pkg / "core/market_policy.json").write_text(
+            json.dumps(
+                dict(
+                    version="market-policy.v1",
+                    futures={"ES": {"depth": 4}},
+                    indexes={"SPX": "CBOE"},
+                    aliases={"SPXW": "SPX"},
+                    legacy_indexes={},
+                    focus_series={"SPX": ["SPXW"]},
+                )
+            )
+        )
+        (fin_pkg / "runtime/reference_owner.py").touch()
+        real_seed_mod = REPO / "finance/python/fertile_finance/data_layer/macro_seed.py"
+        if real_seed_mod.is_file():
+            if str(REPO / "finance/python") not in sys.path:
+                sys.path.insert(0, str(REPO / "finance/python"))
+            from fertile_finance.data_layer.macro_seed import audit_seed
+
+            self.audit_seed = audit_seed
+        else:
+            from zipfile import ZipFile
+
+            def fallback_audit(seed_path: Path, *, source: str, archive_sha256=None):
+                with seed_path.open("rb") as f:
+                    self.assertEqual(hashlib.file_digest(f, "sha256").hexdigest(), archive_sha256)
+                with ZipFile(seed_path) as zf:
+                    manifest = json.loads(zf.read("manifest.json"))
+                self.assertEqual(manifest["schema"], "macro-seed.v1")
+                self.assertEqual(set(manifest["streams"]), {source})
+                return {"status": "checked"}
+
+            self.audit_seed = fallback_audit
+        self.fed_sha, self.fed_zip = _make_seed_zip("fed", edition="2026-01-10")
+        self.nasdaq_sha, self.nasdaq_zip = _make_seed_zip("nasdaq", edition="2026-01-11")
+        self.tree = {
+            "id": "folder-fertile-root",
+            "children": {
+                "config": {
+                    "id": "folder-config-sub",
+                    "children": {
+                        "futures-roots.csv": {
+                            "id": "file-futures-csv",
+                            "bytes": b"root\nES\n",
+                        },
+                        "index-roots.csv": {
+                            "id": "file-indexes-csv",
+                            "bytes": b"root\nSPX\n",
+                        },
+                        "option-focus-underlyings.csv": {
+                            "id": "file-focus-csv",
+                            "bytes": b"root\nSPX\n",
+                        },
+                    },
+                },
+                "data": {
+                    "id": "folder-data-sub",
+                    "children": {
+                        "macro": {
+                            "id": "folder-data-macro",
+                            "children": {
+                                "fed": {
+                                    "id": "folder-macro-fed",
+                                    "children": {
+                                        f"{self.fed_sha}.zip": {
+                                            "id": "file-fed-seed",
+                                            "mime": "application/zip",
+                                            "bytes": self.fed_zip,
+                                        }
+                                    },
+                                }
+                            },
+                        },
+                        "fundamentals": {
+                            "id": "folder-data-fundamentals",
+                            "children": {
+                                "nasdaq": {
+                                    "id": "folder-fund-nasdaq",
+                                    "children": {
+                                        f"{self.nasdaq_sha}.zip": {
+                                            "id": "file-nasdaq-seed",
+                                            "mime": "application/zip",
+                                            "bytes": self.nasdaq_zip,
+                                        }
+                                    },
+                                }
+                            },
+                        },
+                    },
+                },
+            },
+        }
+
+    def _provision_host(self, folder_stub: str) -> tuple[Path, object, bytes]:
+        from host_config import Config
+        import production_intent as intent_mod
+
+        host = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for sub in ("run", "data"):
+            private_dir(host / sub)
+        cfg = Config(host)
+        conf_bytes = (
+            f"[setup]\ntype = drive\nroot_folder_id = {folder_stub}\n".encode()
+            + b'token = {"access_token":"example","refresh_token":"fake-token"}\n'
+        )
+        write(cfg.directory / "setup-rclone.conf", conf_bytes)
+        return host, cfg, conf_bytes
+
+    def _mock_single_archive(self, host: Path, source_name: str):
+        repo_dir = private_dir(host / f"archive-{source_name}")
+        archive = Mock()
+        archive.settings = {"series": {"events": {"source": source_name, "license": "licensed"}}}
+        archive.source.return_value = source_name
+        archive.resume.return_value = {"status": "ready"}
+        repo = Mock()
+        repo.root = repo_dir
+        repo.active.return_value = None
+        archive._open.return_value = repo
+
+        def checked_import(alias, seed_path, *, archive_sha256=None):
+            self.assertEqual(alias, "events")
+            audited = self.audit_seed(seed_path, source=source_name, archive_sha256=archive_sha256)
+            self.assertEqual(audited["status"], "checked")
+            return {"status": "staged", "rows": 1, "changed": True}
+
+        archive.import_seed.side_effect = checked_import
+        archive.publish.return_value = {"status": "published"}
+        return archive
+
+    def test_reproduction_matrix_across_shared_and_legacy_single_roots(self):
+        import production_intent as intent_mod
+
+        cases = (
+            (
+                "fertile/config",
+                "config",
+                "folder-config-sub",
+                "intent_preview",
+                "setup_root_config_only",
+                0,
+                0,
+                "setup_root_config_only",
+                "setup_root_config_only",
+            ),
+            (
+                "fertile/data",
+                "data",
+                "folder-data-sub",
+                "setup_root_data_only",
+                "setup_root_data_only",
+                1,
+                1,
+                "imported",
+                "setup_root_data_only",
+            ),
+            (
+                "fertile",
+                "",
+                "folder-fertile-root",
+                "intent_preview",
+                None,
+                1,
+                1,
+                "imported",
+                None,
+            ),
+        )
+        for (
+            label,
+            subpath,
+            folder_stub,
+            expected_intent,
+            expected_intent_notice,
+            expected_fed,
+            expected_nasdaq,
+            expected_macro_state,
+            expected_macro_notice,
+        ) in cases:
+            with self.subTest(setup_root=label):
+                host, cfg, conf_bytes = self._provision_host(folder_stub)
+                vdrive = _VirtualSetupDrive(self.tree, bound_subpath=subpath)
+                drive_obj = Drive(cfg)
+                with patch.object(drive_obj, "run", side_effect=vdrive.drive_run):
+                    intent = intent_mod.Intent(cfg, self.release, drive_obj)
+                    self.assertEqual(intent.synchronize(), expected_intent)
+                    st = intent.status()
+                    self.assertEqual(st.get("root_notice"), expected_intent_notice)
+                    if expected_intent == "intent_preview":
+                        self.assertEqual(st["diff"]["futures"]["add"], ["ES"])
+                        self.assertEqual(st["diff"]["indexes"]["add"], ["SPX"])
+
+                counts = {}
+                for src in ("fed", "nasdaq"):
+                    archive = self._mock_single_archive(host, src)
+                    mod = Mock(MacroArchive=Mock(return_value=archive))
+                    with (
+                        patch.object(jobs, "import_module", return_value=mod),
+                        patch.object(jobs.subprocess, "run", side_effect=vdrive.subprocess_run),
+                    ):
+                        jobs.macro(host)
+                    counts[src] = archive.import_seed.call_count
+                    report = json.loads(read(host / "run/production/macro-import-status.json"))
+                    self.assertEqual(report["state"], expected_macro_state)
+                    self.assertEqual(report["root_notice"], expected_macro_notice)
+                    if expected_macro_state == "setup_root_config_only":
+                        self.assertNotEqual(report["state"], "no_new_packages")
+
+                self.assertEqual(counts["fed"], expected_fed)
+                self.assertEqual(counts["nasdaq"], expected_nasdaq)
+                # Never alter root_folder_id or widen rclone scope.
+                self.assertEqual((cfg.directory / "setup-rclone.conf").read_bytes(), conf_bytes)
+
+    def test_three_remote_states_and_permission_denied_never_falls_back(self):
+        host, _cfg, _conf = self._provision_host("folder-fertile-root")
+        vdrive = _VirtualSetupDrive(self.tree, bound_subpath="")
+
+        # 1) Directory missing for macro source and fundamentals source (both primary & fallback missing).
+        del self.tree["children"]["data"]["children"]["macro"]["children"]["fed"]
+        del self.tree["children"]["data"]["children"]["fundamentals"]["children"]["nasdaq"]
+        for src in ("fed", "nasdaq"):
+            archive = self._mock_single_archive(host, src)
+            with (
+                patch.object(
+                    jobs,
+                    "import_module",
+                    return_value=Mock(MacroArchive=Mock(return_value=archive)),
+                ),
+                patch.object(jobs.subprocess, "run", side_effect=vdrive.subprocess_run),
+            ):
+                jobs.macro(host)
+            report = json.loads(read(host / "run/production/macro-import-status.json"))
+            self.assertEqual(report["state"], "directory_missing")
+            self.assertEqual(report["sources"][src]["status"], "directory_missing")
+            archive.import_seed.assert_not_called()
+
+        # 2) Legacy fundamentals fallback succeeds ONLY when primary directory is missing (exit 3).
+        self.tree["children"]["data"]["children"]["macro"]["children"]["nasdaq"] = {
+            "id": "folder-legacy-nasdaq",
+            "children": {
+                f"{self.nasdaq_sha}.zip": {
+                    "id": "file-legacy-nasdaq-seed",
+                    "mime": "application/zip",
+                    "bytes": self.nasdaq_zip,
+                }
+            },
+        }
+        archive = self._mock_single_archive(host, "nasdaq")
+        with (
+            patch.object(
+                jobs,
+                "import_module",
+                return_value=Mock(MacroArchive=Mock(return_value=archive)),
+            ),
+            patch.object(jobs.subprocess, "run", side_effect=vdrive.subprocess_run),
+        ):
+            jobs.macro(host)
+        self.assertEqual(archive.import_seed.call_count, 1)
+        report = json.loads(read(host / "run/production/macro-import-status.json"))
+        self.assertEqual(report["state"], "imported")
+        self.assertTrue(report["sources"]["nasdaq"]["legacy_fallback"])
+
+        # 3) Directory exists with no new packages: first via deduplication, then via empty directory.
+        with (
+            patch.object(
+                jobs,
+                "import_module",
+                return_value=Mock(MacroArchive=Mock(return_value=archive)),
+            ),
+            patch.object(jobs.subprocess, "run", side_effect=vdrive.subprocess_run),
+        ):
+            jobs.macro(host)
+        self.assertEqual(archive.import_seed.call_count, 1)
+        report = json.loads(read(host / "run/production/macro-import-status.json"))
+        self.assertEqual(report["state"], "no_new_packages")
+        self.assertEqual(report["sources"]["nasdaq"]["deduplicated"], 1)
+        self.assertEqual(report["sources"]["nasdaq"]["last_imported_sha256"], self.nasdaq_sha)
+
+        self.tree["children"]["data"]["children"]["fundamentals"]["children"]["nasdaq"] = {
+            "id": "folder-empty-nasdaq",
+            "children": {},
+        }
+        vdrive.rclone_calls.clear()
+        with (
+            patch.object(
+                jobs,
+                "import_module",
+                return_value=Mock(MacroArchive=Mock(return_value=archive)),
+            ),
+            patch.object(jobs.subprocess, "run", side_effect=vdrive.subprocess_run),
+        ):
+            jobs.macro(host)
+        report = json.loads(read(host / "run/production/macro-import-status.json"))
+        self.assertEqual(report["state"], "no_new_packages")
+        self.assertFalse(report["sources"]["nasdaq"]["legacy_fallback"])
+        self.assertFalse(any("setup:data/macro/nasdaq" in c for c in vdrive.rclone_calls))
+
+        # 4) Permission denied on primary fundamentals directory NEVER falls back to legacy macro/nasdaq.
+        for code, stderr in (
+            (7, b""),
+            (1, b"googleapi: Error 403: Insufficient Permission"),
+            (3, b"oauth2: token expired or access denied"),
+        ):
+            with self.subTest(code=code, stderr=stderr):
+                vdrive.denied["data/fundamentals/nasdaq"] = (code, stderr)
+                vdrive.rclone_calls.clear()
+                fresh_archive = self._mock_single_archive(host, "nasdaq")
+                with (
+                    patch.object(
+                        jobs,
+                        "import_module",
+                        return_value=Mock(MacroArchive=Mock(return_value=fresh_archive)),
+                    ),
+                    patch.object(jobs.subprocess, "run", side_effect=vdrive.subprocess_run),
+                    self.assertRaises(subprocess.CalledProcessError),
+                ):
+                    jobs.macro(host)
+                fresh_archive.import_seed.assert_not_called()
+                self.assertFalse(any("setup:data/macro/nasdaq" in c for c in vdrive.rclone_calls))
+                report = json.loads(read(host / "run/production/macro-import-status.json"))
+                self.assertEqual(report["state"], "permission_denied")
+                self.assertEqual(report["sources"]["nasdaq"]["status"], "permission_denied")
+
+    def test_auto_multi_source_discovery_progress_new_source_and_anomaly_isolation(
+        self,
+    ):
+        from contextlib import closing
+        import production_intent as intent_mod
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for name in (
+            "run",
+            "config",
+            "cache",
+            "data/replay",
+            "data/research/research-v2",
+        ):
+            (root / name).mkdir(parents=True)
+        (root / "run/control.lock").touch(mode=0o600)
+        (root / "config/runtime.env").write_text(
+            "FERTILE_MARKET_SOURCE=replay\nFERTILE_ENABLE_STRATEGY_SYNC=0\n"
+        )
+        secrets = private_dir(root / "secrets")
+        initialize(secrets, "production", StringIO())
+        key = admin_token(secrets)
+        app = Console(root, REPO)
+        self.addCleanup(app.production.close)
+        session = app.authenticate("login", key)
+        write(
+            app.drive.path,
+            DRIVE.replace(b"test-folder-only", b"folder-fertile-root"),
+        )
+        with (
+            patch("production_policy.subprocess.run", return_value=Mock(stdout=b"a" * 45)),
+            patch.object(Drive, "run", return_value=b""),
+        ):
+            app.dispatch(
+                "production",
+                dict(
+                    value=dict(
+                        policy.DEFAULT,
+                        primary="folder-history-main",
+                        backup="folder-history-copy",
+                        macro_source="auto",
+                        macro_license="licensed",
+                        macro_until="2099-12-31",
+                    )
+                ),
+                app.config.revision(),
+                session,
+            )
+        cfg = policy.current(app.config)
+        private = policy.materialize(app.config, cfg)
+        compiled_macro = json.loads(read(private / "macro.json"))
+        self.assertEqual(set(compiled_macro["series"]), policy.SUPPORTED_DRIVE_SOURCES)
+
+        vdrive = _VirtualSetupDrive(self.tree, bound_subpath="")
+        drive_obj = Drive(app.config)
+        with patch.object(drive_obj, "run", side_effect=vdrive.drive_run):
+            intent = intent_mod.Intent(app.config, self.release, drive_obj)
+            self.assertEqual(intent.synchronize(), "intent_preview")
+
+        # Stateful multi-source MacroArchive test double backed by real audit_seed & SQLite indices.
+        repos: dict[str, Mock] = {}
+        imported_calls: list[tuple[str, str]] = []
+
+        def open_repo(alias: str):
+            if alias not in repos:
+                rdir = private_dir(private_dir(root / "cache/macro-repos") / alias)
+                idx = rdir / "index.sqlite"
+                repo = Mock()
+                repo.root = rdir
+                repo.active.return_value = None
+                repo.index.return_value = idx
+                repos[alias] = repo
+            return repos[alias]
+
+        archive = Mock()
+        archive.settings = compiled_macro
+        archive.cache = Path(compiled_macro["cache"])
+        archive.resume.side_effect = lambda alias: {"status": "ready"}
+        archive._open.side_effect = open_repo
+        archive.publish.return_value = {"status": "published"}
+
+        def import_seed(alias: str, seed_path: Path, *, archive_sha256: str | None = None):
+            audited = self.audit_seed(seed_path, source=alias, archive_sha256=archive_sha256)
+            self.assertEqual(audited["status"], "checked")
+            repo = open_repo(alias)
+            with closing(sqlite3.connect(repo.index.return_value)) as db, db:
+                db.executescript(
+                    "CREATE TABLE IF NOT EXISTS events(available INTEGER,recorded INTEGER);"
+                    "CREATE TABLE IF NOT EXISTS quarantine_receipts(digest TEXT);"
+                )
+                db.execute(
+                    "INSERT INTO events VALUES(?,?)",
+                    (1767225600000000000, 1767225700000000000),
+                )
+            repo.active.return_value = {"checkpoint": archive_sha256}
+            imported_calls.append((alias, str(archive_sha256)))
+            return {"status": "staged", "rows": 1, "changed": True}
+
+        archive.import_seed.side_effect = import_seed
+        mod = Mock(MacroArchive=Mock(return_value=archive))
+
+        # Pass 1: discovers and imports both fed and nasdaq under one host config.
+        with (
+            patch.object(jobs, "import_module", return_value=mod),
+            patch.object(jobs.subprocess, "run", side_effect=vdrive.subprocess_run),
+        ):
+            jobs.macro(root)
+        self.assertEqual(
+            imported_calls,
+            [("fed", self.fed_sha), ("nasdaq", self.nasdaq_sha)],
+        )
+        summary_status = app.production.summary()["macro_import_status"]
+        self.assertEqual(summary_status["mode"], "auto")
+        self.assertEqual(summary_status["layout"], "standard")
+        self.assertEqual(summary_status["state"], "imported")
+        self.assertEqual(summary_status["sources"]["fed"]["last_imported_sha256"], self.fed_sha)
+        self.assertEqual(
+            summary_status["sources"]["nasdaq"]["last_imported_sha256"], self.nasdaq_sha
+        )
+        projection = root / "data/finance-state/macro/projection.sqlite"
+        with closing(sqlite3.connect(projection)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 2)
+
+        # Pass 2: repeat sync deduplicates both sources and preserves last_imported_sha256.
+        imported_calls.clear()
+        with (
+            patch.object(jobs, "import_module", return_value=mod),
+            patch.object(jobs.subprocess, "run", side_effect=vdrive.subprocess_run),
+        ):
+            jobs.macro(root)
+        self.assertEqual(imported_calls, [])
+        pass2 = app.production.summary()["macro_import_status"]
+        self.assertEqual(pass2["state"], "no_new_packages")
+        self.assertEqual(pass2["sources"]["fed"]["deduplicated"], 1)
+        self.assertEqual(pass2["sources"]["nasdaq"]["deduplicated"], 1)
+        self.assertEqual(pass2["sources"]["fed"]["last_imported_sha256"], self.fed_sha)
+
+        # Pass 3: remote adds new supported source bls + unknown/conflicting/malformed items.
+        bls_sha, bls_zip = _make_seed_zip("bls", edition="2026-01-15")
+        conflict_sha, conflict_zip = _make_seed_zip(
+            "fed", edition="2026-01-16", stream_source="bls"
+        )
+        bad_schema_sha, bad_schema_zip = _make_seed_zip(
+            "nasdaq", edition="2026-01-16", schema="wrong-seed.v1"
+        )
+        macro_children = self.tree["children"]["data"]["children"]["macro"]["children"]
+        fund_children = self.tree["children"]["data"]["children"]["fundamentals"]["children"]
+        macro_children["bls"] = {
+            "id": "folder-macro-bls",
+            "children": {
+                "0" * 64 + ".zip": {
+                    "id": "file-bls-mismatch",
+                    "mime": "application/zip",
+                    "bytes": bls_zip,
+                },
+                "autorun.sh": {
+                    "id": "file-bls-script",
+                    "mime": "text/x-shellscript",
+                    "bytes": b"#!/bin/sh\nexit 99\n",
+                },
+                f"{bls_sha}.zip": {
+                    "id": "file-bls-valid",
+                    "mime": "application/zip",
+                    "bytes": bls_zip,
+                },
+            },
+        }
+        macro_children["unknown_vendor"] = {"id": "folder-unknown", "children": {}}
+        macro_children["nasdaq"] = {"id": "folder-dup-nasdaq", "children": {}}
+        macro_children["readme.txt"] = {"id": "file-stray", "bytes": b"ignore"}
+        fund_children["fed"] = {"id": "folder-wrong-cat", "children": {}}
+        macro_children["fed"]["children"][f"{conflict_sha}.zip"] = {
+            "id": "file-fed-conflict",
+            "mime": "application/zip",
+            "bytes": conflict_zip,
+        }
+        fund_children["nasdaq"]["children"][f"{bad_schema_sha}.zip"] = {
+            "id": "file-nasdaq-badtype",
+            "mime": "application/zip",
+            "bytes": bad_schema_zip,
+        }
+
+        with (
+            patch.object(jobs, "import_module", return_value=mod),
+            patch.object(jobs.subprocess, "run", side_effect=vdrive.subprocess_run),
+        ):
+            jobs.macro(root)
+
+        self.assertEqual(imported_calls, [("bls", bls_sha)])
+        pass3 = app.production.summary()["macro_import_status"]
+        self.assertEqual(pass3["sources"]["bls"]["status"], "imported")
+        self.assertEqual(pass3["sources"]["bls"]["last_imported_sha256"], bls_sha)
+        self.assertEqual(pass3["sources"]["fed"]["last_imported_sha256"], self.fed_sha)
+        self.assertEqual(pass3["sources"]["nasdaq"]["last_imported_sha256"], self.nasdaq_sha)
+        anomaly_reasons = {item["reason"] for item in pass3["anomalies"]}
+        self.assertLessEqual(
+            {
+                "unknown_source",
+                "source_conflict",
+                "unexpected_file",
+                "invalid_package_name",
+                "checksum_mismatch",
+                "invalid_package_type",
+            },
+            anomaly_reasons,
+        )
+        with closing(sqlite3.connect(projection)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 3)
 
 
 if __name__ == "__main__":

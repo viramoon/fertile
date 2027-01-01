@@ -105,7 +105,7 @@
 <div id="marketResult" aria-live="polite"></div></form></div>
 <div class="row" id="intentPanel">
 <div><h2>Drive 品种清单</h2>
-<p>配置盘指向 fertile/config。只读期货、指数和期权焦点三份根清单。首轮请对照旧范围确认，后续按交易所日历换月。删行会等你确认。</p>
+<p>配置盘指向共同根目录 fertile/（自动读取 config/，兼容旧 config/ 单目录绑定）。只读期货、指数和期权焦点三份根清单。首轮请对照旧范围确认，后续按交易所日历换月。删行会等你确认。</p>
 <small>停用后仍监控有权限的持仓和未结委托。这里不会下单、移仓或购买行情。</small>
 <p id="workerVersion"></p><pre id="contractStatus"></pre></div>
 <div><p id="intentStatus" role="status"></p>
@@ -196,11 +196,12 @@
 <p id="historySaved" hidden>已绑定两个历史目录。关闭归档会保留远端数据和密钥。</p>
 </div></div>
 <div class="row"><div><h2>宏观、日历和新闻</h2>
-<p>可选。每次只读取一个已授权来源。财报来源读取配置盘的 fundamentals/来源标识/，仅在目录不存在时回退到 macro/来源标识/。其他来源只读取 macro/来源标识/。许可到期自动停止，保留可用时间和修订记录。</p></div>
-<div><label>宏观来源标识<input name="macro_source" placeholder="留空停用"></label>
+<p>可选。配置盘指向共同根目录 fertile/ 时自动读取 data/（兼容旧 data/ 单目录绑定并提示迁移）。填单个已授权来源，或填 auto 自动发现 data/fundamentals/ 与 data/macro/ 下受支持的多个来源并校验包类型与来源标识。财报来源仅在目录不存在时回退到 macro/来源标识/，无权访问立即报错不回退。许可到期自动停止，保留可用时间和修订记录。</p></div>
+<div><label>宏观来源标识<input name="macro_source" placeholder="填 auto 自动发现多来源，或填单个来源；留空停用"></label>
 <div class="pair"><label>归档许可标识<input name="macro_license"></label><label>有效至（UTC）<input name="macro_until" type="date"></label></div>
 <label class="check"><input type="checkbox" name="news_text">许可允许同时保留新闻正文</label>
-<small>填写以上许可表示允许记录、计算和双副本云端归档。</small></div></div>
+<small>填写以上许可表示允许记录、计算和双副本云端归档。</small>
+<p id="macroImportStatus" role="status"></p></div></div>
 <div class="row"><div><h2>研究数据快照</h2>
 <p>可选。把已验证行情和事件增量发布为研究列式分区，物理隔离开发（dev）与留出（holdout）两个独立 Drive 文件夹，绝不导出归档解密密钥或与配置盘、历史目录、策略库、研究队列共用。</p></div>
 <div><label class="check"><input type="checkbox" name="research_snapshot">启用增量 Drive 研究数据快照</label>

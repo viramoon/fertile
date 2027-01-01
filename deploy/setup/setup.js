@@ -31,7 +31,10 @@ const errors = {
   intent_revision: "无法核对修订信息。",
   intent_empty: "清单意外为空或缺行，保留上次有效版本。",
   intent_duplicate: "存在同名文件、重复文件 ID 或重复代码。",
-  intent_missing: "请检查配置盘内三份 CSV 的文件名。",
+  intent_missing: "请检查配置盘 config/ 内三份 CSV 的文件名。",
+  setup_root_config_only: "当前配置盘仅绑定在 config/ 子目录。清单仍可读取，但无法读取同级 data/；请一次性改绑共同根目录 fertile/。",
+  setup_root_data_only: "当前配置盘仅绑定在 data/ 子目录。数据导入仍可读取，但无法读取同级 config/ 清单；请一次性改绑共同根目录 fertile/。",
+  setup_root_ambiguous: "配置盘根目录同时混放了根级清单与子目录，请核对共同根目录 fertile/ 的 config/ 与 data/ 分层。",
   intent_changed: "编辑期间清单已变化，请重新检查。",
   intent_type: "清单必须是单列 CSV 文件。",
   intent_binding: "配置目录或文件已被替换，保留原绑定。",
@@ -121,7 +124,7 @@ function clearConsole() {
   text("ibReport","");
   text("ibUsage","");
   for (const id of ["permissionStatus","intentReceipts","intentDiff","intentStatus","intentCoverage",
-    "contractStatus","workerVersion","oldScope","directoryStatus"]) text(id,"");
+    "contractStatus","workerVersion","oldScope","directoryStatus","macroImportStatus"]) text(id,"");
   $("initialIndexes").replaceChildren();
   delete $("initialIndexes").dataset.options;
   for (const form of document.forms) form.reset();
@@ -236,8 +239,9 @@ function renderIntent(s,cfg) {
     ["合约快照本轮回读 "+format(proof.at),...Object.entries(proof.datasets).map(([key,row])=>
       key+" · 已核验 "+row.committed+" · 受阻 "+row.blocked+(row.blocked?" · "+row.reason:""))].join("\n")
     :"合约快照暂无有效回读。需单独核验双份归档、跨设备许可和研究目录。");
+  const intentNotice=info.root_notice && info.root_notice!==info.reason ? errors[info.root_notice] : "";
   text("intentStatus",[(info.reason==="ok"?"自动同步中":errors[info.reason]||"等待核验"),
-    "上次应用 "+format(info.applied),"最近检查 "+format(info.checked)].join(" · "));
+    ...(intentNotice?[intentNotice]:[]),"上次应用 "+format(info.applied),"最近检查 "+format(info.checked)].join(" · "));
   const rows=Object.keys(info.diff||info.roots||{}).flatMap(key=>{
     const diff=info.diff?.[key];
     return [
@@ -361,7 +365,10 @@ function renderCollection(s) {
   form.querySelector('button:not([type=button])').disabled=!!(s.orders || s.signals || cfg.invalid || cfg.manual);
   const expanded=new Set(Array.from($("marketTasks").querySelectorAll("details[open]"),e=>e.dataset.request));
   $("marketTasks").replaceChildren();
-  if(cfg.manual || cfg.invalid) text("marketRequestsStatus","");
+  if(cfg.manual || cfg.invalid) {
+    text("marketRequestsStatus","");
+    text("macroImportStatus","");
+  }
   if(cfg.manual) {
     text("collectHelp",errors.manual_collection);
     return;
@@ -410,6 +417,25 @@ function renderCollection(s) {
     " · 待检查 "+tick.remaining+" · 导入反馈 "+tick.imported+
     " · 异常 "+(tick.invalid+tick.unavailable+tick.projection_failed+tick.invalid_feedback):
     (messages[tick.state]||"状态待核实")+feedback);
+  const macroStatus=cfg.macro_import_status;
+  const macroStates={imported:"已导入新包",no_new_packages:"目录存在，无新包",directory_missing:"目录不存在",
+    permission_denied:"无权访问目录",transport_error:"云盘连接失败",setup_root_config_only:errors.setup_root_config_only,
+    setup_root_data_only:errors.setup_root_data_only,setup_root_ambiguous:errors.setup_root_ambiguous,
+    source_conflict:"来源标识冲突",unknown_source:"未知来源已跳过",invalid_path:"非法目录名已跳过",
+    unexpected_file:"非来源子目录已跳过",invalid_package_name:"文件名非 SHA-256 ZIP",
+    invalid_package_type:"包类型或清单校验失败",checksum_mismatch:"SHA-256 摘要不匹配",attention:"部分来源需核对"};
+  if(!cfg.macro_source || !macroStatus) text("macroImportStatus","");
+  else {
+    const parts=[macroStates[macroStatus.state]||"状态待核对"];
+    if(macroStatus.root_notice && macroStatus.root_notice!==macroStatus.state && errors[macroStatus.root_notice])
+      parts.push(errors[macroStatus.root_notice]);
+    const srcItems=Object.entries(macroStatus.sources||{}).map(([src,row])=>
+      src+"："+(macroStates[row.status]||row.status)+(row.last_imported_at?"（上次导入 "+row.last_imported_at+"）":""));
+    if(srcItems.length) parts.push(srcItems.join("；"));
+    if(macroStatus.anomalies?.length)
+      parts.push("跳过异常项 "+macroStatus.anomalies.map(a=>(a.source||a.entry||a.category)+"（"+(macroStates[a.reason]||a.reason)+"）").join("、"));
+    text("macroImportStatus",parts.join(" · "));
+  }
   const report=cfg.ib_report;
   const labels={not_entitled:"未授权",no_trade:"确认无成交",settled_sparse:"已复核部分分钟无成交",gap:"数据缺口",complete:"已齐备",pending:"待处理"};
   text("ibUsage",errors[cfg.ib_problem] || (cfg.ib ? "实时清单 "+cfg.ib_usage+" / "+(cfg.ib_lines-cfg.ib_reserve)+" 条（计划值）" : "未启用"));
