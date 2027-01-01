@@ -100,6 +100,9 @@ try {
     assert.deepEqual(await fields(), [true, args]);
     revision = 'changed-' + scope;
     await submit('#refresh', 'status');
+    await page.locator('#conflictBanner').waitFor({state: 'visible'});
+    assert.deepEqual(await fields(), [true, args]);
+    await page.click('#conflictReload');
     await page.waitForFunction(() => document.querySelector('#scope').value === 'global');
     assert.deepEqual(await fields(), [true, {scope: 'global'}]);
     assert.ok(await page.isHidden('#entityTarget') && await page.isHidden('#subTarget'));

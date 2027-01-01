@@ -2,12 +2,42 @@
 const viaWeb = location.pathname === "/manage/production/";
 const $ = (id) => document.getElementById(id);
 const text = (id, value) => { $(id).textContent = value; };
+const DEFAULT_SESSION_TTL_SECONDS = 3600;
+const RENEW_THROTTLE_MS = 30000;
+const READONLY_FORMS = new Set(["marketQuery"]);
+const IGNORED_FORMS = new Set(["auth", "reconfirmForm"]);
+const FORM_LABELS = {
+  removeCredential: "移除凭据",
+  connect: "配置盘授权",
+  broker: "旧计划账户凭据",
+  eqForm: "Databento API Key",
+  thetaForm: "ThetaData API Key",
+  smtpForm: "SMTP 邮件草稿",
+  permissionForm: "名录与归档许可",
+  collectForm: "采集与存储",
+  v4Form: "研究调度配置",
+  v4Enable: "启用隔离调度",
+  restore: "恢复主机配置",
+  backup: "创建加密快照",
+  channelProfile: "IBKR 通道凭据",
+  routeForm: "交易合约对照表",
+  channelGrant: "通道本机许可",
+  stopFence: "停止新增委托",
+  libraryForm: "策略库连接",
+  orderForm: "旧委托对账"
+};
 let session = "", state = null, busy = false, timer, expiry, polling;
+let sessionExpiresAt = 0, lastRenewAt = 0, lastActivityAt = 0, renewTimer, renewInFlight = null;
+let activeSubmittingForm = null;
+const dirtyForms = new Map();
+const conflictedForms = new Map();
+let collectBaseline = new Map();
 const errors = {
   invalid: "请核对文件格式、字段和本机环境。未确认结果时请先刷新状态。",
   auth: "管理员密钥无效或会话已过期，请重新验证。",
   rate: "尝试次数过多，请稍后重试。",
-  changed: "本机配置、快照或策略已变化，请刷新后重新核对。",
+  changed: "本机配置、快照或策略已变化，请核对差异后再提交。",
+  background_poll_cannot_renew: "后台轮询不会续期管理会话。",
   gateway: "请先停止原网关，核对端口、账户采集和未结订单。",
   drive_config: "需专用 Drive 配置，含 root_folder_id、token 和刷新令牌。",
   drive_folder: "配置盘、历史主目录、副本、策略库、研究 dev/holdout、研究交换目录及 Drive 任务的三个目录须分别使用不同的专用 Drive 文件夹。",
@@ -107,6 +137,244 @@ function message(value, bad=false) {
   $("message").hidden = !value;
   timer = setTimeout(() => { $("message").hidden=true; }, bad ? 14000 : 5500);
 }
+function parseExpiresIn(...candidates) {
+  for (const raw of candidates) {
+    if (raw === null || raw === undefined || raw === "") continue;
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) return Math.ceil(n);
+  }
+  return null;
+}
+function scheduleExpiry(seconds) {
+  const ttl = parseExpiresIn(seconds) ?? DEFAULT_SESSION_TTL_SECONDS;
+  clearTimeout(expiry);
+  sessionExpiresAt = Date.now() + ttl * 1000;
+  expiry = setTimeout(() => {
+    if (!session) return;
+    lock("auth");
+  }, ttl * 1000);
+}
+function syncExpiryFromResponse(res, body, { isActive = false } = {}) {
+  const serverSeconds = parseExpiresIn(
+    res?.headers?.get?.("X-Admin-Session-Expires-In"),
+    body?.expiresIn,
+    body?.expires_in
+  );
+  if (isActive) {
+    lastRenewAt = Date.now();
+    scheduleExpiry(serverSeconds ?? DEFAULT_SESSION_TTL_SECONDS);
+  } else if (serverSeconds !== null) {
+    const nextDeadline = Date.now() + serverSeconds * 1000;
+    if (!sessionExpiresAt || nextDeadline < sessionExpiresAt) {
+      scheduleExpiry(serverSeconds);
+    }
+  }
+}
+async function renewSession() {
+  if (!session || closingAttempt || renewInFlight) return;
+  if (sessionExpiresAt && Date.now() >= sessionExpiresAt) {
+    lock("auth");
+    return;
+  }
+  const auth = session;
+  const runRenew = (async () => {
+    try {
+      const url = viaWeb ? "/api/v1/admin/session" : "/api/session";
+      const headers = viaWeb
+        ? { "X-CSRF-Token": auth, "X-Fertile-User-Action": "1" }
+        : { Authorization: "Bearer " + auth, "X-Fertile-User-Action": "1" };
+      const res = await fetch(url, {
+        method: "PUT",
+        credentials: viaWeb ? "same-origin" : "omit",
+        cache: "no-store",
+        redirect: "error",
+        headers
+      });
+      if (auth !== session || closingAttempt) return;
+      if (res.status === 401 || (viaWeb && res.status === 403)) {
+        lock("auth");
+        return;
+      }
+      if (!res.ok) return;
+      let body = null;
+      try { body = await res.json(); } catch { body = null; }
+      if (auth !== session || closingAttempt) return;
+      if (viaWeb && typeof body?.csrf_token === "string" && body.csrf_token) {
+        session = body.csrf_token;
+      }
+      syncExpiryFromResponse(res, body, { isActive: true });
+    } catch {
+      /* Next user interaction or poll will re-verify session status. */
+    }
+  })();
+  renewInFlight = runRenew;
+  try { await runRenew; } finally {
+    if (renewInFlight === runRenew) renewInFlight = null;
+  }
+}
+function noteUserActivity() {
+  if (!session || closingAttempt) return;
+  const now = Date.now();
+  if (sessionExpiresAt && now >= sessionExpiresAt) {
+    lock("auth");
+    return;
+  }
+  lastActivityAt = now;
+  const elapsed = now - lastRenewAt;
+  if (elapsed >= RENEW_THROTTLE_MS) {
+    clearTimeout(renewTimer);
+    renewTimer = null;
+    renewSession();
+  } else if (!renewTimer) {
+    renewTimer = setTimeout(() => {
+      renewTimer = null;
+      if (session && !closingAttempt && lastActivityAt > lastRenewAt) {
+        renewSession();
+      }
+    }, RENEW_THROTTLE_MS - elapsed);
+  }
+}
+function fieldKey(el) {
+  if (!el) return "";
+  if (el.type === "checkbox" && el.name === "indexes") return "indexes:" + el.value;
+  return el.name || el.id || "";
+}
+function readControlValue(el) {
+  if (el.type === "file") return el.files?.length ? Array.from(el.files, f => f.name + ":" + f.size).join("|") : "";
+  if (el.type === "checkbox") return !!el.checked;
+  if (el.type === "radio") return el.checked ? String(el.value ?? "") : null;
+  return String(el.value ?? "");
+}
+function isManagedForm(form) {
+  return !!(form && form.id && !IGNORED_FORMS.has(form.id));
+}
+function formDirtySet(form, create = false) {
+  let set = dirtyForms.get(form);
+  if (!set && create) {
+    set = new Set();
+    dirtyForms.set(form, set);
+  }
+  return set;
+}
+function isFormDirty(form) {
+  const set = dirtyForms.get(form);
+  return !!(set && set.size > 0);
+}
+function isFieldDirty(form, key) {
+  const set = dirtyForms.get(form);
+  return !!(set && set.has(key));
+}
+function defaultSelectValue(select) {
+  for (const opt of select.options) {
+    if (opt.defaultSelected) return opt.value;
+  }
+  return select.options[0]?.value ?? "";
+}
+function computeCollectBaseline(form, cfg) {
+  const map = new Map();
+  if (!cfg) return map;
+  for (const el of form.elements) {
+    const key = fieldKey(el);
+    if (!key || el.type === "button" || el.type === "submit") continue;
+    if (el.type === "file") map.set(key, "");
+    else if (el.name === "indexes") map.set(key, !!cfg.indexes?.includes(el.value));
+    else if (el.name === "ib_futures") map.set(key, (cfg.ib_futures || []).join(" "));
+    else if (el.name === "location") map.set(key, cfg.external ? "keep" : "");
+    else if (Object.hasOwn(cfg, el.name)) {
+      map.set(key, el.type === "checkbox" ? !!cfg[el.name] : String(cfg[el.name] ?? ""));
+    } else {
+      map.set(key, el.type === "checkbox" ? !!el.defaultChecked : String(el.defaultValue ?? ""));
+    }
+  }
+  return map;
+}
+function renderConflictBanner() {
+  const banner = $("conflictBanner");
+  if (!banner) return;
+  if (!conflictedForms.size) {
+    banner.hidden = true;
+    text("conflictDetail", "");
+    return;
+  }
+  const names = Array.from(conflictedForms.keys(), f => "「" + (FORM_LABELS[f.id] || f.id) + "」");
+  text("conflictDetail",
+    names.join("、") + "存在未提交修改，且本机配置已被其他会话更新。" +
+    "已保留本地输入并阻止静默覆盖；请核对后选择放弃本地修改加载最新配置，或确认以当前输入覆盖保存。");
+  banner.hidden = false;
+}
+function syncFormDirty(form) {
+  if (!isManagedForm(form)) return;
+  const set = formDirtySet(form, true);
+  set.clear();
+  if (form.id === "collectForm") {
+    for (const el of form.elements) {
+      const key = fieldKey(el);
+      if (!key || el.type === "button" || el.type === "submit") continue;
+      const current = readControlValue(el);
+      const base = collectBaseline.has(key)
+        ? collectBaseline.get(key)
+        : (el.type === "checkbox" ? !!el.defaultChecked : "");
+      if (current !== base) set.add(key);
+    }
+  } else {
+    const radios = new Map();
+    for (const el of form.elements) {
+      const key = fieldKey(el);
+      if (!key || el.type === "button" || el.type === "submit") continue;
+      if (el.type === "file") {
+        if (el.files && el.files.length > 0) set.add(key);
+      } else if (el.type === "checkbox") {
+        if (el.checked !== el.defaultChecked) set.add(key);
+      } else if (el.type === "radio") {
+        if (!radios.has(key)) radios.set(key, []);
+        radios.get(key).push(el);
+      } else if (el.tagName === "SELECT") {
+        if (el.value !== defaultSelectValue(el)) set.add(key);
+      } else if ((el.value ?? "") !== (el.defaultValue ?? "")) {
+        set.add(key);
+      }
+    }
+    for (const [key, group] of radios) {
+      if (group.some(el => el.checked !== el.defaultChecked)) set.add(key);
+    }
+  }
+  if (set.size === 0) {
+    dirtyForms.delete(form);
+    conflictedForms.delete(form);
+    renderConflictBanner();
+  }
+}
+function clearFormState(form, { reset = true } = {}) {
+  if (!form) return;
+  if (reset) {
+    form.reset();
+    for (const el of form.elements) {
+      if (el.type === "password" || el.type === "file") el.value = "";
+    }
+  }
+  dirtyForms.delete(form);
+  conflictedForms.delete(form);
+  if (form.id === "stopFence") updateFenceFields();
+  renderConflictBanner();
+}
+function markConflictedDirtyForms(serverRevision) {
+  let marked = false;
+  for (const [form, set] of dirtyForms) {
+    if (!set.size || READONLY_FORMS.has(form.id)) continue;
+    conflictedForms.set(form, { serverRevision });
+    marked = true;
+  }
+  renderConflictBanner();
+  return marked;
+}
+function guardConflict(form) {
+  if (form && conflictedForms.has(form)) {
+    renderConflictBanner();
+    message("检测到其他会话修改了配置，已阻止静默覆盖。请先选择放弃本地修改或确认以当前输入覆盖保存。", true);
+    return true;
+  }
+  return false;
+}
 function panel(id) {
   for (const button of document.querySelectorAll("[data-tab]")) {
     const selected = button.dataset.tab === id;
@@ -114,11 +382,20 @@ function panel(id) {
     $(button.dataset.tab).hidden = !selected;
   }
   message("");
+  if (session) noteUserActivity();
 }
 function clearConsole() {
   polling?.abort();
   clearTimeout(expiry);
+  clearTimeout(renewTimer);
+  expiry = null; renewTimer = null; renewInFlight = null;
+  sessionExpiresAt = 0; lastRenewAt = 0; lastActivityAt = 0;
+  activeSubmittingForm = null;
   session=""; state=null;
+  dirtyForms.clear();
+  conflictedForms.clear();
+  collectBaseline = new Map();
+  renderConflictBanner();
   globalThis.renderResearch?.(null);
   delete $("collectForm").dataset.revision;
   text("ibReport","");
@@ -127,7 +404,12 @@ function clearConsole() {
     "contractStatus","workerVersion","oldScope","directoryStatus","macroImportStatus"]) text(id,"");
   $("initialIndexes").replaceChildren();
   delete $("initialIndexes").dataset.options;
-  for (const form of document.forms) form.reset();
+  for (const form of document.forms) {
+    form.reset();
+    for (const el of form.elements) {
+      if (el.type === "password" || el.type === "file") el.value = "";
+    }
+  }
   $("snapshots").replaceChildren(new Option("请先连接配置盘",""));
   for(const id of ["target","planDigest","risk"]) text(id,"");
   $("login").hidden=false;
@@ -138,15 +420,17 @@ function clearConsole() {
   text("fenceReport","");
   for(const id of ["channelBindings","routeInfo","paperChannel","liveChannel","paperProgress","liveProgress","channelHelp","orderAlert"]) text(id,"");
   $("channelTarget").replaceChildren();
+  delete $("channelTarget").dataset.options;
   panel("connections");
   if(viaWeb) {
     $("login").hidden=true;
     $("reconfirm").close();
   } else $("auth").elements.namedItem("key").focus();
 }
-function lock() {
+function lock(reason = "") {
   clearConsole();
   if(viaWeb) location.replace("/");
+  else if(reason === "auth") message(errors.auth, true);
 }
 
 // Match the Web application's logout protocol. Never persist the session or
@@ -223,11 +507,16 @@ function renderIntent(s,cfg) {
   $("initialReferences").hidden=!initial.length;
   const group=$("initialIndexes");
   if(group.dataset.options!==initial.join(" ")){
+    const form=$("collectForm");
+    const prevChecked=new Map();
+    for(const box of group.querySelectorAll('input[name="indexes"]')) {
+      if(isFieldDirty(form,"indexes:"+box.value)) prevChecked.set(box.value,box.checked);
+    }
     group.dataset.options=initial.join(" ");
     group.replaceChildren(...initial.map(name=>{
       const item=document.createElement("label"),input=document.createElement("input");
       input.type="checkbox"; input.name="indexes"; input.value=name;
-      input.checked=cfg.indexes?.includes(name);
+      input.checked=prevChecked.has(name)?prevChecked.get(name):!!cfg.indexes?.includes(name);
       item.append(input," "+name);
       return item;
     }));
@@ -296,14 +585,20 @@ for(const operation of ["preview","activate","rollback","disable"]){
 $("permissionForm").onsubmit=event=>{
   event.preventDefault();
   const form=event.currentTarget;
+  if(guardConflict(form)) return;
   const data=new FormData(form);
   const operation=event.submitter?.value;
-  form.reset();
   run(async()=>{
     if(!operation || !viaWeb) throw new Error("invalid");
     if(operation==="revoke" && !confirm("撤销所选用途的许可或连接？")) return "保留原设置。";
     const value=operation==="import"?await file(data,"proof",49152):"";
-    await request("market-permission",{purpose:data.get("purpose"),operation,value});
+    activeSubmittingForm=form;
+    try {
+      await request("market-permission",{purpose:data.get("purpose"),operation,value});
+    } finally {
+      activeSubmittingForm=null;
+    }
+    clearFormState(form);
     return operation==="import"?"已保存。实际发布还需当前授权、数据和回读证据。":"已撤销，历史回执保留。";
   });
 };
@@ -443,45 +738,73 @@ function renderCollection(s) {
     ...Object.entries(report.days).map(([symbol,days])=>symbol+" · "+(
       Object.entries(days).map(([day,kind])=>day.slice(5)+" "+labels[kind]).join("，") || "暂无证据"))].join("\n") : "");
   if(form.dataset.revision===s.revision) return;
-  $("marketResult").replaceChildren();
-  form.dataset.revision=s.revision;
-  form.reset(); // Clear pasted paths and folder links on each acknowledged change.
-  for(const input of form.elements) {
-    if(input.name==="indexes") input.checked=cfg.indexes.includes(input.value);
-    else if(input.name==="ib_futures") input.value=cfg.ib_futures.join(" ");
+  const applyCollectControl=(input)=>{
+    if(input.type==="file") return;
+    if(input.name==="indexes") input.checked=!!cfg.indexes?.includes(input.value);
+    else if(input.name==="ib_futures") input.value=(cfg.ib_futures||[]).join(" ");
+    else if(input.name==="location") input.value=cfg.external?"keep":"";
     else if(Object.hasOwn(cfg,input.name)) {
-      if(input.type==="checkbox") input.checked=cfg[input.name];
-      else input.value=cfg[input.name];
+      if(input.type==="checkbox") input.checked=!!cfg[input.name];
+      else input.value=String(cfg[input.name] ?? "");
+    }
+  };
+  const syncCollectUi=()=>{
+    const loc=form.elements.namedItem("location");
+    const keepOpt=loc?.querySelector("[value=keep]");
+    if(keepOpt) keepOpt.hidden=!cfg.external;
+    const mount=loc?.value==="mount";
+    $("mountRow").hidden=!mount;
+    const cacheEl=form.elements.namedItem("cache");
+    if(cacheEl) cacheEl.required=mount;
+    const needs=form.elements.namedItem("market_requests_enabled");
+    const designate=form.elements.namedItem("market_requests_new_history");
+    if(needs && designate) {
+      designate.disabled=!needs.checked;
+      if(!needs.checked) designate.checked=false;
+    }
+  };
+  const locationEl=form.elements.namedItem("location");
+  const needsEl=form.elements.namedItem("market_requests_enabled");
+  locationEl.onchange=syncCollectUi;
+  needsEl.onchange=syncCollectUi;
+  const hadRevision=!!form.dataset.revision;
+  if(!isFormDirty(form)) {
+    $("marketResult").replaceChildren();
+    form.dataset.revision=s.revision;
+    form.reset(); // Clear pasted paths and folder links on each acknowledged change.
+    for(const input of form.elements) applyCollectControl(input);
+    collectBaseline=computeCollectBaseline(form,cfg);
+    offerMiniDefaults(form,cfg.mini_default_start);
+    syncCollectUi();
+  } else {
+    for(const input of form.elements) {
+      const key=fieldKey(input);
+      if(!key || input.type==="button" || input.type==="submit" || input.type==="file") continue;
+      if(isFieldDirty(form,key) || input===document.activeElement) continue;
+      applyCollectControl(input);
+    }
+    collectBaseline=computeCollectBaseline(form,cfg);
+    syncCollectUi();
+    if(hadRevision && (!activeSubmittingForm || activeSubmittingForm.id==="restore")) {
+      conflictedForms.set(form,{serverRevision:s.revision});
+      renderConflictBanner();
+    } else if(hadRevision) {
+      form.dataset.revision=s.revision;
     }
   }
-  offerMiniDefaults(form,cfg.mini_default_start);
-  const location=form.elements.namedItem('location');
-  location.querySelector('[value=keep]').hidden=!cfg.external;
-  location.value=cfg.external?"keep":"";
-  location.onchange=()=>{
-    const mount=location.value==="mount";
-    $("mountRow").hidden=!mount;
-    form.elements.namedItem('cache').required=mount;
-  };
-  location.onchange();
   $("historyFolders").hidden=cfg.remote;
   $("historySaved").hidden=!cfg.remote;
   $("researchFolders").hidden=!!cfg.research_folders;
   $("researchSaved").hidden=!cfg.research_folders;
   $("marketRequestsFolders").hidden=!!cfg.market_requests_folders;
   $("marketRequestsSaved").hidden=!cfg.market_requests_folders;
-  const needs=form.elements.namedItem("market_requests_enabled");
-  const designate=form.elements.namedItem("market_requests_new_history");
-  needs.onchange=()=>{
-    designate.disabled=!needs.checked;
-    if(!needs.checked) designate.checked=false;
-  };
-  needs.onchange();
 }
 $("collectForm").onsubmit=event=>{
   event.preventDefault();
+  const form=$("collectForm");
+  if(guardConflict(form)) return;
   run(async()=>{
-    const data=new FormData($("collectForm"));
+    const data=new FormData(form);
     const value=Object.fromEntries(data);
     for(const key of ["ib","vx","archive_ib","archive_theta","news_text","research_snapshot",
       "market_requests_enabled","market_requests_new_history","market_requests_feedback",
@@ -504,11 +827,16 @@ $("collectForm").onsubmit=event=>{
     delete value.location;
     if((value.databento||value.archive_ib||value.archive_theta||value.macro_source||value.research_snapshot)&&!state.drive) throw new Error("drive_config");
     const history=$("legacyHistory").files[0], remotes=$("legacyRemotes").files[0];
-    if(history||remotes) {
-      if(!history||!remotes||history.size+remotes.size>60000) throw new Error("snapshot");
-      const restore={history:await history.text(), remotes:await remotes.text()};
-      await request("production",{value,restore});
-    } else await request("production",{value});
+    activeSubmittingForm=form;
+    try {
+      if(history||remotes) {
+        if(!history||!remotes||history.size+remotes.size>60000) throw new Error("snapshot");
+        const restore={history:await history.text(), remotes:await remotes.text()};
+        await request("production",{value,restore});
+      } else await request("production",{value});
+    } finally {
+      activeSubmittingForm=null;
+    }
     return value.databento||value.archive_ib||value.archive_theta||value.macro_source?
       "设置已保存。请在备份与恢复中创建加密快照，保管归档密钥。":"已保存，后台将自动应用新的采集设置。";
   });
@@ -631,27 +959,80 @@ function confirmSensitive() {
   });
 }
 const sensitive = new Set(["ibkr-channel","databento","theta","production","market-intent","market-permission","drive","library","restore","remove-credential"]);
-async function request(action,args={},auth=session,signal) {
+async function syncStatusAfterConflict(conflictForm) {
+  if(!session || closingAttempt) return;
+  const auth=session;
+  try {
+    const res=await fetch(viaWeb?"./action":"/api",{method:"POST",credentials:viaWeb?"same-origin":"omit",cache:"no-store",redirect:"error",
+      headers:{"Content-Type":"application/json","X-Fertile-Background-Poll":"1",
+        ...(viaWeb?{"X-CSRF-Token":auth}:{Authorization:"Bearer "+auth})},
+      body:JSON.stringify({action:"status",args:{},revision:state?.revision ?? ""})});
+    if(auth!==session || closingAttempt) return;
+    if(res.status===401 || (viaWeb && res.status===403)) { lock("auth"); return; }
+    if(!res.ok) return;
+    const body=await res.json();
+    if(auth!==session || closingAttempt) return;
+    syncExpiryFromResponse(res,body,{isActive:false});
+    if(body.status) {
+      markConflictedDirtyForms(body.status.revision);
+      if(conflictForm && !READONLY_FORMS.has(conflictForm.id)) {
+        conflictedForms.set(conflictForm,{serverRevision:body.status.revision});
+      }
+      render(body.status);
+      renderConflictBanner();
+    }
+  } catch { /* Preserve user inputs and existing conflict banner on transient network errors. */ }
+}
+async function request(action,args={},auth=session,signal,options={}) {
+  const background=!!options.background;
+  const userAction=!background && (options.userAction || (action!=="status" && action!=="research-status" && action!=="login" && action!=="logout"));
   const payload={action,args,revision:state?.revision ?? ""};
   if(viaWeb) {
     if(!session || auth!==session) throw new Error("auth");
     if(sensitive.has(action)) payload.confirmation=await confirmSensitive();
   }
   const result=await fetch(viaWeb?"./action":"/api",{method:"POST",credentials:viaWeb?"same-origin":"omit",cache:"no-store",redirect:"error",signal,
-    headers:{"Content-Type":"application/json",...(viaWeb?{"X-CSRF-Token":auth}:{Authorization:"Bearer "+auth})},
+    headers:{"Content-Type":"application/json",
+      ...(viaWeb?{"X-CSRF-Token":auth}:{Authorization:"Bearer "+auth}),
+      ...(background?{"X-Fertile-Background-Poll":"1"}:{}),
+      ...(userAction?{"X-Fertile-User-Action":"1"}:{})},
     body:JSON.stringify(payload)});
   const body=await result.json();
   if(signal?.aborted || (action!=="login" && auth!==session)) throw new Error("auth");
   if(!result.ok) {
-    if(result.status===401 || (viaWeb && result.status===403)) lock();
+    if(result.status===401 || (viaWeb && result.status===403)) {
+      lock("auth");
+      throw new Error("auth");
+    }
+    if(body.error==="changed" && activeSubmittingForm) {
+      const targetForm=activeSubmittingForm;
+      if(!READONLY_FORMS.has(targetForm.id)) {
+        conflictedForms.set(targetForm,{serverRevision:state?.revision ?? ""});
+        renderConflictBanner();
+      }
+      await syncStatusAfterConflict(targetForm);
+    }
     throw new Error(body.error);
   }
+  if(action==="login") {
+    session=body.session;
+    syncExpiryFromResponse(result,body,{isActive:true});
+  } else if(action!=="logout") {
+    syncExpiryFromResponse(result,body,{isActive:!background});
+  }
   if(action==="status" && state && body.status.revision!==state.revision) {
-    for(const form of document.forms) form.reset();
-    updateFenceFields();
-    $("snapshots").replaceChildren(new Option("配置已更改，请重新查找快照",""));
+    const hadConflict=markConflictedDirtyForms(body.status.revision);
+    if(!isFormDirty($("restore"))) {
+      $("snapshots").replaceChildren(new Option("配置已更改，请重新查找快照",""));
+    }
     render(body.status);
-    throw new Error("changed");
+    if(hadConflict) throw new Error("changed");
+    return body;
+  }
+  if(activeSubmittingForm && !["status","preview","list"].includes(action)) {
+    dirtyForms.delete(activeSubmittingForm);
+    conflictedForms.delete(activeSubmittingForm);
+    renderConflictBanner();
   }
   if(body.status) render(body.status);
   if(body.snapshots) {
@@ -667,7 +1048,7 @@ async function refresh(quiet) {
   const controller=new AbortController();
   polling=controller;
   try {
-    await request("status",{},session,controller.signal);
+    await request("status",{},session,controller.signal,quiet?{background:true}:{userAction:true});
     if(!quiet) message("状态已更新");
   } catch(e) {
     if(!controller.signal.aborted || e.message==="auth") message(errors[e.message] || errors.network,true);
@@ -690,10 +1071,27 @@ async function run(task) {
 function submit(id,task) {
   $(id).onsubmit=(e)=>{
     e.preventDefault();
+    const form=$(id);
+    if(id==="auth") {
+      run(async()=>{
+        const data=new FormData(form);
+        form.reset();
+        return task(data);
+      });
+      return;
+    }
+    if(guardConflict(form)) return;
     run(async()=>{
-      const data=new FormData($(id));
-      $(id).reset();
-      return task(data);
+      const data=new FormData(form);
+      activeSubmittingForm=form;
+      let result;
+      try {
+        result=await task(data);
+      } finally {
+        activeSubmittingForm=null;
+      }
+      if(result!==undefined) clearFormState(form);
+      return result;
     });
   };
 }
@@ -703,6 +1101,62 @@ async function file(data,key,limit=32768) {
   if(!value || value.size>limit) throw new Error("invalid");
   return value.text();
 }
+$("conflictReload").onclick=()=>{
+  noteUserActivity();
+  for(const form of Array.from(conflictedForms.keys())) {
+    dirtyForms.delete(form);
+    conflictedForms.delete(form);
+    if(form.id==="collectForm") {
+      delete form.dataset.revision;
+      if(state) renderCollection(state);
+    } else {
+      form.reset();
+      for(const el of form.elements) {
+        if(el.type==="password" || el.type==="file") el.value="";
+      }
+      if(form.id==="stopFence") updateFenceFields();
+    }
+  }
+  if(!isFormDirty($("restore")) && state?.drive) {
+    $("snapshots").replaceChildren(new Option("配置已更改，请重新查找快照",""));
+  }
+  renderConflictBanner();
+  message("已放弃本地修改并加载最新服务端配置");
+};
+$("conflictKeep").onclick=()=>{
+  noteUserActivity();
+  for(const form of Array.from(conflictedForms.keys())) {
+    conflictedForms.delete(form);
+    if(form.id==="collectForm" && state) form.dataset.revision=state.revision;
+  }
+  renderConflictBanner();
+  message("已确认基于最新配置继续，请重新点击保存按钮提交。");
+};
+function isConsoleInteraction(target) {
+  if(!target || typeof target.closest!=="function") return false;
+  if(target.closest("#logout") || target.closest("#login")) return false;
+  return !!(target.closest("#console") || target.closest("header") || target.closest("#reconfirm"));
+}
+document.addEventListener("input",event=>{
+  const target=event.target;
+  if(target?.form && isManagedForm(target.form)) syncFormDirty(target.form);
+  if(isConsoleInteraction(target)) noteUserActivity();
+});
+document.addEventListener("change",event=>{
+  const target=event.target;
+  if(target?.form && isManagedForm(target.form)) syncFormDirty(target.form);
+  if(isConsoleInteraction(target)) noteUserActivity();
+});
+for(const eventName of ["keydown","click","pointerdown"]) {
+  document.addEventListener(eventName,event=>{
+    if(isConsoleInteraction(event.target)) noteUserActivity();
+  });
+}
+document.addEventListener("visibilitychange",()=>{
+  if(document.visibilityState==="visible" && session && sessionExpiresAt && Date.now()>=sessionExpiresAt) {
+    lock("auth");
+  }
+});
 for (const b of document.querySelectorAll("[data-tab]")) b.onclick=()=>panel(b.dataset.tab);
 $("openChannels").onclick=()=>panel("channels");
 window.addEventListener("hashchange",()=>{
@@ -711,8 +1165,7 @@ window.addEventListener("hashchange",()=>{
 submit("auth",async data=>{
   const body=await request("login",{},data.get("key"));
   session=body.session;
-  expiry=setTimeout(lock,900000);
-  if(state.drive && !state.signals) await request("list");
+  if(state.drive && !state.signals) await request("list",{},session,undefined,{background:true});
 });
 if(viaWeb) $("logout").onclick=webLogout;
 else click("logout",async()=>{try{await request("logout");}finally{lock();}});
@@ -892,8 +1345,13 @@ function renderChannels(s) {
   text("channelTitle",selected.toUpperCase()+" · "+(cfg.simulated?"回放演练":"本机许可"));
   const target=$("channelTarget"), entities=cfg.entities || [];
   const current=cfg.targetAccountId || target.value;
-  target.replaceChildren(new Option("仅检查通道，不授予账户执行许可",""),...entities.map(e=>new Option(e.id,e.id)));
-  target.value=entities.some(e=>e.id===current)?current:"";
+  const optionKey=entities.map(e=>e.id).join("\0");
+  if(target.dataset.options!==optionKey) {
+    target.dataset.options=optionKey;
+    target.replaceChildren(new Option("仅检查通道，不授予账户执行许可",""),...entities.map(e=>new Option(e.id,e.id)));
+  }
+  const nextTarget=entities.some(e=>e.id===current)?current:"";
+  if(target.value!==nextTarget) target.value=nextTarget;
   target.disabled=cfg.armed;
   const chosen=entities.find(e=>e.id===target.value);
   text("channelBindings",chosen ? [
@@ -919,13 +1377,13 @@ function renderChannels(s) {
     (managed && (!chosen || route?.accountId!==chosen.id || !s.sdk));
 }
 $("channelTarget").onchange=()=>{
-  $("routeForm").reset();
+  clearFormState($("routeForm"));
   renderChannels(state);
 };
 $("channel").onchange=()=>{
-  $("routeForm").reset();
-  $("channelProfile").reset();
-  $("channelGrant").reset();
+  clearFormState($("routeForm"));
+  clearFormState($("channelProfile"));
+  clearFormState($("channelGrant"));
   renderChannels(state);
 };
 click("routeSdk",async()=>{
@@ -1007,10 +1465,19 @@ function updateFenceFields() {
 $("scope").onchange=updateFenceFields;
 $("stopFence").onsubmit=e=>{
   e.preventDefault();
+  const form=$("stopFence");
+  if(guardConflict(form)) return;
   run(async()=>{
     text("fenceReport","");
-    const args=Object.fromEntries(new FormData($("stopFence")));
-    const {fence}=await request("stop-new-orders",args);
+    const args=Object.fromEntries(new FormData(form));
+    activeSubmittingForm=form;
+    let fence;
+    try {
+      ({fence}=await request("stop-new-orders",args));
+    } finally {
+      activeSubmittingForm=null;
+    }
+    clearFormState(form);
     text("fenceReport","本次停单范围内，未结委托 "+fence.openOrders+" 笔，剩余持仓 "+fence.openPositions+" 项。");
     return "停单已生效。请核对未结委托和持仓";
   });
@@ -1026,11 +1493,7 @@ if (viaWeb) {
   });
   window.addEventListener("pageshow",event=>{if(event.persisted) location.reload();});
   window.addEventListener("pagehide",()=>{
-    polling?.abort();
-    session="";
-    state=null;
-    $("console").hidden=true;
-    for (const form of document.forms) form.reset();
+    clearConsole();
   });
   run(async()=>{
     try { if(sessionStorage.getItem(interrupted)) { lock(); return; } } catch { /* optional */ }
@@ -1039,7 +1502,10 @@ if (viaWeb) {
     if(closingAttempt) return;
     if(!reply.ok || identity.subject!=="admin" || !identity.csrf_token){lock();return;}
     session=identity.csrf_token;
-    await request("status");
-    if(state.drive && !state.signals) await request("list");
+    const initialTtl=parseExpiresIn(reply.headers?.get?.("X-Admin-Session-Expires-In"),identity.expires_in);
+    scheduleExpiry(initialTtl ?? DEFAULT_SESSION_TTL_SECONDS);
+    lastRenewAt=Date.now();
+    await request("status",{},session,undefined,{background:true});
+    if(state?.drive && !state?.signals) await request("list",{},session,undefined,{background:true});
   });
 }
