@@ -55,6 +55,8 @@ class Candidate(unittest.TestCase):
             "finance/python/fertile_finance/data_layer/historical_pull.py",
             "finance/python/fertile_finance/data_layer/fred_collector.py",
             "finance/python/fertile_finance/data_layer/official_sources.py",
+            "finance/python/fertile_finance/data_layer/databento.py",
+            "finance/python/fertile_finance/data_layer/databento_feed.py",
             "finance/python/fertile_finance/data_layer/databento_history.py",
             "finance/python/fertile_finance/runtime/research/drive_colab.py",
             "fertile/scripts/research_admission.py",
@@ -83,6 +85,7 @@ sys.path.insert(0, str(lib))
 for name in (
     "domain.research_coverage", "domain.option_replay",
     "data_layer.ingest_continuity",
+    "data_layer.source_plan", "data_layer.equity_products",
     "data_layer.research_validity", "data_layer.research_drive_snapshot",
     "runtime.strategy_backtest", "runtime.portfolio_backtest",
     "runtime.research.agent_sdk", "runtime.research.worker",
