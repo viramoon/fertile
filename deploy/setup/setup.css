@@ -94,3 +94,16 @@ input:is([type=checkbox],[type=radio]){accent-color:var(--green);width:17px;heig
 .channelStatus .ready,#openAccounts{color:var(--green)}
 .channelStatus p{margin-top:4px;font-size:13px}
 #channelHelp,#channelLogin,#channelRetry,#channelLogout{margin-top:12px}
+.marketChoices{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:8px 0 12px}
+.marketChoice{display:flex;align-items:flex-start;gap:10px;border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:0;cursor:pointer;background:#fcfdfd}
+.marketChoice:has(:checked){border-color:var(--green);background:#edf9f3}
+.marketChoice:has(:disabled){cursor:not-allowed;opacity:.65;background:#f5f7f6}
+.marketChoice input{margin-top:3px;flex-shrink:0}
+.marketChoice span{min-width:0}
+.marketChoice strong{font-size:14px;margin:0}
+.marketChoice small{display:block;font-size:12px;color:#526961;margin-top:3px;line-height:1.5;overflow-wrap:anywhere}
+#marketChannelPending{font-weight:600;color:#203f35}
+#marketChannelReason{margin-top:0;font-size:13px;color:#60736e}
+.ibSummary{margin-top:12px;border-left:3px solid var(--green);padding:6px 0 6px 12px;background:#f7fbf9;border-radius:0 8px 8px 0}
+.ibSummary p{margin:4px 0;font-size:13px;color:#203f35}
+@media(max-width:720px){.marketChoices{grid-template-columns:1fr}}
