@@ -13,7 +13,9 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
+import time
 import uuid
 
 from release_control import CONTROL, SUPPORTED, controller_id, write_control
@@ -280,15 +282,118 @@ def missing_packages(wanted):
     return sorted(set(wanted) - installed)
 
 
+def launch_environ():
+    """The environment as exec'd; Python's C locale coercion rewrites os.environ."""
+    try:
+        raw = Path("/proc/self/environ").read_bytes()
+    except OSError:
+        return dict(os.environ)
+    pairs = (item.split("=", 1) for item in os.fsdecode(raw).split("\0") if "=" in item)
+    return dict(pairs)
+
+
+def plain_terminal(environ=None):
+    """Whether the caller chose a terminal that cannot show UTF-8 Chinese text."""
+    env = launch_environ() if environ is None else environ
+    if env.get("TERM") in ("dumb", "linux"):
+        return True
+    for key in ("LC_ALL", "LC_CTYPE", "LANG"):
+        if env.get(key):
+            return not re.search(r"utf-?8", env[key], re.IGNORECASE)
+    return False
+
+
+def say(chinese, english):
+    return english if plain_terminal() else chinese
+
+
+APT_LOCK_WAIT = 600
+APT_LOCK_POLL = 5
+# apt runs under LANG=C.UTF-8 without translations, so these messages are stable.
+APT_LOCK_BUSY = (
+    "Could not get lock",
+    "Unable to acquire the dpkg frontend lock",
+    "Unable to lock directory",
+    "Unable to lock the administration directory",
+)
+APT_NOT_LOCK = ("Permission denied", "are you root?", "dpkg was interrupted")
+APT_HOLDER = re.compile(r"held by process ([0-9]+) \(([^)\n]{1,64})\)")
+
+
+class AptLockTimeout(RuntimeError):
+    """Another package manager kept the apt or dpkg lock for the whole wait."""
+
+
+def apt_lock_busy(code, stderr):
+    return (
+        code == 100
+        and any(text in stderr for text in APT_LOCK_BUSY)
+        and not any(text in stderr for text in APT_NOT_LOCK)
+    )
+
+
+def apt_lock_holder(stderr):
+    match = APT_HOLDER.search(stderr)
+    if not match:
+        return say(
+            "其他软件包进程（如系统自动更新）", "another package process (e.g. system updates)"
+        )
+    name = re.sub(r"[^A-Za-z0-9_.+-]", "", match[2]) or "?"
+    return say(f"{name}（PID {match[1]}）", f"{name} (PID {match[1]})")
+
+
+def apt_get(args, env, deadline):
+    """Run apt-get, waiting for a busy package lock until ``deadline``."""
+    waiting = False
+    while True:
+        result = subprocess.run(
+            ["apt-get", *args], env=env, stderr=subprocess.PIPE, text=True, errors="replace"
+        )
+        if not apt_lock_busy(result.returncode, result.stderr):
+            sys.stderr.write(result.stderr)
+            if waiting:
+                print(
+                    say("软件包锁已释放，继续执行", "Package lock released, continuing"), flush=True
+                )
+            if result.returncode:
+                raise subprocess.CalledProcessError(result.returncode, result.args)
+            return
+        holder = apt_lock_holder(result.stderr)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AptLockTimeout(
+                say(
+                    f"等待软件包锁已达 {APT_LOCK_WAIT} 秒，{holder}仍在占用。"
+                    "请等系统更新结束后原地重试，不要删除锁文件或结束更新进程",
+                    f"Package lock still held by {holder} after {APT_LOCK_WAIT}s. "
+                    "Retry in place after system updates finish; do not delete lock files "
+                    "or kill the update process",
+                )
+            )
+        if not waiting:
+            print(
+                say(
+                    f"{holder}正在占用软件包锁，最多等待 {APT_LOCK_WAIT} 秒，释放后自动继续。"
+                    "安装器不会删除锁文件、结束进程或停用系统更新",
+                    f"{holder} holds the package lock. Waiting up to {APT_LOCK_WAIT}s and "
+                    "continuing automatically. Lock files, processes and system updates "
+                    "are left untouched",
+                ),
+                flush=True,
+            )
+            waiting = True
+        time.sleep(min(APT_LOCK_POLL, remaining))
+
+
 def install_dependencies(missing):
     if not missing:
         return
-    args = ["apt-get", "-o", "Acquire::Retries=5", "-o", "Acquire::http::Timeout=30"]
+    args = ["-o", "Acquire::Retries=5", "-o", "Acquire::http::Timeout=30"]
     env = {**SAFE, "DEBIAN_FRONTEND": "noninteractive"}
-    subprocess.run([*args, "-o", "APT::Update::Error-Mode=any", "update"], env=env, check=True)
-    subprocess.run(
-        [*args, "install", "--no-install-recommends", "-y", *missing], env=env, check=True
-    )
+    # One bounded wait covers both steps so a busy host cannot double the limit.
+    deadline = time.monotonic() + APT_LOCK_WAIT
+    apt_get([*args, "-o", "APT::Update::Error-Mode=any", "update"], env, deadline)
+    apt_get([*args, "install", "--no-install-recommends", "-y", *missing], env, deadline)
 
 
 def account():

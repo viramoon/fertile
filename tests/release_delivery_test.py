@@ -18,6 +18,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -312,6 +313,88 @@ class ProductionAccess(Workspace):
         with self.assertRaises(ValueError):
             access.preview(("", False))
         self.assertEqual(access.UNIT.read_bytes(), b"other site")
+
+    def test_caddy_install_interrupted_by_lock_retries_in_place(self):
+        binary = self.path / "caddy"
+        self.replace(access, BINARY=binary)
+        attempts = []
+
+        def install(packages):
+            attempts.append(packages)
+            if len(attempts) == 1:
+                raise host.AptLockTimeout("lock busy")
+            binary.touch()
+
+        def atomic(path, data):
+            path.write_bytes(data)
+
+        with (
+            patch.object(host, "atomic", atomic),
+            patch.object(host, "install_dependencies", side_effect=install),
+            patch.object(trx, "systemctl") as system,
+            patch.object(access, "precheck") as precheck,
+            patch.object(shutil, "which", return_value=None),
+        ):
+            with self.assertRaises(host.AptLockTimeout):
+                access.prepare()
+            # Ownership is recorded before the mask, so the retry recognises
+            # its own unit instead of reporting a foreign Caddy.
+            self.assertEqual(access.UNIT.read_bytes(), access.SERVICE)
+            self.assertEqual(
+                system.call_args_list[0].args, ("mask", "caddy.service")
+            )
+            self.assertEqual(access.preview(("https://dash.example.org", True)), 9182)
+            precheck.assert_called_once_with("dash.example.org", False)
+            access.prepare()
+            self.assertEqual(attempts, [["caddy"], ["caddy"]])
+            self.assertEqual(
+                [c.args for c in system.call_args_list].count(("mask", "caddy.service")), 2
+            )
+            access.prepare()
+            self.assertEqual(len(attempts), 2)
+
+    def test_failed_entry_reports_local_and_public_status(self):
+        secrets = self.path / "secrets"
+        secrets.mkdir()
+        (secrets / "production.enabled").touch()
+        cases = [
+            (("https://dash.example.org", True), "sudo fertile access --domain dash.example.org"),
+            (
+                ("https://gw.example.org:8443", False),
+                "sudo fertile access --public-origin https://gw.example.org:8443",
+            ),
+        ]
+        for entry, command in cases:
+            with (
+                self.subTest(entry=entry),
+                patch.object(access, "wait_browser") as probe,
+                patch.object(access, "preview", return_value=9182),
+                patch.object(
+                    access, "configure", side_effect=host.AptLockTimeout("软件包锁被占用")
+                ),
+                patch.object(host, "plain_terminal", return_value=False),
+            ):
+                with self.assertRaises(access.AccessPending) as caught:
+                    access.apply(entry)
+                message = str(caught.exception)
+                self.assertIn("本机服务：已就绪，http://127.0.0.1:9182", message)
+                self.assertIn(f"公网入口：{entry[0]} 未就绪，软件包锁被占用", message)
+                self.assertIn(f"原地执行 {command}", message)
+                self.assertIn("无需重装或重置管理密钥", message)
+                self.assertEqual(probe.call_count, 2)
+        self.assertEqual(access.retry_command(("", False)), "sudo fertile access --local-only")
+        with (
+            patch.object(access, "wait_browser"),
+            patch.object(access, "preview", return_value=9182),
+            patch.object(access, "configure", side_effect=host.AptLockTimeout("lock busy")),
+            patch.object(host, "plain_terminal", return_value=True),
+            self.assertRaises(access.AccessPending) as caught,
+        ):
+            access.apply(cases[0][0])
+        self.assertTrue(str(caught.exception).isascii())
+        self.assertIn("sudo fertile access --domain dash.example.org", str(caught.exception))
+        self.assertTrue(issubclass(access.AccessPending, RuntimeError))
+        self.assertIn("except access.AccessPending", (REPO / "scripts/fertile_admin.py").read_text())
 
     def test_switch_repeat_and_restore(self):
         first = ("https://a.example.org", True)
@@ -2137,6 +2220,228 @@ db.close()
             with self.assertRaisesRegex(ValueError, "中断事务"):
                 cli.main()
             self.assertEqual(recovered, [original])
+
+
+FAKE_APT = """#!{python}
+import fcntl, json, sys
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+with open(here / "calls", "a", encoding="utf-8") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+mode = (here / "mode").read_text().strip()
+if mode == "broken":
+    sys.stderr.write("E: Unable to locate package caddy\\n")
+    sys.exit(100)
+if mode == "denied":
+    sys.stderr.write(
+        "E: Could not open lock file /var/lib/dpkg/lock-frontend - open (13: Permission denied)\\n"
+        "E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), are you root?\\n"
+    )
+    sys.exit(100)
+update = "update" in sys.argv
+name, lock = (
+    ("lists-lock", "/var/lib/apt/lists/lock") if update else ("lock-frontend", "/var/lib/dpkg/lock-frontend")
+)
+with open(here / name, "a") as handle:
+    try:
+        fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        holder = (here / "holder").read_text().strip()
+        second = (
+            "E: Unable to lock directory /var/lib/apt/lists/"
+            if update
+            else "E: Unable to acquire the dpkg frontend lock (" + lock + "), is another process using it?"
+        )
+        sys.stderr.write(
+            "E: Could not get lock " + lock + ". It is held by process " + holder
+            + " (unattended-upgr)\\n" + second + "\\n"
+        )
+        sys.exit(100)
+print("apt ok")
+"""
+
+
+class AptLockWait(Workspace):
+    """apt-get under a real POSIX lock held by another process (this test)."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = self.path / "bin"
+        self.bin.mkdir()
+        apt = self.bin / "apt-get"
+        apt.write_text(FAKE_APT.format(python=sys.executable))
+        apt.chmod(0o755)
+        (self.bin / "mode").write_text("lock")
+        (self.bin / "holder").write_text(str(os.getpid()))
+        self.stack.enter_context(patch.dict(host.SAFE, PATH=str(self.bin)))
+        self.replace(host, APT_LOCK_WAIT=30, APT_LOCK_POLL=0.05)
+        self.stack.enter_context(
+            patch.object(host, "launch_environ", return_value={"LANG": "C.UTF-8"})
+        )
+
+    def hold(self, name):
+        handle = open(self.bin / name, "a")
+        self.addCleanup(handle.close)
+        fcntl.lockf(handle, fcntl.LOCK_EX)
+        return handle
+
+    def calls(self):
+        path = self.bin / "calls"
+        return [json.loads(row)[-1] for row in path.read_text().splitlines()] if path.exists() else []
+
+    def install(self):
+        out = StringIO()
+        with redirect_stdout(out), patch.object(sys, "stderr", StringIO()) as err:
+            try:
+                host.install_dependencies(["caddy"])
+            finally:
+                self.err = err.getvalue()
+        return out.getvalue()
+
+    def test_brief_lock_waits_then_continues(self):
+        handle = self.hold("lists-lock")
+        timer = threading.Timer(0.4, handle.close)
+        self.addCleanup(timer.cancel)
+        timer.start()
+        out = self.install()
+        self.assertIn(f"unattended-upgr（PID {os.getpid()}）正在占用软件包锁，最多等待 30 秒", out)
+        self.assertIn("不会删除锁文件、结束进程或停用系统更新", out)
+        self.assertEqual(out.count("正在占用软件包锁"), 1)
+        self.assertIn("软件包锁已释放，继续执行", out)
+        calls = self.calls()
+        self.assertGreater(calls.count("update"), 1)
+        self.assertEqual(calls[-1], "caddy")
+        self.assertNotIn("Could not get lock", self.err)
+
+    def test_persistent_lock_times_out_then_retries_in_place(self):
+        self.replace(host, APT_LOCK_WAIT=0.4)
+        handle = self.hold("lock-frontend")
+        with self.assertRaises(host.AptLockTimeout) as caught:
+            self.install()
+        message = str(caught.exception)
+        self.assertIn(f"unattended-upgr（PID {os.getpid()}）仍在占用", message)
+        self.assertIn("原地重试", message)
+        calls = self.calls()
+        self.assertEqual(calls.count("update"), 1)
+        self.assertGreater(calls.count("caddy"), 1)
+        # The lock file and its holder are untouched.
+        self.assertTrue((self.bin / "lock-frontend").exists())
+        self.assertFalse(handle.closed)
+        handle.close()
+        (self.bin / "calls").unlink()
+        out = self.install()
+        self.assertNotIn("正在占用软件包锁", out)
+        self.assertEqual(self.calls(), ["update", "caddy"])
+
+    def test_wait_budget_is_shared_by_update_and_install(self):
+        self.replace(host, APT_LOCK_WAIT=0.5)
+        handle = self.hold("lists-lock")
+        self.hold("lock-frontend")
+        timer = threading.Timer(0.3, handle.close)
+        self.addCleanup(timer.cancel)
+        timer.start()
+        started = time.monotonic()
+        with self.assertRaises(host.AptLockTimeout):
+            self.install()
+        self.assertLess(time.monotonic() - started, 0.5 + 0.4)
+
+    def test_other_apt_failures_are_not_retried(self):
+        for mode in ("broken", "denied"):
+            with self.subTest(mode=mode):
+                (self.bin / "mode").write_text(mode)
+                (self.bin / "calls").unlink(missing_ok=True)
+                out = StringIO()
+                with self.assertRaises(subprocess.CalledProcessError) as caught:
+                    with redirect_stdout(out), patch.object(sys, "stderr", StringIO()) as err:
+                        host.install_dependencies(["caddy"])
+                self.assertEqual(caught.exception.returncode, 100)
+                self.assertEqual(self.calls(), ["update"])
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("E: ", err.getvalue())
+
+    def bootstrap(self, tail, **env):
+        text = (REPO / "install.sh").read_text()
+        body = text[text.index("  say() {") : text.index("  apt_wait -o APT::Update")]
+        return subprocess.run(
+            ["bash", "-c", f"set -Eeuo pipefail\n{body}\n{tail}"],
+            env={"PATH": f"{self.bin}:/usr/bin:/bin", "LANG": "C.UTF-8", **env},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_bootstrap_shell_waits_times_out_and_rejects_other_errors(self):
+        handle = self.hold("lists-lock")
+        timer = threading.Timer(1, handle.close)
+        self.addCleanup(timer.cancel)
+        timer.start()
+        done = self.bootstrap("apt_wait update\napt_wait install -y python3\necho finished")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f"unattended-upgr (PID {os.getpid()}) 正在占用软件包锁，最多等待 600 秒", done.stderr)
+        self.assertIn("软件包锁已释放，继续执行。", done.stderr)
+        self.assertNotIn("Could not get lock", done.stderr)
+        self.assertEqual(self.calls()[-1], "python3")
+        self.assertIn("finished", done.stdout)
+
+        self.hold("lock-frontend")
+        timeout = self.bootstrap(
+            "apt_deadline=$((SECONDS + 1))\napt_wait install -y python3\necho unreachable",
+            TERM="linux",
+        )
+        self.assertEqual(timeout.returncode, 100)
+        self.assertIn("Package lock still held by unattended-upgr", timeout.stderr)
+        self.assertTrue(timeout.stderr.isascii())
+        self.assertNotIn("unreachable", timeout.stdout)
+        self.assertTrue((self.bin / "lock-frontend").exists())
+
+        (self.bin / "mode").write_text("broken")
+        (self.bin / "calls").unlink()
+        broken = self.bootstrap("apt_wait install -y python3")
+        self.assertEqual(broken.returncode, 100)
+        self.assertIn("Unable to locate package", broken.stderr)
+        self.assertNotIn("软件包锁", broken.stderr)
+        self.assertEqual(self.calls(), ["python3"])
+
+    def test_plain_terminals_get_ascii_messages(self):
+        for env, plain in (
+            ({}, False),
+            ({"LANG": "C.UTF-8"}, False),
+            ({"LC_CTYPE": "en_US.utf8", "LANG": "C"}, False),
+            ({"LANG": "C"}, True),
+            ({"LANG": "POSIX"}, True),
+            ({"LC_ALL": "zh_CN.GB18030", "LANG": "zh_CN.UTF-8"}, True),
+            ({"TERM": "linux", "LANG": "zh_CN.UTF-8"}, True),
+            ({"TERM": "dumb"}, True),
+        ):
+            with self.subTest(env=env):
+                self.assertIs(host.plain_terminal(env), plain)
+        with patch.object(host, "launch_environ", return_value={"LANG": "C"}):
+            handle = self.hold("lists-lock")
+            timer = threading.Timer(0.3, handle.close)
+            self.addCleanup(timer.cancel)
+            timer.start()
+            out = self.install()
+        self.assertTrue(out.isascii())
+        self.assertIn(f"unattended-upgr (PID {os.getpid()}) holds the package lock", out)
+        # Python rewrites LC_CTYPE when started under LANG=C; the check must
+        # still see the locale the caller actually chose.
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); import admin_host; "
+                "print(admin_host.plain_terminal())",
+                str(REPO / "scripts"),
+            ],
+            env={"PATH": os.defpath, "LANG": "C"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(probe.stdout.strip(), "True")
 
 
 if __name__ == "__main__":

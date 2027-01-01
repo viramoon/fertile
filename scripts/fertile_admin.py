@@ -882,6 +882,10 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except access.AccessPending as error:
+        # The message already states local and public status and the exact
+        # in-place retry; rerunning the original install command is not needed.
+        sys.exit(f"fertile: {error}")
     except (
         OSError,
         ValueError,
