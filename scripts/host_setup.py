@@ -867,11 +867,11 @@ class Handler(BaseHTTPRequestHandler):
             result, expires_in = fn(getattr(self.server, "console"))
         except Refused as error:
             code = str(error)
-            payload = {"error": code}
-            if getattr(error, "details", None):
+            payload: dict[str, object] = {"error": code}
+            if error.details:
                 payload["details"] = error.details
                 payload["fields"] = [d["field"] for d in error.details if d.get("field")]
-            if getattr(error, "current_state", None) is not None:
+            if error.current_state is not None:
                 payload["current_state"] = error.current_state
             self.reply(
                 {"auth": 401, "origin": 403, "rate": 429, "busy": 409}.get(code, 400),
