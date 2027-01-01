@@ -15,12 +15,39 @@ from ibkr_config import CHANNEL_SECRETS, load_ibkr
 
 
 class Refused(ValueError):
-    """Only fixed error codes are returned to the browser."""
+    """Only fixed error codes and safe field hints are returned to the browser."""
+
+    def __init__(self, code="invalid", *, details=None, current_state=None):
+        super().__init__(code)
+        self.code = code
+        self.details = list(details) if details else []
+        self.current_state = current_state
 
 
-def check(condition, code="invalid"):
+def check(
+    condition,
+    code="invalid",
+    *,
+    field=None,
+    label=None,
+    reason=None,
+    suggestion=None,
+    details=None,
+):
     if not condition:
-        raise Refused(code)
+        items = list(details) if details else []
+        if field or label or reason or suggestion:
+            item = {}
+            if field:
+                item["field"] = field
+            if label:
+                item["label"] = label
+            if reason:
+                item["reason"] = reason
+            if suggestion:
+                item["suggestion"] = suggestion
+            items.append(item)
+        raise Refused(code, details=items)
 
 
 def unique(pairs):

@@ -538,43 +538,56 @@ class Console:
                         "production",
                     )
 
-                if self.production.intent:
-                    previous = current(self.config)
-                    check(type(args["value"]) is dict)
-                    incoming = args["value"]
-                    fields_locked = ["ib_futures"]
-                    if self.production.intent.status()["active"] or previous["ib_futures"]:
-                        fields_locked.extend(("indexes", "vx"))
-                    elif incoming.get("indexes") != previous["indexes"]:
-                        # The pre-migration compatibility form cannot add breadth.
-                        # XSP can only be read from a legacy file, and is filtered
-                        # from the actual owner even during the shadow period.
-                        from production_references import INDEXES
+                try:
+                    if self.production.intent:
+                        previous = current(self.config)
+                        check(type(args["value"]) is dict)
+                        incoming = args["value"]
+                        fields_locked = ["ib_futures"]
+                        if self.production.intent.status()["active"] or previous["ib_futures"]:
+                            fields_locked.extend(("indexes", "vx"))
+                        elif incoming.get("indexes") != previous["indexes"]:
+                            # The pre-migration compatibility form cannot add breadth.
+                            # XSP can only be read from a legacy file, and is filtered
+                            # from the actual owner even during the shadow period.
+                            from production_references import INDEXES
 
-                        allowed = set(INDEXES)
-                        if incoming.get("references_only"):
-                            allowed.discard("XSP")
-                        check(
-                            isinstance(incoming.get("indexes", []), list)
-                            and all(
-                                isinstance(x, str) and x in allowed
-                                for x in incoming.get("indexes", [])
-                            ),
-                            "ib_contract",
-                        )
-                    for field in fields_locked:
-                        check(
-                            not incoming.get(field) or incoming[field] == previous[field],
-                            "ib_contract",
-                        )
+                            allowed = set(INDEXES)
+                            if incoming.get("references_only"):
+                                allowed.discard("XSP")
+                            check(
+                                isinstance(incoming.get("indexes", []), list)
+                                and all(
+                                    isinstance(x, str) and x in allowed
+                                    for x in incoming.get("indexes", [])
+                                ),
+                                "ib_contract",
+                                field="indexes",
+                                label="迁移前的指数范围",
+                                reason="包含不受支持的指数代码。",
+                                suggestion="请仅勾选受支持的指数代码。",
+                            )
+                        for field in fields_locked:
+                            check(
+                                not incoming.get(field) or incoming[field] == previous[field],
+                                "ib_contract",
+                                field=field,
+                                label="IBKR 参考范围",
+                                reason="已启用 Drive 品种清单时，不能通过旧静态表单修改参考范围。",
+                                suggestion="请在上方「Drive 品种清单」中调整品种范围。",
+                            )
 
-                self.save(
-                    {
-                        "production": prepare(
-                            self.config, args["value"], uploaded=args.get("restore")
-                        )
-                    }
-                )
+                    self.save(
+                        {
+                            "production": prepare(
+                                self.config, args["value"], uploaded=args.get("restore")
+                            )
+                        }
+                    )
+                except Refused as error:
+                    if error.current_state is None:
+                        error.current_state = self._running_collection_summary()
+                    raise
             elif action in ("drive", "library"):
                 fields(args, "profile")
                 name = "setup" if action == "drive" else "strategies"
@@ -643,6 +656,70 @@ class Console:
             else:
                 raise Refused("invalid")
         return {}
+
+    def _running_collection_summary(self):
+        if self.production is None:
+            return None
+        try:
+            import production_policy as policy
+
+            cfg = policy.current(self.config)
+        except Exception:
+            return None
+        source_states = dict(getattr(self.production, "source_states", {}))
+        active_sources = []
+        if cfg.get("databento"):
+            active_sources.append(
+                dict(
+                    key="databento",
+                    label="Databento 美股与 ETF",
+                    enabled=True,
+                    state=source_states.get("databento", "unknown"),
+                    archiving=bool(cfg.get("eq_archive")),
+                )
+            )
+        if cfg.get("ib"):
+            active_sources.append(
+                dict(
+                    key="ib",
+                    label="IBKR 参考行情",
+                    enabled=True,
+                    state=source_states.get("ib", "unknown"),
+                    archiving=policy.effective_archive_ib(cfg),
+                )
+            )
+        if cfg.get("theta", "off") != "off":
+            active_sources.append(
+                dict(
+                    key="theta",
+                    label=f"ThetaData 期权（{cfg['theta']}）",
+                    enabled=True,
+                    state=source_states.get("theta", "unknown"),
+                    archiving=policy.effective_archive_theta(cfg),
+                )
+            )
+        if cfg.get("macro_source"):
+            active_sources.append(
+                dict(
+                    key="macro",
+                    label="宏观、日历和新闻",
+                    enabled=True,
+                    state="configured",
+                    archiving=True,
+                )
+            )
+        return dict(
+            saved=False,
+            revision=self.config.revision(),
+            active_sources=active_sources,
+            ib=bool(cfg.get("ib")),
+            theta=cfg.get("theta", "off"),
+            databento=bool(cfg.get("databento")),
+            macro=bool(cfg.get("macro_source")),
+            research_snapshot=bool(cfg.get("research_snapshot")),
+            market_requests_enabled=bool(cfg.get("market_requests_enabled")),
+            drive_colab_enabled=bool(cfg.get("drive_colab_enabled")),
+        )
 
     def stop_services(self, *, shutdown=False):
         # Release hosted compute in parallel with the strategy and Gateway.
@@ -790,9 +867,15 @@ class Handler(BaseHTTPRequestHandler):
             result, expires_in = fn(getattr(self.server, "console"))
         except Refused as error:
             code = str(error)
+            payload = {"error": code}
+            if getattr(error, "details", None):
+                payload["details"] = error.details
+                payload["fields"] = [d["field"] for d in error.details if d.get("field")]
+            if getattr(error, "current_state", None) is not None:
+                payload["current_state"] = error.current_state
             self.reply(
                 {"auth": 401, "origin": 403, "rate": 429, "busy": 409}.get(code, 400),
-                {"error": code},
+                payload,
             )
         except Exception:
             self.reply(400, {"error": "invalid"})

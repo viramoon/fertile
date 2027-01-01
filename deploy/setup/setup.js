@@ -389,6 +389,181 @@ function panel(id) {
   message("");
   if (session) noteUserActivity();
 }
+const COLLECT_FIELD_LABELS = {
+  databento: "启用 Databento",
+  databento_license: "Databento 许可标识",
+  eq_mini: "允许 MINI 分钟线",
+  eq_daily: "允许 SUMMARY 日线",
+  eq_live: "订阅 MINI 实时分钟线",
+  eq_l1: "另行授权 MINI 实时一档 mbp-1",
+  eq_mini_live_only: "MINI 只积累实时分钟，不回补历史",
+  eq_start: "历史起点",
+  eq_unmetered: "已核对历史授权、免计量范围与费用限制",
+  eq_official: "使用经过授权的官方时点名录",
+  eq_definitions: "手填名录 CSV",
+  eq_archive: "Databento 个人 Drive 双副本加密归档",
+  eq_cross_device: "Databento 允许跨机研究快照",
+  eq_hosted_colab: "Databento 允许托管计算",
+  ib: "启用 IBKR 只读行情采集",
+  indexes: "迁移前的指数范围",
+  vx: "CFE Enhanced · VX 标准月",
+  ib_lines: "行情线总额",
+  ib_reserve: "其他客户端预留",
+  theta: "已授权的 ThetaData Options 档位",
+  budget_gib: "本地缓存预算（GiB）",
+  cache: "挂载点",
+  archive_ib: "IBKR 行情和名录双副本归档",
+  archive_theta: "ThetaData 逐笔、期权链和研究明细归档",
+  primary: "历史主目录",
+  backup: "历史副本目录",
+  legacyHistory: "原历史配置",
+  macro_source: "宏观来源标识",
+  macro_license: "宏观归档许可标识",
+  macro_until: "宏观许可有效至（UTC）",
+  news_text: "许可允许同时保留新闻正文",
+  research_snapshot: "启用增量 Drive 研究数据快照",
+  research_dev: "研究开发目录（dev）",
+  research_holdout: "独立留出目录（holdout）",
+  market_requests_enabled: "接收请求，优先补采缺少的交易日",
+  market_requests_priority: "默认优先级",
+  market_requests_ttl_days: "默认有效期（天）",
+  market_requests_new_history: "允许将历史缺口划入开发区",
+  market_requests_feedback: "将研究反馈与补采进度导入策略实验室",
+  market_requests_in: "请求目录（market-in）",
+  market_requests_out: "回执目录（market-out）",
+  ib_cross_device: "IBKR 允许跨机研究",
+  ib_hosted_colab: "IBKR 允许托管计算",
+  theta_cross_device: "ThetaData 允许跨机 24h 研究节点",
+  theta_hosted_colab: "ThetaData 允许托管 Colab GPU",
+  macro_cross_device: "宏观事件允许跨机 24h 研究节点",
+  macro_hosted_colab: "宏观事件允许托管 Colab GPU",
+  ib_license: "IBKR 许可标识",
+  theta_license: "ThetaData 许可标识",
+  drive_colab_enabled: "旧版 Drive Colab 研究调度"
+};
+function makeFormError(code, details = [], currentState = null) {
+  const err = new Error(code);
+  err.details = details;
+  err.fields = details.map(item => item.field).filter(Boolean);
+  if (currentState) err.currentState = currentState;
+  return err;
+}
+function clearCollectFieldError(el) {
+  if (!el) return;
+  el.classList?.remove?.("fieldInvalid");
+  el.removeAttribute?.("aria-invalid");
+  const parentLabel = el.closest?.("label");
+  if (parentLabel) parentLabel.classList?.remove?.("fieldInvalid");
+}
+function clearCollectErrors(form) {
+  if (form) {
+    for (const el of form.elements) clearCollectFieldError(el);
+  }
+  const box = $("collectError");
+  if (box) box.hidden = true;
+  const list = $("collectErrorFields");
+  if (list) list.replaceChildren();
+  if ($("collectErrorRunning")) text("collectErrorRunning", "");
+}
+function renderCollectPausedHint(form, cfg) {
+  const box = $("collectPausedHint");
+  if (!box || !form) return;
+  const checked = (name) => !!form.elements.namedItem(name)?.checked;
+  const thetaVal = form.elements.namedItem("theta")?.value ?? cfg?.theta ?? "off";
+  const hints = [];
+  if (thetaVal === "off" && (checked("archive_theta") || checked("theta_cross_device") || checked("theta_hosted_colab"))) {
+    hints.push(
+      cfg?.theta === "off"
+        ? "ThetaData 当前已停用：其归档与跨机/托管依赖任务已暂停，原有归档选项、凭据、清单和历史数据已保留，重新选择档位即可沿用。"
+        : "ThetaData 已设为「不采集」：保存后将暂停其归档与跨机/托管依赖任务，并保留原有归档选项、凭据、清单和历史数据，无需手动取消下方勾选。"
+    );
+  }
+  if (!checked("ib") && (checked("archive_ib") || checked("ib_cross_device") || checked("ib_hosted_colab"))) {
+    hints.push(
+      cfg && !cfg.ib
+        ? "IBKR 当前已停用：其归档与跨机/托管依赖任务已暂停，原有归档选项、凭据、清单和历史数据已保留，重新勾选启用即可沿用。"
+        : "IBKR 已设为停用：保存后将暂停其归档与跨机/托管依赖任务，并保留原有归档选项、凭据、清单和历史数据，无需手动取消下方勾选。"
+    );
+  }
+  if (!checked("databento") && (checked("eq_archive") || checked("eq_cross_device") || checked("eq_hosted_colab"))) {
+    hints.push(
+      cfg && !cfg.databento
+        ? "Databento 当前已停用：其归档与跨机/托管依赖任务已暂停，原有归档选项、凭据、名录和历史数据已保留，重新勾选启用即可沿用。"
+        : "Databento 已设为停用：保存后将暂停其归档与跨机/托管依赖任务，并保留原有归档选项、凭据、名录和历史数据，无需手动取消下方勾选。"
+    );
+  }
+  box.textContent = hints.join(" ");
+  box.hidden = !hints.length;
+}
+function formatRunningStateSummary(currentState, fallbackCfg) {
+  const stateLabels = {
+    running: "进程运行", starting: "启动中", waiting: "等待", retrying: "重试中",
+    recovering: "恢复中", unconfigured: "未启动", offline: "离线", attention: "需检查",
+    version: "版本未支持", scope_changed: "名录超出范围", configured: "已启用", unknown: "已启用"
+  };
+  let active = [];
+  if (Array.isArray(currentState?.active_sources)) {
+    active = currentState.active_sources.map(src =>
+      src.label + "（" + (stateLabels[src.state] || "已启用") + (src.archiving ? "，归档开启" : "") + "）"
+    );
+  } else if (fallbackCfg) {
+    if (fallbackCfg.databento) active.push("Databento 美股与 ETF（" + (stateLabels[fallbackCfg.source_states?.databento] || "已启用") + (fallbackCfg.eq_archive ? "，归档开启" : "") + "）");
+    if (fallbackCfg.ib) active.push("IBKR 参考行情（" + (stateLabels[fallbackCfg.source_states?.ib] || "已启用") + (fallbackCfg.archive_ib ? "，归档开启" : "") + "）");
+    if (fallbackCfg.theta && fallbackCfg.theta !== "off") active.push("ThetaData 期权（" + fallbackCfg.theta + "，" + (stateLabels[fallbackCfg.source_states?.theta] || "已启用") + (fallbackCfg.archive_theta ? "，归档开启" : "") + "）");
+    if (fallbackCfg.macro_source) active.push("宏观、日历和新闻（已启用，归档开启）");
+  }
+  return active.length
+    ? "服务端当前仍按原配置运行：" + active.join("、") + "。本次修改未保存，已保留你的未提交编辑，修正上述字段后可重新提交。"
+    : "服务端当前运行状态：全部采集来源均未启用。本次修改未保存，已保留你的未提交编辑，修正上述字段后可重新提交。";
+}
+function renderCollectError(form, err) {
+  clearCollectErrors(form);
+  const box = $("collectError");
+  const list = $("collectErrorFields");
+  if (!box || !list) return;
+  const rawDetails = Array.isArray(err?.details) && err.details.length
+    ? err.details
+    : Array.isArray(err?.fields) && err.fields.length
+      ? err.fields.map(field => ({ field, label: COLLECT_FIELD_LABELS[field] || field, reason: errors[err.message] || errors.invalid }))
+      : [{ field: "", label: "配置校验", reason: errors[err?.message] || errors.network }];
+  let firstControl = null;
+  const fieldLabels = [];
+  for (const item of rawDetails) {
+    const label = item.label || COLLECT_FIELD_LABELS[item.field] || item.field || "配置项";
+    if (item.field) fieldLabels.push(label);
+    const li = document.createElement("li");
+    li.textContent = label + "：" + [item.reason, item.suggestion].filter(Boolean).join(" ");
+    list.append(li);
+    if (item.field && form) {
+      for (const el of form.elements) {
+        if (el.name === item.field || el.id === item.field) {
+          el.classList?.add?.("fieldInvalid");
+          el.setAttribute?.("aria-invalid", "true");
+          const parentLabel = el.closest?.("label");
+          if (parentLabel) parentLabel.classList?.add?.("fieldInvalid");
+          if (!firstControl) firstControl = el;
+        }
+      }
+    }
+  }
+  const runningText = formatRunningStateSummary(err?.currentState, state?.production);
+  text("collectErrorTitle", fieldLabels.length
+    ? "保存失败：本次修改未生效，请检查字段 " + fieldLabels.map(name => "「" + name + "」").join("、")
+    : "保存失败：本次修改未生效");
+  text("collectErrorRunning", runningText);
+  box.hidden = false;
+  if (firstControl) {
+    firstControl.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    firstControl.focus?.();
+  }
+  if (err && typeof err === "object") {
+    const first = rawDetails[0];
+    const lead = first?.field
+      ? "保存失败（" + (first.label || COLLECT_FIELD_LABELS[first.field] || first.field) + "）：" + (first.reason || errors[err.message] || errors.invalid)
+      : (errors[err.message] || errors.network);
+    err.displayMessage = lead + " 原配置仍在运行，已保留未提交编辑。";
+  }
+}
 function clearConsole() {
   polling?.abort();
   clearTimeout(expiry);
@@ -402,6 +577,11 @@ function clearConsole() {
   collectBaseline = new Map();
   marketChannelBaseline = "";
   renderConflictBanner();
+  clearCollectErrors($("collectForm"));
+  if ($("collectPausedHint")) {
+    $("collectPausedHint").textContent = "";
+    $("collectPausedHint").hidden = true;
+  }
   globalThis.renderResearch?.(null);
   delete $("collectForm").dataset.revision;
   text("ibReport","");
@@ -845,47 +1025,92 @@ function renderCollection(s) {
   $("researchSaved").hidden=!cfg.research_folders;
   $("marketRequestsFolders").hidden=!!cfg.market_requests_folders;
   $("marketRequestsSaved").hidden=!cfg.market_requests_folders;
+  renderCollectPausedHint(form,cfg);
 }
 $("collectForm").onsubmit=event=>{
   event.preventDefault();
   const form=$("collectForm");
   if(guardConflict(form)) return;
   run(async()=>{
-    const data=new FormData(form);
-    const value=Object.fromEntries(data);
-    for(const key of ["ib","vx","archive_ib","archive_theta","news_text","research_snapshot",
-      "market_requests_enabled","market_requests_new_history","market_requests_feedback",
-      "ib_cross_device","ib_hosted_colab","theta_cross_device","theta_hosted_colab",
-      "macro_cross_device","macro_hosted_colab"]) value[key]=data.has(key);
-    for(const key of ["market_requests_priority","market_requests_ttl_days"]) value[key]=Number(value[key]);
-    if((value.market_requests_enabled||value.market_requests_feedback)&&!value.research_snapshot) throw new Error("market_requests_grant");
-
-    for(const key of ["databento","eq_official","eq_archive","eq_mini","eq_mini_live_only","eq_daily","eq_live","eq_l1","eq_unmetered","eq_cross_device","eq_hosted_colab"]) value[key]=data.has(key);
-    if(value.eq_mini_live_only&&(!value.eq_mini||!value.eq_live||(!value.eq_daily&&value.eq_start))) throw new Error("mini_live_only");
-    value.references_only=true;
-    value.budget_gib=Number(value.budget_gib);
-    const initial=state.production.initial_indexes?.length;
-    value.indexes=value.ib?(initial?data.getAll("indexes"):state.production.indexes):[];
-    value.vx=value.ib && (initial?data.has("vx"):state.production.vx);
-    value.ib_lines=Number(value.ib_lines);
-    value.ib_reserve=Number(value.ib_reserve);
-    value.ib_futures=value.ib?state.production.ib_futures:[];
-    value.cache=value.location==="mount"?value.cache.trim():value.location;
-    delete value.location;
-    if((value.databento||value.archive_ib||value.archive_theta||value.macro_source||value.research_snapshot)&&!state.drive) throw new Error("drive_config");
-    const history=$("legacyHistory").files[0], remotes=$("legacyRemotes").files[0];
-    activeSubmittingForm=form;
+    const prevCfg=state?.production ? {...state.production} : null;
     try {
-      if(history||remotes) {
-        if(!history||!remotes||history.size+remotes.size>60000) throw new Error("snapshot");
-        const restore={history:await history.text(), remotes:await remotes.text()};
-        await request("production",{value,restore});
-      } else await request("production",{value});
-    } finally {
-      activeSubmittingForm=null;
+      const data=new FormData(form);
+      const value=Object.fromEntries(data);
+      for(const key of ["ib","vx","archive_ib","archive_theta","news_text","research_snapshot",
+        "market_requests_enabled","market_requests_new_history","market_requests_feedback",
+        "ib_cross_device","ib_hosted_colab","theta_cross_device","theta_hosted_colab",
+        "macro_cross_device","macro_hosted_colab"]) value[key]=data.has(key);
+      for(const key of ["market_requests_priority","market_requests_ttl_days"]) value[key]=Number(value[key]);
+      if((value.market_requests_enabled||value.market_requests_feedback)&&!value.research_snapshot) {
+        throw makeFormError("market_requests_grant",[{
+          field:"research_snapshot",
+          label:COLLECT_FIELD_LABELS.research_snapshot,
+          reason:errors.market_requests_grant
+        }]);
+      }
+
+      for(const key of ["databento","eq_official","eq_archive","eq_mini","eq_mini_live_only","eq_daily","eq_live","eq_l1","eq_unmetered","eq_cross_device","eq_hosted_colab"]) value[key]=data.has(key);
+      if(value.eq_mini_live_only&&(!value.eq_mini||!value.eq_live||(!value.eq_daily&&value.eq_start))) {
+        throw makeFormError("mini_live_only",[{
+          field:"eq_mini_live_only",
+          label:COLLECT_FIELD_LABELS.eq_mini_live_only,
+          reason:errors.mini_live_only
+        }]);
+      }
+      value.references_only=true;
+      value.budget_gib=Number(value.budget_gib);
+      const initial=state.production.initial_indexes?.length;
+      value.indexes=value.ib?(initial?data.getAll("indexes"):state.production.indexes):[];
+      value.vx=value.ib && (initial?data.has("vx"):state.production.vx);
+      value.ib_lines=Number(value.ib_lines);
+      value.ib_reserve=Number(value.ib_reserve);
+      value.ib_futures=value.ib?state.production.ib_futures:[];
+      value.cache=value.location==="mount"?value.cache.trim():value.location;
+      delete value.location;
+      const activeArchiveIb=value.ib && value.archive_ib;
+      const activeArchiveTheta=value.theta!=="off" && value.archive_theta;
+      if((value.databento||activeArchiveIb||activeArchiveTheta||value.macro_source||value.research_snapshot)&&!state.drive) {
+        throw makeFormError("drive_config",[{
+          field:"primary",
+          label:"配置盘授权",
+          reason:errors.drive_config
+        }]);
+      }
+      const history=$("legacyHistory").files[0], remotes=$("legacyRemotes").files[0];
+      activeSubmittingForm=form;
+      let reply;
+      try {
+        if(history||remotes) {
+          if(!history||!remotes||history.size+remotes.size>60000) {
+            throw makeFormError("snapshot",[{
+              field:"legacyHistory",
+              label:COLLECT_FIELD_LABELS.legacyHistory,
+              reason:errors.snapshot
+            }]);
+          }
+          const restore={history:await history.text(), remotes:await remotes.text()};
+          reply=await request("production",{value,restore});
+        } else reply=await request("production",{value});
+      } finally {
+        activeSubmittingForm=null;
+      }
+      clearCollectErrors(form);
+      const savedCfg=reply?.status?.production || state?.production || value;
+      renderCollectPausedHint(form,savedCfg);
+      const disabledSources=[];
+      if(prevCfg?.theta && prevCfg.theta!=="off" && savedCfg.theta==="off") disabledSources.push("ThetaData");
+      if(prevCfg?.ib && !savedCfg.ib) disabledSources.push("IBKR");
+      if(prevCfg?.databento && !savedCfg.databento) disabledSources.push("Databento");
+      if(disabledSources.length) {
+        return "已停用 "+disabledSources.join("、")+"（以服务端回读为准）：相关采集、归档及依赖任务已暂停，原有归档选项、凭据、清单和历史数据已保留，其他已启用来源不受影响。";
+      }
+      const activeRemote=savedCfg.databento || (savedCfg.ib && savedCfg.archive_ib) || (savedCfg.theta!=="off" && savedCfg.archive_theta) || savedCfg.macro_source;
+      return activeRemote ?
+        "设置已保存。请在备份与恢复中创建加密快照，保管归档密钥。" : "已保存，后台将自动应用新的采集设置。";
+    } catch(err) {
+      if(err?.message!=="auth" && err?.message!=="confirm") renderCollectError(form,err);
+      throw err;
     }
-    return value.databento||value.archive_ib||value.archive_theta||value.macro_source?
-      "设置已保存。请在备份与恢复中创建加密快照，保管归档密钥。":"已保存，后台将自动应用新的采集设置。";
   });
 };
 function renderMail(s) {
@@ -1059,7 +1284,11 @@ async function request(action,args={},auth=session,signal,options={}) {
       }
       await syncStatusAfterConflict(targetForm);
     }
-    throw new Error(body.error);
+    const err=new Error(body.error || "invalid");
+    if(Array.isArray(body.details)) err.details=body.details;
+    if(Array.isArray(body.fields)) err.fields=body.fields;
+    if(body.current_state && typeof body.current_state==="object") err.currentState=body.current_state;
+    throw err;
   }
   if(action==="login") {
     session=body.session;
@@ -1112,7 +1341,7 @@ async function run(task) {
     const result=await task();
     message(result || "");
   } catch(e) {
-    message(errors[e.message] || errors.network,true);
+    message(e?.displayMessage || errors[e.message] || errors.network,true);
   } finally { busy=false; }
 }
 function submit(id,task) {
@@ -1154,6 +1383,7 @@ $("conflictReload").onclick=()=>{
     dirtyForms.delete(form);
     conflictedForms.delete(form);
     if(form.id==="collectForm") {
+      clearCollectErrors(form);
       delete form.dataset.revision;
       if(state) renderCollection(state);
     } else if(form.id==="marketChannelForm") {
@@ -1188,12 +1418,24 @@ function isConsoleInteraction(target) {
 }
 document.addEventListener("input",event=>{
   const target=event.target;
-  if(target?.form && isManagedForm(target.form)) syncFormDirty(target.form);
+  if(target?.form && isManagedForm(target.form)) {
+    syncFormDirty(target.form);
+    if(target.form.id==="collectForm") {
+      clearCollectFieldError(target);
+      renderCollectPausedHint(target.form,state?.production);
+    }
+  }
   if(isConsoleInteraction(target)) noteUserActivity();
 });
 document.addEventListener("change",event=>{
   const target=event.target;
-  if(target?.form && isManagedForm(target.form)) syncFormDirty(target.form);
+  if(target?.form && isManagedForm(target.form)) {
+    syncFormDirty(target.form);
+    if(target.form.id==="collectForm") {
+      clearCollectFieldError(target);
+      renderCollectPausedHint(target.form,state?.production);
+    }
+  }
   if(isConsoleInteraction(target)) noteUserActivity();
 });
 for(const eventName of ["keydown","click","pointerdown"]) {
