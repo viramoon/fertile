@@ -383,12 +383,21 @@ def identifier(args):
     return args.commit or args.version or "仅检查本机，未查询或验证线上制品"
 
 
-def report(sha):
+def report(sha, *, include_access=False):
     print(f"Fertile production {trx.read(sha)['version']} {sha}")
+    port = host.ports(host.public_config())[0]
+    print(f"systemd fertile.target active   http://127.0.0.1:{port}/")
+    if include_access:
+        access.verify_loopback_only((port, 8091))
+        pub = access.public_status(port=port, probe_public=True)
+        for line in access.format_status_lines(pub, local_healthy=True, loopback_only=True):
+            print(line)
     print(
-        f"systemd fertile.target active   http://127.0.0.1:{host.ports(host.public_config())[0]}/"
+        host.say(
+            "使用 sudo fertile status 查看服务，sudo fertile logs web 查看日志",
+            "Use sudo fertile status to check services, and sudo fertile logs web to view logs",
+        )
     )
-    print("使用 sudo fertile status 查看服务，sudo fertile logs web 查看日志")
 
 
 def diagnostics(args):
@@ -418,12 +427,49 @@ def diagnostics(args):
             env=host.SAFE,
         )
     elif args.action == "status":
-        host.user(
+        raw = host.user(
             "/bin/bash",
             trx.release(active) / "fertile/scripts/systemd-service.sh",
             "status",
             *(["--json"] if args.json else []),
+            capture=True,
         )
+        port = host.ports(host.public_config())[0]
+        loopback_ok = access.is_loopback_only((port, 8091))
+        pub = access.public_status(port=port, probe_public=True)
+        if args.json:
+            data = json.loads(raw)
+            web_item = data.get("services", {}).get("web", {})
+            local_ok = (
+                data.get("systemd") == "active"
+                and web_item.get("state") == "RUNNING"
+                and web_item.get("ready") == 200
+            )
+            data["local_access"] = {
+                "web_url": f"http://127.0.0.1:{port}/",
+                "host_setup_url": (
+                    "http://127.0.0.1:8091/"
+                    if os.path.lexists(host.ROOT / "secrets/host-setup.enabled")
+                    else None
+                ),
+                "web_live": web_item.get("live"),
+                "web_ready": web_item.get("ready"),
+                "healthy": local_ok,
+                "loopback_only": loopback_ok,
+            }
+            data["public_access"] = pub
+            print(json.dumps(data, ensure_ascii=False))
+        else:
+            if raw:
+                print(raw)
+            local_ok = any(
+                row.startswith("web ") and " RUNNING " in row and "ready=200" in row
+                for row in raw.splitlines()
+            )
+            for line in access.format_status_lines(
+                pub, local_healthy=local_ok, loopback_only=loopback_ok
+            ):
+                print(line)
     elif args.action == "doctor":
         require(
             not trx.PENDING.exists() and not handoff.journal().exists(),
@@ -433,7 +479,7 @@ def diagnostics(args):
         trx.owned(active)
         trx.check_running(active)
         trx.validate_schema(active, trx.ledger())
-        report(active)
+        report(active, include_access=True)
 
 
 def setup_pid(unit):
@@ -489,7 +535,18 @@ def setup_console(args):
         print("主机配置页已停用。凭据和 Web 管理员权限保留。请核对未结订单及持仓。")
         return
     if action == "production" and not sys.stdout.isatty():
-        print("密钥不会写入安装日志。首次登录可在受信终端执行 sudo fertile setup --rotate。")
+        print(
+            host.say(
+                "密钥不会写入安装日志。首次登录请使用 macOS 终端或 Windows Terminal 通过 SSH 连接"
+                "（避免云主机网页控制台无法复制或中文乱码，切勿截图、在线 OCR 或写入日志），"
+                "执行 sudo fertile setup --rotate 生成并保存生产机管理密钥"
+                "（轮换会重启 Web、使旧会话失效并清除信号自启选择）。",
+                "Admin key is never written to install logs. Connect over SSH from macOS Terminal "
+                "or Windows Terminal (avoid cloud web consoles, screenshots, online OCR and logs) "
+                "and run sudo fertile setup --rotate to generate and save the production admin key "
+                "(rotation restarts Web, invalidates old sessions and clears signal auto-start).",
+            )
+        )
     if refresh or first_production:
         trx.systemctl("restart", "fertile-web.service")
     trx.systemctl("start", unit)
@@ -505,7 +562,15 @@ def setup_console(args):
             print("主机配置  http://127.0.0.1:8091/   仅本机或 SSH 转发访问")
             if action == "production":
                 print(
-                    "production 管理页已就绪。配置账户、许可及历史存储后自动采集。进度见管理后台的接口设置。"
+                    host.say(
+                        "production 管理页已就绪。启用 HTTPS 后先通过「首页 → 管理 → 生产机管理密钥」登录，"
+                        "再前往「数据链路与运维 → 接口设置 → 管理生产机 → 连接与凭据」配置账户、许可及历史存储"
+                        "（勿混淆生产机管理密钥与第三方凭据）。",
+                        'production console ready. Once HTTPS is enabled, sign in via "Home -> '
+                        'Manage -> Production Admin Key", then open "Data & Ops -> Integration '
+                        'Settings -> Manage Production Host -> Connections & Credentials" to '
+                        "configure accounts, licenses and storage.",
+                    )
                 )
             return
         time.sleep(0.5)
@@ -532,7 +597,7 @@ def service(action):
     if action != "stop":
         trx.systemctl("start", "fertile.target")
         trx.ready(active)
-        report(active)
+        report(active, include_access=True)
 
 
 def preflight(args, selected):
@@ -556,6 +621,19 @@ def preflight(args, selected):
         )
         missing.extend(host.setup_packages(args.with_gateway))
     print(f"端口 {values}，待安装依赖 {', '.join(missing) or '无'}")
+    entry = getattr(args, "entry", None)
+    if not args.dry_run and entry and entry[1]:
+        ufw_info = access.inspect_ufw()
+        if ufw_info.state == "blocked":
+            print(
+                host.say(
+                    f"防火墙预检提醒：{ufw_info.zh}。本机服务将照常完成安装；放行端口后可用 "
+                    f"{access.retry_command(entry)} 原地启用 HTTPS。",
+                    f"Firewall preflight notice: {ufw_info.en}. Local services will still "
+                    f"install normally; after allowing TCP 80/443, run {access.retry_command(entry)}.",
+                ),
+                flush=True,
+            )
     if getattr(args, "package_dir", None):
         print("正式离线包，使用本机预置的 cosign 和独立 Sigstore 信任根")
         require(not missing, "离线安装前请通过可信系统源预装所列依赖")

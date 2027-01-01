@@ -479,6 +479,8 @@ def user(*command, capture=False, stdin=None, timeout=None):
         f"FERTILE_ROOT={ROOT}",
         "FERTILE_PROFILE=stable",
     ]
+    if plain_terminal():
+        env.append("FERTILE_PLAIN_TERMINAL=1")
     if os.geteuid() == 0:
         env = ["runuser", "-u", USER, "--", *env]
     else:

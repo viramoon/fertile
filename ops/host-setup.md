@@ -4,11 +4,14 @@
 
 在 Debian 12 或 Ubuntu 24.04 x86_64 的 systemd 主机上，使用[已核验的安装器](../deploy/installation.md)执行 `sudo ./install.sh production`。网关和 Terminal 首次下载会在后台重试，不影响未配置账户时访问管理页。新课题先查[研究任务入口](../docs/research-workflow.md#研究任务入口)。[旧研究机](../deploy/research-service.md)不得持有生产机的配置或令牌。
 
-在终端保存一次性显示的管理员密钥。再次执行会复用已有的 `secrets/web.env`，不会打印旧值。新令牌保存在运行账户的 0600 文件中。请避开录屏、终端日志、共享终端和 CI。普通看板仍使用该令牌验证写权限。仅将此令牌交给可以管理券商配置、授权交易的可信管理员。遗失时执行 `sudo fertile setup --rotate`。这会停用当前配置会话及其子进程、清除信号自启选择、轮换管理令牌并重启 Web。
+在终端保存一次性显示的生产机管理密钥。云主机网页控制台可能无法选中复制密钥且中文提示可能乱码，请使用 macOS 终端或 Windows Terminal 通过 SSH 连接后安全复制并保存到离线密码管理器，避免截图、在线 OCR、录屏、终端日志、共享终端和 CI 泄露。再次执行安装或 `setup` 会复用已有的 `secrets/web.env`，不会打印旧值。新令牌保存在运行账户的 0600 文件中。普通看板仍使用该令牌验证写权限。仅将此令牌交给可以管理券商配置、授权交易的可信管理员。遗失或需要更换时在 SSH 终端执行 `sudo fertile setup --rotate`：这会停用当前配置会话及其子进程、清除信号自启选择（`signals.enabled`）、轮换管理令牌并重启 Web 服务，使旧密钥和旧登录会话立即失效。
 
 ### 通过同站 HTTPS 操作
 
-可先仅本机采集，域名就绪后用 `sudo fertile access --domain dashboard.example.com`。已有网关用 `sudo fertile access --public-origin https://dashboard.example.com`。见[安装及停用说明](../deploy/installation.md#选择生产机访问方式)。在 HTTPS 首页核对游客看板，点击「管理」输入管理员 Token，进入「数据链路与运维 → 接口设置 → 管理生产机」。在隔离实例保存合成配置后重新打开核对，退出后直接访问管理页应被拒绝。
+可先仅本机采集，域名与 TCP 80/443 入站规则就绪后用 `sudo fertile access --domain dashboard.example.com`。已有网关用 `sudo fertile access --public-origin https://dashboard.example.com`。UFW 预检、阶段进度、连接超时/TLS/`HTTP 502` 分类排障、DNS 解析对比及 `sudo fertile doctor` / `sudo fertile status` 的公网状态核对见[安装及停用说明](../deploy/installation.md#选择生产机访问方式)。验证成功后按以下两步操作，切勿混淆生产机管理密钥与第三方凭据：
+
+1. 在 HTTPS 首页核对游客看板，按「首页 → 管理 → 生产机管理密钥」输入本机生成的生产机管理密钥登录；
+2. 登录成功后，前往「数据链路与运维 → 接口设置 → 管理生产机 → 连接与凭据」录入或检查 Drive、IBKR、Databento、ThetaData 与 SMTP 等第三方连接与凭据。在隔离实例保存合成配置后重新打开核对，退出后直接访问管理页应被拒绝。
 
 启动器逐次核验私有生产标记 `secrets/production.enabled`，仅对该机 Web 设置 `WEB_HOST_SETUP_DIR` 指向 `run/production`。同站管理独立于行情雷达和旧期权采集开关。共享环境文件不能指定该目录。旧服务未报告同站管理能力时仅保留本机维护链接。
 

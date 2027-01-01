@@ -8,11 +8,11 @@
 sudo bash install.sh production
 ~~~
 
-**生产机**只部署一台。安装器启用数据库、Web、Finance、配置服务及开机自启。管理密钥只在受信终端初次生成时显示，非交互安装可用 `sudo fertile setup --rotate` 在本机终端重新生成。在已配置域名、证书和 `WEB_PUBLIC_ORIGIN` 的配套版本中，访问统一 HTTPS 入口，点击「管理」并登录，按「数据链路与运维 → 接口设置 → 管理生产机」进入[生产机配置](../ops/host-setup.md#通过同站-https-操作)。在这里连接账户、配置许可和历史盘，或恢复加密快照。重新打开页面即可核对配置和进度。无需下载证券目录、购买历史种子或逐个启动进程。网关需要人工确认时按提示完成 2FA。
+**生产机**只部署一台。安装器启用数据库、Web、Finance、配置服务及开机自启。生产机管理密钥只在受信终端初次生成时显示；云主机网页控制台可能无法选中复制密钥且中文提示可能乱码，请使用 macOS 终端或 Windows Terminal 通过 SSH 安全复制并保存到离线密码管理器，避免截图、在线 OCR 和终端日志泄露。非交互安装或遗失密钥时，可在 SSH 终端执行 `sudo fertile setup --rotate` 重新生成（轮换会停用当前主机配置会话及子进程、重启 Web、使旧登录会话失效，并清除信号自启选择）。在已验证公网 HTTPS 入口的配套版本中，先通过「首页 → 管理 → 生产机管理密钥」登录，再进入「数据链路与运维 → 接口设置 → 管理生产机 → 连接与凭据」连接第三方账户、配置许可和历史盘或恢复加密快照，请勿混淆生产机管理密钥与第三方凭据（详见[生产机配置](../ops/host-setup.md#通过同站-https-操作)）。重新打开页面即可核对配置和进度。无需下载证券目录、购买历史种子或逐个启动进程。网关需要人工确认时按提示完成 2FA。
 
 **旧常驻研究机**的安装命令为 `sudo ./install.sh research`，会启动服务。新课题按[研究任务入口](../docs/research-workflow.md#研究任务入口)核对版本，不安装此角色。安装器校验相同发布凭证，只展开离线运行时和研究依赖。无需 Web、数据库服务、券商和行情密钥。旧实例的 `sudo fertile setup` 用于导入研究专用 Drive 配置和本机已批准的任务目录。缺少其中一项时服务保持等待。每次只执行一项本机获准的任务。见[授权与接收结果](research-service.md)。
 
-两种角色都支持 `sudo fertile status --json`、`sudo fertile doctor`、启停、升级和回滚。同角色重复安装保留配置及进度，角色冲突会拒绝。已登记生产机如需切换版本，请使用 `sudo fertile upgrade`。重装会阻止隐式停机升版。安装失败先检查网络和磁盘，再用原命令重试。
+两种角色都支持 `sudo fertile status --json`、`sudo fertile doctor`、启停、升级和回滚。生产机的 `doctor` 与 `status`（含 `--json` 的 `local_access` 与 `public_access`）分别展示本机回环服务健康（`127.0.0.1:8090` 与 `127.0.0.1:8091`）和公网 HTTPS 入口状态。同角色重复安装保留配置及进度，角色冲突会拒绝。已登记生产机如需切换版本，请使用 `sudo fertile upgrade`。重装会阻止隐式停机升版。安装失败先检查网络和磁盘，再用原命令重试。
 
 受管 PostgreSQL 自动创建 Web 角色并通过本机 Unix socket 验证系统身份，无需填写数据库密码。需要邮件时，在同站「连接与凭据」[录入和测试 SMTP](../ops/host-setup.md#smtp-邮件)。业务投递进程默认关闭。
 
@@ -23,10 +23,10 @@ sudo bash install.sh production
 | 安装命令 | 使用条件和结果 |
 | --- | --- |
 | `sudo ./install.sh production --local-only` | 不需要域名，先通过本机 8091 初始化和采集。 |
-| `sudo ./install.sh production --domain dashboard.example.com` | 先把公网 DNS 的 A 和所有 AAAA 记录指向本机或对应 NAT，放行并转发 TCP 80/443。安装器检查解析、端口和现有 Caddy，使用系统软件包自动签发、续期并将 HTTP 重定向至 HTTPS。 |
+| `sudo ./install.sh production --domain dashboard.example.com` | 先把公网 DNS 的 A 和所有 AAAA 记录指向本机（或已正确回源的合法代理/NAT），放行并转发入站 TCP 80/443。安装器检查公网解析、本机端口、只读核验 UFW 默认入站策略与有效规则及现有 Caddy，使用系统软件包自动签发、续期并将 HTTP 重定向至 HTTPS。 |
 | `sudo ./install.sh production --public-origin https://dashboard.example.com` | 复用 [已有反代](linux-server.md#5-可选-https-反代与公网验证) 或隧道。可用带匹配受信证书的 IP 和非默认端口。域名无需直接解析到本机。只填浏览器来源，不能附带路径、凭据或查询。 |
 
-装好后可以单独切换，先用 `--dry-run` 查看实际 Web 上游。以下命令按需任选一个。
+装好后可以单独切换，先用 `--dry-run` 查看实际 Web 上游和预检结果。以下命令按需任选一个。
 
 ```bash
 sudo fertile access --domain dashboard.example.com
@@ -34,9 +34,15 @@ sudo fertile access --public-origin https://dashboard.example.com:8443
 sudo fertile access --local-only
 ```
 
-来源写入实例的 `config/runtime.env`。变更时只重启 Web，浏览器需重新登录，无需重编译或轮换 Token，采集和账本保留。自动模式在空白机屏蔽软件包默认的 `caddy.service`，使用独立的 `fertile-https.service`、`/usr/local/lib/fertile/state/Caddyfile` 和持久证书目录 `/var/lib/fertile-https`。不要手改受管站点。切回本机时会关闭受管代理并删除公开来源。已有网关或隧道仍由持有者负责，务必自行撤掉公网转发。
+来源写入实例的 `config/runtime.env`。变更时只重启 Web，浏览器需重新登录，无需重编译或轮换 Token，采集和账本保留，本机 `8090` 与 `8091` 始终仅监听回环地址 `127.0.0.1`。自动模式在空白机屏蔽软件包默认的 `caddy.service`，使用独立的 `fertile-https.service`、`/usr/local/lib/fertile/state/Caddyfile` 和持久证书目录 `/var/lib/fertile-https`，仅将 Caddy 运行期告警与错误输出到系统 journal（不开启站点 HTTP 访问日志，不记录请求头或凭据），并兼容旧版受管 `Caddyfile`。不要手改受管站点。切回本机时会关闭受管代理并删除公开来源。已有网关或隧道仍由持有者负责，务必自行撤掉公网转发。
 
-入口验证使用系统信任库，检查首页、游客权限和未登录的管理页，不携带 Token。若提示本机已就绪而入口未就绪，先用本机 8091 维护。检查 `sudo fertile doctor`、`systemctl status fertile-https.service`、域名解析、证书链、80/443、出口及回环 NAT。服务器也须能访问填写的 HTTPS 网址。验证失败会尝试恢复原来源和受管站点，修复后重试 `sudo fertile access` 对应选项。已有站点请按手册手动接入，避免抢占端口。最后用浏览器按[同站登录步骤](../ops/host-setup.md#通过同站-https-操作)确认保存、回读和退出。
+首次带 `--domain` 安装及 `sudo fertile access --domain` 重试时，安装器只读执行 `ufw status verbose` 检查 UFW 是否启用、默认入站策略以及 IPv4/IPv6 的 TCP 80/443 有效规则（支持 `80/tcp`、`443/tcp`、`80,443/tcp`、`Nginx Full` / `WWW Full` 等常见配置）。若发现 UFW 已启用、默认拒绝/阻止入站且明确未放行 TCP 80 或 443（例如仅放行 SSH `22/tcp`），会立即终止公网入口切换并提示执行 `sudo ufw allow 80/tcp` 与 `sudo ufw allow 443/tcp`，同时提醒核对云厂商安全组/云防火墙和公网 DNS，避免无效等待 180 秒。若未安装 `ufw`、权限不足或存在按网段/网卡/自定义应用的复杂规则，安装器如实说明检查限制并继续后续验证，绝不误报或擅自修改系统防火墙。
+
+入口验证使用系统信任库，不携带任何 Token，按阶段依次显示准备进度、超时上限（自动签发模式上限 180 秒，外部来源模式上限 10 秒，本机回环就绪上限 45 秒）及周期性等待探测状态，依次核验首页 `/`**（200）**、游客能力 `/api/v1/me/capabilities`**（200）**与未登录管理页 `/manage/production/`**（401）**。验证失败时自动回滚公网入口与受管站点，保留原有有效配置和本机服务，并在 `/usr/local/lib/fertile/state/public-access.json` 记录脱敏诊断：
+
+- **分阶段错误分类**：明确区分 UFW 预检阻断（`ufw_blocked`）、TCP 连接超时（`connection_timeout`）、连接被拒绝/重置（`connection_refused`）、TLS 握手或证书校验/签发失败（`tls_handshake`）、公网代理返回 `HTTP 502`（`http_502`）、其他非预期 HTTP 状态码（`http_status`）及游客接口响应不符（`capability_mismatch`），展示失败路径、状态码、脱敏 Caddy 摘要、回滚结果、当前生效访问方式及原地重试命令。
+- **DNS 与代理排查**：当本机健康且端口已放行但公网探测失败（如外部代理返回 `HTTP 502`）时，输出本机当前解析结果并提示对比本机与外部公共/权威 DNS 解析，核查域名 NS 切换缓存、旧 DNS 区同名 Cloudflare Tunnel 残留记录及 CDN/反向代理回源配置。合法 CDN 或外部代理配置受支持，解析到代理地址本身不会被判为错误。
+- **状态核验与成功引导**：`sudo fertile doctor` 与 `sudo fertile status`（含 `--json`）区分本机回环健康与公网 HTTPS 状态（`local_only`、`ready`、`rolled_back` 含最近脱敏失败原因与重试命令、或 `degraded`）。验证成功后，命令行会明确提示先通过「首页 → 管理 → 生产机管理密钥」登录，再进入「数据链路与运维 → 接口设置 → 管理生产机 → 连接与凭据」配置第三方连接与凭据。最后用浏览器按[同站登录步骤](../ops/host-setup.md#通过同站-https-操作)确认保存、回读和退出。
 
 ### 系统更新占用软件包锁
 
@@ -44,7 +50,7 @@ sudo fertile access --local-only
 
 超时发生在依赖预检或引导阶段时，等系统更新结束后重新执行原命令。发生在配置 HTTPS 时，本机服务、数据、配置和管理密钥保持不变，输出会分行说明本机服务与公网入口各自的状态，并给出原地恢复命令，例如 `sudo fertile access --domain dashboard.example.com`，之后运行 `sudo fertile doctor`。重试不需要重装或重置管理密钥。中断后重试会识别安装器自己写入的 `fertile-https.service` 和屏蔽的 `caddy.service`，不会误判为已有 Caddy。
 
-提示默认使用中文。显式选择 `C`、`POSIX` 或其他非 UTF-8 区域设置，或在 `TERM=linux`（如云控制台）、`TERM=dumb` 下运行时，等待、超时和入口恢复提示改为 ASCII 英文，避免乱码。
+提示默认使用中文。显式选择 `C`、`POSIX` 或其他非 UTF-8 区域设置，或在 `TERM=linux`（如云控制台）、`TERM=dumb` 下运行时，密钥安全提示、等待进度、超时、诊断状态和入口恢复提示均自动改为 ASCII 英文，避免乱码。
 
 ## 发布状态与最低条件
 
