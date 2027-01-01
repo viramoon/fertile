@@ -159,12 +159,14 @@ class ResearchInstall(unittest.TestCase):
         modules = (
             "macro_dataset", "macro_archive", "watermark_io", "research_drive_snapshot",
             "ingest_continuity", "ingest_snapshots", "backfill",
+            "source_plan", "equity_products",
             "download_yahoo_daily", "yahoo_daily", "official_sources", "fred_collector",
-            "historical_pull", "paid_history", "databento_history",
+            "historical_pull", "paid_history", "databento_history", "databento", "databento_feed",
         )
         expected = {
             "macro_dataset", "macro_archive", "watermark_io", "research_drive_snapshot",
             "ingest_continuity", "ingest_snapshots", "backfill",
+            "source_plan", "equity_products",
         }
         layer = Path("finance/python/fertile_finance/data_layer")
         checkout = self.root / "source"

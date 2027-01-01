@@ -35,7 +35,8 @@ DATA = set(
     "macro_dataset watermark_io "
     "macro_archive macro_partitions macro_seed portfolio_inputs research_catalog "
     "research_drive_snapshot research_snapshot "
-    "replay_session session_calendar source_plan".split()
+    # source_plan needs EQUS product constants even for offline archive reads.
+    "replay_session session_calendar source_plan equity_products".split()
 )
 ENGINES = set(
     # The contract journal and transitions are local dependencies of portfolio replay.
