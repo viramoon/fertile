@@ -1,5 +1,6 @@
 """End-to-end local admission with a fake host. Does not contact Drive or Colab."""
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch
@@ -8,12 +9,14 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "finance/python")]
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "finance/python"), str(ROOT / "tests")]
 from fertile_finance.core.study_v4 import build_synthetic_v4_pair
 from fertile_finance.core.research_plan import encode
 import production_research_dispatcher as dispatcher
 import research_managed as m
 from research_admission import enroll, hosted_route
+from research_index import update
+import research_index_test as idx
 from research_routing import managed
 
 
@@ -25,12 +28,16 @@ class Summary(unittest.TestCase):
         held = m.HeldPlan("a" * 64, "program_required")
         column = verified("column_sum")
         neural = verified("neural_training")
+        matrix = verified("matrix_compute")
         for outcomes, expected in (
             ([], "recovery_only"),
             ([held], "recovery_only"),
             ([held, column], "managed_column"),
             ([neural, held, neural], "managed_neural"),
             ([neural, column], "managed_mixed"),
+            ([held, matrix, matrix], "managed_matrix"),
+            ([matrix, column, neural], "managed_mixed"),
+            ([matrix, verified("private")], "managed_unknown"),
             ([verified("private")], "managed_unknown"),
         ):
             with self.subTest(scope=expected):
@@ -254,6 +261,150 @@ class Pinned(unittest.TestCase):
         self.assertIn(
             plan.universe_ref.identity_slot, m.metadata(plan, approval["metadata"])
         )
+
+
+class MatrixBinding(unittest.TestCase):
+    """approved-matrix.v1 selects the plan's inputs; Finance derives everything else."""
+
+    def setUp(self):
+        plan, _, _ = build_synthetic_v4_pair("factor_combination_search")
+        self.plan = replace(plan, execution_venue="hosted_colab")
+        self.route = "f" * 64
+        self.body = dict(
+            schema="approved-matrix.v1",
+            plan=self.plan.key,
+            inputs=[
+                ref.canonical_uri for ref in (*self.plan.dataset_refs, *self.plan.factor_refs)
+            ],
+            worker_sha256="2" * 64,
+            route_sha256=self.route,
+            metadata=[],
+        )
+        self.derive = Mock(return_value="derived")
+        api = Obj(MatrixProgram=Obj(from_plan=self.derive))
+        self.enterContext(patch.object(m, "import_module", return_value=api))
+
+    def test_plan_alone_defines_the_program(self):
+        self.assertEqual(m.bind(self.plan, self.body, self.route), "derived")
+        self.derive.assert_called_once_with(self.plan, "2" * 64)
+
+    def test_older_finance_pin_stays_blocked(self):
+        with (
+            patch.object(m, "import_module", side_effect=ImportError),
+            self.assertRaisesRegex(ValueError, "program_required"),
+        ):
+            m.bind(self.plan, self.body, self.route)
+
+    def test_finance_refusal_is_a_mismatch(self):
+        self.derive.side_effect = ValueError("over_request")
+        with self.assertRaisesRegex(ValueError, "program_mismatch"):
+            m.bind(self.plan, self.body, self.route)
+
+    def test_any_drift_is_refused_before_import(self):
+        for fields in (
+            dict(inputs=self.body["inputs"][::-1]),
+            dict(inputs=self.body["inputs"][1:]),
+            dict(inputs=[*self.body["inputs"], "extra"]),
+            dict(worker_sha256="bad"),
+            dict(route_sha256="e" * 64),
+            dict(plan="0" * 64),
+            dict(metadata={}),
+            dict(script="anything"),
+            dict(input=self.body["inputs"][0]),
+        ):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                m.bind(self.plan, {**self.body, **fields}, self.route)
+        neural, _, _ = build_synthetic_v4_pair("deep_learning_factor")
+        for plan in (replace(self.plan, execution_venue="research_node"), neural):
+            inputs = [ref.canonical_uri for ref in (*plan.dataset_refs, *plan.factor_refs)]
+            with self.subTest(plan=plan.task_type), self.assertRaises(ValueError):
+                m.bind(plan, dict(self.body, plan=plan.key, inputs=inputs), self.route)
+        self.derive.assert_not_called()
+
+
+class ManagedMatrix(unittest.TestCase):
+    def setUp(self):
+        f = self.f = Managed()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        f.plan.task_type = "factor_correlation"
+        program = Obj(key=f.report.program, purpose="matrix_compute")
+        f.runtime.program = program
+        self.enterContext(patch.object(m, "bind", return_value=program))
+        f.report.purpose = "matrix_compute"
+        f.report.total_units = None
+        f.report.matrix = {"task": "factor_correlation", "items": 6}
+
+    def test_verified_matrix_is_released_once(self):
+        self.assertEqual(self.f.dispatch().status, "computation_verified")
+        self.assertEqual(self.f.dispatch().status, "released")
+        self.f.cli.create_session.assert_called_once()
+
+    def test_unproven_reports_are_rejected_and_charges_stay_reserved(self):
+        for fields in (
+            dict(purpose="column_sum"),
+            dict(total_units=5),
+            dict(matrix=None),
+            dict(matrix={"task": "factor_mining", "items": 6}),
+            dict(matrix={"task": "factor_correlation", "items": 0}),
+        ):
+            with self.subTest(fields=fields):
+                f = Managed()
+                self.addCleanup(f.doCleanups)
+                f.setUp()
+                f.plan.task_type = "factor_correlation"
+                program = Obj(key=f.report.program, purpose="matrix_compute")
+                f.runtime.program = program
+                report = dict(purpose="matrix_compute", total_units=None)
+                report["matrix"] = {"task": "factor_correlation", "items": 6}
+                report.update(fields)
+                for name, value in report.items():
+                    setattr(f.report, name, value)
+                with patch.object(m, "bind", return_value=program):
+                    self.assertEqual(f.dispatch().status, "unverified_result")
+                    self.assertEqual(f.status()["state"], "released")
+                    self.assertEqual(
+                        f.owner.balance(now=f.now).held_micro_cu, 2_000_000
+                    )
+                    self.assertEqual(f.dispatch().status, "released")
+                f.cli.create_session.assert_called_once()
+
+    def test_failed_matrix_with_live_session_stays_started(self):
+        self.f.report.matrix = None
+        self.f.cli.checked_sessions.return_value = (
+            {"local": Obj(session_name="local")},
+            None,
+        )
+        self.assertEqual(self.f.dispatch().status, "release_unconfirmed")
+        self.assertEqual(self.f.status()["state"], "started")
+
+
+class MatrixIndex(unittest.TestCase):
+    def test_hosted_matrix_proof_keeps_program(self):
+        f = idx.IndexTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        row = {
+            **idx.receipt(idx.A, "1", "host"),
+            "compute_type": "matrix_compute",
+            "program_sha256": "1" * 64,
+            "input_sha256": "2" * 64,
+            "engine": "remote_gpu",
+            "simulated": False,
+            "computation_verified": True,
+        }
+        for invalid in (
+            dict(row, engine="local_cpu"),
+            dict(row, simulated=True),
+            dict(row, program_sha256=None),
+        ):
+            with self.assertRaises(ValueError):
+                update(f.root, ident=idx.ID, receipts=[invalid])
+        result = update(f.root, ident=idx.ID, receipts=[row])
+        proof = result["plans"][idx.A.key]["shards"][row["task_id"]][row["attempt_id"]]
+        self.assertEqual(proof["program_sha256"], row["program_sha256"])
+        self.assertIs(proof["computation_verified"], True)
+        self.assertEqual(proof["compute_type"], "matrix_compute")
 
 
 if __name__ == "__main__":

@@ -18,4 +18,4 @@ python3 -I -B scripts/research_index.py --root "$PRIVATE" --resume "$STUDY"
 
 执行 `python3 -I -B tests/research_index_test.py -v` 离线复验零计算、两次计算、重试、乱序和取消。只用合成数据。
 
-兼容 Finance 旧版 matrix_shard 和新版 legacy、validation、column_sum 计量。分片文件本身不能证明实际执行。仅在已核实的会话账本回执同时确认非模拟、远端引擎、成功、程序、输入、产物和释放时保留其计算核验标记。新版程序首次读取旧索引会增加独立的证据表，既有数据保留。需要补录时重导入原回执。回退前保留完整副本供新版重新核对。
+兼容 Finance 旧版 matrix_shard 和新版 legacy、validation、column_sum、neural_training、matrix_compute 计量。分片文件本身不能证明实际执行。仅在已核实的会话账本回执同时确认非模拟、远端引擎、成功、程序、输入、产物和释放时保留其计算核验标记。新版程序首次读取旧索引会增加独立的证据表，既有数据保留。需要补录时重导入原回执。回退前保留完整副本供新版重新核对。

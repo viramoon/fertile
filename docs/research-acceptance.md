@@ -143,4 +143,6 @@ python -I -B tests/e2e_closed_loop_acceptance.py
 | route_sha256 | 同上 hosted_route，四项依次为调度账号摘要、research-in、research-dev 和 research-out 的根 ID |
 | metadata | 计划引用中未走开发快照的全部 Envelope 对象数组，例如标的集合。按受信目录原样核对，不能替代开发快照或自行扩大许可 |
 
+神经训练和矩阵程序使用各自的审批字段，分别见[神经训练](hosted-neural.md)和[矩阵程序](hosted-matrix.md)。
+
 在仓库中运行 `python3 -I -B tests/research_managed_test.py -v`。本机替身验证识别旧版、授权中断、回读不符、失联和重复计量，不连接真实账户。对兼容版本另按候选验收复验快照读回、列程序和分片。回退前停止派单，先核对所有授权、在途、结果和释放，保留私有配置、安装标记和账本。
