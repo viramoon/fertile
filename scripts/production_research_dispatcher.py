@@ -674,13 +674,16 @@ def _dispatch_scope(outcomes, *, offline: bool) -> str:
     }
     if not purposes:
         return "recovery_only"
-    if purposes == {"column_sum"}:
-        return "managed_column"
-    if purposes == {"neural_training"}:
-        return "managed_neural"
-    if purposes == {"column_sum", "neural_training"}:
-        return "managed_mixed"
-    return "managed_unknown"
+    known = {
+        "column_sum": "managed_column",
+        "neural_training": "managed_neural",
+        "matrix_compute": "managed_matrix",
+    }
+    if not purposes <= known.keys():
+        return "managed_unknown"
+    if len(purposes) == 1:
+        return known[next(iter(purposes))]
+    return "managed_mixed"
 
 
 def run_once(

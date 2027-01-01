@@ -10,6 +10,11 @@ import time
 from research_admission import Refused, cu, hosted_route, installation, require, verified
 from research_routing import HeldPlan, hold_plan, managed
 
+# The research.v4 matrix families covered by Finance approved-matrix.v1.
+MATRIX_TASKS = ("factor_mining", "factor_correlation", "factor_combination_search")
+# Remote purposes whose failed runs may have incurred charges before verification.
+CHARGED_ON_FAILURE = {"neural_training": "failed-neural:", "matrix_compute": "failed-matrix:"}
+
 
 def bind(plan, body, route):
     """Select an exact input in the reviewed plan. Never import code from a request."""
@@ -46,6 +51,28 @@ def bind(plan, body, route):
             verified(body["manifest_sha256"]),
             verified(body["probe_sha256"]),
         )
+    if body.get("schema") == "approved-matrix.v1":
+        require(
+            set(body) == {"schema", "plan", "inputs", "worker_sha256", "route_sha256", "metadata"}
+            and plan.execution_venue == "hosted_colab"
+            and plan.task_type in MATRIX_TASKS
+            and body["route_sha256"] == route
+            and body["plan"] == plan.key
+            and isinstance(body["metadata"], list)
+            and body["inputs"]
+            == [ref.canonical_uri for ref in (*plan.dataset_refs, *plan.factor_refs)],
+            "program_mismatch",
+        )
+        try:
+            matrix = import_module("fertile_finance.runtime.research.matrix_compute")
+        except ImportError:
+            raise Refused("program_required") from None
+        worker = verified(body["worker_sha256"])
+        try:
+            # Finance derives shapes, windows and lookbacks from the plan alone.
+            return matrix.MatrixProgram.from_plan(plan, worker)
+        except ValueError:
+            raise Refused("program_mismatch") from None
     require(
         set(body)
         == {"schema", "plan", "input", "column", "worker_sha256", "route_sha256", "metadata"}
@@ -141,7 +168,9 @@ def evidence(runtime, plan, outcome):
     """Check the read-back against the full report and each local proof of teardown."""
     program = runtime.program
     report = outcome.result_manifest
-    neural = getattr(program, "purpose", None) == "neural_training"
+    purpose = getattr(program, "purpose", None)
+    neural = purpose == "neural_training"
+    matrix = purpose == "matrix_compute"
     require(
         not runtime.simulation
         and not runtime.validation_only
@@ -152,9 +181,17 @@ def evidence(runtime, plan, outcome):
         and report
         and report.plan_digest == plan.key
         and report.program == program.key
-        and report.purpose == ("neural_training" if neural else "column_sum")
+        and report.purpose == (purpose if neural or matrix else "column_sum")
         and report.observations > 0
-        and (report.total_units is None) == neural
+        and (report.total_units is None) == (neural or matrix)
+        and (
+            not matrix
+            or (
+                isinstance(getattr(report, "matrix", None), dict)
+                and report.matrix.get("task") == plan.task_type
+                and report.matrix.get("items")
+            )
+        )
         and 0
         < outcome.total_shards
         == outcome.completed_shards
@@ -273,10 +310,11 @@ def route(dispatcher, root, plan, now, *, revision=None):
                 )
             proof = evidence(runtime, plan, outcome)
         except Exception:
-            # A failed neural run may still have incurred charges. Confirm
+            # A failed neural or matrix run may still have incurred charges. Confirm
             # all stops independently and retain the reservation for metering.
-            if cli.lease is not None and getattr(program, "purpose", None) == "neural_training":
-                failure = sha256(("failed-neural:" + program.key).encode("ascii")).hexdigest()
+            prefix = CHARGED_ON_FAILURE.get(getattr(program, "purpose", ""))
+            if cli.lease is not None and prefix:
+                failure = sha256((prefix + program.key).encode("ascii")).hexdigest()
                 release(cli, runtime, failure)
             raise
         release(cli, runtime, proof)

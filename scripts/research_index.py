@@ -19,6 +19,8 @@ if __name__ == "__main__":
 from research_admission import require, verified
 
 FINAL = {"failed", "terminated", "succeeded", "cancelled", "timed_out"}
+# Measurements bound to an approved program; only these can carry verified proofs.
+PROGRAMS = ("column_sum", "neural_training", "matrix_compute")
 DDL = """
 CREATE TABLE IF NOT EXISTS study(id TEXT, rev INTEGER, digest TEXT, PRIMARY KEY(id, rev));
 CREATE TABLE IF NOT EXISTS links(id TEXT, rev INTEGER, plan TEXT, PRIMARY KEY(id, rev, plan));
@@ -75,14 +77,14 @@ def evidence(db, attempt, row):
         or (engine == "local_cpu" and simulated is True and purpose == "neural_training"),
         "bad_engine",
     )
-    program = row.get("program_sha256") if purpose in ("column_sum", "neural_training") else None
+    program = row.get("program_sha256") if purpose in PROGRAMS else None
     inputs = row.get("input_sha256")
     for key in (program, inputs):
         if key is not None:
             verified(key)
     if confirmed:
         require(
-            purpose in ("column_sum", "neural_training")
+            purpose in PROGRAMS
             and simulated is False
             and engine
             and program
@@ -109,8 +111,7 @@ def evidence(db, attempt, row):
 def observe(db, row):
     require(
         row["schema"] == "research-execution.v1"
-        and row["compute_type"]
-        in ("matrix_shard", "legacy", "validation", "column_sum", "neural_training")
+        and row["compute_type"] in ("matrix_shard", "legacy", "validation", *PROGRAMS)
         and row["node"] == "colab_dispatcher",
         "unsupported_receipt",
     )

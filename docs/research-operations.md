@@ -12,7 +12,7 @@
 
 补采和历史分区入口还会静态追踪同版 SDK 在模块顶层直接声明的核心层和数据层相对导入，覆盖行情读取、历史归档、需求登记与采集索引。条件导入、动态加载和第三方依赖仍需通过对应场景验收。发现缺件时恢复同版完整包再验收，不能从另一版单独补文件。文件检查不启动会话，也不能证明已经取得托管许可。
 
-生产机隔离调度器的单轮摘要 `scope` 按本轮已核验回执区分列计算 `managed_column`、神经训练 `managed_neural` 和两者并存的 `managed_mixed`。遇到未知用途记为 `managed_unknown`，查对应计划和回执。离线检查为 `validation_only`，没有已核验派单为 `recovery_only`。被暂扣的计划另看 `held_reasons`，会话释放和费用仍须分别对账。
+生产机隔离调度器的单轮摘要 `scope` 按本轮已核验回执区分列计算 `managed_column`、神经训练 `managed_neural`、[矩阵计算](hosted-matrix.md) `managed_matrix`，以及多种用途并存的 `managed_mixed`。遇到未知用途记为 `managed_unknown`，查对应计划和回执。离线检查为 `validation_only`，没有已核验派单为 `recovery_only`。被暂扣的计划另看 `held_reasons`，会话释放和费用仍须分别对账。
 
 | 对象与入口 | 粒度、版本、精度 | 谁持有，如何恢复 |
 | --- | --- | --- |
