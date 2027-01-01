@@ -191,10 +191,14 @@ def preview(entry):
 
 
 def prepare():
-    if not owned():
+    # Record ownership first: a retry after an interrupted package install must
+    # not mistake this installer's own caddy.service mask for a foreign Caddy.
+    fresh = not owned()
+    if fresh:
+        host.atomic(UNIT, SERVICE)
+    if fresh or not BINARY.exists():
         # Prevent the Debian package from starting its example site on port 80.
         trx.systemctl("mask", "caddy.service")
-        host.atomic(UNIT, SERVICE)
     if not BINARY.exists():
         host.install_dependencies(["caddy"])
     trx.systemctl("daemon-reload")
@@ -301,6 +305,19 @@ def configure(entry, port):
     print(f"访问入口已验证 {value or '仅本机'}")
 
 
+class AccessPending(RuntimeError):
+    """Local services passed their check; only the public entry needs a retry."""
+
+
+def retry_command(entry):
+    value, auto = entry
+    if auto:
+        return f"sudo fertile access --domain {value[8:]}"
+    if value:
+        return f"sudo fertile access --public-origin {value}"
+    return "sudo fertile access --local-only"
+
+
 def apply(entry):
     if entry is None:
         return
@@ -311,6 +328,18 @@ def apply(entry):
         configure(entry, preview(entry))
     except Exception as error:
         wait_browser("", port, 45)
-        raise RuntimeError(
-            f"本机服务已就绪，目标入口未就绪。{error}。核查 DNS、端口、网关和证书后重试 sudo fertile access 或使用 --local-only"
+        command = retry_command(entry)
+        raise AccessPending(
+            host.say(
+                f"本机服务：已就绪，http://127.0.0.1:{port} 通过检查，数据、配置和管理密钥保持不变。\n"
+                f"公网入口：{entry[0] or '仅本机'} 未就绪，{error}。\n"
+                f"恢复：核查 DNS、端口、网关和证书，或等待系统更新结束后原地执行 {command}，"
+                "再运行 sudo fertile doctor。无需重装或重置管理密钥，也可改用 --local-only",
+                f"Local services: ready, http://127.0.0.1:{port} passed; data, configuration "
+                "and admin keys are unchanged.\n"
+                f"Public entry: {entry[0] or 'local only'} is not ready: {error}.\n"
+                f"Recovery: check DNS, ports, gateway and certificates, or wait for system "
+                f"updates to finish, then run {command} in place and sudo fertile doctor. "
+                "No reinstall or admin key reset is needed; --local-only is also available",
+            )
         ) from error

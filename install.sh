@@ -31,8 +31,50 @@ if ! command -v python3 >/dev/null; then
   source /etc/os-release
   [[ $(uname -m) == x86_64 && ( $ID:$VERSION_ID == debian:12 || $ID:$VERSION_ID == ubuntu:24.04 ) ]] ||
     { echo '仅支持 Debian 12 和 Ubuntu 24.04 x86_64' >&2; exit 1; }
-  apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
-  DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends python3 ca-certificates
+  say() {
+    # Bash assigns an unexported TERM=dumb when none was given; read the caller's.
+    local locale=${LC_ALL:-${LC_CTYPE:-${LANG:-}}} term
+    term=$(printenv TERM || true)
+    if [[ $term == dumb || $term == linux ]] || [[ -n $locale && ! $locale =~ [Uu][Tt][Ff]-?8 ]]; then
+      echo "$2" >&2
+    else
+      echo "$1" >&2
+    fi
+  }
+  # Wait up to 600 seconds in total while another package manager, such as
+  # unattended-upgrades, holds an apt or dpkg lock. Never remove lock files.
+  apt_deadline=$((SECONDS + 600)) apt_waiting=''
+  apt_wait() {
+    local err status holder
+    err=$(mktemp)
+    until LC_ALL=C.UTF-8 LANGUAGE='' DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 "$@" 2>"$err"; do
+      status=$?
+      if (( status != 100 )) ||
+        ! grep -Eq 'Could not get lock|Unable to acquire the dpkg frontend lock|Unable to lock (directory|the administration directory)' "$err" ||
+        grep -Eq 'Permission denied|are you root\?|dpkg was interrupted' "$err"; then
+        cat "$err" >&2; rm -f -- "$err"; exit "$status"
+      fi
+      holder=$(sed -n 's/.*held by process \([0-9]*\) (\([A-Za-z0-9_.+-]*\)).*/\2 (PID \1)/p' "$err" | head -n 1)
+      holder=${holder:-apt/dpkg}
+      if (( SECONDS >= apt_deadline )); then
+        cat "$err" >&2; rm -f -- "$err"
+        say "等待软件包锁已达 600 秒，$holder 仍在占用。请等系统更新结束后重新执行原命令，不要删除锁文件或结束更新进程。" \
+          "Package lock still held by $holder after 600s. Rerun after system updates finish; do not delete lock files or kill the update process."
+        exit "$status"
+      fi
+      if [[ -z $apt_waiting ]]; then
+        say "$holder 正在占用软件包锁，最多等待 600 秒，释放后自动继续。不会删除锁文件、结束进程或停用系统更新。" \
+          "$holder holds the package lock. Waiting up to 600s and continuing automatically; lock files, processes and system updates are left untouched."
+        apt_waiting=1
+      fi
+      sleep 5
+    done
+    cat "$err" >&2; rm -f -- "$err"
+    [[ -z $apt_waiting ]] || say '软件包锁已释放，继续执行。' 'Package lock released, continuing.'
+    apt_waiting=''
+  }
+  apt_wait -o APT::Update::Error-Mode=any update
+  apt_wait install -y --no-install-recommends python3 ca-certificates
 fi
 if [[ -z $embedded ]]; then
   exec /usr/bin/python3 -I -B "$PWD/scripts/fertile_admin.py" install "$@"
