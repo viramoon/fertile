@@ -64,6 +64,8 @@ AUDITED = frozenset(
         "ibkr",
         "ibkr-channel",
         "probe-channel",
+        "enable-channel-authorization",
+        "disable-channel-authorization",
         "arm-channel-orders",
         "stop-channel-orders",
         "login-channel-gateway",
@@ -150,6 +152,7 @@ class Console:
         self.drive = Drive(self.config)
         self.strategy = Strategy(self.config, release)
         self.gateway = ManagedGateway(self.strategy)
+        self.strategy.subaccounts.attach_gateway(self.gateway)
         self.onboarding = Onboarding(self)
         self.lock = threading.Lock()
         self.auth_lock = threading.Lock()
@@ -307,6 +310,7 @@ class Console:
                 "stop-gateway",
                 "stop-new-orders",
                 "stop-channel-orders",
+                "disable-channel-authorization",
                 "stop-channel-gateway",
             )
             check(fast or not self.closing, "busy")
@@ -400,14 +404,23 @@ class Console:
             fields(args, "scope", *expected)
             snapshot = s.subaccounts.stop_new_orders(**args)
             if scope == "global":
-                s.stop(orders_only=True)
+                s.stop(orders_only=True, preserve_authorization=True)
             return {"fence": snapshot}
+        elif action == "disable-channel-authorization":
+            fields(args, "channel")
+            operator = "holder" if session.startswith("web:") else "host_setup"
+            return {
+                "channelAuthorization": s.subaccounts.disable_channel_authorization(
+                    args["channel"], operator=operator
+                )
+            }
         elif action == "stop-channel-orders":
             fields(args, "channel")
-            s.subaccounts.disarm_channel(args["channel"])
+            operator = "holder" if session.startswith("web:") else "host_setup"
+            s.subaccounts.disable_channel_authorization(args["channel"], operator=operator)
         elif action == "stop-channel-gateway":
             fields(args, "channel")
-            s.subaccounts.disarm_channel(args["channel"])
+            s.subaccounts.suspend_channel_execution(args["channel"], reason="gateway_not_ready")
             self.gateway.stop_channel(args["channel"])
             self.onboarding.stop(args["channel"])
         elif action == "login-channel-gateway":
@@ -437,12 +450,37 @@ class Console:
             else:
                 s.subaccounts.record_channel_probe(ch, self.gateway, target=args.get("target", ""))
                 self.channel_probes[ch] = digest(session)
+        elif action == "enable-channel-authorization":
+            key = args.pop("key", None)
+            check(isinstance(key, str), "auth")
+            with self.auth_lock:
+                self.verify_key(digest(key), self._now())
+            fields(
+                args,
+                "channel",
+                "account",
+                "confirm",
+                *(["target"] if "target" in args else []),
+            )
+            ch = args["channel"]
+            target = args.get("target", "")
+            if not s.subaccounts.is_idempotent_enable(ch, account=args["account"], target=target):
+                check(self.channel_probes.get(ch) == digest(session), "probe")
+            operator = "holder" if session.startswith("web:") else "host_setup"
+            return {
+                "channelAuthorization": s.subaccounts.enable_channel_authorization(
+                    ch,
+                    account=args["account"],
+                    confirm=args["confirm"],
+                    target=target,
+                    operator=operator,
+                )
+            }
         elif action == "arm-channel-orders":
             key = args.pop("key", None)
             check(isinstance(key, str), "auth")
             with self.auth_lock:
                 self.verify_key(digest(key), self._now())
-            check(self.channel_probes.get(args.get("channel")) == digest(session), "probe")
             fields(
                 args,
                 "channel",
@@ -450,14 +488,36 @@ class Console:
                 "confirm",
                 *(["duration_seconds"] if "duration_seconds" in args else []),
                 *(["target"] if "target" in args else []),
+                *(["persistent"] if "persistent" in args else []),
             )
+            persistent = args.get("persistent", False)
+            check(type(persistent) is bool, "policy")
+            ch = args["channel"]
+            target = args.get("target", "")
+            if persistent:
+                check("duration_seconds" not in args, "policy")
+                if not s.subaccounts.is_idempotent_enable(
+                    ch, account=args["account"], target=target
+                ):
+                    check(self.channel_probes.get(ch) == digest(session), "probe")
+                operator = "holder" if session.startswith("web:") else "host_setup"
+                return {
+                    "channelOrderGrant": s.subaccounts.enable_channel_authorization(
+                        ch,
+                        account=args["account"],
+                        confirm=args["confirm"],
+                        target=target,
+                        operator=operator,
+                    )
+                }
+            check(self.channel_probes.get(ch) == digest(session), "probe")
             return {
                 "channelOrderGrant": s.subaccounts.arm_channel(
-                    args["channel"],
+                    ch,
                     account=args["account"],
                     confirm=args["confirm"],
                     duration_seconds=args.get("duration_seconds", 3600),
-                    target=args.get("target", ""),
+                    target=target,
                 )
             }
         elif action == "ibkr-channel" and "routes" in args:

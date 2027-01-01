@@ -1,8 +1,11 @@
 """Local Paper and Live permits and the Finance API's durable sub-account fences."""
 
 from contextlib import closing
+from datetime import datetime, timezone
 import hashlib
 from importlib import import_module
+import inspect
+import json
 import os
 from pathlib import Path
 import secrets
@@ -15,7 +18,7 @@ from typing import Any
 from host_account_workers import AccountWorkers
 from host_onboarding import subject
 from runtime_root import account_mode, account_root, managed_accounts
-from host_config import Refused, check, fields, ibkr_values, private_dir, write
+from host_config import Refused, check, decode, fields, ibkr_values, private_dir, read, write
 from ibkr_config import (
     CHANNEL_SECRETS,
     DEDICATED_PORTS,
@@ -24,6 +27,74 @@ from ibkr_config import (
     load_dual_channels,
     load_ibkr,
 )
+
+AUTH_STORE_SCHEMA = "channel-trade-authorizations.v1"
+MAX_AUDIT_HISTORY = 64
+LEGACY_MAX_LIVE_TTL_SECONDS = 8 * 3600
+TERMINAL_ORDER_STATUSES = ("filled", "cancelled", "rejected", "not_sent", "expired", "closed")
+
+
+def _encode_json(value: Any) -> bytes:
+    return (
+        json.dumps(
+            value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+        + "\n"
+    ).encode()
+
+
+def _format_utc_ns(value: int | None) -> str | None:
+    if not isinstance(value, int) or value <= 0:
+        return None
+    return datetime.fromtimestamp(value / 1_000_000_000, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+
+def _coordinator_supports_persistent(coordinator: Any) -> bool:
+    fn = getattr(coordinator, "authorize_live_execution", None)
+    if fn is None:
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return "persistent" in sig.parameters
+
+
+def _default_channel_auth(channel: str) -> dict[str, Any]:
+    return {
+        "channel": channel,
+        "enabled": False,
+        "account_id": "",
+        "account_subject": "",
+        "secret_version": None,
+        "parent_profile_digest": "",
+        "target_digest": "",
+        "mode": "persistent",
+        "updated_ns": 0,
+        "operator": "",
+        "reference": "",
+        "issued_ns": 0,
+        "audit_history": [],
+    }
+
+
+def _target_digest(identity: tuple[Any, ...]) -> str:
+    return hashlib.sha256(_encode_json(identity)).hexdigest()
+
+
+def _has_table(db: sqlite3.Connection, name: str) -> bool:
+    return (
+        db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+        is not None
+    )
+
+
+def _has_column(db: sqlite3.Connection, table: str, column: str) -> bool:
+    if not _has_table(db, table):
+        return False
+    return any(row[1] == column for row in db.execute(f"PRAGMA table_info({table})"))
 
 
 class DualChannelSubAccountSupervisor:
@@ -42,6 +113,7 @@ class DualChannelSubAccountSupervisor:
         self.simulated = strategy.base[0] == "replay" and not production and not requested
         self.channel_access = self.managed or self.simulated or (requested and not production)
         self.path = self.data / "private-subaccounts/subaccounts.sqlite3"
+        self.auth_state_path = self.path.parent / "channel-authorizations.json"
         self.workers = AccountWorkers(
             strategy, self.path, enabled=mode != "off", requested=requested
         )
@@ -49,13 +121,222 @@ class DualChannelSubAccountSupervisor:
         if self.workers.requested and self.workers.lab.is_absolute():
             strategy.config.execution_files = (*self.workers.routes.values(), self.workers.grant)
         self.coordinator: Any = None
+        self._gateway: Any = None
         self.probe_targets: dict[str, tuple[str, tuple]] = {}
         self.targets: dict[str, tuple[str, tuple]] = {}
-        self.grant: dict[str, str] | None = None
+        self.grant: dict[str, Any] | None = None
+        self._grant_persistent = False
         self.permits: dict[str, float] = {}
         self.versions: dict[str, tuple[int, int, int] | None] = {}
         self.live_grant_deadline: float | None = None
         self.armed_channels = {"paper": False, "live": False}
+        self._auth_store_error = False
+        self._legacy_temporary_detected = {"paper": False, "live": False}
+        self._resume_block_reasons: dict[str, tuple[str, ...]] = {"paper": (), "live": ()}
+        self._manual_resume_required = {"paper": False, "live": False}
+
+    def attach_gateway(self, gateway: Any) -> None:
+        self._gateway = gateway
+
+    def _validate_channel_record(self, channel: str, raw: Any) -> dict[str, Any]:
+        check(isinstance(raw, dict), "unsafe")
+        check(raw.get("channel") == channel, "unsafe")
+        check(type(raw.get("enabled")) is bool, "unsafe")
+        check(raw.get("mode") == "persistent", "unsafe")
+        account_id = raw.get("account_id", "")
+        account_subject = raw.get("account_subject", "")
+        parent_profile_digest = raw.get("parent_profile_digest", "")
+        target_digest = raw.get("target_digest", "")
+        operator = raw.get("operator", "")
+        reference = raw.get("reference", "")
+        updated_ns = raw.get("updated_ns", 0)
+        issued_ns = raw.get("issued_ns", 0)
+        secret_version = raw.get("secret_version")
+        audit_history = raw.get("audit_history", [])
+        check(
+            all(
+                isinstance(v, str)
+                for v in (
+                    account_id,
+                    account_subject,
+                    parent_profile_digest,
+                    target_digest,
+                    operator,
+                    reference,
+                )
+            ),
+            "unsafe",
+        )
+        check(type(updated_ns) is int and updated_ns >= 0, "unsafe")
+        check(type(issued_ns) is int and issued_ns >= 0, "unsafe")
+        if secret_version is not None:
+            check(
+                isinstance(secret_version, list)
+                and len(secret_version) == 3
+                and all(type(x) is int for x in secret_version),
+                "unsafe",
+            )
+        check(isinstance(audit_history, list), "unsafe")
+        cleaned_history: list[dict[str, Any]] = []
+        for entry in audit_history[-MAX_AUDIT_HISTORY:]:
+            check(isinstance(entry, dict), "unsafe")
+            check(
+                isinstance(entry.get("action"), str)
+                and type(entry.get("enabled")) is bool
+                and isinstance(entry.get("account_id", ""), str)
+                and isinstance(entry.get("account_subject", ""), str)
+                and isinstance(entry.get("operator", ""), str)
+                and isinstance(entry.get("reason", ""), str)
+                and type(entry.get("event_ns", 0)) is int,
+                "unsafe",
+            )
+            cleaned_history.append(
+                {
+                    "action": entry["action"],
+                    "enabled": entry["enabled"],
+                    "account_id": entry.get("account_id", ""),
+                    "account_subject": entry.get("account_subject", ""),
+                    "operator": entry.get("operator", ""),
+                    "reason": entry.get("reason", ""),
+                    "event_ns": entry.get("event_ns", 0),
+                }
+            )
+        return {
+            "channel": channel,
+            "enabled": raw["enabled"],
+            "account_id": account_id,
+            "account_subject": account_subject,
+            "secret_version": list(secret_version) if secret_version is not None else None,
+            "parent_profile_digest": parent_profile_digest,
+            "target_digest": target_digest,
+            "mode": "persistent",
+            "updated_ns": updated_ns,
+            "operator": operator,
+            "reference": reference,
+            "issued_ns": issued_ns,
+            "audit_history": cleaned_history,
+        }
+
+    def _load_auth_store(self) -> dict[str, dict[str, Any]]:
+        defaults = {ch: _default_channel_auth(ch) for ch in PORTS}
+        if not os.path.lexists(self.auth_state_path):
+            self._auth_store_error = False
+            return defaults
+        try:
+            private_dir(self.auth_state_path.parent)
+            payload = decode(read(self.auth_state_path, 131072))
+            check(payload.get("schema") == AUTH_STORE_SCHEMA, "unsafe")
+            raw_channels = payload.get("channels")
+            check(isinstance(raw_channels, dict) and set(raw_channels) == set(PORTS), "unsafe")
+            loaded = {ch: self._validate_channel_record(ch, raw_channels[ch]) for ch in PORTS}
+            self._auth_store_error = False
+            return loaded
+        except (OSError, ValueError, TypeError, RecursionError):
+            self._auth_store_error = True
+            return defaults
+
+    def _save_auth_store(self, channels: dict[str, dict[str, Any]]) -> None:
+        private_dir(self.auth_state_path.parent)
+        write(
+            self.auth_state_path,
+            _encode_json({"schema": AUTH_STORE_SCHEMA, "channels": channels}),
+        )
+        self._auth_store_error = False
+
+    @staticmethod
+    def _append_audit(
+        record: dict[str, Any],
+        *,
+        action: str,
+        enabled: bool,
+        operator: str,
+        reason: str,
+        now_ns: int,
+        dedupe: bool = False,
+    ) -> bool:
+        history = record.setdefault("audit_history", [])
+        if (
+            dedupe
+            and history
+            and history[-1].get("action") == action
+            and history[-1].get("enabled") is enabled
+            and history[-1].get("reason") == reason
+            and history[-1].get("account_id") == record.get("account_id", "")
+            and history[-1].get("account_subject") == record.get("account_subject", "")
+        ):
+            return False
+        history.append(
+            {
+                "action": action,
+                "enabled": enabled,
+                "account_id": record.get("account_id", ""),
+                "account_subject": record.get("account_subject", ""),
+                "operator": operator,
+                "reason": reason,
+                "event_ns": now_ns,
+            }
+        )
+        if len(history) > MAX_AUDIT_HISTORY:
+            del history[:-MAX_AUDIT_HISTORY]
+        return True
+
+    def is_persistent_enabled(self, channel: str) -> bool:
+        if channel not in PORTS:
+            return False
+        store = self._load_auth_store()
+        if self._auth_store_error:
+            return False
+        return bool(store[channel]["enabled"])
+
+    def is_idempotent_enable(self, channel: str, *, account: Any, target: Any = "") -> bool:
+        if channel not in PORTS or not isinstance(account, str) or not account:
+            return False
+        if not isinstance(target, str):
+            return False
+        store = self._load_auth_store()
+        if self._auth_store_error:
+            return False
+        rec = store[channel]
+        if not rec["enabled"]:
+            return False
+        if rec["account_subject"] != subject(account) or rec["account_id"] != target:
+            return False
+        try:
+            dual = load_dual_channels(self.root, read=False)
+        except (OSError, GatewayError, Refused):
+            return False
+        if channel not in dual or dual[channel].allowed_account != account:
+            return False
+        if rec["secret_version"] is not None and list(dual[channel].secret_version or ()) != list(
+            rec["secret_version"]
+        ):
+            return False
+        return True
+
+    def _detect_legacy_temporary_grants(self) -> None:
+        if not self.path.exists():
+            return
+        store = self._load_auth_store()
+        if store["live"]["enabled"]:
+            self._legacy_temporary_detected["live"] = False
+            return
+        try:
+            path = self.ledger_path("live")
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+                if not _has_table(db, "entity_live_grants"):
+                    return
+                if _has_column(db, "entity_live_grants", "persistent"):
+                    row = db.execute(
+                        "SELECT 1 FROM entity_live_grants WHERE revoked=0 AND persistent=0 LIMIT 1"
+                    ).fetchone()
+                else:
+                    row = db.execute(
+                        "SELECT 1 FROM entity_live_grants WHERE revoked=0 LIMIT 1"
+                    ).fetchone()
+                if row is not None:
+                    self._legacy_temporary_detected["live"] = True
+        except (OSError, Refused, sqlite3.Error):
+            pass
 
     def ledger_path(self, channel: str) -> Path:
         check(channel in PORTS, "account")
@@ -76,7 +357,7 @@ class DualChannelSubAccountSupervisor:
         return self.path
 
     def _coordinator(self, *, startup: bool = False):
-        # Even a new coordinator opened with reset=False invalidates Live grants.
+        # Even a new coordinator opened with reset=False invalidates temporary Live grants.
         # Keep a single owner for this process instead of reopening it per request.
         if self.coordinator is None:
             py_dir = str(self.s.release / "finance/python")
@@ -99,22 +380,35 @@ class DualChannelSubAccountSupervisor:
         self.probe_targets.clear()
         self.targets.clear()
         self.grant = None
+        self._grant_persistent = False
         self.permits.clear()
         self.versions.clear()
         self.live_grant_deadline = None
         self.armed_channels = {"paper": False, "live": False}
+        self._resume_block_reasons = {"paper": (), "live": ()}
+        self._manual_resume_required = {"paper": False, "live": False}
         self.close()
+        self._detect_legacy_temporary_grants()
         if self.path.exists():
             self._coordinator(startup=True)
         self.workers.booted = True
         self.workers.watch()
+        # Preserve persisted authorization choices across reboot/upgrade, but always
+        # pass through full pre-resume verification before starting execution.
+        store = self._load_auth_store()
+        if not self._auth_store_error:
+            for ch in PORTS:
+                if store[ch]["enabled"]:
+                    self.verify_before_resume(ch)
 
     def configure_routes(self, channel, routes) -> None:
         check(channel in PORTS and self.workers.requested, "account")
         check(type(routes) is dict)
         if routes.get("operation") == "remove":
             fields(routes, "operation")
-            if channel in self.targets:
+            if self.is_persistent_enabled(channel):
+                self.suspend_channel_execution(channel, reason="routes_or_quote_invalid")
+            elif channel in self.targets:
                 self._disarm(channel, account_id=self.targets[channel][0])
             else:
                 self._forget_probe(channel)
@@ -142,7 +436,23 @@ class DualChannelSubAccountSupervisor:
                 != value["username"].strip().casefold(),
                 "duplicate_channel_login",
             )
-        self.disarm_channel(channel)
+        new_subject = subject(value["account"])
+        if os.path.lexists(self.auth_state_path):
+            store = self._load_auth_store()
+            rec = store[channel]
+            if rec["enabled"]:
+                if rec["account_subject"] and rec["account_subject"] != new_subject:
+                    # Account changed: immediately revoke persistent authorization so
+                    # permission can never transfer to another account.
+                    self.disable_channel_authorization(
+                        channel, operator="host_setup", reason="account_changed"
+                    )
+                else:
+                    self.suspend_channel_execution(channel, reason="credentials_changed")
+            else:
+                self.disarm_channel(channel)
+        else:
+            self.disarm_channel(channel)
         write(self.secrets / CHANNEL_SECRETS[channel], payload)
 
     def _target(self, channel: str, alias: str, *, before_probe=False) -> tuple:
@@ -153,9 +463,7 @@ class DualChannelSubAccountSupervisor:
             db.execute("BEGIN")
             enrolled = False
             # No alias from a previous broker login may authorize the new one.
-            if db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ibkr_entity_bindings'"
-            ).fetchone():
+            if _has_table(db, "ibkr_entity_bindings"):
                 bound = db.execute(
                     """SELECT b.account_id, b.subject FROM ibkr_entity_bindings b
                        JOIN entity_accounts e USING(account_id) WHERE e.environment=?""",
@@ -163,6 +471,7 @@ class DualChannelSubAccountSupervisor:
                 ).fetchall()
                 if bound:
                     cfg = load_ibkr(self.root, channel=channel, read=False)
+                    check(cfg.allowed_account is not None, "target")
                     check((alias, subject(cfg.allowed_account)) in bound, "target")
                     enrolled = True
             if (self.secrets / "production.enabled").exists() and not self.simulated:
@@ -198,19 +507,139 @@ class DualChannelSubAccountSupervisor:
             )
             return (parent, children)
 
+    def _has_pending_decision_orders(self, channel: str, account: str) -> tuple[bool, bool]:
+        """Return (has_pending, unreadable) for legacy decision ledgers."""
+        if not account:
+            return False, False
+        digest = hashlib.sha256(account.encode()).hexdigest()[:24]
+        checked: set[Path] = set()
+        for base in (self.data, self.root / "data"):
+            ledger = base / "finance-state/decisions" / f"{channel}-{digest}.sqlite3"
+            if ledger in checked or not os.path.lexists(ledger):
+                continue
+            checked.add(ledger)
+            try:
+                if ledger.resolve() != ledger:
+                    return False, True
+                with closing(
+                    sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=1)
+                ) as db:
+                    if not _has_table(db, "executions"):
+                        continue
+                    pending = db.execute(
+                        "SELECT 1 FROM executions WHERE status='pending' LIMIT 1"
+                    ).fetchone()
+                    if pending is not None:
+                        return True, False
+            except (OSError, sqlite3.Error):
+                return False, True
+        return False, False
+
+    def _has_open_subaccount_orders(
+        self, db: sqlite3.Connection, channel: str, alias: str | None
+    ) -> bool:
+        placeholders = ",".join("?" for _ in TERMINAL_ORDER_STATUSES)
+        if _has_table(db, "order_reservations"):
+            if alias:
+                row = db.execute(
+                    f"""SELECT 1 FROM order_reservations
+                        WHERE account_id=? AND status NOT IN ({placeholders}) LIMIT 1""",
+                    (alias, *TERMINAL_ORDER_STATUSES),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    f"""SELECT 1 FROM order_reservations r
+                        JOIN entity_accounts e USING(account_id)
+                        WHERE e.environment=? AND r.status NOT IN ({placeholders}) LIMIT 1""",
+                    (channel, *TERMINAL_ORDER_STATUSES),
+                ).fetchone()
+            if row is not None:
+                return True
+        if _has_table(db, "coordinated_parent_orders"):
+            if alias:
+                row = db.execute(
+                    f"""SELECT 1 FROM coordinated_parent_orders
+                        WHERE account_id=? AND status NOT IN ({placeholders}) LIMIT 1""",
+                    (alias, *TERMINAL_ORDER_STATUSES),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    f"""SELECT 1 FROM coordinated_parent_orders
+                        WHERE environment=? AND status NOT IN ({placeholders}) LIMIT 1""",
+                    (channel, *TERMINAL_ORDER_STATUSES),
+                ).fetchone()
+            if row is not None:
+                return True
+        return False
+
+    def _has_uncertain_orders(self, db: sqlite3.Connection, alias: str) -> bool:
+        if not _has_table(db, "coordinated_parent_orders"):
+            return False
+        return (
+            db.execute(
+                """SELECT 1 FROM coordinated_parent_orders
+                   WHERE account_id=? AND status='uncertain_disconnected' LIMIT 1""",
+                (alias,),
+            ).fetchone()
+            is not None
+        )
+
     def _verify_target(self, channel: str) -> bool:
         alias, identity = self.targets[channel]
         if identity != self._target(channel, alias):
             return False
-        if channel != "live":
-            return True
-        grant = self.grant
-        if not grant:
-            return False
         with closing(
             sqlite3.connect(self.ledger_path(channel).as_uri() + "?mode=ro", uri=True, timeout=1)
         ) as db:
+            if self._has_uncertain_orders(db, alias):
+                return False
+            if channel != "live":
+                return True
+            grant = self.grant
+            if not grant:
+                return False
             now = time.time_ns()
+            if self._grant_persistent:
+                has_persistent = _has_column(db, "entity_live_grants", "persistent")
+                if has_persistent and grant.get("persistent") is True:
+                    row = db.execute(
+                        """SELECT account_subject FROM entity_live_grants
+                           WHERE account_id=? AND operator=? AND parent_profile_digest=?
+                           AND issued_ns=? AND persistent=1 AND revoked=0 AND armed_ns<=?""",
+                        (
+                            alias,
+                            grant["reference"],
+                            identity[0][2],
+                            int(grant["issuedNs"]),
+                            now,
+                        ),
+                    ).fetchone()
+                    if row is None:
+                        return False
+                    if row[0] is not None:
+                        cfg = load_ibkr(self.root, channel="live", read=False)
+                        if cfg.allowed_account is None or row[0] != subject(cfg.allowed_account):
+                            return False
+                    return True
+                # Locked older Finance submodule has no persistent column: keep
+                # checking revocation, operator, profile digest and issued_ns
+                # without enforcing the legacy 8h expiry ceiling while persistent
+                # host authorization is active.
+                return (
+                    db.execute(
+                        """SELECT 1 FROM entity_live_grants
+                           WHERE account_id=? AND operator=? AND parent_profile_digest=?
+                           AND issued_ns=? AND revoked=0 AND armed_ns<=?""",
+                        (
+                            alias,
+                            grant["reference"],
+                            identity[0][2],
+                            int(grant["issuedNs"]),
+                            now,
+                        ),
+                    ).fetchone()
+                    is not None
+                )
             return (
                 db.execute(
                     """SELECT 1 FROM entity_live_grants WHERE account_id=? AND operator=?
@@ -228,6 +657,119 @@ class DualChannelSubAccountSupervisor:
                 ).fetchone()
                 is not None
             )
+
+    def _issue_live_grant(
+        self,
+        target: str,
+        *,
+        persistent: bool,
+        duration_seconds: int = 3600,
+    ) -> tuple[dict[str, Any], str, int]:
+        coord = self._coordinator()
+        reference = "grant-live-" + secrets.token_hex(16)
+        issued = time.time_ns() // 1_000_000 * 1_000_000
+        if persistent:
+            if _coordinator_supports_persistent(coord):
+                coord.authorize_live_execution(
+                    target,
+                    operator=reference,
+                    issued_ns=issued,
+                    ttl_ns=None,
+                    persistent=True,
+                )
+                return (
+                    {
+                        "accountId": target,
+                        "reference": reference,
+                        "issuedNs": str(issued),
+                        "persistent": True,
+                        "expiresNs": None,
+                    },
+                    reference,
+                    issued,
+                )
+            grant = coord.authorize_live_execution(
+                target,
+                operator=reference,
+                issued_ns=issued,
+                ttl_ns=LEGACY_MAX_LIVE_TTL_SECONDS * 10**9,
+            )
+            return (
+                {
+                    "accountId": target,
+                    "reference": reference,
+                    "issuedNs": str(issued),
+                    "expiresNs": str(grant.expires_ns),
+                },
+                reference,
+                issued,
+            )
+        grant = coord.authorize_live_execution(
+            target,
+            operator=reference,
+            issued_ns=issued,
+            ttl_ns=duration_seconds * 10**9,
+        )
+        return (
+            {
+                "accountId": target,
+                "reference": reference,
+                "issuedNs": str(issued),
+                "expiresNs": str(grant.expires_ns),
+            },
+            reference,
+            issued,
+        )
+
+    def _reuse_or_issue_persistent_live_grant(
+        self,
+        target: str,
+        parent_digest: str,
+        expected_subject: str,
+        rec: dict[str, Any],
+    ) -> tuple[dict[str, Any], str, int]:
+        coord = self._coordinator()
+        if (
+            _coordinator_supports_persistent(coord)
+            and rec.get("reference")
+            and rec.get("issued_ns")
+        ):
+            try:
+                with closing(
+                    sqlite3.connect(
+                        self.ledger_path("live").as_uri() + "?mode=ro", uri=True, timeout=1
+                    )
+                ) as db:
+                    if _has_column(db, "entity_live_grants", "persistent"):
+                        row = db.execute(
+                            """SELECT operator, parent_profile_digest, issued_ns, armed_ns, account_subject
+                               FROM entity_live_grants
+                               WHERE account_id=? AND revoked=0 AND persistent=1""",
+                            (target,),
+                        ).fetchone()
+                        now = time.time_ns()
+                        if (
+                            row is not None
+                            and row[0] == rec["reference"]
+                            and row[1] == parent_digest
+                            and int(row[2]) == int(rec["issued_ns"])
+                            and int(row[3]) <= now
+                            and (row[4] is None or row[4] == expected_subject)
+                        ):
+                            return (
+                                {
+                                    "accountId": target,
+                                    "reference": str(row[0]),
+                                    "issuedNs": str(int(row[2])),
+                                    "persistent": True,
+                                    "expiresNs": None,
+                                },
+                                str(row[0]),
+                                int(row[2]),
+                            )
+            except (OSError, Refused, sqlite3.Error):
+                pass
+        return self._issue_live_grant(target, persistent=True)
 
     def _forget_probe(self, channel: str) -> None:
         self.pins.pop(channel, None)
@@ -266,6 +808,567 @@ class DualChannelSubAccountSupervisor:
         self.versions[channel] = cfg.secret_version
         self.permits[channel] = time.monotonic() + 90
 
+    def _evaluate_resume_gates(
+        self,
+        channel: str,
+        rec: dict[str, Any],
+        *,
+        gateway: Any = None,
+    ) -> tuple[list[str], Any, tuple[Any, ...] | None, tuple[Any, ...] | None]:
+        """Run full pre-resume verification checks without starting execution."""
+        reasons: list[str] = []
+        if self._auth_store_error:
+            return ["authorization_store_unreadable"], None, None, None
+        if not rec["enabled"]:
+            return ["authorization_disabled"], None, None, None
+
+        try:
+            dual = load_dual_channels(self.root, read=False)
+        except (OSError, GatewayError, Refused):
+            return ["credentials_missing"], None, None, None
+        cfg = dual.get(channel)
+        if cfg is None or not cfg.allowed_account:
+            return ["credentials_missing"], None, None, None
+
+        current_subject = subject(cfg.allowed_account)
+        if not rec["account_subject"] or current_subject != rec["account_subject"]:
+            reasons.append("account_identity_changed")
+        elif rec["secret_version"] is not None and list(cfg.secret_version or ()) != list(
+            rec["secret_version"]
+        ):
+            reasons.append("credentials_changed")
+
+        gw = gateway if gateway is not None else self._gateway
+        if not self.simulated and gw is not None:
+            gw_state = gw.channel_state(channel)
+            if gw_state not in ("ready", "external"):
+                reasons.append("gateway_not_ready")
+
+        try:
+            if self.globally_stopped():
+                reasons.append("stop_new_orders_active")
+        except (OSError, Refused, sqlite3.Error):
+            reasons.append("ledger_unreadable")
+
+        has_pending_dec, unreadable_dec = self._has_pending_decision_orders(
+            channel, cfg.allowed_account
+        )
+        if unreadable_dec:
+            reasons.append("ledger_unreadable")
+        elif has_pending_dec:
+            reasons.append("pending_orders_detected")
+
+        alias = rec["account_id"]
+        identity: tuple[Any, ...] | None = None
+        pin: tuple[Any, ...] | None = None
+        if not alias and self.workers.requested:
+            reasons.append("entity_binding_missing")
+        elif alias:
+            if not self.path.exists():
+                reasons.append("ledger_unreadable")
+            else:
+                try:
+                    path = self.ledger_path(channel)
+                    with closing(
+                        sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
+                    ) as db:
+                        db.execute("BEGIN")
+                        enrolled = False
+                        if _has_table(db, "ibkr_entity_bindings"):
+                            bound = db.execute(
+                                """SELECT b.account_id, b.subject FROM ibkr_entity_bindings b
+                                   JOIN entity_accounts e USING(account_id)
+                                   WHERE e.environment=?""",
+                                (channel,),
+                            ).fetchall()
+                            if bound:
+                                if (alias, current_subject) in bound:
+                                    enrolled = True
+                                else:
+                                    reasons.append("account_identity_changed")
+                        if (
+                            (self.secrets / "production.enabled").exists()
+                            and not self.simulated
+                            and not enrolled
+                            and "account_identity_changed" not in reasons
+                        ):
+                            reasons.append("entity_binding_missing")
+
+                        row = db.execute(
+                            """SELECT e.currency, e.verified_capital, e.risk_profile_digest,
+                                      c.preflight_digest, e.reconciliation_clean,
+                                      e.external_quarantined, c.read_only_market_gateway,
+                                      c.preflight_passed
+                               FROM entity_accounts e
+                               JOIN entity_connection_status c USING(account_id)
+                               WHERE e.account_id=? AND e.environment=?""",
+                            (alias, channel),
+                        ).fetchone()
+                        if row is None:
+                            reasons.append("entity_binding_missing")
+                        else:
+                            (
+                                currency,
+                                verified_capital,
+                                risk_digest,
+                                preflight_digest,
+                                rec_clean,
+                                ext_quar,
+                                ro_gw,
+                                preflight_ok,
+                            ) = row
+                            if rec_clean != 1:
+                                reasons.append("reconciliation_required")
+                            if ext_quar != 0:
+                                reasons.append("external_positions_quarantined")
+                            if ro_gw != 1:
+                                reasons.append("read_only_gateway_unverified")
+                            if not risk_digest:
+                                reasons.append("risk_profile_missing")
+                            elif (
+                                rec["parent_profile_digest"]
+                                and risk_digest != rec["parent_profile_digest"]
+                            ):
+                                reasons.append("risk_profile_missing")
+                            if channel == "live" and preflight_ok != 1:
+                                reasons.append("preflight_required")
+
+                            fence = db.execute(
+                                """SELECT 1 FROM stop_new_orders_fences
+                                   WHERE active=1 AND (scope='global'
+                                       OR (scope='entity' AND account_id=?)) LIMIT 1""",
+                                (alias,),
+                            ).fetchone()
+                            if fence is not None:
+                                reasons.append("stop_new_orders_active")
+
+                            children = tuple(
+                                db.execute(
+                                    """SELECT s.sub_account_id,s.allocated_capital,
+                                              s.risk_profile_digest,b.strategy_id,
+                                              b.strategy_version,b.strategy_digest,
+                                              b.binding_revision,b.switch_state
+                                       FROM virtual_sub_accounts s
+                                       LEFT JOIN subaccount_strategy_bindings b
+                                       USING(account_id,sub_account_id)
+                                       WHERE s.account_id=? ORDER BY s.sub_account_id""",
+                                    (alias,),
+                                )
+                            )
+                            if not any(
+                                c[2] and c[3] and c[4] and c[5] and c[7] == "steady"
+                                for c in children
+                            ):
+                                if not any(c[2] for c in children):
+                                    reasons.append("risk_profile_missing")
+                                else:
+                                    reasons.append("strategy_binding_missing")
+                            else:
+                                parent = (
+                                    currency,
+                                    verified_capital,
+                                    risk_digest,
+                                    preflight_digest,
+                                )
+                                candidate = (parent, children)
+                                if (
+                                    rec["target_digest"]
+                                    and _target_digest(candidate) != rec["target_digest"]
+                                ):
+                                    reasons.append("strategy_binding_missing")
+                                else:
+                                    identity = candidate
+
+                            if self._has_open_subaccount_orders(db, channel, alias):
+                                reasons.append("pending_orders_detected")
+                except (OSError, Refused, sqlite3.Error):
+                    reasons.append("ledger_unreadable")
+        elif self.path.exists():
+            try:
+                path = self.ledger_path(channel)
+                with closing(
+                    sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
+                ) as db:
+                    if self._has_open_subaccount_orders(db, channel, None):
+                        reasons.append("pending_orders_detected")
+            except (OSError, Refused, sqlite3.Error):
+                reasons.append("ledger_unreadable")
+
+        if self.workers.requested and alias and "entity_binding_missing" not in reasons:
+            try:
+                pin = self.workers.pin(channel, alias)
+            except (Refused, OSError, ValueError):
+                reasons.append("routes_or_quote_invalid")
+
+        deduped = list(dict.fromkeys(reasons))
+        return deduped, cfg, identity, pin
+
+    def verify_before_resume(
+        self,
+        channel: str,
+        *,
+        gateway: Any = None,
+        start_execution: bool = True,
+    ) -> tuple[bool, list[str]]:
+        """Re-verify account identity, gateway, ledger, orders, risk & strategy before resuming."""
+        check(channel in PORTS, "account")
+        store = self._load_auth_store()
+        rec = store[channel]
+        reasons, cfg, identity, pin = self._evaluate_resume_gates(channel, rec, gateway=gateway)
+        if reasons:
+            self._resume_block_reasons[channel] = tuple(reasons)
+            if (
+                not self._auth_store_error
+                and rec["enabled"]
+                and os.path.lexists(self.auth_state_path)
+            ):
+                if self._append_audit(
+                    rec,
+                    action="resume_blocked",
+                    enabled=True,
+                    operator="host_setup",
+                    reason=",".join(reasons),
+                    now_ns=time.time_ns(),
+                    dedupe=True,
+                ):
+                    self._save_auth_store(store)
+            return False, reasons
+
+        if not start_execution:
+            self._resume_block_reasons[channel] = ()
+            return True, []
+
+        assert cfg is not None and cfg.allowed_account is not None
+        alias = rec["account_id"]
+        current_subject = subject(cfg.allowed_account)
+        try:
+            if alias:
+                assert identity is not None
+                self.targets[channel] = (alias, identity)
+                if channel == "live":
+                    grant_payload, ref, issued = self._reuse_or_issue_persistent_live_grant(
+                        alias,
+                        identity[0][2],
+                        current_subject,
+                        rec,
+                    )
+                    self.grant = grant_payload
+                    self._grant_persistent = True
+                    rec["reference"] = ref
+                    rec["issued_ns"] = issued
+                check(self._verify_target(channel), "target")
+                if self.workers.requested:
+                    assert pin is not None
+                    self.workers.execute(
+                        channel,
+                        alias,
+                        identity,
+                        cfg.allowed_account,
+                        pin,
+                        self.grant if channel == "live" else None,
+                    )
+                    self.pins[channel] = pin
+                    check(
+                        self._verify_target(channel)
+                        and pin == self.workers.pin(channel, alias)
+                        and cfg.secret_version
+                        == load_dual_channels(self.root, read=False)[channel].secret_version,
+                        "changed",
+                    )
+        except Exception as exc:
+            code = str(exc) if isinstance(exc, Refused) else "worker_start"
+            block = "worker_start_failed" if code == "worker_start" else "ledger_unreadable"
+            self.suspend_channel_execution(channel, reason=block)
+            return False, [block]
+
+        self.versions[channel] = cfg.secret_version
+        self.armed_channels[channel] = True
+        if channel == "live":
+            self.live_grant_deadline = None
+            self._grant_persistent = True
+        self._resume_block_reasons[channel] = ()
+        self._manual_resume_required[channel] = False
+        self.workers.failures.pop(channel, None)
+        if self._append_audit(
+            rec,
+            action="resume_verified",
+            enabled=True,
+            operator="host_setup",
+            reason="ok",
+            now_ns=time.time_ns(),
+            dedupe=True,
+        ):
+            self._save_auth_store(store)
+        return True, []
+
+    def enable_channel_authorization(
+        self,
+        channel: str,
+        *,
+        account: str,
+        confirm: str,
+        target: str = "",
+        operator: str = "host_setup",
+    ) -> dict[str, Any]:
+        """Idempotently enable persistent trade authorization for one channel + bound account."""
+        check(channel in PORTS, "account")
+        check(confirm == channel.upper(), "confirm")
+        dual = load_dual_channels(self.root, read=False)
+        check(channel in dual and dual[channel].allowed_account == account, "account")
+        check(not self.globally_stopped(), "stop_new_orders")
+        check(isinstance(target, str), "target")
+        cfg = dual[channel]
+        current_subject = subject(account)
+        store = self._load_auth_store()
+        check(not self._auth_store_error, "unsafe")
+        rec = store[channel]
+
+        # Idempotent retry for the exact same already-enabled channel + bound account + target.
+        if (
+            rec["enabled"]
+            and rec["account_subject"] == current_subject
+            and rec["account_id"] == target
+            and (
+                rec["secret_version"] is None
+                or list(cfg.secret_version or ()) == list(rec["secret_version"])
+            )
+        ):
+            now_ns = time.time_ns()
+            if self.armed_channels[channel]:
+                if target and not self._verify_target(channel):
+                    self.suspend_channel_execution(channel, reason="strategy_binding_missing")
+                else:
+                    self._append_audit(
+                        rec,
+                        action="enable_idempotent",
+                        enabled=True,
+                        operator=operator,
+                        reason="already_enabled",
+                        now_ns=now_ns,
+                    )
+                    self._save_auth_store(store)
+                    return {
+                        "armed": True,
+                        "authorized": True,
+                        "executing": True,
+                        "idempotent": True,
+                        "mode": "persistent",
+                        "channel": channel,
+                        "accountId": target or None,
+                        "blockReasons": [],
+                        "simulated": self.simulated,
+                        "execution_port": DEDICATED_PORTS[channel],
+                        "market_readonly_port": PORTS[channel],
+                    }
+            self._manual_resume_required[channel] = False
+            ok, reasons = self.verify_before_resume(channel)
+            store = self._load_auth_store()
+            rec = store[channel]
+            self._append_audit(
+                rec,
+                action="enable_idempotent",
+                enabled=True,
+                operator=operator,
+                reason="resumed" if ok else ",".join(reasons),
+                now_ns=now_ns,
+            )
+            self._save_auth_store(store)
+            return {
+                "armed": ok,
+                "authorized": True,
+                "executing": ok,
+                "idempotent": True,
+                "mode": "persistent",
+                "channel": channel,
+                "accountId": target or None,
+                "blockReasons": reasons,
+                "simulated": self.simulated,
+                "execution_port": DEDICATED_PORTS[channel],
+                "market_readonly_port": PORTS[channel],
+            }
+
+        # Fresh enable requires a valid probe bound to this channel, credentials, and target.
+        check(time.monotonic() < self.permits.get(channel, 0), "probe")
+        check(cfg.secret_version == self.versions.get(channel), "changed")
+        bound = self.probe_targets.get(channel)
+        check((bound[0] if bound else "") == target, "target")
+        pin = self.pins.get(channel)
+        if self.workers.requested:
+            check(bound and pin, "target")
+            check(pin == self.workers.pin(channel, target), "changed")
+
+        # Reject enabling while pending orders exist or decision ledger is unreadable.
+        has_pending_dec, unreadable_dec = self._has_pending_decision_orders(channel, account)
+        check(not unreadable_dec and not has_pending_dec, "pending")
+        if self.path.exists():
+            try:
+                with closing(
+                    sqlite3.connect(
+                        self.ledger_path(channel).as_uri() + "?mode=ro", uri=True, timeout=1
+                    )
+                ) as db:
+                    check(
+                        not self._has_open_subaccount_orders(db, channel, target or None), "pending"
+                    )
+            except Refused:
+                raise
+            except (OSError, sqlite3.Error):
+                raise Refused("pending") from None
+
+        self._forget_probe(channel)
+        reference = ""
+        issued = 0
+        parent_digest = ""
+        target_digest = ""
+        if bound:
+            check(bound[1] == self._target(channel, target), "changed")
+            self.targets[channel] = bound
+            parent_digest = str(bound[1][0][2])
+            target_digest = _target_digest(bound[1])
+            try:
+                if channel == "live":
+                    grant_payload, reference, issued = self._issue_live_grant(
+                        target, persistent=True
+                    )
+                    self.grant = grant_payload
+                    self._grant_persistent = True
+                check(self._verify_target(channel), "target")
+                if pin:
+                    self.workers.execute(
+                        channel,
+                        target,
+                        bound[1],
+                        account,
+                        pin,
+                        self.grant if channel == "live" else None,
+                    )
+                    self.pins[channel] = pin
+                    check(
+                        self._verify_target(channel)
+                        and pin == self.workers.pin(channel, target)
+                        and cfg.secret_version
+                        == load_dual_channels(self.root, read=False)[channel].secret_version,
+                        "changed",
+                    )
+            except Refused:
+                self._disarm(channel, account_id=target)
+                raise
+            except Exception:
+                self._disarm(channel, account_id=target)
+                raise Refused("target") from None
+
+        now_ns = time.time_ns()
+        rec.update(
+            {
+                "channel": channel,
+                "enabled": True,
+                "account_id": target,
+                "account_subject": current_subject,
+                "secret_version": list(cfg.secret_version) if cfg.secret_version else None,
+                "parent_profile_digest": parent_digest,
+                "target_digest": target_digest,
+                "mode": "persistent",
+                "updated_ns": now_ns,
+                "operator": operator,
+                "reference": reference,
+                "issued_ns": issued,
+            }
+        )
+        self._append_audit(
+            rec,
+            action="enable",
+            enabled=True,
+            operator=operator,
+            reason="operator_enable",
+            now_ns=now_ns,
+        )
+        self._save_auth_store(store)
+        self._legacy_temporary_detected[channel] = False
+        self._resume_block_reasons[channel] = ()
+        self._manual_resume_required[channel] = False
+        self.versions[channel] = cfg.secret_version
+        self.armed_channels[channel] = True
+        if channel == "live":
+            self.live_grant_deadline = None
+            self._grant_persistent = True
+        return {
+            "armed": True,
+            "authorized": True,
+            "executing": True,
+            "idempotent": False,
+            "mode": "persistent",
+            "channel": channel,
+            "accountId": target or None,
+            "blockReasons": [],
+            "simulated": self.simulated,
+            "execution_port": DEDICATED_PORTS[channel],
+            "market_readonly_port": PORTS[channel],
+        }
+
+    def disable_channel_authorization(
+        self,
+        channel: str,
+        *,
+        operator: str = "host_setup",
+        reason: str = "operator_disable",
+    ) -> dict[str, Any]:
+        """Idempotently disable persistent trade authorization and immediately block new orders."""
+        check(channel in PORTS, "account")
+        store = self._load_auth_store()
+        rec = store[channel]
+        was_enabled = bool(rec["enabled"])
+        now_ns = time.time_ns()
+        rec.update(
+            {
+                "channel": channel,
+                "enabled": False,
+                "mode": "persistent",
+                "updated_ns": now_ns,
+                "operator": operator,
+                "reference": "",
+                "issued_ns": 0,
+            }
+        )
+        self._append_audit(
+            rec,
+            action="disable" if was_enabled else "disable_idempotent",
+            enabled=False,
+            operator=operator,
+            reason=reason,
+            now_ns=now_ns,
+        )
+        self._save_auth_store(store)
+        self._legacy_temporary_detected[channel] = False
+        self._resume_block_reasons[channel] = ()
+        self._manual_resume_required[channel] = False
+        self._disarm(channel, account_id=None, revoke_persistent=True)
+        return {
+            "armed": False,
+            "authorized": False,
+            "executing": False,
+            "idempotent": not was_enabled,
+            "mode": "off",
+            "channel": channel,
+            "accountId": rec["account_id"] or None,
+            "blockReasons": ["authorization_disabled"],
+        }
+
+    def suspend_channel_execution(
+        self,
+        channel: str,
+        *,
+        reason: str = "gateway_not_ready",
+        require_manual_resume: bool = False,
+    ) -> None:
+        """Stop active execution immediately while preserving persistent switch intent."""
+        check(channel in PORTS, "account")
+        if not self.is_persistent_enabled(channel):
+            self._disarm(channel, account_id=None, revoke_persistent=False)
+            return
+        self._disarm(channel, account_id=None, revoke_persistent=False)
+        self._resume_block_reasons[channel] = (reason,)
+        self._manual_resume_required[channel] = require_manual_resume
+
     def arm_channel(
         self,
         channel: str,
@@ -274,10 +1377,23 @@ class DualChannelSubAccountSupervisor:
         confirm: str,
         duration_seconds: int = 3600,
         target: str = "",
+        persistent: bool = False,
+        operator: str = "host_setup",
     ) -> dict[str, Any]:
+        if persistent:
+            return self.enable_channel_authorization(
+                channel,
+                account=account,
+                confirm=confirm,
+                target=target,
+                operator=operator,
+            )
         check(channel in PORTS, "account")
         check(confirm == channel.upper(), "confirm")
-        check(type(duration_seconds) is int and 1 <= duration_seconds <= 8 * 3600, "policy")
+        check(
+            type(duration_seconds) is int and 1 <= duration_seconds <= LEGACY_MAX_LIVE_TTL_SECONDS,
+            "policy",
+        )
         check(time.monotonic() < self.permits.get(channel, 0), "probe")
         dual = load_dual_channels(self.root, read=False)
         check(channel in dual and dual[channel].allowed_account == account, "account")
@@ -296,20 +1412,11 @@ class DualChannelSubAccountSupervisor:
             self.targets[channel] = bound
             try:
                 if channel == "live":
-                    reference = "grant-live-" + secrets.token_hex(16)
-                    issued = time.time_ns() // 1_000_000 * 1_000_000
-                    grant = self._coordinator().authorize_live_execution(
-                        target,
-                        operator=reference,
-                        issued_ns=issued,
-                        ttl_ns=duration_seconds * 10**9,
+                    grant_payload, _, _ = self._issue_live_grant(
+                        target, persistent=False, duration_seconds=duration_seconds
                     )
-                    self.grant = dict(
-                        accountId=target,
-                        reference=reference,
-                        issuedNs=str(issued),
-                        expiresNs=str(grant.expires_ns),
-                    )
+                    self.grant = grant_payload
+                    self._grant_persistent = False
                 check(self._verify_target(channel), "target")
                 if pin:
                     self.workers.execute(
@@ -338,6 +1445,7 @@ class DualChannelSubAccountSupervisor:
         self.armed_channels[channel] = True
         if channel == "live":
             self.live_grant_deadline = time.monotonic() + duration_seconds
+            self._grant_persistent = False
         return {
             "armed": True,
             "channel": channel,
@@ -348,9 +1456,15 @@ class DualChannelSubAccountSupervisor:
 
     def disarm_channel(self, channel: str) -> None:
         """A channel stop or gateway change applies to every entity in this environment."""
-        self._disarm(channel, account_id=None)
+        self._disarm(channel, account_id=None, revoke_persistent=False)
 
-    def _disarm(self, channel: str, *, account_id: str | None) -> None:
+    def _disarm(
+        self,
+        channel: str,
+        *,
+        account_id: str | None,
+        revoke_persistent: bool = False,
+    ) -> None:
         check(channel in PORTS, "account")
         if channel in self.workers.executing:
             self.workers.stop(channel)
@@ -360,10 +1474,11 @@ class DualChannelSubAccountSupervisor:
         if channel == "live":
             self.live_grant_deadline = None
             self.grant = None
+            self._grant_persistent = False
         if not self.path.exists():
             return
-        if channel == "live" and self.coordinator is not None:
-            # Drop the coordinator's in-memory grants as well as persisted flags.
+        if channel == "live" and self.coordinator is not None and not revoke_persistent:
+            # Drop the coordinator's in-memory temporary grants as well as persisted flags.
             self.coordinator.handle_broker_reconnect(account_id)
             return
         path = self.ledger_path(channel)
@@ -371,10 +1486,19 @@ class DualChannelSubAccountSupervisor:
         # pending switches, reservations, risk limits and all three stop scopes.
         now = time.time_ns()
         targets = "SELECT account_id FROM entity_accounts WHERE environment=?"
-        args = (channel,)
+        args: tuple[Any, ...] = (channel,)
         if account_id is not None:
             targets += " AND account_id=?"
             args = (channel, account_id)
+        if channel == "live" and self.coordinator is not None and revoke_persistent:
+            # Clear coordinator in-memory live grants for this channel before SQL revoke.
+            if hasattr(self.coordinator, "risk_engine") and hasattr(
+                self.coordinator.risk_engine, "_live_grants"
+            ):
+                if account_id is not None:
+                    self.coordinator.risk_engine._live_grants.pop(account_id, None)
+                else:
+                    self.coordinator.risk_engine._live_grants.clear()
         with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5)) as db, db:
             for table in ("entity_accounts", "virtual_sub_accounts"):
                 db.execute(
@@ -390,11 +1514,18 @@ class DualChannelSubAccountSupervisor:
                 (now, *args),
             )
             if channel == "live":
-                db.execute(
-                    "UPDATE entity_live_grants SET revoked=1, updated_ns=? "
-                    f"WHERE revoked=0 AND account_id IN ({targets})",
-                    (now, *args),
-                )
+                if revoke_persistent or not _has_column(db, "entity_live_grants", "persistent"):
+                    db.execute(
+                        "UPDATE entity_live_grants SET revoked=1, updated_ns=? "
+                        f"WHERE revoked=0 AND account_id IN ({targets})",
+                        (now, *args),
+                    )
+                else:
+                    db.execute(
+                        "UPDATE entity_live_grants SET revoked=1, updated_ns=? "
+                        f"WHERE revoked=0 AND persistent=0 AND account_id IN ({targets})",
+                        (now, *args),
+                    )
 
     def stop_new_orders(self, scope: str, **targets) -> dict[str, Any]:
         snapshot = self._coordinator().trigger_stop_new_orders(
@@ -420,55 +1551,146 @@ class DualChannelSubAccountSupervisor:
             )
 
     def poll(self) -> None:
-        if self.live_grant_deadline is not None and time.monotonic() >= self.live_grant_deadline:
+        if (
+            self.live_grant_deadline is not None
+            and not self._grant_persistent
+            and time.monotonic() >= self.live_grant_deadline
+        ):
             bound = self.targets.get("live")
             self._disarm("live", account_id=bound[0] if bound else None)
             self.workers.failures["live"] = "expired"
         for ch, expires in tuple(self.permits.items()):
             if time.monotonic() >= expires:
                 self._forget_probe(ch)
-        if not self.versions:
-            self.workers.watch()
-            return
-        try:
-            dual = load_dual_channels(self.root, read=False)
-            if self.globally_stopped():
-                dual = {}
-        except (OSError, GatewayError, Refused, sqlite3.Error):
-            dual = {}
-        for ch, version in tuple(self.versions.items()):
-            if ch not in dual or dual[ch].secret_version != version:
-                self.disarm_channel(ch)
-                self.workers.failures[ch] = "changed"
-                continue
-            probe = self.probe_targets.get(ch)
+
+        store = self._load_auth_store()
+        if self.versions:
             try:
-                if probe:
-                    valid = probe[1] == self._target(ch, probe[0])
-                else:
-                    valid = ch not in self.targets or self._verify_target(ch)
-                if ch in self.pins:
-                    selected = probe or self.targets[ch]
-                    valid = valid and self.pins[ch] == self.workers.pin(ch, selected[0])
-                    if not probe:
-                        valid = valid and self.workers.running(ch)
-            except (OSError, ValueError, sqlite3.Error):
-                valid = False
-            if not valid:
-                self.workers.failures[ch] = (
-                    "worker_exit"
-                    if ch in self.workers.executing and not self.workers.running(ch)
-                    else "changed"
-                )
-                if probe:
-                    # A stale read-only probe has no execution authority to revoke.
-                    self._forget_probe(ch)
-                else:
-                    self._disarm(ch, account_id=self.targets[ch][0])
+                dual = load_dual_channels(self.root, read=False)
+                if self.globally_stopped():
+                    dual = {}
+            except (OSError, GatewayError, Refused, sqlite3.Error):
+                dual = {}
+            for ch, version in tuple(self.versions.items()):
+                persistent = not self._auth_store_error and store[ch]["enabled"]
+                if ch not in dual or dual[ch].secret_version != version:
+                    if persistent:
+                        reason = "stop_new_orders_active"
+                        if ch not in dual:
+                            try:
+                                raw_dual = load_dual_channels(self.root, read=False)
+                            except (OSError, GatewayError, Refused):
+                                raw_dual = {}
+                            if ch not in raw_dual:
+                                reason = "credentials_missing"
+                            elif (
+                                raw_dual[ch].allowed_account
+                                and store[ch]["account_subject"]
+                                and subject(raw_dual[ch].allowed_account)
+                                != store[ch]["account_subject"]
+                            ):
+                                reason = "account_identity_changed"
+                            elif raw_dual[ch].secret_version != version:
+                                reason = "credentials_changed"
+                        else:
+                            if (
+                                dual[ch].allowed_account
+                                and store[ch]["account_subject"]
+                                and subject(dual[ch].allowed_account)
+                                != store[ch]["account_subject"]
+                            ):
+                                reason = "account_identity_changed"
+                            else:
+                                reason = "credentials_changed"
+                        self.suspend_channel_execution(ch, reason=reason)
+                    else:
+                        self.disarm_channel(ch)
+                    self.workers.failures[ch] = "changed"
+                    continue
+                probe = self.probe_targets.get(ch)
+                try:
+                    if probe:
+                        valid = probe[1] == self._target(ch, probe[0])
+                    else:
+                        valid = ch not in self.targets or self._verify_target(ch)
+                    if ch in self.pins:
+                        selected = probe or self.targets[ch]
+                        valid = valid and self.pins[ch] == self.workers.pin(ch, selected[0])
+                        if not probe:
+                            valid = valid and self.workers.running(ch)
+                    if (
+                        not probe
+                        and persistent
+                        and not self.simulated
+                        and self._gateway is not None
+                        and self._gateway.channel_state(ch) not in ("ready", "external")
+                    ):
+                        valid = False
+                except (OSError, ValueError, sqlite3.Error):
+                    valid = False
+                if not valid:
+                    worker_exited = ch in self.workers.executing and not self.workers.running(ch)
+                    self.workers.failures[ch] = "worker_exit" if worker_exited else "changed"
+                    if probe:
+                        # A stale read-only probe has no execution authority to revoke.
+                        self._forget_probe(ch)
+                    elif persistent:
+                        if worker_exited:
+                            self.suspend_channel_execution(
+                                ch, reason="worker_exited", require_manual_resume=True
+                            )
+                        else:
+                            self.suspend_channel_execution(ch, reason="strategy_binding_missing")
+                            # Re-evaluate exact block reasons immediately.
+                            self.verify_before_resume(ch, start_execution=False)
+                    else:
+                        self._disarm(ch, account_id=self.targets[ch][0])
+
+        # Re-verify any persistently authorized channel that is not currently executing
+        # (unless halted due to an unexpected worker crash requiring operator review).
+        if not self._auth_store_error:
+            for ch in PORTS:
+                if (
+                    store[ch]["enabled"]
+                    and not self.armed_channels[ch]
+                    and not self._manual_resume_required[ch]
+                ):
+                    self.verify_before_resume(ch)
+
         self.workers.watch()
+
+    def _channel_block_reasons(
+        self,
+        ch: str,
+        rec: dict[str, Any],
+        worker_status: dict[str, Any],
+    ) -> list[str]:
+        if self._auth_store_error:
+            return ["authorization_store_unreadable"]
+        if not rec["enabled"]:
+            reasons: list[str] = []
+            if self._legacy_temporary_detected[ch]:
+                reasons.append("legacy_temporary_authorization_not_migrated")
+            if not self.armed_channels[ch]:
+                reasons.append("authorization_disabled")
+            return reasons
+        if self.armed_channels[ch]:
+            return []
+        if self._manual_resume_required[ch] and self._resume_block_reasons[ch]:
+            return list(self._resume_block_reasons[ch])
+        if self._resume_block_reasons[ch]:
+            return list(self._resume_block_reasons[ch])
+        reasons, _, _, _ = self._evaluate_resume_gates(ch, rec)
+        if reasons:
+            return reasons
+        if worker_status.get("reason") == "worker_exit":
+            return ["worker_exited"]
+        return []
 
     def summary(self) -> dict[str, Any]:
         self.poll()
+        self._detect_legacy_temporary_grants()
+        store = self._load_auth_store()
         try:
             dual = load_dual_channels(self.root, read=False)
         except GatewayError:
@@ -517,9 +1739,26 @@ class DualChannelSubAccountSupervisor:
                             )
                         ]
                         entities.append(dict(id=alias, enabled=bool(enabled), children=children))
+            rec = store[ch]
+            worker_status = self.workers.status(ch)
+            auth_enabled = bool(not self._auth_store_error and rec["enabled"])
+            block_reasons = self._channel_block_reasons(ch, rec, worker_status)
+            executing = bool(
+                self.armed_channels[ch]
+                and (not self.workers.requested or worker_status.get("mode") == "execute")
+            )
+            if executing:
+                execution_state = "executing"
+            elif auth_enabled or self._auth_store_error:
+                execution_state = "blocked"
+            elif worker_status.get("mode") == "watch":
+                execution_state = "watching"
+            else:
+                execution_state = "stopped"
+            updated_ns = rec["updated_ns"] if rec["updated_ns"] > 0 else None
             result[ch] = {
                 "entities": entities,
-                "worker": self.workers.status(ch),
+                "worker": worker_status,
                 "probeTargetAccountId": self.probe_targets[ch][0]
                 if ch in self.probe_targets
                 else None,
@@ -530,7 +1769,9 @@ class DualChannelSubAccountSupervisor:
                 "executionPort": DEDICATED_PORTS[ch],
                 "liveGrantMinutes": (
                     max(0, int((self.live_grant_deadline - time.monotonic()) // 60))
-                    if ch == "live" and self.live_grant_deadline is not None
+                    if ch == "live"
+                    and self.live_grant_deadline is not None
+                    and not self._grant_persistent
                     else None
                 ),
                 "marketReadOnlyPort": PORTS[ch],
@@ -539,5 +1780,14 @@ class DualChannelSubAccountSupervisor:
                 "subAccountCount": counts[0],
                 "quarantinedSymbols": counts[1],
                 "activeFences": counts[2],
+                "authorizationEnabled": auth_enabled,
+                "authorizationMode": "persistent" if auth_enabled else "off",
+                "authorizationAccountId": rec["account_id"] or None,
+                "authorizationUpdatedAt": _format_utc_ns(updated_ns),
+                "authorizationUpdatedNs": updated_ns,
+                "legacyTemporaryDetected": bool(self._legacy_temporary_detected[ch]),
+                "executionState": execution_state,
+                "executing": executing,
+                "blockReasons": block_reasons,
             }
         return result

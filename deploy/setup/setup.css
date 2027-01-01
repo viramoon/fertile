@@ -114,4 +114,11 @@ input:is([type=checkbox],[type=radio]){accent-color:var(--green);width:17px;heig
 .formError p{margin:6px 0 0;font-size:13px;color:inherit}
 label.fieldInvalid{color:#8f3026;background:#fff5f2;border-radius:6px;padding:4px 6px}
 :is(input,select,textarea).fieldInvalid{border-color:#b42318!important;box-shadow:0 0 0 2px #f6c4be}
-@media(max-width:720px){.marketChoices{grid-template-columns:1fr}}
+.authTriplet{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:8px 0 12px}
+.authTriplet>div{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#fafcfb;min-width:0}
+.authTriplet span{display:block;font-size:11px;color:#60736e;letter-spacing:.02em}
+.authTriplet strong{display:block;font-size:13px;line-height:1.5;margin-top:2px;color:#172e2a;overflow-wrap:anywhere}
+.authTriplet strong.stateExecuting{color:var(--green)}
+.authTriplet strong.stateBlocked{color:#a93427}
+.boundaryNotice{padding:10px 12px;border-radius:8px;border:1px solid #e6cb8e;background:#fff8e6;color:#79541c;font-size:13px;line-height:1.6}
+@media(max-width:720px){.marketChoices,.authTriplet{grid-template-columns:1fr}}
