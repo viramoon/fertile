@@ -165,3 +165,9 @@ T3a 的五个核心服务入口继续沿用，其中回测 launcher 加载 F13 w
 - `python3 -B tests/published_queue_readback.py --finance-source PATH --candidate BINARY` 用合成 SQLite 夹具验证队列格式兼容。从本地 Git 对象离线构建此前发布的 finance `7600be4`，与本次构建的 API 分别运行。集成 CI 在依赖准备阶段用同一脚本的 `--fetch-published-dependencies TARGET` 按宿主平台预取已发布 gitlink 对应的 `Cargo.lock`，并预取当前 gitlink 的依赖。演练构建仍使用 `cargo build --offline --locked`。先由旧版写入作业，扩展独立 SQLite 夹具，再经新版 API 写入另一作业。重启旧制品后，由其 HTTP 读回新版写入的作业并列出两条记录。缺少 socket 的环境可用 `--build-only` 核对两份制品。含迁移发布的回退测试使用迁移前备份恢复的目标。[已发布制品回读演练](../tests/published_queue_readback.py)
 - 快速回归覆盖合成水位、单写者释放、半段恢复、按产品记录缺口和中断重试。paper 冷恢复使用模拟 Gateway 和就绪状态。可用 `scripts/fertile verify-systemd` 检查渲染的 unit。[热升级事务演练](../tests/hot_upgrade_test.py) · [命令与管理器演练](../tests/hot_upgrade_cli_test.py) · [中断恢复](../tests/hot_upgrade_recovery_test.py)
 - `python3 -I -B tests/drive_format_migration_test.py -v` 使用真实 `rclone` 本地后端与临时 age 密钥，演练 Drive 远端格式逐版转换（`A → B → C`）、只读预演、既有 `fertile/` 基线导入（保留 `registry/releases/` 与冷分区）、新机直装最新版绑定旧格式 Drive 分阶段解锁、仅持公钥升级与空机恢复比对、持久化切换日志崩溃恢复、并发/断网/空间不足故障注入、切换后新增写入阻止直接回滚与发布门禁校验。详见[安装与升级手册](installation.md#已登记实例的操作)。
+
+### 升级前的配置核对和停写
+
+主机只在已提交批次与本机配置逐项一致时使用公钥升级。受保护的本机记录包含版本、批次、密文和普通配置摘要所绑定的字段校验值，不上传该校验值。断网后的重试使用原先暂存的记录。主动撤销凭证并成功同步后，新记录会反映该撤销。
+
+若缺少旧版校验记录，或凭证、采集设置、Colab 预算等在提交后丢失或变更，请保留旧远端版本，由持有人解锁核对。不要通过重建空配置覆盖旧批次。接管待确认、发现旧写者或升级暂停期间，主机暂停名录发布、行情归档和研究快照。名录任务在每次上传前复核暂停标志和远端写者，保留未发布的增量，解除后再同步。

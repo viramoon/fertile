@@ -2679,7 +2679,9 @@ def _load_host_plain_config(host_root: Path) -> dict[str, Any]:
             f"本机缺少普通迁移配置文件：{plain_path.name}",
         )
     try:
-        loaded = json.loads(plain_path.read_bytes().decode("utf-8"))
+        import host_config as hcfg
+
+        loaded = hcfg.decode(hcfg.read(plain_path, hm.MAX_PLAIN_BYTES))
     except (OSError, UnicodeDecodeError, ValueError):
         raise MigrationError(
             "corrupted_local_plain_config",
@@ -2749,12 +2751,8 @@ def extract_local_host_payload(
 
     collection: dict[str, Any] = {}
     if cfg.production.is_file():
-        # Validate via production_policy.current while preserving raw persisted fields
-        policy.current(cfg)
-        raw_prod = json.loads(cfg.production.read_bytes().decode("utf-8"))
-        if not isinstance(raw_prod, dict):
-            raise MigrationError("corrupted_local_production_config", "本机 production.json 非法")
-        collection = deepcopy(raw_prod)
+        # Use the same validated projection as the original host sync.
+        collection = deepcopy(policy.current(cfg))
 
     research_v4: dict[str, Any] = {}
     rprof_path = secrets_dir / "research-dispatcher.json"
@@ -2927,8 +2925,9 @@ def inspect_local_host_config_state(
     if not (secrets_dir / "production.json").is_file():
         missing_reasons.append("missing_local_production_config")
     try:
-        _load_host_plain_config(host_root)
+        plain = _load_host_plain_config(host_root)
     except Exception:
+        plain = {}
         missing_reasons.append("missing_or_invalid_plain_config")
 
     try:
@@ -2938,6 +2937,18 @@ def inspect_local_host_config_state(
             batch_id=last_batch or "check-batch",
             state_dir=state_dir,
         )
+        evidence = loaded.get("local_config_proof")
+        binding = {
+            "revision": last_rev,
+            "batch_id": last_batch,
+            "recipient_fingerprint": recipient_fp,
+            "ciphertext_sha256": local_ct_sha,
+            "plain_sha256": local_plain_sha,
+        }
+        if not (last_batch and local_ct_sha and isinstance(evidence, str) and evidence):
+            missing_reasons.append("missing_local_config_proof")
+        elif not hmac.compare_digest(evidence, hm.local_config_proof(payload, plain, binding)):
+            missing_reasons.append("local_config_proof_mismatch")
         creds = payload.get("credentials") or {}
         has_any_credential = bool(
             creds.get("ibkr_channels")
@@ -2970,9 +2981,9 @@ def inspect_local_host_config_state(
                 missing_reasons.append("remote_recipient_fingerprint_mismatch")
             if remote_ct_sha and local_ct_sha != remote_ct_sha:
                 missing_reasons.append("remote_ciphertext_digest_mismatch")
-            if remote_batch and last_batch and last_batch != remote_batch:
+            if remote_batch and last_batch != remote_batch:
                 missing_reasons.append("remote_batch_mismatch")
-            if remote_plain_sha and local_plain_sha and local_plain_sha != remote_plain_sha:
+            if remote_plain_sha and local_plain_sha != remote_plain_sha:
                 missing_reasons.append("remote_plain_digest_mismatch")
 
     is_complete = len(missing_reasons) == 0
@@ -3011,6 +3022,7 @@ def build_host_config_upgrade_hooks(
 
     h = base_hooks or UpgradeHooks()
     step_candidates: dict[str, dict[str, Any]] = {}
+    local_proofs: dict[str, str] = {}
 
     def _read_state_doc() -> dict[str, Any]:
         if not state_path.is_file():
@@ -3025,12 +3037,27 @@ def build_host_config_upgrade_hooks(
         return str(_read_state_doc().get("last_committed_revision") or "")
 
     def _extract_payload(step_rev: str, active_batch_id: str) -> dict[str, Any]:
-        return extract_local_host_payload(
+        payload = extract_local_host_payload(
             host_root,
             revision=step_rev,
             batch_id=active_batch_id,
             state_dir=eff_state_dir,
         )
+        # Recheck the exact extracted content, not just the earlier preflight.
+        state = _read_state_doc()
+        binding = {
+            "revision": state.get("last_committed_revision"),
+            "batch_id": state.get("last_committed_batch_id"),
+            "recipient_fingerprint": state.get("recipient_fingerprint"),
+            "ciphertext_sha256": state.get("last_committed_ciphertext_sha256"),
+            "plain_sha256": state.get("last_committed_plain_sha256"),
+        }
+        proof = hm.local_config_proof(payload, _load_host_plain_config(host_root), binding)
+        if not hmac.compare_digest(str(state.get("local_config_proof") or ""), proof):
+            raise MigrationError(
+                "require_holder_unlock", "本机配置与已提交版本不一致，请由持有人解锁。"
+            )
+        return payload
 
     def _sync_candidate(
         *,
@@ -3132,6 +3159,7 @@ def build_host_config_upgrade_hooks(
             "verification_state": "ciphertext_verified",
             "meta": meta,
         }
+        local_proofs[rev] = hm.local_config_proof(payload_copy, plain_base, meta)
         step_candidates[rev] = rec
         return rec
 
@@ -3223,6 +3251,7 @@ def build_host_config_upgrade_hooks(
         if st:
             st["generation"] = gen
             st["last_committed_revision"] = rev
+            st["local_config_proof"] = local_proofs.get(rev, "")
             st["last_committed_batch_id"] = bid
             st["last_committed_plain_sha256"] = p_info["sha256"]
             st["last_committed_ciphertext_sha256"] = a_info["sha256"]

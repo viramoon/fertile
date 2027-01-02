@@ -18,6 +18,8 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from host_config import (
+    drive_write_blocked,
+    drive_migration_state,
     Config,
     Refused,
     admin_token,
@@ -118,21 +120,6 @@ AUDITED = frozenset(
         "orders",
         "stop-orders",
         "reconcile",
-    }
-)
-
-MIGRATION_BLOCKING_STATES = frozenset(
-    {
-        "pending_unlock",
-        "pending_unlock_direct_restore",
-        "ready_direct_restore",
-        "pending_unlock_no_snapshot",
-        "preview_only_old_writer_active",
-        "stale_plan_re_preflight_required",
-        "pending_recovery",
-        "migrating",
-        "conflict",
-        "blocked",
     }
 )
 
@@ -250,32 +237,10 @@ class Console:
             self.migration.auto_retry_pending_sync()
 
     def _drive_migration_state(self):
-        path = self.config.directory / "fresh-host-migration.json"
-        if not path.is_file():
-            return None
-        try:
-            doc = decode(read(path, 256 * 1024))
-            return (
-                doc
-                if isinstance(doc, dict)
-                else {"state": "blocked", "business_writes_allowed": False}
-            )
-        except Exception:
-            return {"state": "blocked", "business_writes_allowed": False}
+        return drive_migration_state(self.config.directory)
 
     def _drive_migration_write_blocked(self):
-        if (self.config.directory / "drive-upgrade-paused.json").is_file():
-            return True
-        state = self._drive_migration_state()
-        if state is None:
-            return False
-        state_name = str(state.get("state", ""))
-        if state_name in MIGRATION_BLOCKING_STATES:
-            return True
-        return (
-            state.get("business_writes_allowed") is False
-            and state_name != "ready_to_initialize_empty"
-        )
+        return drive_write_blocked(self.config.directory)
 
     def _check_migration_write_allowed(self, action):
         if action in MIGRATION_LOCK_ALLOWED_ACTIONS:
@@ -1211,7 +1176,7 @@ class Console:
                 and self.production is not None
                 and not self.production.manual
             ):
-                legacy_crypt_migration = self.production.migrate_legacy_history()
+                legacy_crypt_migration = self._migrate_history_and_sync()
                 if legacy_crypt_migration.get("switched"):
                     legacy_crypt_pending = False
                     hist_enc = "plaintext"

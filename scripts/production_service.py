@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 
-from host_config import Refused, check, decode, private_dir, read, write
+from host_config import Refused, check, decode, drive_write_blocked, private_dir, read, write
 from host_drive import folder_id
 from ibkr_config import load_ibkr
 import production_backfill as health
@@ -1079,7 +1079,8 @@ class Production:
                 ],
                 300,
             )
-        if (
+        drive_paused = drive_write_blocked(self.config.directory)
+        if not drive_paused and (
             cfg.get("databento")
             or (
                 self.app.drive.path.exists()
@@ -1157,6 +1158,9 @@ class Production:
                 cold |= state == "starting"
                 archive.append("retrying" if state == "retrying" else "recovering")
                 continue
+            if drive_paused:
+                archive.append("waiting")
+                continue
             archive.append(
                 self.job(
                     "checkpoint-" + key,
@@ -1198,13 +1202,17 @@ class Production:
                         15,
                     )
                 )
-        if history.exists():
+        if not drive_paused and history.exists():
             archive.append(
                 self.job("trim", [self.bin / "finance-history", "--config", history, "trim"], 600)
             )
         if cfg["macro_source"] or feeds:
             archive.append(states["macro"])
-        if policy.research_snapshot_enabled(cfg) and (private / "research-snapshot.json").exists():
+        if (
+            not drive_paused
+            and policy.research_snapshot_enabled(cfg)
+            and (private / "research-snapshot.json").exists()
+        ):
             archive.append(self.job("research-snapshot", [*jobs, "research-snapshot"], 120))
         states["archive"] = next(
             (s for s in ("retrying", "recovering", "starting", "running") if s in archive),
@@ -1368,7 +1376,7 @@ class Production:
             "databento": "attention" if "databento" in self.errors else equities,
         }
         self.sample_history(cfg, cache, states, equities)
-        states["research"] = self.research(cfg, cache, jobs, states)
+        states["research"] = "waiting" if drive_paused else self.research(cfg, cache, jobs, states)
         return states
 
     def tick(self):

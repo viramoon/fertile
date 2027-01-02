@@ -490,6 +490,48 @@ class TwoStepMigrationTests(unittest.TestCase):
                 _synthetic_paper()["account"],
             )
 
+    def test_hot_upgrade_proof_is_bound_to_staged_files_even_after_offline_retry(self):
+        import drive_migration as dm
+
+        host = self._new_host("source-proof")
+        store = InMemoryDriveStore({"config/.keep": b"", "data/history/.keep": b""})
+        _, recipient = hm.generate_ephemeral_keypair(prefer_cli=True)
+        with store.patch():
+            host.invoke(
+                "drive", profile=_make_rclone_section("setup", "fertile-root-folder-10")
+            )
+            host.invoke("databento", value="dbk-initial-123456")
+            host.invoke("theta", value="thk-initial-123456")
+            cfg = policy.current(host.app.config)
+            write(host.app.config.production, policy.validate(cfg))
+            host.invoke("age-bind", recipient=recipient)
+            be = dm.HostDriveAdapter(host.app.drive, readonly=True)
+
+            def inspect():
+                return dm.inspect_local_host_config_state(host.root, backend=be)
+
+            self.assertTrue(
+                inspect()["local_config_complete"], inspect()["missing_reasons"]
+            )
+            self.assertFalse(
+                any(b"local_config_proof" in obj for obj in store.files.values())
+            )
+            store.fail_mode = "offline"
+            host.invoke("databento", value="dbk-new-123456")
+            theta = host.app.config.theta
+            data = theta.read_bytes()
+            theta.unlink()
+            store.fail_mode = None
+            self.assertTrue(host.app.migration.retry_pending_sync()["synced"])
+            self.assertIn("local_config_proof_mismatch", inspect()["missing_reasons"])
+            write(theta, data)
+            self.assertTrue(inspect()["local_config_complete"])
+            host.invoke_holder("remove-credential", confirm=True, source="theta")
+            self.assertFalse(theta.exists())
+            self.assertTrue(
+                inspect()["local_config_complete"], inspect()["missing_reasons"]
+            )
+
     def test_history_switch_syncs_verified_target_and_retries_offline(self) -> None:
         host = self._new_host("switch")
         store = InMemoryDriveStore({"config/.keep": b"", "data/history/.keep": b""})

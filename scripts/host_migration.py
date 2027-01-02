@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from host_config import (
+    drive_write_blocked,
     Refused,
     check,
     databento_value,
@@ -140,6 +141,27 @@ def _encode_json(obj: Any) -> bytes:
     return json.dumps(obj, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode(
         "utf-8"
     )
+
+
+def local_config_proof(payload: dict, plain: dict, meta: dict) -> str:
+    """Local only. Bind the exact staged field inventory and values to one verified commit."""
+    # The revision timestamp is regenerated at extraction. Only stable business fields
+    # are compared. Missing credentials, budget files and deliberate revocations differ.
+    evidence = {
+        "binding": {
+            k: str(meta.get(k) or "")
+            for k in (
+                "revision",
+                "batch_id",
+                "recipient_fingerprint",
+                "ciphertext_sha256",
+                "plain_sha256",
+            )
+        },
+        "protected": {k: payload.get(k) for k in ("credentials", "collection", "research_v4")},
+        "ordinary": {k: plain.get(k, default) for k, default in DEFAULT_PLAIN_CONFIG.items()},
+    }
+    return _sha256_hex(_encode_json(evidence))
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -1380,6 +1402,7 @@ class MigrationManager:
         """Upload via rclone and unconditionally read back to verify length, SHA-256, revision, and batch_id."""
         expected_sha = _sha256_hex(data)
         expected_len = len(data)
+        check(not drive_write_blocked(self.directory), "migration_unlock_required")
         self.console.drive.run("rcat", "setup:" + remote_rel, body=data)
         readback = self.console.drive.run(
             "cat", "setup:" + remote_rel, "--count", str(max(MAX_AGE_BYTES, expected_len) + 1)
@@ -1875,6 +1898,10 @@ class MigrationManager:
                 "plain_sha256": meta["plain_sha256"],
             }
 
+        # Save the exact ordinary projection used by the offline upgrade reader.
+        # Keep the proof with the staged bytes. Rebuilding on retry could bless a
+        # credential lost between staging and successful upload.
+        write(self.plain_path, _encode_json({k: plain_doc[k] for k in DEFAULT_PLAIN_CONFIG}))
         # Persist pending_sync atomically BEFORE network I/O so crash/offline never drops a revision
         staged_dir = private_dir(self.candidates_dir)
         plain_stage = staged_dir / f"{revision}.plain.json"
@@ -1887,6 +1914,7 @@ class MigrationManager:
             "schema": "fertile-pending-sync.v1",
             "reason": reason,
             "is_candidate": False,
+            "local_config_proof": local_config_proof(payload, plain_doc, meta),
             "batch_id": batch_id,
             "revision": revision,
             "generation": next_gen,
@@ -1994,6 +2022,7 @@ class MigrationManager:
                     "generation": pending["generation"],
                     "state": "uploaded_verified",
                     "remote_base": base,
+                    "local_config_proof": pending.get("local_config_proof", ""),
                     "plain_sha256": pending["plain_sha256"],
                     "ciphertext_sha256": pending["ciphertext_sha256"],
                     "ciphertext_bytes": pending["ciphertext_bytes"],
@@ -2027,6 +2056,7 @@ class MigrationManager:
 
             state["generation"] = int(pending["generation"])
             state["last_committed_revision"] = rev
+            state["local_config_proof"] = pending.get("local_config_proof", "")
             state["last_committed_batch_id"] = batch_id
             state["last_committed_plain_sha256"] = pending["plain_sha256"]
             state["last_committed_ciphertext_sha256"] = pending["ciphertext_sha256"]
@@ -2089,36 +2119,7 @@ class MigrationManager:
         return self._execute_pending_sync(pending)
 
     def _drive_format_write_blocked(self) -> bool:
-        """Return True if #311 fresh-host format migration state or active cutover pause forbids remote business writes."""
-        if (self.directory / "drive-upgrade-paused.json").is_file():
-            return True
-        mig_path = self.directory / "fresh-host-migration.json"
-        if not mig_path.is_file():
-            return False
-        try:
-            doc = decode(read(mig_path, MAX_PLAIN_BYTES))
-        except Exception:
-            return True
-        if not isinstance(doc, dict):
-            return True
-        state_name = str(doc.get("state", ""))
-        if state_name in (
-            "pending_unlock",
-            "pending_unlock_direct_restore",
-            "ready_direct_restore",
-            "pending_unlock_no_snapshot",
-            "preview_only_old_writer_active",
-            "stale_plan_re_preflight_required",
-            "pending_recovery",
-            "migrating",
-            "conflict",
-            "blocked",
-        ):
-            return True
-        return (
-            doc.get("business_writes_allowed") is False
-            and state_name != "ready_to_initialize_empty"
-        )
+        return drive_write_blocked(self.directory)
 
     def auto_retry_pending_sync(self) -> dict[str, Any] | None:
         """Background/startup automatic idempotent resume when network returns. Never writes from blank host, pending takeover, or over conflicts."""
@@ -2221,6 +2222,7 @@ class MigrationManager:
         pending_record = {
             "schema": "fertile-pending-sync.v1",
             "reason": "upgrade_candidate",
+            "local_config_proof": local_config_proof(migrated, plain_doc, meta),
             "is_candidate": True,
             "batch_id": batch_id,
             "revision": revision,
@@ -2285,6 +2287,7 @@ class MigrationManager:
         state["candidate_batches"] = batches
         state["generation"] = int(batch["generation"])
         state["last_committed_revision"] = expected_revision
+        state["local_config_proof"] = batch.get("local_config_proof", "")
         state["last_committed_batch_id"] = batch_id
         state["last_committed_plain_sha256"] = batch["plain_sha256"]
         state["last_committed_ciphertext_sha256"] = batch["ciphertext_sha256"]
@@ -2318,7 +2321,13 @@ class MigrationManager:
         local_rev = state.get("last_committed_revision", "")
         remote_meta = state.get("remote_latest_meta") or {}
         committed_rev = str(remote_meta.get("revision") or local_rev)
-        local_complete = local_payload_override is not None or not self.is_blank_host()
+        local_complete = local_payload_override is not None
+        if not local_complete and not self.is_blank_host():
+            from drive_migration import HostDriveAdapter, inspect_local_host_config_state
+
+            local_complete = inspect_local_host_config_state(
+                self.root, backend=HostDriveAdapter(self.console.drive, readonly=True)
+            )["local_config_complete"]
         decision = plan_upgrade_encryption_action(
             from_layout_version=int(remote_meta.get("layout_version", LAYOUT_VERSION)),
             to_layout_version=LAYOUT_VERSION,
@@ -2935,6 +2944,7 @@ class MigrationManager:
             int(local_state.get("generation", 0)), int(meta.get("generation", 1))
         )
         local_state["last_committed_revision"] = str(meta["revision"])
+        local_state["local_config_proof"] = local_config_proof(payload, plain_doc or {}, meta)
         local_state["last_committed_batch_id"] = str(meta["batch_id"])
         local_state["last_committed_plain_sha256"] = str(meta.get("plain_sha256", ""))
         local_state["last_committed_ciphertext_sha256"] = str(meta["ciphertext_sha256"])

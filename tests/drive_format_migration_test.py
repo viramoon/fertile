@@ -2638,7 +2638,50 @@ class DriveFormatMigrationTests(unittest.TestCase):
                 ),
             )
 
+            # Missing provenance must never silently promote a legacy local copy.
+            no_proof = dm.inspect_local_host_config_state(host_dir)
+            self.assertFalse(no_proof["local_config_complete"])
+            self.assertIn("missing_local_config_proof", no_proof["missing_reasons"])
+            # Reproduce the protected local record written at a verified commit.
+            state_doc = json.loads((sec / "migration-state.json").read_bytes())
+            state_doc["local_config_proof"] = hm.local_config_proof(
+                dm.extract_local_host_payload(host_dir),
+                dm._load_host_plain_config(host_dir),
+                ref_meta,
+            )
+            cfg_write(sec / "migration-state.json", _encode(state_doc))
+
         _populate_complete_local_host(ok_root, remote_v1_meta)
+        self.assertTrue(
+            dm.inspect_local_host_config_state(ok_root, backend=be_ok)[
+                "local_config_complete"
+            ]
+        )
+        # A remaining valid credential and matching remote metadata do not prove completeness.
+        theta_file = Config(ok_root).theta
+        research_file = ok_root / "secrets/research-dispatcher.json"
+        original_pointer = be_ok.read_bytes(hm.REMOTE_AGE_LATEST)
+        for lost_file in (theta_file, research_file):
+            saved_file = lost_file.read_bytes()
+            lost_file.unlink()
+            with self.subTest(missing=lost_file.name):
+                incomplete = dm.inspect_local_host_config_state(ok_root, backend=be_ok)
+                self.assertFalse(incomplete["local_config_complete"])
+                self.assertIn(
+                    "local_config_proof_mismatch", incomplete["missing_reasons"]
+                )
+                self.assertEqual(
+                    be_ok.read_bytes(hm.REMOTE_AGE_LATEST), original_pointer
+                )
+            cfg_write(lost_file, saved_file)
+        budget_doc = json.loads(research_file.read_bytes())
+        cfg_write(research_file, _encode({**budget_doc, "cu_budget_limit": "121"}))
+        self.assertFalse(
+            dm.inspect_local_host_config_state(ok_root, backend=be_ok)[
+                "local_config_complete"
+            ]
+        )
+        cfg_write(research_file, _encode(budget_doc))
         # Ensure ZERO age private key exists anywhere under host root!
         for p in ok_root.rglob("*"):
             if p.is_file():
