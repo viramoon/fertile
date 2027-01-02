@@ -979,6 +979,8 @@ class Console:
                             "drive_permission_denied",
                             "cross_batch_inconsistent",
                             "batch_inconsistent",
+                            "business_ledger_unavailable",
+                            "ledger_schema_incompatible",
                         ):
                             raise
                     return {

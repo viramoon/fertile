@@ -1130,7 +1130,10 @@ class MigrationManager:
         if biz["risk_store_present"]:
             merged["risk_rules"] = deepcopy(biz["risk_rules"])
             merged["risk_limits"] = deepcopy(biz["risk_limits"])
-        if biz["subaccounts_db_present"] and biz["strategy_bindings"]:
+        if (
+            (biz["subaccounts_db_present"] and biz["ledger_healthy"])
+            or biz["pending_bindings_store_present"]
+        ) and biz["strategy_bindings"]:
             merged["strategy_bindings"] = deepcopy(biz["strategy_bindings"])
 
         # 2. Real storage budget from production.json
@@ -2339,12 +2342,16 @@ class MigrationManager:
             plain_fields = {k: remote_plain[k] for k in DEFAULT_PLAIN_CONFIG if k in remote_plain}
             assert_no_sensitive_leaks(plain_fields)
             self.save_plain_config(plain_fields, apply_business_stores=True)
+            bindings_count = len(plain_fields.get("strategy_bindings") or [])
             plain_restored = {
                 "revision": remote_plain.get("revision", ""),
                 "batch_id": remote_plain.get("batch_id", ""),
                 "risk_rules_count": len(plain_fields.get("risk_rules") or {}),
                 "risk_limits_count": len(plain_fields.get("risk_limits") or {}),
-                "strategy_bindings_count": len(plain_fields.get("strategy_bindings") or []),
+                "strategy_bindings_count": bindings_count,
+                "strategy_bindings_status": (
+                    "pending_broker_association" if bindings_count > 0 else "none"
+                ),
                 "storage_budget": plain_fields.get("storage_budget"),
                 "research_directories": plain_fields.get("research_directories"),
                 "notification_rules": plain_fields.get("notification_rules"),
@@ -3175,6 +3182,17 @@ class MigrationManager:
         biz = subaccounts.export_business_risk_and_bindings()
         plain_current = self.load_plain_config()
         rb_mismatches: list[str] = []
+        ledger_unhealthy = bool(biz["subaccounts_db_present"]) and not bool(biz["ledger_healthy"])
+        if ledger_unhealthy:
+            rb_mismatches.append(str(biz["ledger_status"]))
+            blocked_reasons.append(
+                f"业务账本 subaccounts.sqlite3 不可用或结构不兼容（{biz['ledger_status']}: "
+                f"{biz['ledger_error']}），无法确认账户与策略绑定已生效"
+            )
+        unsafe_exec_rows = list(biz["ledger_unsafe_execution_rows"])
+        if unsafe_exec_rows:
+            rb_mismatches.append("ledger_execution_not_disabled")
+            blocked_reasons.append(f"业务账本检测到未关闭的执行开关：{', '.join(unsafe_exec_rows)}")
         if plain_current.get("risk_limits") and biz["risk_limits"] != plain_current["risk_limits"]:
             rb_mismatches.append("risk_limits_drift")
         if plain_current.get("risk_rules") and biz["risk_rules"] != plain_current["risk_rules"]:
@@ -3203,18 +3221,69 @@ class MigrationManager:
             ]
             if expected_keys and sorted(expected_keys) != sorted(actual_keys):
                 rb_mismatches.append("strategy_bindings_drift")
+
+        pending_assoc_count = int(biz["pending_association_count"])
+        if biz["risk_rules"] or biz["risk_limits"]:
+            restored.append(
+                f"风控规则与限额（规则 {len(biz['risk_rules'])} 项、限额 {len(biz['risk_limits'])} 项）"
+            )
+        if biz["strategy_bindings"]:
+            if pending_assoc_count > 0:
+                restored.append(
+                    f"待关联策略绑定配置（{pending_assoc_count} 条，保持 signal_only 且执行关闭）"
+                )
+                pending_verification.append(
+                    "策略绑定待券商建账与初始资金核验关联（未伪造 verified_capital，交易授权保持关闭）"
+                )
+            else:
+                restored.append(f"策略绑定配置（{len(biz['strategy_bindings'])} 条，执行保持关闭）")
+                pending_verification.append(
+                    "策略绑定须在券商对账与初始资金核验完成后确认，交易授权保持关闭"
+                )
+
+        if ledger_unhealthy:
+            assoc_status = "ledger_unavailable"
+        elif pending_assoc_count > 0:
+            assoc_status = "pending_broker_association"
+        elif biz["strategy_bindings"]:
+            assoc_status = "associated_execution_disabled"
+        else:
+            assoc_status = "none"
+
         risk_and_bindings_effective = {
             "risk_store_present": bool(biz["risk_store_present"]),
             "risk_rules_count": len(biz["risk_rules"]),
             "risk_limits_count": len(biz["risk_limits"]),
             "risk_limits": deepcopy(biz["risk_limits"]),
+            "pending_bindings_store_present": bool(biz["pending_bindings_store_present"]),
+            "pending_association_count": pending_assoc_count,
+            "association_status": assoc_status,
+            "capital_verification_pending": bool(
+                pending_assoc_count > 0 or biz["strategy_bindings"]
+            ),
             "subaccounts_db_present": bool(biz["subaccounts_db_present"]),
+            "ledger_healthy": bool(biz["ledger_healthy"]),
+            "ledger_status": str(biz["ledger_status"]),
+            "ledger_error": biz["ledger_error"],
+            "ledger_execution_disabled": not bool(unsafe_exec_rows),
             "strategy_bindings_count": len(biz["strategy_bindings"]),
             "matches_plain_config": not rb_mismatches,
             "mismatches": rb_mismatches,
         }
-        if rb_mismatches:
-            blocked_reasons.append(f"风控或策略绑定业务存储核验不一致：{', '.join(rb_mismatches)}")
+        other_rb_mismatches = [
+            m
+            for m in rb_mismatches
+            if m
+            not in (
+                "business_ledger_unavailable",
+                "ledger_schema_incompatible",
+                "ledger_execution_not_disabled",
+            )
+        ]
+        if other_rb_mismatches:
+            blocked_reasons.append(
+                f"风控或策略绑定业务存储核验不一致：{', '.join(other_rb_mismatches)}"
+            )
 
         # 3C. Execution safety (#308): NEVER auto-enable live/paper orders on restore!
         live_armed = bool(subaccounts.armed_channels.get("live"))

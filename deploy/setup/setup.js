@@ -155,6 +155,8 @@ const errors = {
   sensitive_leak_blocked: "检测到敏感凭据或明文账号，已阻止写入明文配置或元数据。",
   remote_changed_refresh_preview: "预览后远端备份批次已更新，已拒绝应用旧预览。请刷新并重新预览最新批次后再确认恢复。",
   cross_batch_inconsistent: "远端普通配置与加密快照属于不同批次，已拒绝跨批次拼装恢复。请在旧机完成待同步发布后再重试。",
+  business_ledger_unavailable: "本机业务账本 subaccounts.sqlite3 损坏或不可读，已拒绝导入，请核对或修复 Finance 账本后重试。",
+  ledger_schema_incompatible: "本机业务账本 subaccounts.sqlite3 结构与 Finance 正式表不兼容，已拒绝导入，请勿使用手工简表。",
   batch_inconsistent: "远端提交批次的对象摘要或批次号不一致，已阻止恢复以防拼装不同版本。"
 };
 function message(value, bad=false) {

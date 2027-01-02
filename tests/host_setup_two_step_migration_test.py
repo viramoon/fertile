@@ -26,6 +26,7 @@ import hashlib
 import http.client
 import io
 import json
+import os
 import secrets
 import shutil
 import subprocess
@@ -1602,29 +1603,31 @@ class TwoStepMigrationTests(unittest.TestCase):
             )["unlock"]
             self.assertEqual(done["verification_state"], "decrypt_restore_verified")
 
-            # 1) Verify REAL business storage for risk limits & strategy bindings on Host B!
+            # 1) Verify REAL business storage for risk limits & pending restored bindings on Host B!
             b_biz = host_b.app.strategy.subaccounts.export_business_risk_and_bindings()
             self.assertTrue(b_biz["risk_store_present"])
-            self.assertTrue(b_biz["subaccounts_db_present"])
+            self.assertTrue(b_biz["pending_bindings_store_present"])
+            # Host MUST NOT fabricate simplified subaccounts.sqlite3; Finance owns ledger DDL!
+            self.assertFalse(b_biz["subaccounts_db_present"])
+            self.assertFalse(host_b.app.strategy.subaccounts.path.exists())
+            self.assertEqual(b_biz["ledger_status"], "not_initialized")
+            self.assertTrue(b_biz["ledger_healthy"])
+            self.assertEqual(b_biz["pending_association_count"], 1)
             self.assertEqual(b_biz["risk_rules"]["max_drawdown_pct"], "12.5")
             self.assertEqual(b_biz["risk_limits"]["max_notional_usd"], "50000")
             self.assertEqual(len(b_biz["strategy_bindings"]), 1)
-            self.assertEqual(
-                b_biz["strategy_bindings"][0]["account_ref"], "ent-paper-01"
-            )
-            self.assertEqual(b_biz["strategy_bindings"][0]["strategy_id"], "strat_spy")
-            self.assertEqual(b_biz["strategy_bindings"][0]["strategy_version"], "v2.4")
-            self.assertEqual(b_biz["strategy_bindings"][0]["binding_revision"], 3)
-            # Verify SQLite restored rows strictly keep execution_enabled=0 & execution_mode='signal_only'!
-            with sqlite3.connect(host_b.app.strategy.subaccounts.path) as db:
-                ent_row = db.execute(
-                    "SELECT execution_enabled, reconciliation_clean FROM entity_accounts WHERE account_id='ent-paper-01'"
-                ).fetchone()
-                bind_row = db.execute(
-                    "SELECT execution_mode FROM subaccount_strategy_bindings WHERE account_id='ent-paper-01'"
-                ).fetchone()
-            self.assertEqual(ent_row, (0, 0))
-            self.assertEqual(bind_row, ("signal_only",))
+            b0 = b_biz["strategy_bindings"][0]
+            self.assertEqual(b0["account_ref"], "ent-paper-01")
+            self.assertEqual(b0["strategy_id"], "strat_spy")
+            self.assertEqual(b0["strategy_version"], "v2.4")
+            self.assertEqual(b0["binding_revision"], 3)
+            self.assertEqual(b0["status"], "pending_broker_association")
+            self.assertEqual(b0["execution_mode"], "signal_only")
+            self.assertFalse(b0["execution_enabled"])
+            self.assertEqual(b0["capital_verification"], "pending_broker_verification")
+            pending_file = host_b.app.strategy.subaccounts.pending_bindings_path
+            self.assertTrue(pending_file.is_file())
+            self.assertEqual(pending_file.stat().st_mode & 0o777, 0o600)
 
             # 2) Verify ACTUAL materialized consumer request plans on disk (equities.json, options.json, history.conf)!
             prod_dir = host_b.app.config.directory / "production"
@@ -1695,6 +1698,20 @@ class TwoStepMigrationTests(unittest.TestCase):
             )
             self.assertTrue(biz_eff["risk_and_bindings"]["matches_plain_config"])
             self.assertEqual(biz_eff["risk_and_bindings"]["strategy_bindings_count"], 1)
+            self.assertEqual(
+                biz_eff["risk_and_bindings"]["association_status"],
+                "pending_broker_association",
+            )
+            self.assertTrue(
+                biz_eff["risk_and_bindings"]["capital_verification_pending"]
+            )
+            self.assertTrue(biz_eff["risk_and_bindings"]["ledger_healthy"])
+            self.assertTrue(
+                any(
+                    "策略绑定待券商建账" in item
+                    for item in report["pending_verification"]
+                )
+            )
             # Colab in-flight session detected -> ledger_reconciled MUST be False & dispatcher paused!
             self.assertTrue(biz_eff["research_v4"]["dispatcher_paused"])
             self.assertFalse(biz_eff["research_v4"]["ledger_reconciled"])
@@ -1717,6 +1734,575 @@ class TwoStepMigrationTests(unittest.TestCase):
             )
             self.assertFalse(report["live_trading_auto_enabled"])
             self.assertFalse(report["dispatch_auto_enabled"])
+
+    @staticmethod
+    def _load_finance_coordinator_cls():
+        """Import real Finance SubAccountCoordinator when mounted, else return 100%-isomorphic DDL fixture."""
+        import sqlite3
+
+        finance_py = REPO / "finance/python"
+        if finance_py.is_dir() and str(finance_py) not in sys.path:
+            sys.path.insert(0, str(finance_py))
+        try:
+            from fertile_finance.runtime.subaccount_coordinator import (  # type: ignore[import-not-found]
+                SubAccountCoordinator,
+            )
+
+            return SubAccountCoordinator, True
+        except ImportError:
+            pass
+
+        class _IsomorphicFinanceCoordinator:
+            """100%-isomorphic DDL fixture matching Finance subaccount_risk.py + subaccount_coordinator.py."""
+
+            def __init__(
+                self, db_path: Path | str, *, reset_execution_on_startup: bool = True
+            ) -> None:
+                self.db_path = Path(db_path)
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(
+                    self.db_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
+                )
+                os.fchmod(fd, 0o600)
+                os.close(fd)
+                self._conn = sqlite3.connect(self.db_path)
+                self._conn.execute("PRAGMA foreign_keys=ON")
+                self._conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS entity_accounts (
+                        account_id TEXT PRIMARY KEY,
+                        environment TEXT NOT NULL,
+                        currency TEXT NOT NULL,
+                        verified_capital TEXT NOT NULL,
+                        unallocated_cash TEXT NOT NULL,
+                        execution_enabled INTEGER NOT NULL DEFAULT 0,
+                        risk_profile_id TEXT,
+                        risk_profile_version INTEGER,
+                        risk_profile_digest TEXT,
+                        equity_peak TEXT NOT NULL,
+                        day_key TEXT NOT NULL,
+                        day_start_equity TEXT NOT NULL,
+                        reconciliation_clean INTEGER NOT NULL DEFAULT 1,
+                        reconciliation_reason TEXT,
+                        external_quarantined INTEGER NOT NULL DEFAULT 0,
+                        updated_ns INTEGER NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS virtual_sub_accounts (
+                        account_id TEXT NOT NULL,
+                        sub_account_id TEXT NOT NULL,
+                        strategy_version_ref TEXT,
+                        risk_profile_id TEXT,
+                        risk_profile_version INTEGER,
+                        risk_profile_digest TEXT,
+                        allocated_capital TEXT NOT NULL,
+                        available_cash TEXT NOT NULL,
+                        reserved_cash TEXT NOT NULL,
+                        realized_pnl TEXT NOT NULL,
+                        gross_realized_pnl TEXT NOT NULL,
+                        fees_paid TEXT NOT NULL,
+                        execution_enabled INTEGER NOT NULL DEFAULT 0,
+                        equity_peak TEXT NOT NULL,
+                        day_key TEXT NOT NULL,
+                        day_start_equity TEXT NOT NULL,
+                        updated_ns INTEGER NOT NULL,
+                        PRIMARY KEY (account_id, sub_account_id),
+                        FOREIGN KEY (account_id) REFERENCES entity_accounts(account_id)
+                    );
+                    CREATE TABLE IF NOT EXISTS subaccount_strategy_bindings (
+                        account_id TEXT NOT NULL,
+                        sub_account_id TEXT NOT NULL,
+                        binding_revision INTEGER NOT NULL DEFAULT 1,
+                        strategy_id TEXT,
+                        strategy_version TEXT,
+                        strategy_digest TEXT,
+                        execution_mode TEXT NOT NULL DEFAULT 'disabled',
+                        switch_state TEXT NOT NULL DEFAULT 'steady',
+                        pending_strategy_id TEXT,
+                        pending_strategy_version TEXT,
+                        pending_strategy_digest TEXT,
+                        legacy_strategy_ref TEXT,
+                        legacy_positions_json TEXT NOT NULL DEFAULT '{}',
+                        last_consumed_signal_ns INTEGER NOT NULL DEFAULT 0,
+                        last_signal_json TEXT,
+                        block_reason TEXT,
+                        updated_ns INTEGER NOT NULL,
+                        PRIMARY KEY (account_id, sub_account_id),
+                        FOREIGN KEY (account_id, sub_account_id)
+                            REFERENCES virtual_sub_accounts(account_id, sub_account_id)
+                    );
+                    CREATE TABLE IF NOT EXISTS entity_broker_snapshots (
+                        account_id TEXT PRIMARY KEY,
+                        funding_verified INTEGER NOT NULL DEFAULT 0,
+                        funding_unverified_reason TEXT,
+                        broker_reconciled INTEGER NOT NULL DEFAULT 0,
+                        updated_ns INTEGER NOT NULL,
+                        FOREIGN KEY (account_id) REFERENCES entity_accounts(account_id)
+                    );
+                    CREATE TABLE IF NOT EXISTS entity_connection_status (
+                        account_id TEXT PRIMARY KEY,
+                        venue TEXT NOT NULL DEFAULT 'ibkr_paper',
+                        connection_state TEXT NOT NULL DEFAULT 'disconnected',
+                        read_only_market_gateway INTEGER NOT NULL DEFAULT 1,
+                        preflight_passed INTEGER NOT NULL DEFAULT 0,
+                        preflight_digest TEXT,
+                        preflight_at_ns INTEGER,
+                        last_heartbeat_ns INTEGER,
+                        updated_ns INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE IF NOT EXISTS entity_live_grants (
+                        account_id TEXT PRIMARY KEY,
+                        operator TEXT NOT NULL,
+                        parent_profile_digest TEXT NOT NULL,
+                        issued_ns INTEGER NOT NULL,
+                        armed_ns INTEGER NOT NULL,
+                        expires_ns INTEGER NOT NULL,
+                        persistent INTEGER NOT NULL DEFAULT 0,
+                        account_subject TEXT,
+                        revoked INTEGER NOT NULL DEFAULT 0,
+                        updated_ns INTEGER NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS stop_new_orders_fences (
+                        scope TEXT NOT NULL,
+                        account_id TEXT NOT NULL DEFAULT '',
+                        sub_account_id TEXT NOT NULL DEFAULT '',
+                        active INTEGER NOT NULL DEFAULT 1,
+                        reason TEXT,
+                        updated_ns INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE IF NOT EXISTS symbol_quarantine_fences (
+                        account_id TEXT NOT NULL,
+                        instrument_symbol TEXT NOT NULL,
+                        active INTEGER NOT NULL DEFAULT 1,
+                        reason TEXT NOT NULL DEFAULT '',
+                        detected_at_ns INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (account_id, instrument_symbol)
+                    );
+                    CREATE TABLE IF NOT EXISTS order_reservations (
+                        tracking_id TEXT PRIMARY KEY,
+                        account_id TEXT NOT NULL,
+                        sub_account_id TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        updated_ns INTEGER NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS coordinated_parent_orders (
+                        parent_tracking_id TEXT PRIMARY KEY,
+                        account_id TEXT NOT NULL,
+                        environment TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        updated_ns INTEGER NOT NULL
+                    );
+                    """
+                )
+                # Exercise the exact startup column probes that fail on simplified host tables!
+                self._conn.execute(
+                    "SELECT account_id, verified_capital, equity_peak, day_key, day_start_equity FROM entity_accounts"
+                ).fetchall()
+                self._conn.execute(
+                    "SELECT account_id, sub_account_id, allocated_capital, available_cash, equity_peak, day_key FROM virtual_sub_accounts"
+                ).fetchall()
+                if reset_execution_on_startup:
+                    self._conn.execute(
+                        "UPDATE subaccount_strategy_bindings SET execution_mode = 'signal_only' WHERE execution_mode = 'execution_enabled'"
+                    )
+                    self._conn.commit()
+
+            def register_entity_account(
+                self,
+                account_id: str,
+                *,
+                environment: str,
+                currency: str,
+                verified_capital: str,
+            ) -> None:
+                self._conn.execute(
+                    """INSERT INTO entity_accounts(
+                           account_id, environment, currency, verified_capital,
+                           unallocated_cash, execution_enabled, equity_peak,
+                           day_key, day_start_equity, reconciliation_clean, updated_ns
+                       ) VALUES (?, ?, ?, ?, ?, 0, ?, '2027-01-02', ?, 1, 1000)""",
+                    (
+                        account_id,
+                        environment,
+                        currency,
+                        verified_capital,
+                        verified_capital,
+                        verified_capital,
+                        verified_capital,
+                    ),
+                )
+                self._conn.commit()
+
+            def register_sub_account(
+                self,
+                account_id: str,
+                sub_account_id: str,
+                *,
+                allocated_capital: str = "0",
+                strategy_id: str | None = None,
+                strategy_version: str | None = None,
+                strategy_digest: str | None = None,
+            ) -> None:
+                self._conn.execute(
+                    """INSERT INTO virtual_sub_accounts(
+                           account_id, sub_account_id, strategy_version_ref,
+                           allocated_capital, available_cash, reserved_cash,
+                           realized_pnl, gross_realized_pnl, fees_paid,
+                           execution_enabled, equity_peak, day_key, day_start_equity, updated_ns
+                       ) VALUES (?, ?, ?, ?, ?, '0', '0', '0', '0', 0, ?, '2027-01-02', ?, 1000)""",
+                    (
+                        account_id,
+                        sub_account_id,
+                        f"{strategy_id}@v{strategy_version}" if strategy_id else None,
+                        allocated_capital,
+                        allocated_capital,
+                        allocated_capital,
+                        allocated_capital,
+                    ),
+                )
+                self._conn.execute(
+                    """INSERT INTO subaccount_strategy_bindings(
+                           account_id, sub_account_id, binding_revision,
+                           strategy_id, strategy_version, strategy_digest,
+                           execution_mode, switch_state, updated_ns
+                       ) VALUES (?, ?, 1, ?, ?, ?, 'signal_only', 'steady', 1000)""",
+                    (
+                        account_id,
+                        sub_account_id,
+                        strategy_id,
+                        strategy_version,
+                        strategy_digest,
+                    ),
+                )
+                self._conn.commit()
+
+            def close(self) -> None:
+                self._conn.close()
+
+        return _IsomorphicFinanceCoordinator, False
+
+    def _seed_source_host_with_finance_coordinator(
+        self,
+        host_a: _HostHarness,
+        store: InMemoryDriveStore,
+        setup_conf: str,
+        pub_a: str,
+    ) -> tuple[str, bool]:
+        """Populate Host A using real Finance SubAccountCoordinator (or isomorphic fixture) and export rclone JSON."""
+        coord_cls, is_real_finance = self._load_finance_coordinator_cls()
+        db_a = host_a.app.strategy.subaccounts.path
+        private_dir(db_a.parent)
+        coord_a = coord_cls(db_a)
+        try:
+            coord_a.register_entity_account(
+                "ent-paper-recheck3",
+                environment="paper",
+                currency="USD",
+                verified_capital="50000",
+            )
+            coord_a.register_sub_account(
+                "ent-paper-recheck3",
+                "sub_alpha",
+                allocated_capital="25000",
+                strategy_id="strat_spy",
+                strategy_version="2.4.0",
+                strategy_digest="a" * 64,
+            )
+        finally:
+            coord_a.close()
+
+        host_a.app.strategy.subaccounts.update_risk_policies(
+            risk_rules={"max_drawdown_pct": "12.5", "halt_on_slippage_bps": 20},
+            risk_limits={"max_notional_usd": "50000", "max_daily_loss_usd": "2000"},
+        )
+        with store.patch():
+            host_a.invoke("drive", profile=setup_conf)
+            host_a.invoke("ibkr-channel", channel="paper", value=_synthetic_paper())
+            host_a.invoke("databento", value="dbk-recheck3-synthetic")
+            host_a.invoke("age-bind", recipient=pub_a)
+            exported_rclone = json.dumps(
+                export_migration_rclone_json(host_a.app.config)
+            )
+        return exported_rclone, is_real_finance
+
+    def test_recheck_3_order_a_import_unlock_then_start_finance_coordinator(
+        self,
+    ) -> None:
+        """Recheck #3 Order A: import rclone -> age unlock -> start Finance SubAccountCoordinator (zero no such column: day_key)."""
+        import sqlite3
+
+        coord_cls, _is_real = self._load_finance_coordinator_cls()
+        host_a = self._new_host("r3-order-a-src")
+        host_b = self._new_host("r3-order-a-dst")
+        store = InMemoryDriveStore(
+            {"config/.keep": b"", "data/history/.keep": b"", "data/universe/.keep": b""}
+        )
+        setup_conf = _make_rclone_section("setup", "fertile-r3-order-a")
+        id_a, pub_a = hm.generate_ephemeral_keypair(prefer_cli=True)
+
+        exported_rclone, _ = self._seed_source_host_with_finance_coordinator(
+            host_a, store, setup_conf, pub_a
+        )
+        with store.patch():
+            # Order A step 1: Blank Host B imports rclone JSON BEFORE Finance creates subaccounts.sqlite3
+            step1 = host_b.invoke("drive", profile=exported_rclone)
+            self.assertEqual(
+                step1["migrationProbe"]["plain_restored"]["strategy_bindings_count"], 1
+            )
+            self.assertEqual(
+                step1["migrationProbe"]["plain_restored"]["strategy_bindings_status"],
+                "pending_broker_association",
+            )
+            # Host MUST NOT create simplified subaccounts.sqlite3!
+            db_b = host_b.app.strategy.subaccounts.path
+            self.assertFalse(db_b.exists())
+
+            # Order A step 2: age unlock & restore
+            prev = host_b.invoke("age-unlock-preview", identity=id_a)["preview"]
+            done = host_b.invoke(
+                "age-unlock-apply", ticket=prev["ticket"], confirm_overwrite=False
+            )["unlock"]
+            self.assertEqual(done["verification_state"], "decrypt_restore_verified")
+            self.assertFalse(db_b.exists())
+
+            # Order A step 3: Start official Finance SubAccountCoordinator -> MUST NOT fail with 'no such column: day_key'!
+            coord_b = coord_cls(db_b)
+            coord_b.close()
+            # Re-open official Finance SubAccountCoordinator to prove persisted schema is intact
+            coord_b2 = coord_cls(db_b)
+            coord_b2.close()
+
+            # Verify Finance DB has ZERO fabricated verified_capital rows!
+            with sqlite3.connect(db_b) as db:
+                ent_rows = db.execute(
+                    "SELECT account_id, verified_capital, day_key FROM entity_accounts"
+                ).fetchall()
+                sub_cols = {
+                    row[1]
+                    for row in db.execute("PRAGMA table_info(virtual_sub_accounts)")
+                }
+            self.assertEqual(ent_rows, [])
+            self.assertTrue({"day_key", "equity_peak", "available_cash"} <= sub_cols)
+
+            # Read back pending bindings & risk policies and run takeover-verify
+            b_biz = host_b.app.strategy.subaccounts.export_business_risk_and_bindings()
+            self.assertTrue(b_biz["ledger_healthy"])
+            self.assertEqual(b_biz["ledger_status"], "ready")
+            self.assertEqual(b_biz["risk_rules"]["max_drawdown_pct"], "12.5")
+            self.assertEqual(b_biz["risk_limits"]["max_notional_usd"], "50000")
+            self.assertEqual(len(b_biz["strategy_bindings"]), 1)
+            self.assertEqual(
+                b_biz["strategy_bindings"][0]["status"], "pending_broker_association"
+            )
+            self.assertEqual(b_biz["strategy_bindings"][0]["strategy_id"], "strat_spy")
+            self.assertEqual(b_biz["strategy_bindings"][0]["strategy_digest"], "a" * 64)
+            self.assertEqual(
+                b_biz["strategy_bindings"][0]["execution_mode"], "signal_only"
+            )
+            self.assertFalse(b_biz["strategy_bindings"][0]["execution_enabled"])
+
+            report = host_b.invoke("takeover-verify")["takeover"]
+            rb = report["business_effective"]["risk_and_bindings"]
+            self.assertEqual(
+                report["business_effective"]["overall"], "partial_pending_verification"
+            )
+            self.assertTrue(rb["ledger_healthy"])
+            self.assertEqual(rb["ledger_status"], "ready")
+            self.assertEqual(rb["association_status"], "pending_broker_association")
+            self.assertTrue(rb["capital_verification_pending"])
+            self.assertTrue(rb["ledger_execution_disabled"])
+            self.assertTrue(rb["matches_plain_config"])
+            self.assertTrue(
+                report["business_effective"]["trading_authorization"][
+                    "all_execution_blocked"
+                ]
+            )
+            self.assertFalse(report["live_trading_auto_enabled"])
+            self.assertTrue(
+                any(
+                    "策略绑定待券商建账" in item
+                    for item in report["pending_verification"]
+                )
+            )
+
+    def test_recheck_3_order_b_start_finance_coordinator_then_import_unlock(
+        self,
+    ) -> None:
+        """Recheck #3 Order B: Finance SubAccountCoordinator initializes empty DB -> import rclone -> unlock -> reopen Finance (zero NOT NULL verified_capital crash)."""
+        import sqlite3
+
+        coord_cls, _is_real = self._load_finance_coordinator_cls()
+        host_a = self._new_host("r3-order-b-src")
+        host_b = self._new_host("r3-order-b-dst")
+        store = InMemoryDriveStore(
+            {"config/.keep": b"", "data/history/.keep": b"", "data/universe/.keep": b""}
+        )
+        setup_conf = _make_rclone_section("setup", "fertile-r3-order-b")
+        id_a, pub_a = hm.generate_ephemeral_keypair(prefer_cli=True)
+
+        exported_rclone, _ = self._seed_source_host_with_finance_coordinator(
+            host_a, store, setup_conf, pub_a
+        )
+        # Order B step 1: Blank Host B initializes official empty Finance ledger FIRST!
+        db_b = host_b.app.strategy.subaccounts.path
+        private_dir(db_b.parent)
+        coord_b = coord_cls(db_b)
+        coord_b.close()
+        self.assertTrue(db_b.is_file())
+
+        with store.patch():
+            # Order B step 2: Import rclone JSON -> MUST NOT crash with IntegrityError NOT NULL verified_capital!
+            step1 = host_b.invoke("drive", profile=exported_rclone)
+            self.assertEqual(
+                step1["migrationProbe"]["plain_restored"]["strategy_bindings_count"], 1
+            )
+            self.assertEqual(
+                step1["migrationProbe"]["plain_restored"]["strategy_bindings_status"],
+                "pending_broker_association",
+            )
+
+            # Order B step 3: age unlock & restore
+            prev = host_b.invoke("age-unlock-preview", identity=id_a)["preview"]
+            done = host_b.invoke(
+                "age-unlock-apply", ticket=prev["ticket"], confirm_overwrite=False
+            )["unlock"]
+            self.assertEqual(done["verification_state"], "decrypt_restore_verified")
+
+            # Order B step 4: Re-open official Finance SubAccountCoordinator cleanly!
+            coord_b2 = coord_cls(db_b)
+            coord_b2.close()
+
+            # Verify ZERO fabricated verified_capital rows in Finance DB!
+            with sqlite3.connect(db_b) as db:
+                ent_rows = db.execute(
+                    "SELECT account_id FROM entity_accounts"
+                ).fetchall()
+                sub_rows = db.execute(
+                    "SELECT account_id, sub_account_id FROM virtual_sub_accounts"
+                ).fetchall()
+            self.assertEqual(ent_rows, [])
+            self.assertEqual(sub_rows, [])
+
+            # Read back restored bindings & risk policies and confirm takeover-verify
+            b_biz = host_b.app.strategy.subaccounts.export_business_risk_and_bindings()
+            self.assertTrue(b_biz["ledger_healthy"])
+            self.assertEqual(b_biz["ledger_status"], "ready")
+            self.assertEqual(b_biz["risk_rules"]["max_drawdown_pct"], "12.5")
+            self.assertEqual(b_biz["risk_limits"]["max_notional_usd"], "50000")
+            self.assertEqual(len(b_biz["strategy_bindings"]), 1)
+            self.assertEqual(
+                b_biz["strategy_bindings"][0]["status"], "pending_broker_association"
+            )
+            self.assertEqual(
+                b_biz["strategy_bindings"][0]["execution_mode"], "signal_only"
+            )
+            self.assertFalse(b_biz["strategy_bindings"][0]["execution_enabled"])
+
+            report = host_b.invoke("takeover-verify")["takeover"]
+            rb = report["business_effective"]["risk_and_bindings"]
+            self.assertEqual(
+                report["business_effective"]["overall"], "partial_pending_verification"
+            )
+            self.assertTrue(rb["ledger_healthy"])
+            self.assertEqual(rb["ledger_status"], "ready")
+            self.assertEqual(rb["association_status"], "pending_broker_association")
+            self.assertTrue(rb["capital_verification_pending"])
+            self.assertTrue(rb["ledger_execution_disabled"])
+            self.assertTrue(
+                report["business_effective"]["trading_authorization"][
+                    "all_execution_blocked"
+                ]
+            )
+            self.assertFalse(report["live_trading_auto_enabled"])
+
+    def test_recheck_3_order_c_corrupt_and_incompatible_ledger_protection(
+        self,
+    ) -> None:
+        """Recheck #3 Order C: corrupt or schema-incompatible subaccounts.sqlite3 is explicitly blocked on import and takeover_verify."""
+        import sqlite3
+
+        host_a = self._new_host("r3-order-c-src")
+        store = InMemoryDriveStore(
+            {"config/.keep": b"", "data/history/.keep": b"", "data/universe/.keep": b""}
+        )
+        setup_conf = _make_rclone_section("setup", "fertile-r3-order-c")
+        id_a, pub_a = hm.generate_ephemeral_keypair(prefer_cli=True)
+        exported_rclone, _ = self._seed_source_host_with_finance_coordinator(
+            host_a, store, setup_conf, pub_a
+        )
+
+        with store.patch():
+            # Case C1: Corrupt subaccounts.sqlite3 present BEFORE Step 1 import
+            host_corrupt = self._new_host("r3-order-c-corrupt")
+            db_corrupt = host_corrupt.app.strategy.subaccounts.path
+            private_dir(db_corrupt.parent)
+            write(db_corrupt, b"corrupted-non-sqlite-payload-bytes")
+            with self.assertRaises(Refused) as ctx1:
+                host_corrupt.invoke("drive", profile=exported_rclone)
+            self.assertEqual(str(ctx1.exception), "business_ledger_unavailable")
+
+            rep_corrupt = host_corrupt.invoke("takeover-verify")["takeover"]
+            self.assertEqual(rep_corrupt["business_effective"]["overall"], "not_ready")
+            rb1 = rep_corrupt["business_effective"]["risk_and_bindings"]
+            self.assertFalse(rb1["ledger_healthy"])
+            self.assertEqual(rb1["ledger_status"], "business_ledger_unavailable")
+            self.assertEqual(rb1["association_status"], "ledger_unavailable")
+            self.assertIn("business_ledger_unavailable", rb1["mismatches"])
+            self.assertTrue(
+                any(
+                    "business_ledger_unavailable" in r
+                    for r in rep_corrupt["blocked_reasons"]
+                )
+            )
+
+            # Case C2: Simplified legacy/broken table missing day_key / equity_peak / available_cash
+            host_incompat = self._new_host("r3-order-c-incompat")
+            db_incompat = host_incompat.app.strategy.subaccounts.path
+            private_dir(db_incompat.parent)
+            fd = os.open(db_incompat, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            os.fchmod(fd, 0o600)
+            os.close(fd)
+            with sqlite3.connect(db_incompat) as db:
+                db.executescript(
+                    """
+                    CREATE TABLE entity_accounts (account_id TEXT PRIMARY KEY, environment TEXT NOT NULL);
+                    CREATE TABLE virtual_sub_accounts (account_id TEXT NOT NULL, sub_account_id TEXT NOT NULL, PRIMARY KEY (account_id, sub_account_id));
+                    CREATE TABLE subaccount_strategy_bindings (account_id TEXT NOT NULL, sub_account_id TEXT NOT NULL, PRIMARY KEY (account_id, sub_account_id));
+                    """
+                )
+            with self.assertRaises(Refused) as ctx2:
+                host_incompat.invoke("drive", profile=exported_rclone)
+            self.assertEqual(str(ctx2.exception), "ledger_schema_incompatible")
+
+            rep_incompat = host_incompat.invoke("takeover-verify")["takeover"]
+            self.assertEqual(rep_incompat["business_effective"]["overall"], "not_ready")
+            rb2 = rep_incompat["business_effective"]["risk_and_bindings"]
+            self.assertFalse(rb2["ledger_healthy"])
+            self.assertEqual(rb2["ledger_status"], "ledger_schema_incompatible")
+            self.assertIn("ledger_schema_incompatible", rb2["mismatches"])
+            self.assertIn("day_key", str(rb2["ledger_error"]))
+
+            # Case C3: Clean import + unlock, then subaccounts.sqlite3 becomes corrupted before takeover_verify
+            host_after = self._new_host("r3-order-c-after")
+            host_after.invoke("drive", profile=exported_rclone)
+            prev = host_after.invoke("age-unlock-preview", identity=id_a)["preview"]
+            host_after.invoke(
+                "age-unlock-apply", ticket=prev["ticket"], confirm_overwrite=False
+            )
+            db_after = host_after.app.strategy.subaccounts.path
+            private_dir(db_after.parent)
+            write(db_after, b"corrupted-after-restore")
+            rep_after = host_after.invoke("takeover-verify")["takeover"]
+            self.assertEqual(rep_after["business_effective"]["overall"], "not_ready")
+            rb3 = rep_after["business_effective"]["risk_and_bindings"]
+            self.assertFalse(rb3["ledger_healthy"])
+            self.assertEqual(rb3["ledger_status"], "business_ledger_unavailable")
+            self.assertIn("business_ledger_unavailable", rb3["mismatches"])
+            self.assertTrue(
+                any(
+                    "business_ledger_unavailable" in r
+                    for r in rep_after["blocked_reasons"]
+                )
+            )
 
     def test_js_two_step_migration_ui_regression_suite(self) -> None:
         script = REPO / "tests/host_setup_two_step_migration_js_test.mjs"
