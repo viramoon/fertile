@@ -1091,7 +1091,23 @@ function renderEquityPlanPreview(form, cfg) {
   } else {
     lines.push("SUMMARY 日线：已关闭");
   }
-  lines.push("Tick：Trades=" + trades + " ｜ MBP-1=" + mbp1 + ((mbp1 === "live" || mbp1 === "live_and_history") && !["live_only", "live_and_history"].includes(miniMode) ? "（⚠ 实时 MBP-1 依赖 MINI 实时流）" : ""));
+  const tickWarnings = [];
+  if (trades === "history" || trades === "live_and_history" || mbp1 === "history" || mbp1 === "live_and_history") {
+    tickWarnings.push("⚠ 当前适配器暂不支持历史逐笔/盘口回补");
+  }
+  if (mbp1 === "live" && !["live_only", "live_and_history"].includes(miniMode)) {
+    tickWarnings.push("⚠ 实时 MBP-1 依赖 MINI 实时流");
+  }
+  lines.push(
+    "Tick：Trades=" + trades + (trades === "live" ? "（实时可用）" : "") +
+    " ｜ MBP-1=" + mbp1 + (mbp1 === "live" ? "（实时可用）" : "") +
+    "；历史 Trades/MBP-1 当前适配器暂不支持历史逐笔/盘口回补" +
+    (tickWarnings.length ? "（" + tickWarnings.join("；") + "）" : "")
+  );
+  const legacyNotices = plan.ticks?.legacy_history_tick_notices || cfg?.legacy_history_tick_notices || [];
+  for (const notice of legacyNotices) {
+    if (notice?.reason) lines.push("旧配置降级提示：" + notice.reason);
+  }
   if (plan.mini?.cost_check?.backfill_blocked || plan.daily?.cost_check?.backfill_blocked) {
     lines.push("费用核验提醒：存在非零或无法核实的回补估价，已仅阻止对应历史回补，不影响实时流。");
   }
@@ -1543,7 +1559,21 @@ $("collectForm").onsubmit=event=>{
       value.eq_daily_end=value.eq_daily_end_mode==="fixed" ? String(value.eq_daily_end || "") : "";
       value.eq_tick_trades_mode=String(value.eq_tick_trades_mode || "off");
       value.eq_tick_mbp1_mode=String(value.eq_tick_mbp1_mode || "off");
-      value.eq_l1=value.eq_tick_mbp1_mode==="live" || value.eq_tick_mbp1_mode==="live_and_history";
+      if(value.databento && (value.eq_tick_trades_mode==="history" || value.eq_tick_trades_mode==="live_and_history")) {
+        throw makeFormError("market_grant",[{
+          field:"eq_tick_trades_mode",
+          label:COLLECT_FIELD_LABELS.eq_tick_trades_mode,
+          reason:"当前适配器暂不支持历史逐笔/盘口回补（历史计划仅支持 OHLCV），请选择「关闭」或「仅实时」。"
+        }]);
+      }
+      if(value.databento && (value.eq_tick_mbp1_mode==="history" || value.eq_tick_mbp1_mode==="live_and_history")) {
+        throw makeFormError("market_grant",[{
+          field:"eq_tick_mbp1_mode",
+          label:COLLECT_FIELD_LABELS.eq_tick_mbp1_mode,
+          reason:"当前适配器暂不支持历史逐笔/盘口回补（历史计划仅支持 OHLCV），请选择「关闭」或「仅实时」。"
+        }]);
+      }
+      value.eq_l1=value.eq_tick_mbp1_mode==="live";
       if(value.databento && value.eq_l1 && !value.eq_live) {
         throw makeFormError("market_grant",[{
           field:"eq_tick_mbp1_mode",

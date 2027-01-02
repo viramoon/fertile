@@ -713,7 +713,19 @@ assert.equal(doc.getElementById("eqMiniEndRow").hidden, true);
 assert.match(doc.getElementById("equityCatalogSummary").textContent, /在采 2.*已退市 1.*待同步 0/);
 assert.match(doc.getElementById("equityPlanPreview").textContent, /MINI 分钟线：仅实时流（绝不请求历史分钟）/);
 assert.match(doc.getElementById("equityPlanPreview").textContent, /SUMMARY 日线：起点 2020-01-01 → 2024-12-31/);
-assert.match(doc.getElementById("equityPlanPreview").textContent, /Trades=live.*MBP-1=live/);
+assert.match(doc.getElementById("equityPlanPreview").textContent, /Trades=live（实时可用）.*MBP-1=live（实时可用）/);
+assert.match(doc.getElementById("equityPlanPreview").textContent, /当前适配器暂不支持历史逐笔\/盘口回补/);
+// Recheck #7: Historical Trades & MBP-1 options MUST be explicitly disabled and labeled unavailable in UI
+for (const selId of ["eqTickTradesMode", "eqTickMbp1Mode"]) {
+  const sel = doc.getElementById(selId);
+  const byVal = Object.fromEntries(sel.options.map((o) => [o.value, o]));
+  assert.equal(byVal.off.disabled, false, `${selId} off must be enabled`);
+  assert.equal(byVal.live.disabled, false, `${selId} live must be enabled`);
+  assert.equal(byVal.history.disabled, true, `${selId} history must be disabled`);
+  assert.equal(byVal.live_and_history.disabled, true, `${selId} live_and_history must be disabled`);
+  assert.match(byVal.history.textContent, /当前适配器暂不支持历史逐笔\/盘口回补/);
+  assert.match(byVal.live_and_history.textContent, /当前适配器暂不支持历史逐笔\/盘口回补/);
+}
 
 // 5. External Drive sources table with pause toggle + anomaly notice + plaintext storage status
 assert.match(doc.getElementById("externalSourcesBody").textContent, /fed.*macro.*ok.*3\/5/);

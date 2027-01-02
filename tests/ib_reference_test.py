@@ -65,6 +65,13 @@ class ReferenceTest(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         fixture.accounts()
+        # When finance/ is mounted in the checkout, Production initializes dynamic
+        # Drive intent; verify that dynamic mode rejects legacy INDU via static form,
+        # then simulate an actual pre-intent old host (intent=None) for the gateway check.
+        if fixture.owner.intent is not None:
+            with self.assertRaisesRegex(Refused, "ib_contract"):
+                fixture.policy(ib=True, indexes=["INDU"])
+            fixture.owner.intent = None
         fixture.policy(ib=True, indexes=["INDU"])
         fixture.owner.gateway_installed = True
         with (
@@ -151,7 +158,7 @@ class ReferenceTest(unittest.TestCase):
                 db.executescript("""CREATE TABLE jobs(day,symbol,state,cause,source,actual,
                         expected,daily,due_ms,updated_ns,archive);
                     CREATE TABLE handoff(id,pause_until);""")
-                db.execute("INSERT INTO handoff VALUES (?,?)", (1,1764353700000))
+                db.execute("INSERT INTO handoff VALUES (?,?)", (1, 1764353700000))
                 for symbol, actual, state, reason, checks in (
                     ("SPX", 0, "sparse", "no_trade_confirmed", 2),
                     ("RUT", 209, "sparse", "settled_sparse", 2),
@@ -181,16 +188,22 @@ class ReferenceTest(unittest.TestCase):
                             1764352740000000000,
                         ),
                     )
-            report = refs.report(path, ["SPX", "RUT", "VIX", "NDX", "XSP"], date.fromisoformat(day))
+            report = refs.report(
+                path, ["SPX", "RUT", "VIX", "NDX", "XSP"], date.fromisoformat(day)
+            )
             for symbol, expected in (
                 ("SPX", "no_trade"),
                 ("RUT", "settled_sparse"),
                 ("NDX", "not_entitled"),
             ):
                 self.assertEqual(report["days"][symbol][day], expected)
-                self.assertEqual(evidence(ledger, {}, "reference", symbol, day, day)[0], expected)
+                self.assertEqual(
+                    evidence(ledger, {}, "reference", symbol, day, day)[0], expected
+                )
             self.assertEqual(report["days"]["XSP"][day], "gap")
-            self.assertEqual(evidence(ledger, {}, "reference", "XSP", day, day)[0], "missing")
+            self.assertEqual(
+                evidence(ledger, {}, "reference", "XSP", day, day)[0], "missing"
+            )
             result = status.coverage("ibkr", path, status.IB, now_s=1764352800)
             self.assertEqual(result["sample_gap_symbols"], ["NDX", "VIX", "XSP"])
             self.assertEqual(result["next_retry_at"], "2025-11-28T18:15:00Z")
@@ -204,19 +217,38 @@ class ReferenceTest(unittest.TestCase):
             day = "2025-11-28"
             at = 1764352740000000000
             with closing(sqlite3.connect(ledger / "option-days-v1.sqlite")) as db, db:
-                db.execute("CREATE TABLE snapshots(day,root,state,chain_ns,oi_ns,chain_receipt,oi_receipt,next_ns)")
-                db.execute("INSERT INTO snapshots VALUES(?,?,?,?,?,?,?,?)",
-                           (day,"SPY","pending",at,None,"archive",None,1764353160000000000))
+                db.execute(
+                    "CREATE TABLE snapshots(day,root,state,chain_ns,oi_ns,chain_receipt,oi_receipt,next_ns)"
+                )
+                db.execute(
+                    "INSERT INTO snapshots VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        day,
+                        "SPY",
+                        "pending",
+                        at,
+                        None,
+                        "archive",
+                        None,
+                        1764353160000000000,
+                    ),
+                )
             with closing(sqlite3.connect(ledger / "tape-v1.sqlite")) as db, db:
-                db.execute("CREATE TABLE tape_days(day,last_ns,interruptions,invalid,conflicts)")
+                db.execute(
+                    "CREATE TABLE tape_days(day,last_ns,interruptions,invalid,conflicts)"
+                )
                 db.execute("CREATE TABLE tape_series(day,symbol,archive)")
-                db.execute("INSERT INTO tape_days VALUES(?,?,?,?,?)", (day,at,1,0,0))
-                db.execute("INSERT INTO tape_series VALUES(?,?,?)", (day,"SPY","archive"))
+                db.execute(
+                    "INSERT INTO tape_days VALUES(?,?,?,?,?)", (day, at, 1, 0, 0)
+                )
+                db.execute(
+                    "INSERT INTO tape_series VALUES(?,?,?)", (day, "SPY", "archive")
+                )
             with closing(sqlite3.connect(ledger / "macro.sqlite")) as db, db:
                 db.execute("CREATE TABLE events(available,recorded)")
-                db.execute("INSERT INTO events VALUES(?,?)", (at,at))
+                db.execute("INSERT INTO events VALUES(?,?)", (at, at))
                 db.execute("CREATE TABLE quarantine_receipts(id)")
-                db.execute("INSERT INTO quarantine_receipts VALUES(?)",(1,))
+                db.execute("INSERT INTO quarantine_receipts VALUES(?)", (1,))
             with patch.object(status.time, "time", return_value=1764352800):
                 data, errors = status.observe(ledger, ledger, 32)
             self.assertFalse(errors)

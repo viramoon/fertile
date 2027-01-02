@@ -1201,6 +1201,7 @@ def validate(raw_cfg):
 def persisted(cfg):
     """Retire old product grants on disk or in backups, never on a new submission."""
     check(type(cfg) is dict, "production")
+    cfg = market.downgrade_legacy_history_ticks(cfg)
     if "eq_mini_live_only" in cfg or not (cfg.get("eq_summary") or cfg.get("eq_mini")):
         return cfg
     # Pre-v1.1.1 dicts lack eq_mini_live_only: ignore any stale unified fields and derive from legacy booleans/eq_start.
@@ -1245,6 +1246,8 @@ def current(config, *, collection_only=False) -> dict:
 
 
 def summary(config) -> dict:
+    raw_persisted = decode(read(config.production)) if config.production.exists() else {}
+    legacy_tick_notices = market.detect_legacy_history_ticks(raw_persisted)
     cfg = current(config)
     # Suggest a first setup in the holder form only. Existing grants, including
     # a disabled source or an empty start for live-only, are not new defaults.
@@ -1271,7 +1274,8 @@ def summary(config) -> dict:
         asset_sources=sources,
         theta_effective_items=effective_theta_items(cfg),
         ibkr_shared_budget=ibkr_shared_budget(cfg),
-        equity_plan=market.equity_collection_plan(cfg),
+        legacy_history_tick_notices=legacy_tick_notices,
+        equity_plan=market.equity_collection_plan(cfg, legacy_tick_notices=legacy_tick_notices),
         drive_colab_enabled=cfg["drive_colab_enabled"],
         mini_default_start=market.PRODUCTS["mini"][2] if new_equities else "",
         remote=bool(cfg["key"]),

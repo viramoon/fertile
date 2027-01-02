@@ -3,6 +3,7 @@
 from contextlib import closing
 from datetime import date, datetime, timezone
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
@@ -1181,6 +1182,482 @@ class UnifiedEquityCatalog:
         }
 
 
+_OTHERLISTED_VENUE_MAP: dict[str, str] = {
+    "N": "XNYS",
+    "P": "ARCX",
+    "A": "XASE",
+    "Z": "BATS",
+    "V": "IEXG",
+    "Q": "XNAS",
+}
+
+
+def verify_parquet_bytes(data: bytes) -> bool:
+    """Validate Parquet magic, footer length bounds, and full PyArrow decoding when installed."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 12:
+        return False
+    raw = bytes(data)
+    if raw[:4] != b"PAR1" or raw[-4:] != b"PAR1":
+        return False
+    footer_len = int.from_bytes(raw[-8:-4], "little")
+    if footer_len <= 0 or footer_len > len(raw) - 12:
+        return False
+    try:
+        import pyarrow.parquet as pq  # type: ignore[import-not-found]
+    except ImportError:
+        return True
+    try:
+        pq.ParquetFile(io.BytesIO(raw)).read()
+        return True
+    except Exception:
+        return False
+
+
+def _parse_definitions_csv_rows(text: str, source_name: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for idx, line in enumerate(text.splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if idx == 0 and stripped.lower().startswith("symbol,"):
+            continue
+        parts = [p.strip() for p in stripped.split(",")]
+        if len(parts) != 7:
+            continue
+        symbol, venue, asset, since, until, avail_raw, version = parts
+        symbol = symbol.upper()
+        venue = venue.upper()
+        asset = asset.lower()
+        if not (
+            SYMBOL_RE.fullmatch(symbol)
+            and cash_candidate(symbol)
+            and VENUE_RE.fullmatch(venue)
+            and asset in ("stock", "etf")
+            and VERSION_RE.fullmatch(version)
+            and avail_raw.isdigit()
+            and int(avail_raw) > 0
+        ):
+            continue
+        try:
+            _valid_day(since)
+            if until:
+                _valid_day(until)
+        except Refused:
+            continue
+        rows.append(
+            {
+                "symbol": symbol,
+                "venue": venue,
+                "asset": asset,
+                "effective_date": since,
+                "delist_date": until,
+                "available_ns": int(avail_raw),
+                "version": version,
+                "source": source_name,
+            }
+        )
+    return rows
+
+
+def _parse_nasdaq_trader_directory(
+    text: str, *, is_nasdaq: bool, observed_ns: int
+) -> list[dict[str, Any]]:
+    from zoneinfo import ZoneInfo
+
+    rows: list[dict[str, Any]] = []
+    today = datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    for idx, line in enumerate(text.splitlines()):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("File Creation Time"):
+            continue
+        parts = stripped.split("|")
+        if idx == 0 and parts[0].strip().lower() in ("symbol", "act symbol"):
+            continue
+        if is_nasdaq:
+            if len(parts) < 7:
+                continue
+            symbol = parts[0].strip().upper()
+            test_issue = parts[3].strip().upper()
+            etf_flag = parts[6].strip().upper()
+            venue = "XNAS"
+            source = "nasdaq_trader_nasdaqlisted"
+        else:
+            if len(parts) < 7:
+                continue
+            symbol = parts[0].strip().upper()
+            exch = parts[2].strip().upper()
+            etf_flag = parts[4].strip().upper()
+            test_issue = parts[6].strip().upper()
+            venue = _OTHERLISTED_VENUE_MAP.get(exch, "XNYS")
+            source = "nasdaq_trader_otherlisted"
+        if test_issue == "Y":
+            continue
+        if not (
+            SYMBOL_RE.fullmatch(symbol) and cash_candidate(symbol) and VENUE_RE.fullmatch(venue)
+        ):
+            continue
+        rows.append(
+            {
+                "symbol": symbol,
+                "venue": venue,
+                "asset": "etf" if etf_flag == "Y" else "stock",
+                "effective_date": today,
+                "delist_date": "",
+                "available_ns": observed_ns,
+                "version": f"nt-{today.replace('-', '')}",
+                "source": source,
+            }
+        )
+    return rows
+
+
+def collect_upstream_listing_observations(
+    root: Path,
+    catalog: UnifiedEquityCatalog,
+    *,
+    upstream_sources: list[Path] | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Auto-discover new listings, halts/missing rows, and confirmed delistings from upstream snapshots.
+
+    Reads real adapter definition snapshots and official notices without requiring manually
+    authored patrol-observations.json. Single missing rows or halts NEVER emit delistings.
+    """
+    summary = catalog.summary()
+    existing_rows = summary["symbols"]
+    active_by_sym_venue: dict[tuple[str, str], dict[str, Any]] = {
+        (r["symbol"], r["venue"]): r for r in existing_rows if r["status"] == "active"
+    }
+    active_by_sym: dict[str, list[dict[str, Any]]] = {}
+    for r in existing_rows:
+        if r["status"] == "active":
+            active_by_sym.setdefault(r["symbol"], []).append(r)
+    known_keys: set[tuple[str, str, str]] = {
+        (r["symbol"], r["venue"], r["effective_date"]) for r in existing_rows
+    }
+
+    now_ns = time.time_ns()
+    observations: list[dict[str, Any]] = []
+    discovered_sources: list[str] = []
+    emitted_new: set[tuple[str, str, str]] = set()
+    emitted_delist: set[tuple[str, str]] = set()
+    emitted_anomaly: set[tuple[str, str]] = set()
+
+    def _emit_def_row(row: dict[str, Any]) -> None:
+        sym = row["symbol"]
+        venue = row["venue"]
+        eff = row["effective_date"]
+        delist = row["delist_date"]
+        avail_ns = int(row["available_ns"])
+        src = str(row["source"])
+        ver = str(row["version"])
+        active = active_by_sym_venue.get((sym, venue))
+        if delist:
+            if (
+                active is not None
+                and (sym, venue) not in emitted_delist
+                and delist >= active["effective_date"]
+            ):
+                emitted_delist.add((sym, venue))
+                observations.append(
+                    {
+                        "event": "confirmed_delisting",
+                        "symbol": sym,
+                        "venue": venue,
+                        "delist_date": delist,
+                        "confirmed_by": f"upstream_snapshot:{src}:{ver}",
+                        "observed_ns": avail_ns,
+                        "security_id": active["security_id"],
+                    }
+                )
+            return
+        if (sym, venue, eff) in known_keys or (sym, venue) in active_by_sym_venue:
+            return
+        if (sym, venue, eff) in emitted_new:
+            return
+        emitted_new.add((sym, venue, eff))
+        observations.append(
+            {
+                "event": "new_listing",
+                "symbol": sym,
+                "venue": venue,
+                "asset": row["asset"],
+                "effective_date": eff,
+                "first_known_ns": avail_ns,
+                "source": src,
+                "version": ver,
+            }
+        )
+
+    def _consume_json_notice_doc(doc: Any, label: str) -> None:
+        if not isinstance(doc, dict):
+            return
+        schema = str(doc.get("schema") or "")
+        events_list: list[dict[str, Any]] = []
+        if (
+            schema in ("listing-facts.v1", "listing-notices.v1", "reference-listings.v1")
+            or isinstance(doc.get("events"), list)
+            or isinstance(doc.get("notices"), (list, dict))
+        ):
+            raw_events = doc.get("events")
+            if isinstance(raw_events, list):
+                events_list.extend(e for e in raw_events if isinstance(e, dict))
+            raw_notices = doc.get("notices")
+            if isinstance(raw_notices, list):
+                events_list.extend(e for e in raw_notices if isinstance(e, dict))
+            elif isinstance(raw_notices, dict):
+                for _sym_key, item in raw_notices.items():
+                    if isinstance(item, dict):
+                        fact = item.get("fact") if isinstance(item.get("fact"), dict) else item
+                        if isinstance(fact, dict):
+                            events_list.append(fact)
+        for ev in events_list:
+            action = (
+                str(ev.get("action") or ev.get("event") or ev.get("kind") or "").strip().lower()
+            )
+            sym = str(ev.get("symbol") or "").strip().upper()
+            venue = str(ev.get("venue") or "").strip().upper()
+            if not sym or not SYMBOL_RE.fullmatch(sym) or not cash_candidate(sym):
+                continue
+            obs_ns = int(
+                ev.get("observed_ns")
+                or ev.get("available_ns")
+                or ev.get("first_known_ns")
+                or now_ns
+            )
+            src = str(ev.get("source") or label).strip() or label
+            ver = str(ev.get("version") or "v1").strip() or "v1"
+            if action in ("list", "listed", "new_listing", "add"):
+                v = venue or "XNYS"
+                asset = str(ev.get("asset") or "stock").strip().lower()
+                eff = str(ev.get("effective_date") or ev.get("since") or "").strip()
+                if not eff or asset not in ("stock", "etf") or not VENUE_RE.fullmatch(v):
+                    continue
+                try:
+                    _valid_day(eff)
+                except Refused:
+                    continue
+                if (
+                    (sym, v, eff) not in known_keys
+                    and (sym, v) not in active_by_sym_venue
+                    and (sym, v, eff) not in emitted_new
+                ):
+                    emitted_new.add((sym, v, eff))
+                    observations.append(
+                        {
+                            "event": "new_listing",
+                            "symbol": sym,
+                            "venue": v,
+                            "asset": asset,
+                            "effective_date": eff,
+                            "first_known_ns": obs_ns,
+                            "source": src,
+                            "version": ver,
+                        }
+                    )
+            elif action in (
+                "halt",
+                "halted",
+                "suspended",
+                "missing_row",
+                "source_error",
+                "temporary_gap",
+            ):
+                kind = "halt" if action in ("halt", "halted", "suspended") else action
+                if (sym, kind) not in emitted_anomaly:
+                    emitted_anomaly.add((sym, kind))
+                    observations.append(
+                        {
+                            "event": kind,
+                            "symbol": sym,
+                            "venue": venue or "XNYS",
+                            "observed_ns": obs_ns,
+                            "source": src,
+                            "detail": str(ev.get("detail") or ev.get("reason") or ""),
+                        }
+                    )
+            elif action in ("delist", "delisted", "confirmed_delisting"):
+                delist_date = str(ev.get("delist_date") or ev.get("until") or "").strip()
+                confirmed_by = str(
+                    ev.get("confirmed_by") or ev.get("authority") or ev.get("notice_id") or ""
+                ).strip()
+                if not delist_date or not confirmed_by:
+                    if (sym, "temporary_gap") not in emitted_anomaly:
+                        emitted_anomaly.add((sym, "temporary_gap"))
+                        observations.append(
+                            {
+                                "event": "temporary_gap",
+                                "symbol": sym,
+                                "venue": venue or "XNYS",
+                                "observed_ns": obs_ns,
+                                "source": src,
+                                "detail": "unconfirmed_delisting_notice",
+                            }
+                        )
+                    continue
+                try:
+                    _valid_day(delist_date)
+                except Refused:
+                    continue
+                target_row = active_by_sym_venue.get((sym, venue)) if venue else None
+                if target_row is None and not venue:
+                    candidates = active_by_sym.get(sym, [])
+                    if len(candidates) == 1:
+                        target_row = candidates[0]
+                if (
+                    target_row is not None
+                    and delist_date >= target_row["effective_date"]
+                    and (sym, target_row["venue"]) not in emitted_delist
+                ):
+                    emitted_delist.add((sym, target_row["venue"]))
+                    observations.append(
+                        {
+                            "event": "confirmed_delisting",
+                            "symbol": sym,
+                            "venue": target_row["venue"],
+                            "delist_date": delist_date,
+                            "confirmed_by": confirmed_by,
+                            "observed_ns": obs_ns,
+                            "security_id": target_row["security_id"],
+                        }
+                    )
+
+    candidate_files: list[Path] = []
+    if upstream_sources is not None:
+        for p in upstream_sources:
+            if p.is_dir():
+                candidate_files.extend(sorted(c for c in p.iterdir() if c.is_file()))
+            elif p.is_file():
+                candidate_files.append(p)
+    else:
+        universe_dir = root / "data/universe"
+        head_path = universe_dir / "head.json"
+        if head_path.is_file():
+            try:
+                head = decode(read(head_path, 1024 * 1024))
+                gen = str(head.get("generation") or "")
+                if DIGEST_RE.fullmatch(gen):
+                    gen_defs = universe_dir / "listings" / gen / "definitions.csv"
+                    if gen_defs.is_file():
+                        candidate_files.append(gen_defs)
+            except (OSError, ValueError, Refused):
+                pass
+        direct_defs = universe_dir / "definitions.csv"
+        if direct_defs.is_file():
+            candidate_files.append(direct_defs)
+        ref_dir = universe_dir / "reference_listings"
+        if ref_dir.is_dir():
+            candidate_files.extend(sorted(c for c in ref_dir.iterdir() if c.is_file()))
+        for secret_feed in (
+            root / "secrets/universe-definitions.json",
+            root / "secrets/universe-notices.json",
+        ):
+            if secret_feed.is_file():
+                candidate_files.append(secret_feed)
+
+    seen_paths: set[Path] = set()
+    directory_present_symbols: set[tuple[str, str]] = set()
+    saw_full_directory = False
+    for path in candidate_files:
+        resolved = path.resolve()
+        if resolved in seen_paths or not path.is_file():
+            continue
+        seen_paths.add(resolved)
+        name_lower = path.name.lower()
+        try:
+            if path.is_symlink():
+                continue
+            st = path.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 64 * 1024 * 1024:
+                continue
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        if name_lower.endswith(".csv"):
+            discovered_sources.append(f"csv:{path.name}")
+            for row in _parse_definitions_csv_rows(
+                raw.decode("utf-8", errors="replace"), path.stem
+            ):
+                _emit_def_row(row)
+        elif name_lower in ("nasdaqlisted.txt", "otherlisted.txt"):
+            is_nasdaq = name_lower == "nasdaqlisted.txt"
+            discovered_sources.append(f"nasdaq_trader:{path.name}")
+            saw_full_directory = True
+            nt_rows = _parse_nasdaq_trader_directory(
+                raw.decode("utf-8", errors="replace"), is_nasdaq=is_nasdaq, observed_ns=now_ns
+            )
+            for row in nt_rows:
+                directory_present_symbols.add((row["symbol"], row["venue"]))
+                _emit_def_row(row)
+        elif name_lower.endswith(".json"):
+            try:
+                doc = decode(raw)
+            except (ValueError, Refused):
+                continue
+            discovered_sources.append(f"json:{path.name}")
+            _consume_json_notice_doc(doc, path.stem)
+
+    # Active symbols absent from a full directory snapshot without explicit delisting ->
+    # record missing_row anomaly ONLY, NEVER auto-delist!
+    if saw_full_directory and directory_present_symbols:
+        covered_venues = {v for _, v in directory_present_symbols}
+        for sym, venue in sorted(active_by_sym_venue):
+            if (
+                venue in covered_venues
+                and (sym, venue) not in directory_present_symbols
+                and (sym, venue) not in emitted_delist
+                and (sym, "missing_row") not in emitted_anomaly
+            ):
+                emitted_anomaly.add((sym, "missing_row"))
+                observations.append(
+                    {
+                        "event": "missing_row",
+                        "symbol": sym,
+                        "venue": venue,
+                        "observed_ns": now_ns,
+                        "source": "nasdaq_trader_diff",
+                        "detail": "absent_from_directory_snapshot_not_delisted",
+                    }
+                )
+
+    # Also inspect Databento SQLite definitions ledger if present on host.
+    if upstream_sources is None:
+        db_path = root / "data/market-radar/databento-v1.sqlite"
+        if db_path.is_file():
+            try:
+                with closing(
+                    sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=1)
+                ) as db:
+                    has_defs = db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='definitions'"
+                    ).fetchone()
+                    if has_defs:
+                        discovered_sources.append("sqlite:databento-v1.sqlite")
+                        for sym, venue, asset, since, until_day, avail, version in db.execute(
+                            "SELECT symbol,venue,asset,since,until_day,available,version FROM definitions"
+                        ):
+                            until_clean = (
+                                ""
+                                if not until_day or str(until_day) == "9999-12-31"
+                                else str(until_day)
+                            )
+                            _emit_def_row(
+                                {
+                                    "symbol": str(sym).upper(),
+                                    "venue": str(venue).upper(),
+                                    "asset": str(asset).lower(),
+                                    "effective_date": str(since),
+                                    "delist_date": until_clean,
+                                    "available_ns": int(avail),
+                                    "version": str(version),
+                                    "source": "databento_definitions",
+                                }
+                            )
+            except (OSError, sqlite3.Error, ValueError):
+                pass
+
+    return observations, discovered_sources
+
+
 class PlaintextHistoryMigrator:
     """Partition-by-partition verified migration from v1.1.1 rclone crypt vault to plaintext Drive."""
 
@@ -1194,10 +1671,17 @@ class PlaintextHistoryMigrator:
                 "schema": "plaintext-migration.v1",
                 "state": "idle",
                 "legacy_preserved": True,
+                "remote_uploaded": False,
+                "remote_readback_verified": False,
+                "target_primary": "",
                 "partitions": {},
                 "switched_at_ns": 0,
             }
-        return decode(read(self.journal_path, 4 * 1024 * 1024))
+        data = decode(read(self.journal_path, 4 * 1024 * 1024))
+        data.setdefault("remote_uploaded", False)
+        data.setdefault("remote_readback_verified", False)
+        data.setdefault("target_primary", "")
+        return data
 
     def _save_journal(self, journal: dict[str, Any]) -> None:
         write(self.journal_path, _encode(journal))
@@ -1210,13 +1694,16 @@ class PlaintextHistoryMigrator:
         write_staging: Any,
         read_staging: Any,
         limit: int | None = None,
+        target_primary: str = "",
     ) -> dict[str, Any]:
-        """Decrypt on host -> write isolated staging -> SHA-256 verify readback; resume safely."""
+        """Decrypt on host -> upload to isolated target -> SHA-256 verify remote readback; resume safely."""
         journal = self.load_journal()
         if journal["state"] == "switched":
             return {"status": "already_switched", "journal": journal}
         journal["state"] = "in_progress"
         journal["legacy_preserved"] = True
+        if target_primary:
+            journal["target_primary"] = target_primary
         for pid in partitions:
             journal["partitions"].setdefault(
                 pid, {"status": "pending", "sha256": "", "size": 0, "error": ""}
@@ -1227,7 +1714,18 @@ class PlaintextHistoryMigrator:
         for pid in partitions:
             entry = journal["partitions"][pid]
             if entry["status"] == "staged_verified":
-                continue
+                try:
+                    existing_remote = read_staging(pid)
+                    if (
+                        isinstance(existing_remote, (bytes, bytearray))
+                        and len(existing_remote) == int(entry.get("size", -1))
+                        and sha256(existing_remote).hexdigest() == entry.get("sha256")
+                    ):
+                        continue
+                except Exception:
+                    pass
+                entry["status"] = "pending"
+                entry["error"] = ""
             if limit is not None and processed >= limit:
                 break
             try:
@@ -1238,6 +1736,7 @@ class PlaintextHistoryMigrator:
                 readback = read_staging(pid)
                 check(
                     isinstance(readback, (bytes, bytearray))
+                    and len(readback) == len(plaintext)
                     and sha256(readback).hexdigest() == expected_sha,
                     "migration_verify",
                 )
@@ -1253,11 +1752,15 @@ class PlaintextHistoryMigrator:
                 entry["status"] = "failed"
                 entry["error"] = str(exc) or type(exc).__name__
                 journal["state"] = "failed_rollback_ready"
+                journal["remote_uploaded"] = False
+                journal["remote_readback_verified"] = False
                 self._save_journal(journal)
                 return {
                     "status": "failed",
                     "failed_partition": pid,
                     "ciphertext_preserved": True,
+                    "remote_uploaded": False,
+                    "remote_readback_verified": False,
                     "journal": journal,
                 }
 
@@ -1266,6 +1769,7 @@ class PlaintextHistoryMigrator:
             for pid in partitions
         )
         journal["state"] = "ready_to_switch" if all_verified else "in_progress"
+        journal["remote_uploaded"] = all_verified
         self._save_journal(journal)
         return {
             "status": journal["state"],
@@ -1275,6 +1779,8 @@ class PlaintextHistoryMigrator:
             ),
             "total": len(partitions),
             "ciphertext_preserved": True,
+            "remote_uploaded": all_verified,
+            "remote_readback_verified": False,
             "journal": journal,
         }
 
@@ -1285,45 +1791,84 @@ class PlaintextHistoryMigrator:
         switch_target: Any,
         verify_finance_reader: Any = None,
         verify_research_reader: Any = None,
+        verify_remote_manifest: Any = None,
+        target_primary: str = "",
     ) -> dict[str, Any]:
-        """Re-verify every staged partition (including Finance & keyless research readers) before switching."""
+        """Re-verify every target partition & manifest (Finance + keyless research readers) before switching."""
         journal = self.load_journal()
         parts = journal["partitions"]
         if not parts or any(p["status"] != "staged_verified" for p in parts.values()):
             raise Refused("migration_incomplete")
         manifest_partitions: dict[str, dict[str, Any]] = {}
         for pid, entry in sorted(parts.items()):
-            data = read_staging(pid)
-            if (
-                not isinstance(data, (bytes, bytearray))
-                or sha256(data).hexdigest() != entry["sha256"]
-            ):
-                entry["status"] = "failed"
-                entry["error"] = "pre_switch_verify_failed"
-                journal["state"] = "failed_rollback_ready"
-                self._save_journal(journal)
-                raise Refused("migration_verify")
-            if verify_finance_reader is not None and not verify_finance_reader(pid, bytes(data)):
-                entry["status"] = "failed"
-                entry["error"] = "finance_reader_verify_failed"
-                journal["state"] = "failed_rollback_ready"
-                self._save_journal(journal)
-                raise Refused("migration_verify")
-            if verify_research_reader is not None and not verify_research_reader(pid, bytes(data)):
-                entry["status"] = "failed"
-                entry["error"] = "research_reader_verify_failed"
-                journal["state"] = "failed_rollback_ready"
-                self._save_journal(journal)
-                raise Refused("migration_verify")
             manifest_partitions[pid] = {
                 "sha256": entry["sha256"],
                 "size": entry["size"],
                 "state": "verified",
             }
+        if verify_remote_manifest is not None:
+            try:
+                manifest_ok = bool(verify_remote_manifest(manifest_partitions))
+            except Exception:
+                manifest_ok = False
+            if not manifest_ok:
+                for entry in parts.values():
+                    entry["status"] = "pending"
+                    entry["error"] = "remote_manifest_verify_failed"
+                journal["state"] = "failed_rollback_ready"
+                journal["remote_uploaded"] = False
+                journal["remote_readback_verified"] = False
+                self._save_journal(journal)
+                raise Refused("migration_verify")
+
+        for pid, entry in sorted(parts.items()):
+            try:
+                data = read_staging(pid)
+            except Exception:
+                data = None
+            if (
+                not isinstance(data, (bytes, bytearray))
+                or len(data) != int(entry["size"])
+                or sha256(data).hexdigest() != entry["sha256"]
+            ):
+                entry["status"] = "failed"
+                entry["error"] = "pre_switch_verify_failed"
+                journal["state"] = "failed_rollback_ready"
+                journal["remote_readback_verified"] = False
+                self._save_journal(journal)
+                raise Refused("migration_verify")
+            if verify_finance_reader is not None:
+                try:
+                    fin_ok = bool(verify_finance_reader(pid, bytes(data)))
+                except Exception:
+                    fin_ok = False
+                if not fin_ok:
+                    entry["status"] = "failed"
+                    entry["error"] = "finance_reader_verify_failed"
+                    journal["state"] = "failed_rollback_ready"
+                    journal["remote_readback_verified"] = False
+                    self._save_journal(journal)
+                    raise Refused("migration_verify")
+            if verify_research_reader is not None:
+                try:
+                    res_ok = bool(verify_research_reader(pid, bytes(data)))
+                except Exception:
+                    res_ok = False
+                if not res_ok:
+                    entry["status"] = "failed"
+                    entry["error"] = "research_reader_verify_failed"
+                    journal["state"] = "failed_rollback_ready"
+                    journal["remote_readback_verified"] = False
+                    self._save_journal(journal)
+                    raise Refused("migration_verify")
         switch_target(manifest_partitions)
         journal["state"] = "switched"
         journal["switched_at_ns"] = time.time_ns()
         journal["legacy_preserved"] = True
+        journal["remote_uploaded"] = True
+        journal["remote_readback_verified"] = True
+        if target_primary:
+            journal["target_primary"] = target_primary
         journal["finance_reader_verified"] = verify_finance_reader is not None
         journal["research_reader_verified"] = verify_research_reader is not None
         self._save_journal(journal)
@@ -1331,6 +1876,9 @@ class PlaintextHistoryMigrator:
             "status": "switched",
             "partitions": len(manifest_partitions),
             "ciphertext_preserved": True,
+            "remote_uploaded": True,
+            "remote_readback_verified": True,
+            "target_primary": journal.get("target_primary", ""),
             "finance_reader_verified": journal["finance_reader_verified"],
             "research_reader_verified": journal["research_reader_verified"],
         }
@@ -1369,13 +1917,16 @@ def verify_plaintext_history_store(store_dir: Path) -> dict[str, Any]:
         if not target.is_relative_to(store_dir.resolve()) or not target.is_file():
             missing.append(rel_path)
             continue
-        actual_sha = sha256(target.read_bytes()).hexdigest()
-        if actual_sha != expected.get("sha256"):
+        raw = target.read_bytes()
+        actual_sha = sha256(raw).hexdigest()
+        expected_size = expected.get("size")
+        size_bad = expected_size is not None and len(raw) != int(expected_size)
+        if actual_sha != expected.get("sha256") or size_bad:
             tampered.append(rel_path)
         else:
             verified_parts[rel_path] = {
                 "sha256": actual_sha,
-                "size": target.stat().st_size,
+                "size": len(raw),
                 "state": "recoverable",
             }
     return {
@@ -1436,6 +1987,8 @@ def resolve_strategy_trade_targets(
     bindings: list[dict[str, Any]],
     strategy_specs: dict[str, dict[str, Any]],
     contract_resolver: dict[str, list[int]] | Any | None = None,
+    *,
+    canonical_symbols: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Derive tradable targets vs reference-only inputs strictly from bound strategy versions.
 
@@ -1483,7 +2036,7 @@ def resolve_strategy_trade_targets(
         tt_val = instruments.get("trade_targets")
         if isinstance(tt_val, list):
             raw_targets.extend(str(s).strip().upper() for s in tt_val if s)
-        target_val = instruments.get("target")
+        target_val = instruments.get("target") or instruments.get("instrument_id")
         if isinstance(target_val, str) and target_val.strip():
             raw_targets.append(target_val.strip().upper())
         raw_refs: list[str] = []
@@ -1527,9 +2080,11 @@ def resolve_strategy_trade_targets(
     for sym in sorted(trade_map):
         item = trade_map[sym]
         matches = sorted(set(lookup_contracts(sym)))
+        route_sym = canonical_symbols.get(sym, sym) if isinstance(canonical_symbols, dict) else sym
         if len(matches) == 1:
             resolved = {
                 **item,
+                "route_symbol": route_sym,
                 "con_id": matches[0],
                 "status": "resolved",
                 "order_allowed": True,
@@ -1538,6 +2093,7 @@ def resolve_strategy_trade_targets(
         elif len(matches) == 0:
             resolved = {
                 **item,
+                "route_symbol": route_sym,
                 "con_id": None,
                 "status": "unresolved",
                 "order_allowed": False,
@@ -1547,6 +2103,7 @@ def resolve_strategy_trade_targets(
         else:
             resolved = {
                 **item,
+                "route_symbol": route_sym,
                 "con_id": None,
                 "candidate_con_ids": matches,
                 "status": "ambiguous",

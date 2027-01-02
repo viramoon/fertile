@@ -253,19 +253,20 @@
 </div>
 <label id="eqDailyEndRow" hidden>SUMMARY 历史截止日（含当天）<input type="date" name="eq_daily_end" min="2018-01-01"></label>
 </fieldset>
-<fieldset class="subPanel"><legend>Tick 选项（Trades 与 MBP-1 严格分离，互不替代）</legend>
-<label>逐笔成交（Trades）<select name="eq_tick_trades_mode" id="eqTickTradesMode">
+<fieldset class="subPanel"><legend>Tick 选项（Trades 与 MBP-1 严格分离，互不替代；实时可用，历史暂不支持）</legend>
+<label>逐笔成交（Trades，实时可用）<select name="eq_tick_trades_mode" id="eqTickTradesMode">
 <option value="off">关闭</option>
-<option value="live">仅实时 Trades</option>
-<option value="history">仅历史 Trades</option>
-<option value="live_and_history">实时及历史 Trades</option>
+<option value="live">仅实时 Trades（可用）</option>
+<option value="history" disabled>仅历史 Trades（当前适配器暂不支持历史逐笔/盘口回补）</option>
+<option value="live_and_history" disabled>实时及历史 Trades（当前适配器暂不支持历史逐笔/盘口回补）</option>
 </select></label>
-<label>事件级一档盘口（MBP-1，实时依赖 MINI 实时流）<select name="eq_tick_mbp1_mode" id="eqTickMbp1Mode">
+<label>事件级一档盘口（MBP-1，实时可用，依赖 MINI 实时流）<select name="eq_tick_mbp1_mode" id="eqTickMbp1Mode">
 <option value="off">关闭</option>
-<option value="live">仅实时 MBP-1</option>
-<option value="history">仅历史 MBP-1</option>
-<option value="live_and_history">实时及历史 MBP-1</option>
+<option value="live">仅实时 MBP-1（可用）</option>
+<option value="history" disabled>仅历史 MBP-1（当前适配器暂不支持历史逐笔/盘口回补）</option>
+<option value="live_and_history" disabled>实时及历史 MBP-1（当前适配器暂不支持历史逐笔/盘口回补）</option>
 </select></label>
+<small>当前适配器支持实时 Trades 与实时 MBP-1；暂不支持历史逐笔/盘口回补（历史计划仅回补 OHLCV）。</small>
 </fieldset>
 <div class="planPreview" id="equityPlanPreview" aria-live="polite"></div>
 </div>

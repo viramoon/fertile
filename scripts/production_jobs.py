@@ -1543,10 +1543,14 @@ def catalog_patrol(
     *,
     drive: object | None = None,
     observations: list[dict] | None = None,
+    upstream_sources: list[Path] | None = None,
 ) -> dict:
-    """Collector patrol: apply verified listing/delisting observations, retry Drive sync, refresh equities.json."""
+    """Collector patrol: auto-discover upstream listing/delisting events, retry Drive sync, refresh equities.json."""
     from host_drive import Drive
-    from production_catalog import UnifiedEquityCatalog
+    from production_catalog import (
+        UnifiedEquityCatalog,
+        collect_upstream_listing_observations,
+    )
     import production_market as market
     from production_policy import save
 
@@ -1554,23 +1558,33 @@ def catalog_patrol(
     cat = UnifiedEquityCatalog(root)
     obs_path = root / "data/universe/patrol-observations.json"
     pending_obs: list[dict] = []
+    discovered_sources: list[str] = []
+    discovered_count = 0
     consumed_file = False
     if observations is not None:
         pending_obs = list(observations)
-    elif obs_path.is_file():
-        loaded = decode(read(obs_path, 4 * 1024 * 1024))
-        if isinstance(loaded, list):
-            pending_obs = loaded
-            consumed_file = True
-        elif isinstance(loaded, dict) and isinstance(loaded.get("observations"), list):
-            pending_obs = loaded["observations"]
-            consumed_file = True
+    else:
+        discovered_obs, discovered_sources = collect_upstream_listing_observations(
+            root, cat, upstream_sources=upstream_sources
+        )
+        discovered_count = len(discovered_obs)
+        pending_obs.extend(discovered_obs)
+        if obs_path.is_file():
+            loaded = decode(read(obs_path, 4 * 1024 * 1024))
+            if isinstance(loaded, list):
+                pending_obs.extend(loaded)
+                consumed_file = True
+            elif isinstance(loaded, dict) and isinstance(loaded.get("observations"), list):
+                pending_obs.extend(loaded["observations"])
+                consumed_file = True
 
     drive_client = drive
     if drive_client is None and (config.directory / "setup-rclone.conf").exists():
         drive_client = Drive(config)
 
     report = cat.apply_listing_observations(pending_obs, drive=drive_client)
+    report["discovered_sources"] = discovered_sources
+    report["discovered_count"] = discovered_count
     if consumed_file:
         obs_path.unlink(missing_ok=True)
 
@@ -1579,6 +1593,8 @@ def catalog_patrol(
         cfg = current(config)
         if cfg.get("databento") and (
             report["active_symbols_changed"]
+            or report["new_listings"]
+            or report["delistings"]
             or not (config.directory / "production/equities.json").exists()
         ):
             private = private_dir(config.directory / "production")

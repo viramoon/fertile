@@ -8,6 +8,7 @@ from hashlib import md5, sha256
 from io import StringIO
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1038,11 +1039,46 @@ class UnifiedCatalogAndSourcesTests(unittest.TestCase):
         self.assertTrue(st_before["storage_status"]["migration_required"])
 
         # 3. Real production migration path: fail Finance reader check -> keeps legacy crypt intact!
+        def _valid_parquet(body: bytes) -> bytes:
+            footer = b"footer-" + body
+            return b"PAR1" + body + footer + len(footer).to_bytes(4, "little") + b"PAR1"
+
         partitions_map = {
-            "ibkr/2024-01-02/SPX.parquet": b"PAR1synthetic-spx-bar-payloadPAR1",
-            "databento/2024-01-02/AAPL.parquet": b"PAR1synthetic-aapl-bar-payloadPAR1",
+            "ibkr/2024-01-02/SPX.parquet": _valid_parquet(b"synthetic-spx-bar-payload"),
+            "databento/2024-01-02/AAPL.parquet": _valid_parquet(
+                b"synthetic-aapl-bar-payload"
+            ),
         }
-        with self.assertRaisesRegex(Refused, "migration_verify"):
+        remote_target_store: dict[str, bytes] = {}
+        rclone_ops: list[tuple[str, str]] = []
+
+        def _fake_rclone(cmd, **_kw):
+            conf_path = Path(cmd[cmd.index("--config") + 1])
+            conf_text = conf_path.read_text(encoding="utf-8")
+            is_crypt = "type = crypt" in conf_text
+            op = cmd[cmd.index("--drive-skip-shortcuts") + 1]
+            rclone_ops.append(("crypt" if is_crypt else "target", op))
+            if op == "copyto":
+                src = Path(cmd[cmd.index("copyto") + 1])
+                dst_remote = cmd[cmd.index("copyto") + 2].removeprefix("history:")
+                remote_target_store[dst_remote] = src.read_bytes()
+                return Mock(stdout=b"", returncode=0)
+            if op == "lsf":
+                store = partitions_map if is_crypt else remote_target_store
+                listing = "\n".join(sorted(store)) + ("\n" if store else "")
+                return Mock(stdout=listing.encode("utf-8"), returncode=0)
+            if op == "cat":
+                rel = cmd[cmd.index("cat") + 1].removeprefix("history:")
+                store = partitions_map if is_crypt else remote_target_store
+                if rel not in store:
+                    raise subprocess.CalledProcessError(3, cmd)
+                return Mock(stdout=store[rel], returncode=0)
+            raise AssertionError(f"unexpected rclone cmd: {cmd}")
+
+        with (
+            patch("production_service.subprocess.run", side_effect=_fake_rclone),
+            self.assertRaisesRegex(Refused, "migration_verify"),
+        ):
             prod.migrate_legacy_history(
                 partitions=list(partitions_map),
                 read_legacy_plaintext=lambda pid: partitions_map[pid],
@@ -1061,24 +1097,37 @@ class UnifiedCatalogAndSourcesTests(unittest.TestCase):
         # 4. Run real migration with both Finance reader & keyless research reader passing
         finance_seen: list[str] = []
         research_seen: list[str] = []
-        mig_result = prod.migrate_legacy_history(
-            partitions=list(partitions_map),
-            read_legacy_plaintext=lambda pid: partitions_map[pid],
-            verify_finance_reader=lambda rel, data: (
-                finance_seen.append(rel)
-                or (data.startswith(b"PAR1") and data.endswith(b"PAR1"))
-            ),
-            verify_research_reader=lambda rel, data: (
-                research_seen.append(rel) or (b"synthetic-" in data)
-            ),
-        )
+        with patch("production_service.subprocess.run", side_effect=_fake_rclone):
+            mig_result = prod.migrate_legacy_history(
+                partitions=list(partitions_map),
+                read_legacy_plaintext=lambda pid: partitions_map[pid],
+                verify_finance_reader=lambda rel, data: (
+                    finance_seen.append(rel)
+                    or (data.startswith(b"PAR1") and data.endswith(b"PAR1"))
+                ),
+                verify_research_reader=lambda rel, data: (
+                    research_seen.append(rel) or (b"synthetic-" in data)
+                ),
+            )
         self.assertEqual(mig_result["status"], "switched")
         self.assertEqual(mig_result["partitions"], 2)
         self.assertTrue(mig_result["switched"])
+        self.assertTrue(mig_result["remote_uploaded"])
+        self.assertTrue(mig_result["remote_readback_verified"])
         self.assertTrue(mig_result["finance_reader_verified"])
         self.assertTrue(mig_result["research_reader_verified"])
         self.assertEqual(len(finance_seen), 2)
         self.assertEqual(len(research_seen), 2)
+        self.assertIn("manifest.v1.json", remote_target_store)
+        self.assertTrue(
+            any(side == "target" and op == "copyto" for side, op in rclone_ops)
+        )
+        self.assertTrue(
+            any(side == "target" and op == "lsf" for side, op in rclone_ops)
+        )
+        self.assertTrue(
+            any(side == "target" and op == "cat" for side, op in rclone_ops)
+        )
         # Legacy crypt backup is preserved for rollback
         self.assertTrue(
             (self.cfg.directory / "production/history.legacy-crypt.conf").is_file()
@@ -1236,10 +1285,14 @@ class UnifiedCatalogAndSourcesTests(unittest.TestCase):
             }
         ]
         # Mode A: Index = live_only, Futures = history_only
+        # When Finance submodule is mounted, dynamic Drive intent mode properly forbids
+        # static ib_futures via the console form (ib_contract); verify that guard too.
+        if self.owner.intent is not None:
+            with self.assertRaisesRegex(Refused, "ib_contract"):
+                self.update(ib=True, indexes=["SPX"], ib_futures=["ES-20270319"])
         self.update(
             ib=True,
             indexes=["SPX"],
-            ib_futures=["ES-20270319"],
             ib_indi_enabled=True,
             ib_indi_live=True,
             ib_indi_history=False,
@@ -1252,7 +1305,9 @@ class UnifiedCatalogAndSourcesTests(unittest.TestCase):
             ib_futures_history_end="2024-12-31",
         )
         cfg_a = policy.current(self.cfg)
-        core_a, refs_a = references.plan(cfg_a, contracts_fixture)
+        core_a, refs_a = references.plan(
+            {**cfg_a, "ib_futures": ["ES-20270319"]}, contracts_fixture
+        )
         self.assertEqual(core_a, ["SPX"])
         self.assertEqual(refs_a, {"ES-20270319": "2024-02-01"})
 
@@ -1302,7 +1357,6 @@ class UnifiedCatalogAndSourcesTests(unittest.TestCase):
         self.update(
             ib=True,
             indexes=["SPX"],
-            ib_futures=["ES-20270319"],
             ib_indi_enabled=True,
             ib_indi_live=False,
             ib_indi_history=True,
@@ -1315,7 +1369,9 @@ class UnifiedCatalogAndSourcesTests(unittest.TestCase):
             ib_futures_history_end="",
         )
         cfg_b = policy.current(self.cfg)
-        core_b, refs_b = references.plan(cfg_b, contracts_fixture)
+        core_b, refs_b = references.plan(
+            {**cfg_b, "ib_futures": ["ES-20270319"]}, contracts_fixture
+        )
         self.assertEqual(core_b, ["ES-20270319"])
         self.assertEqual(refs_b, {"SPX": "2024-03-01"})
         owner_b = _StubOwner(self.root, self.app, self.cfg, effective_intent)
@@ -1829,6 +1885,755 @@ class UnifiedCatalogAndSourcesTests(unittest.TestCase):
         res4 = sup.sync_derived_routes("paper", "ent-paper")
         self.assertEqual(res4["status"], "cleared")
         self.assertFalse(route_file.exists())
+
+    def test_recheck_4_legacy_history_migration_remote_upload_uncached_readback_and_failure_rollback(
+        self,
+    ):
+        """Recheck #4 (P0): default migrate_legacy_history MUST upload to target remote, read back uncached via rclone, run Finance + keyless research checks, and abort cleanly on any failure."""
+        self._seed_drive_and_creds()
+        legacy_cfg = dict(policy.current(self.cfg))
+        legacy_cfg.pop("history_encryption", None)
+        legacy_cfg["primary"] = "folder-legacy-crypt-prim-4"
+        legacy_cfg["backup"] = "folder-legacy-crypt-bak-4"
+        legacy_cfg["password"] = "synthetic-v111-obfuscated-pass"
+        write(self.cfg.directory / "production.json", encode(legacy_cfg))
+        priv_legacy = policy.materialize(self.cfg, policy.current(self.cfg))
+        self.assertIn(
+            "type = crypt", read(priv_legacy / "history.conf").decode("utf-8")
+        )
+
+        def _valid_parquet(body: bytes) -> bytes:
+            footer = b"parquet-footer-" + body
+            return b"PAR1" + body + footer + len(footer).to_bytes(4, "little") + b"PAR1"
+
+        legacy_remote = {
+            "ibkr/2024-01-02/SPX.parquet": _valid_parquet(b"spx-bars-20240102"),
+            "databento/2024-01-02/AAPL.parquet": _valid_parquet(b"aapl-bars-20240102"),
+        }
+        target_folder_id = "folder-plaintext-target-new-004"
+        target_remote: dict[str, bytes] = {}
+        calls_log: list[tuple[str, str, str]] = []
+        fault_mode: dict[str, str] = {"mode": "none"}
+
+        def _rclone_transport(cmd, **_kw):
+            conf_path = Path(cmd[cmd.index("--config") + 1])
+            conf_text = conf_path.read_text(encoding="utf-8")
+            is_crypt = "type = crypt" in conf_text
+            if not is_crypt:
+                self.assertIn(f"root_folder_id = {target_folder_id}", conf_text)
+                self.assertNotIn("password", conf_text)
+            side = "legacy" if is_crypt else "target"
+            op = cmd[cmd.index("--drive-skip-shortcuts") + 1]
+            arg = cmd[cmd.index(op) + 1] if cmd.index(op) + 1 < len(cmd) else ""
+            calls_log.append((side, op, arg))
+
+            if op == "copyto":
+                self.assertEqual(side, "target")
+                src = Path(cmd[cmd.index("copyto") + 1])
+                dst = cmd[cmd.index("copyto") + 2].removeprefix("history:")
+                if fault_mode["mode"] == "upload_abort" and dst.endswith(
+                    "AAPL.parquet"
+                ):
+                    raise subprocess.CalledProcessError(1, cmd)
+                target_remote[dst] = src.read_bytes()
+                return Mock(stdout=b"", returncode=0)
+
+            if op == "lsf":
+                store = legacy_remote if is_crypt else target_remote
+                keys = sorted(store)
+                if side == "target" and fault_mode["mode"] == "missing_remote_file":
+                    keys = [k for k in keys if not k.endswith("AAPL.parquet")]
+                return Mock(
+                    stdout=("\n".join(keys) + ("\n" if keys else "")).encode(),
+                    returncode=0,
+                )
+
+            if op == "cat":
+                rel = cmd[cmd.index("cat") + 1].removeprefix("history:")
+                store = legacy_remote if is_crypt else target_remote
+                if rel not in store:
+                    raise subprocess.CalledProcessError(3, cmd)
+                payload = store[rel]
+                if (
+                    side == "target"
+                    and fault_mode["mode"] == "corrupt_readback"
+                    and rel.endswith("SPX.parquet")
+                ):
+                    payload = payload[:-8] + b"CORR" + payload[-4:]
+                return Mock(stdout=payload, returncode=0)
+
+            raise AssertionError(f"unexpected rclone command: {cmd}")
+
+        prod = self.owner
+
+        # Failure 1: upload interrupted -> switched=False & legacy crypt untouched
+        fault_mode["mode"] = "upload_abort"
+        with patch("production_service.subprocess.run", side_effect=_rclone_transport):
+            res_abort = prod.migrate_legacy_history(target_primary=target_folder_id)
+        self.assertEqual(res_abort["status"], "failed")
+        self.assertFalse(res_abort["switched"])
+        self.assertTrue(res_abort["legacy_encrypted"])
+        self.assertEqual(
+            policy.effective_history_encryption(self.cfg, policy.current(self.cfg)),
+            "legacy_crypt",
+        )
+        self.assertIn(
+            "type = crypt", read(priv_legacy / "history.conf").decode("utf-8")
+        )
+
+        # Failure 2: target remote missing file on lsf -> Refused(migration_verify) & legacy intact
+        target_remote.clear()
+        fault_mode["mode"] = "missing_remote_file"
+        with (
+            patch("production_service.subprocess.run", side_effect=_rclone_transport),
+            self.assertRaisesRegex(Refused, "migration_verify"),
+        ):
+            prod.migrate_legacy_history(target_primary=target_folder_id)
+        self.assertEqual(
+            policy.effective_history_encryption(self.cfg, policy.current(self.cfg)),
+            "legacy_crypt",
+        )
+        self.assertIn(
+            "type = crypt", read(priv_legacy / "history.conf").decode("utf-8")
+        )
+
+        # Failure 3: target remote returns corrupted bytes even though local staging is intact
+        target_remote.clear()
+        fault_mode["mode"] = "corrupt_readback"
+        with patch("production_service.subprocess.run", side_effect=_rclone_transport):
+            res_corrupt = prod.migrate_legacy_history(target_primary=target_folder_id)
+        self.assertEqual(res_corrupt["status"], "failed")
+        self.assertFalse(res_corrupt["switched"])
+        self.assertEqual(
+            policy.effective_history_encryption(self.cfg, policy.current(self.cfg)),
+            "legacy_crypt",
+        )
+
+        # Success: full default path (NO callback overrides!) uploads partitions + manifest,
+        # verifies uncached remote readback even if local staging is wiped mid-flight, and switches.
+        target_remote.clear()
+        calls_log.clear()
+        fault_mode["mode"] = "none"
+        stage_dir = self.root / "data/history-plaintext-staging"
+
+        def _rclone_wipe_local_after_manifest(cmd, **kw):
+            out = _rclone_transport(cmd, **kw)
+            op = cmd[cmd.index("--drive-skip-shortcuts") + 1]
+            if op == "copyto" and cmd[cmd.index("copyto") + 2].endswith(
+                "manifest.v1.json"
+            ):
+                # Wipe local staging files BEFORE Finance & Research readers verify!
+                # Proves BOTH readers pull fresh bytes from target remote, never local cache.
+                for p in stage_dir.rglob("*.parquet"):
+                    p.unlink()
+            return out
+
+        hs_mod = REPO / "finance/python/fertile_finance/data_layer/history_storage.py"
+        finance_supports_plaintext = (
+            not hs_mod.is_file()
+            or "plaintext Drive" in hs_mod.read_text(encoding="utf-8")
+        )
+        if not finance_supports_plaintext:
+            # Mounted locked Finance (pre-#461) cannot open plaintext Drive history.conf yet:
+            # formal Finance reader verification MUST fail closed and keep legacy crypt intact!
+            with (
+                patch(
+                    "production_service.subprocess.run",
+                    side_effect=_rclone_wipe_local_after_manifest,
+                ),
+                self.assertRaisesRegex(Refused, "migration_verify"),
+            ):
+                prod.migrate_legacy_history(target_primary=target_folder_id)
+            self.assertEqual(
+                policy.effective_history_encryption(self.cfg, policy.current(self.cfg)),
+                "legacy_crypt",
+            )
+            self.assertIn(
+                "type = crypt", read(priv_legacy / "history.conf").decode("utf-8")
+            )
+            return
+
+        with patch(
+            "production_service.subprocess.run",
+            side_effect=_rclone_wipe_local_after_manifest,
+        ):
+            res_ok = prod.migrate_legacy_history(target_primary=target_folder_id)
+
+        self.assertEqual(res_ok["status"], "switched")
+        self.assertTrue(res_ok["switched"])
+        self.assertTrue(res_ok["remote_uploaded"])
+        self.assertTrue(res_ok["remote_readback_verified"])
+        self.assertTrue(res_ok["finance_reader_verified"])
+        self.assertTrue(res_ok["research_reader_verified"])
+        self.assertEqual(res_ok["target_primary"], target_folder_id)
+        self.assertEqual(
+            set(target_remote),
+            {
+                "manifest.v1.json",
+                "ibkr/2024-01-02/SPX.parquet",
+                "databento/2024-01-02/AAPL.parquet",
+            },
+        )
+        # Verify target remote actually received copyto, lsf, and multiple uncached cat calls
+        target_ops = [op for side, op, _ in calls_log if side == "target"]
+        self.assertGreaterEqual(target_ops.count("copyto"), 3)
+        self.assertGreaterEqual(target_ops.count("lsf"), 1)
+        self.assertGreaterEqual(target_ops.count("cat"), 8)
+        # Verify active history.conf is pure plaintext pointing to target_folder_id
+        active_conf = read(self.cfg.directory / "production/history.conf").decode(
+            "utf-8"
+        )
+        self.assertIn(f"root_folder_id = {target_folder_id}", active_conf)
+        self.assertNotIn("type = crypt", active_conf)
+        self.assertNotIn("password", active_conf)
+        self.assertTrue(
+            (self.cfg.directory / "production/history.legacy-crypt.conf").is_file()
+        )
+        self.assertFalse(
+            (
+                self.cfg.directory / "production/history.plaintext-candidate.conf"
+            ).exists()
+        )
+
+    def test_recheck_7_tick_preview_capabilities_validation_and_legacy_downgrade(self):
+        """Recheck #7 (P1): live Trades & MBP-1 both reported available; historical Trades/MBP-1 rejected on save and safely downgraded with notice on legacy load."""
+        self._seed_drive_and_creds()
+        self.update(
+            databento=True,
+            eq_mini_mode="live_only",
+            eq_tick_trades_mode="live",
+            eq_tick_mbp1_mode="live",
+            eq_definitions="AAPL,XNAS,stock,2020-01-02,,1710000000000000000,d1",
+        )
+        cfg = policy.current(self.cfg)
+        plan = market.equity_collection_plan(cfg)
+        # Preview MUST report live Trades AND live MBP-1 as supported/available, matching equities.json!
+        self.assertEqual(plan["live_schemas"], ["ohlcv-1m", "mbp-1", "trades"])
+        self.assertEqual(plan["history_schemas"], [])
+        self.assertTrue(plan["ticks"]["trades"]["live_supported"])
+        self.assertFalse(plan["ticks"]["trades"]["history_supported"])
+        self.assertTrue(plan["ticks"]["trades"]["supported_by_adapter"])
+        self.assertEqual(plan["ticks"]["trades"]["status"], "live_available")
+        self.assertTrue(plan["ticks"]["mbp1"]["live_supported"])
+        self.assertFalse(plan["ticks"]["mbp1"]["history_supported"])
+        self.assertTrue(plan["ticks"]["mbp1"]["supported_by_adapter"])
+        self.assertEqual(plan["ticks"]["mbp1"]["status"], "live_available")
+
+        priv = policy.materialize(self.cfg, cfg)
+        eq_spec = json.loads(read(priv / "equities.json"))
+        self.assertEqual(eq_spec["live"]["schemas"], plan["live_schemas"])
+
+        # Saving historical Trades or historical MBP-1 MUST be refused by backend validation!
+        for field_name in ("eq_tick_trades_mode", "eq_tick_mbp1_mode"):
+            for bad_mode in ("history", "live_and_history"):
+                with self.subTest(field=field_name, mode=bad_mode):
+                    with self.assertRaisesRegex(Refused, "market_grant") as ctx:
+                        self.update(**{field_name: bad_mode})
+                    self.assertTrue(
+                        any(
+                            "暂不支持历史逐笔/盘口回补" in d.get("reason", "")
+                            for d in ctx.exception.details
+                        )
+                    )
+
+        # Legacy persisted config with historical tick modes -> safely downgraded with explicit notices (never silent!)
+        legacy_disk = dict(cfg)
+        legacy_disk["eq_tick_trades_mode"] = "live_and_history"
+        legacy_disk["eq_tick_mbp1_mode"] = "history"
+        write(self.cfg.directory / "production.json", encode(legacy_disk))
+        loaded = policy.current(self.cfg)
+        self.assertEqual(loaded["eq_tick_trades_mode"], "live")
+        self.assertEqual(loaded["eq_tick_mbp1_mode"], "off")
+        self.assertFalse(loaded["eq_l1"])
+        summ = policy.summary(self.cfg)
+        notices = summ["legacy_history_tick_notices"]
+        self.assertEqual(len(notices), 2)
+        self.assertEqual(
+            {n["field"] for n in notices}, {"eq_tick_trades_mode", "eq_tick_mbp1_mode"}
+        )
+        self.assertEqual(
+            summ["equity_plan"]["ticks"]["legacy_history_tick_notices"], notices
+        )
+
+    def test_recheck_8_upstream_auto_discovery_new_listing_offline_retry_delist_and_host_b_rebuild(
+        self,
+    ):
+        """Recheck #8 Part 1 (P1): upstream snapshots/notices auto-discover new listings & delistings WITHOUT manual patrol-observations.json, handle offline retry & halts, rematerialize equities.json, and rebuild on fresh Host B."""
+        import production_jobs
+
+        self._seed_drive_and_creds()
+        fake_drive = InMemoryDrive()
+        t0 = time.time_ns()
+
+        # Seed baseline AAPL in catalog and sync to Drive (Host A)
+        cat_a = UnifiedEquityCatalog(self.root)
+        cat_a.record_new_listing(
+            "AAPL", "XNAS", "stock", "2020-01-02", first_known_ns=t0, source="seed"
+        )
+        self.assertEqual(cat_a.sync_to_drive(fake_drive)["status"], "synced")
+
+        self.update(
+            databento=True,
+            eq_mini_mode="live_and_history",
+            eq_mini_start="2024-01-01",
+            eq_tick_trades_mode="live",
+        )
+        # Ensure NO manual patrol-observations.json exists anywhere!
+        obs_file = self.root / "data/universe/patrol-observations.json"
+        self.assertFalse(obs_file.exists())
+
+        # 1. Upstream Nasdaq Trader directory snapshot arrives with new listing NEWIPO (no manual patrol file!)
+        ref_dir = self.root / "data/universe/reference_listings"
+        ref_dir.mkdir(parents=True, exist_ok=True)
+        (ref_dir / "nasdaqlisted.txt").write_text(
+            "Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares\n"
+            "AAPL|Apple Inc|Q|N|N|100|N|N\n"
+            "NEWIPO|New IPO Corp|Q|N|N|100|N|N\n"
+            "ZVZZT|Test Security|Q|Y|N|100|N|N\n"
+            "File Creation Time: 0102202708:00|||||||\n",
+            encoding="utf-8",
+        )
+        p1 = production_jobs.catalog_patrol(self.root, drive=fake_drive)
+        self.assertEqual(p1["new_listings"], ["NEWIPO"])
+        self.assertNotIn("ZVZZT", p1["active_symbols"])
+        self.assertEqual(p1["sync_result"]["status"], "synced")
+        self.assertTrue(p1["equities_rematerialized"])
+        self.assertIn("nasdaq_trader:nasdaqlisted.txt", p1["discovered_sources"])
+        eq1 = json.loads(read(self.cfg.directory / "production/equities.json"))
+        self.assertEqual(sorted(eq1["live"]["symbols"]), ["AAPL", "NEWIPO"])
+
+        # 2. Network outage while second upstream IPO (IPO2) arrives -> pending_sync locally,
+        #    then recovers after restart without losing discovery!
+        fake_drive.offline = True
+        (ref_dir / "nasdaqlisted.txt").write_text(
+            "Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares\n"
+            "AAPL|Apple Inc|Q|N|N|100|N|N\n"
+            "NEWIPO|New IPO Corp|Q|N|N|100|N|N\n"
+            "IPO2|Second IPO|Q|N|N|100|N|N\n",
+            encoding="utf-8",
+        )
+        p2 = production_jobs.catalog_patrol(self.root, drive=fake_drive)
+        self.assertEqual(p2["new_listings"], ["IPO2"])
+        self.assertEqual(p2["sync_result"]["status"], "retry_pending")
+        self.assertGreater(p2["pending_sync_count"], 0)
+
+        # Recover Drive -> next patrol automatically retries & syncs IPO2 to Drive
+        fake_drive.offline = False
+        p2_retry = production_jobs.catalog_patrol(self.root, drive=fake_drive)
+        self.assertEqual(p2_retry["sync_result"]["status"], "synced")
+        self.assertEqual(p2_retry["pending_sync_count"], 0)
+
+        # 3. Single missing row (AAPL omitted from snapshot) + halt notice MUST NOT delist!
+        (ref_dir / "nasdaqlisted.txt").write_text(
+            "Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares\n"
+            "NEWIPO|New IPO Corp|Q|N|N|100|N|N\n"
+            "IPO2|Second IPO|Q|N|N|100|N|N\n",
+            encoding="utf-8",
+        )
+        (ref_dir / "listing-notices.json").write_text(
+            json.dumps(
+                {
+                    "schema": "listing-notices.v1",
+                    "notices": [
+                        {
+                            "action": "halt",
+                            "symbol": "NEWIPO",
+                            "venue": "XNAS",
+                            "detail": "LULD volatility halt",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        p3 = production_jobs.catalog_patrol(self.root, drive=fake_drive)
+        self.assertEqual(p3["delistings"], [])
+        self.assertIn("AAPL", p3["active_symbols"])
+        self.assertIn("NEWIPO", p3["active_symbols"])
+        self.assertIn("AAPL", p3["anomalies_recorded"])
+        self.assertIn("NEWIPO", p3["anomalies_recorded"])
+
+        # 4. Confirmed delisting notice for NEWIPO -> auto-delists, syncs Drive, removes from live equities.json!
+        delist_day = str(market.market_day())
+        (ref_dir / "listing-notices.json").write_text(
+            json.dumps(
+                {
+                    "schema": "listing-notices.v1",
+                    "notices": [
+                        {
+                            "action": "delist",
+                            "symbol": "NEWIPO",
+                            "venue": "XNAS",
+                            "delist_date": delist_day,
+                            "confirmed_by": "nasdaq_official_delist_notice_2027",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        p4 = production_jobs.catalog_patrol(self.root, drive=fake_drive)
+        self.assertEqual(p4["delistings"], ["NEWIPO"])
+        self.assertNotIn("NEWIPO", p4["active_symbols"])
+        self.assertIn("NEWIPO", p4["delisted_symbols"])
+        self.assertEqual(p4["sync_result"]["status"], "synced")
+        self.assertTrue(p4["equities_rematerialized"])
+        eq4 = json.loads(read(self.cfg.directory / "production/equities.json"))
+        self.assertNotIn("NEWIPO", eq4["live"]["symbols"])
+        self.assertIn("AAPL", eq4["live"]["symbols"])
+        self.assertIn("IPO2", eq4["live"]["symbols"])
+        # Definitions CSV still retains NEWIPO with delist_date for historical backfill!
+        defs_csv = read(self.cfg.directory / "production/definitions.csv").decode(
+            "utf-8"
+        )
+        self.assertIn(f"NEWIPO,XNAS,stock,{delist_day},{delist_day},", defs_csv)
+
+        # 5. Fresh empty Host B restores from Drive -> can query pre-delisting history & does NOT subscribe NEWIPO live
+        with tempfile.TemporaryDirectory() as tmp_b:
+            host_b = Path(tmp_b)
+            cat_b = UnifiedEquityCatalog(host_b)
+            restore_b = cat_b.auto_restore_from_drive(fake_drive)
+            self.assertEqual(restore_b["status"], "restored")
+            sum_b = cat_b.summary()
+            self.assertEqual(sorted(sum_b["active_symbols"]), ["AAPL", "IPO2"])
+            self.assertEqual(sum_b["delisted_symbols"], ["NEWIPO"])
+            private_dir(host_b / "secrets")
+            b_priv = private_dir(host_b / "secrets/production")
+            b_key = host_b / "secrets/databento-key"
+            write(b_key, b"db-synthetic-key-b")
+            market.materialize(policy.current(self.cfg), b_priv, b_key, policy.save)
+            b_eq = json.loads(read(b_priv / "equities.json"))
+            self.assertNotIn("NEWIPO", b_eq["live"]["symbols"])
+            self.assertEqual(sorted(b_eq["live"]["symbols"]), ["AAPL", "IPO2"])
+            b_rows = market.definitions(cat_b.export_definitions_csv(), verified=True)
+            self.assertTrue(
+                any(r[0] == "NEWIPO" and r[4] == delist_day for r in b_rows)
+            )
+
+    def test_recheck_8_auto_unique_contract_resolution_without_manual_conid_file(self):
+        """Recheck #8 Part 2 (P1): resolve unique strategy trade_targets from Finance ContractCatalog & provider hook WITHOUT manual resolved-contracts.json; exclude VIX, handle rebind, block unresolved & ambiguous."""
+        from host_account_workers import AccountWorkers
+        from host_subaccounts import DualChannelSubAccountSupervisor
+
+        lab_dir = self.root / "lab"
+        lab_dir.mkdir(mode=0o700, exist_ok=True)
+        quote_dir = self.root / "quotes"
+        quote_dir.mkdir(mode=0o700, exist_ok=True)
+        write(
+            lab_dir / "execution-grant.json",
+            encode(
+                {
+                    "directory": str(quote_dir),
+                    "license": "private-equities",
+                    "version": "v1",
+                    "schema": "mbp-1",
+                    "non_display_execution": True,
+                }
+            ),
+        )
+        strategy_stub = SimpleNamespace(
+            root=self.root,
+            config=self.cfg,
+            release=REPO,
+            settings={"FERTILE_LAB_ROOT": str(lab_dir)},
+            base=("live", self.root / "data"),
+            session=None,
+        )
+        sup = DualChannelSubAccountSupervisor(strategy_stub)
+        sup.path = self.root / "data/private-subaccounts/subaccounts.sqlite3"
+        sup.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        workers = AccountWorkers(strategy_stub, sup.path, enabled=True, requested=False)
+        sup.workers = workers
+
+        # Verify ZERO manual resolved-contracts.json exists anywhere!
+        for p in (
+            sup.path.parent / "resolved-contracts.json",
+            sup.data / "market-radar/resolved-contracts.json",
+            self.root / "data/market-radar/resolved-contracts.json",
+        ):
+            self.assertFalse(p.exists())
+
+        # Populate production host verified IBKR ContractCatalog SQLite (same schema as Finance ContractCatalog)
+        contracts_db = self.root / "data/market-radar/contracts.sqlite"
+        contracts_db.parent.mkdir(parents=True, exist_ok=True)
+        now_ns = time.time_ns()
+        far_future_ns = now_ns + 365 * 86400 * 10**9
+        with sqlite3.connect(contracts_db) as cdb:
+            cdb.executescript(
+                """
+                CREATE TABLE contract_specs(
+                    version TEXT PRIMARY KEY, identity TEXT NOT NULL, asset TEXT NOT NULL,
+                    source TEXT NOT NULL, source_id TEXT NOT NULL, underlying TEXT NOT NULL,
+                    effective INTEGER NOT NULL, until_ns INTEGER NOT NULL,
+                    available INTEGER NOT NULL, revision INTEGER NOT NULL, body BLOB NOT NULL
+                );
+                """
+            )
+            specs_rows = [
+                (
+                    "v-spy",
+                    "ibkr:etf:756733",
+                    "etf",
+                    "ibkr",
+                    "756733",
+                    "SPY",
+                    now_ns - 10**9,
+                    far_future_ns,
+                    now_ns - 10**9,
+                    1,
+                    json.dumps(
+                        {
+                            "name": "SPY",
+                            "root": "SPY",
+                            "original": "SPY",
+                            "asset": "etf",
+                            "venue": "ARCX",
+                            "currency": "USD",
+                            "aliases": ["SPY.ARCX"],
+                        }
+                    ).encode(),
+                ),
+                (
+                    "v-qqq",
+                    "ibkr:etf:320227571",
+                    "etf",
+                    "ibkr",
+                    "320227571",
+                    "QQQ",
+                    now_ns - 10**9,
+                    far_future_ns,
+                    now_ns - 10**9,
+                    1,
+                    json.dumps(
+                        {
+                            "name": "QQQ",
+                            "root": "QQQ",
+                            "original": "QQQ",
+                            "asset": "etf",
+                            "venue": "XNAS",
+                            "currency": "USD",
+                            "aliases": ["QQQ.XNAS"],
+                        }
+                    ).encode(),
+                ),
+                (
+                    "v-vix",
+                    "ibkr:index:13455763",
+                    "index",
+                    "ibkr",
+                    "13455763",
+                    "VIX",
+                    now_ns - 10**9,
+                    far_future_ns,
+                    now_ns - 10**9,
+                    1,
+                    json.dumps(
+                        {
+                            "name": "VIX",
+                            "root": "VIX",
+                            "original": "VIX",
+                            "asset": "index",
+                            "venue": "CBOE",
+                            "currency": "USD",
+                        }
+                    ).encode(),
+                ),
+                (
+                    "v-dual-1",
+                    "ibkr:stock:9001",
+                    "stock",
+                    "ibkr",
+                    "9001",
+                    "DUAL",
+                    now_ns - 10**9,
+                    far_future_ns,
+                    now_ns - 10**9,
+                    1,
+                    json.dumps(
+                        {
+                            "name": "DUAL",
+                            "root": "DUAL",
+                            "original": "DUAL",
+                            "asset": "stock",
+                            "venue": "XNYS",
+                            "currency": "USD",
+                        }
+                    ).encode(),
+                ),
+                (
+                    "v-dual-2",
+                    "ibkr:stock:9002",
+                    "stock",
+                    "ibkr",
+                    "9002",
+                    "DUAL",
+                    now_ns - 10**9,
+                    far_future_ns,
+                    now_ns - 10**9,
+                    1,
+                    json.dumps(
+                        {
+                            "name": "DUAL",
+                            "root": "DUAL",
+                            "original": "DUAL",
+                            "asset": "stock",
+                            "venue": "XNAS",
+                            "currency": "USD",
+                        }
+                    ).encode(),
+                ),
+            ]
+            cdb.executemany(
+                "INSERT INTO contract_specs VALUES(?,?,?,?,?,?,?,?,?,?,?)", specs_rows
+            )
+
+        # Create synthetic Paper ledger with strategy trading bare SPY + referencing VIX
+        with sqlite3.connect(sup.path) as db:
+            db.executescript(
+                """
+                CREATE TABLE entity_accounts(account_id TEXT PRIMARY KEY, environment TEXT NOT NULL);
+                CREATE TABLE virtual_sub_accounts(account_id TEXT NOT NULL, sub_account_id TEXT NOT NULL, PRIMARY KEY(account_id, sub_account_id));
+                CREATE TABLE subaccount_strategy_bindings(
+                    account_id TEXT NOT NULL, sub_account_id TEXT NOT NULL,
+                    strategy_id TEXT NOT NULL, strategy_version TEXT NOT NULL,
+                    strategy_digest TEXT NOT NULL, binding_revision INTEGER NOT NULL,
+                    switch_state TEXT NOT NULL, PRIMARY KEY(account_id, sub_account_id)
+                );
+                """
+            )
+            db.execute(
+                "INSERT INTO entity_accounts(account_id, environment) VALUES(?, ?)",
+                ("ent-paper", "paper"),
+            )
+            db.execute(
+                "INSERT INTO virtual_sub_accounts(account_id, sub_account_id) VALUES(?, ?)",
+                ("ent-paper", "sub_1"),
+            )
+            db.execute(
+                "INSERT INTO subaccount_strategy_bindings("
+                "account_id, sub_account_id, strategy_id, strategy_version, strategy_digest, binding_revision, switch_state"
+                ") VALUES(?, ?, ?, ?, ?, ?, ?)",
+                ("ent-paper", "sub_1", "strat_spy", "v1", "dig-spy", 1, "steady"),
+            )
+        sup.path.chmod(0o600)
+        specs_path = sup.path.parent / "strategy-specs.json"
+        write(
+            specs_path,
+            encode(
+                {
+                    "strat_spy": {
+                        "version": "v1",
+                        "trade_targets": ["SPY"],
+                        "reference_inputs": ["VIX"],
+                    }
+                }
+            ),
+        )
+
+        # 1. Auto-resolves bare SPY -> SPY.ARCX: 756733; VIX never enters routes!
+        r1 = sup.sync_derived_routes("paper", "ent-paper")
+        self.assertEqual(r1["status"], "synced")
+        self.assertEqual(r1["contracts"], {"SPY.ARCX": 756733})
+        self.assertEqual(r1["reference_inputs"], ["VIX"])
+        route_doc, _, _ = workers.route("paper")
+        self.assertEqual(route_doc["schema"], "account-routes.v1")
+        self.assertEqual(route_doc["contracts"], {"SPY.ARCX": 756733})
+        self.assertNotIn("VIX", route_doc["contracts"])
+
+        # 2. Rebind to QQQ -> routes-paper.json automatically updates to QQQ.XNAS: 320227571!
+        with sqlite3.connect(sup.path) as db:
+            db.execute(
+                "UPDATE subaccount_strategy_bindings SET strategy_id='strat_qqq', strategy_version='v2', strategy_digest='dig-qqq', binding_revision=2"
+            )
+        write(
+            specs_path,
+            encode(
+                {
+                    "strat_qqq": {
+                        "version": "v2",
+                        "trade_targets": ["QQQ"],
+                        "reference_inputs": ["VIX"],
+                    }
+                }
+            ),
+        )
+        r2 = sup.sync_derived_routes("paper", "ent-paper")
+        self.assertEqual(r2["status"], "synced")
+        self.assertEqual(r2["contracts"], {"QQQ.XNAS": 320227571})
+        self.assertEqual(
+            workers.route("paper")[0]["contracts"], {"QQQ.XNAS": 320227571}
+        )
+
+        # 3. Ambiguous symbol DUAL (2 USD contracts) -> blocked with contract_ambiguous & route removed!
+        with sqlite3.connect(sup.path) as db:
+            db.execute(
+                "UPDATE subaccount_strategy_bindings SET strategy_id='strat_dual', strategy_version='v3', strategy_digest='dig-dual', binding_revision=3"
+            )
+        write(
+            specs_path,
+            encode(
+                {
+                    "strat_dual": {
+                        "version": "v3",
+                        "trade_targets": ["DUAL"],
+                        "reference_inputs": ["VIX"],
+                    }
+                }
+            ),
+        )
+        r3 = sup.sync_derived_routes("paper", "ent-paper")
+        self.assertEqual(r3["status"], "blocked")
+        self.assertEqual(r3["block_reasons"], ["contract_ambiguous"])
+        self.assertFalse(workers.routes["paper"].exists())
+
+        # 4. Unresolved symbol -> blocked with contract_unresolved; then resolved via Finance provider hook!
+        with sqlite3.connect(sup.path) as db:
+            db.execute(
+                "UPDATE subaccount_strategy_bindings SET strategy_id='strat_msft', strategy_version='v4', strategy_digest='dig-msft', binding_revision=4"
+            )
+        write(
+            specs_path,
+            encode(
+                {
+                    "strat_msft": {
+                        "version": "v4",
+                        "trade_targets": ["MSFT"],
+                        "reference_inputs": ["VIX"],
+                    }
+                }
+            ),
+        )
+        r4_missing = sup.sync_derived_routes("paper", "ent-paper")
+        self.assertEqual(r4_missing["status"], "blocked")
+        self.assertEqual(r4_missing["block_reasons"], ["contract_unresolved"])
+
+        sup.set_contract_provider(
+            lambda sym: (
+                [
+                    {
+                        "symbol": "MSFT",
+                        "asset": "stock",
+                        "venue": "XNAS",
+                        "currency": "USD",
+                        "con_id": 272093,
+                    },
+                    # Non-USD or index candidates from provider MUST be ignored by strict validation!
+                    {
+                        "symbol": "MSFT",
+                        "asset": "stock",
+                        "venue": "XNAS",
+                        "currency": "EUR",
+                        "con_id": 999999,
+                    },
+                ]
+                if sym == "MSFT"
+                else []
+            )
+        )
+        r4_ok = sup.sync_derived_routes("paper", "ent-paper")
+        self.assertEqual(r4_ok["status"], "synced")
+        self.assertEqual(r4_ok["contracts"], {"MSFT.XNAS": 272093})
+        self.assertEqual(workers.route("paper")[0]["contracts"], {"MSFT.XNAS": 272093})
 
     def test_js_unified_catalog_ui_regression_suite(self):
         result = subprocess.run(

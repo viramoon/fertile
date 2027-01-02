@@ -1,6 +1,8 @@
 """Small process owner for a production console. All durable work lives in Finance."""
 
+from configparser import ConfigParser
 from contextlib import closing, suppress
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,8 @@ import sqlite3
 import socket
 import stat
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 
@@ -348,7 +352,11 @@ class Production:
                         result["ib_problem"] = "ib_pending"
                 except Refused as error:
                     result["ib_problem"] = str(error)
-            result["equity_plan"] = market.equity_collection_plan(result, ledger=None)
+            result["equity_plan"] = market.equity_collection_plan(
+                result,
+                ledger=None,
+                legacy_tick_notices=result.get("legacy_history_tick_notices"),
+            )
             cat_db = self.data / "universe/catalog-v1.sqlite"
             if cat_db.is_file():
                 with suppress(OSError, ValueError, sqlite3.Error, Refused):
@@ -981,8 +989,14 @@ class Production:
                 ],
                 300,
             )
-        if cfg.get("databento") or (
-            self.app.drive.path.exists() and (self.data / "universe/catalog-v1.sqlite").is_file()
+        if (
+            cfg.get("databento")
+            or (
+                self.app.drive.path.exists()
+                and (self.data / "universe/catalog-v1.sqlite").is_file()
+            )
+            or (self.data / "universe/reference_listings").is_dir()
+            or (self.data / "universe/definitions.csv").is_file()
         ):
             self.job("catalog-patrol", [*jobs, "catalog-patrol"], 300)
         states["macro"] = "disabled"
@@ -1432,7 +1446,7 @@ class Production:
         verify_research_reader=None,
         limit: int | None = None,
     ) -> dict:
-        """Migrate v1.1.1 rclone crypt vault to plaintext via isolated staging + dual reader verification."""
+        """Migrate v1.1.1 rclone crypt vault to plaintext via remote upload + uncached dual-reader verification."""
         cfg = policy.current(self.config)
         check(
             policy.effective_history_encryption(self.config, cfg) == "legacy_crypt",
@@ -1445,6 +1459,43 @@ class Production:
         legacy_conf_bytes = read(legacy_conf, 256 * 1024)
         check(b"type = crypt" in legacy_conf_bytes, "not_legacy_encrypted")
 
+        # Require an isolated target Drive folder distinct from the legacy encrypted primary/backup.
+        if target_primary:
+            resolved_target_primary = policy.folder(
+                target_primary, field_name="primary", field_label="历史主目录"
+            )
+        else:
+            resolved_target_primary = policy.resolve_history_primary_from_layout(self.config) or ""
+        check(
+            bool(resolved_target_primary)
+            and resolved_target_primary != cfg.get("primary", "")
+            and resolved_target_primary != cfg.get("backup", ""),
+            "drive_folder",
+            field="primary",
+            label="历史主目录",
+            reason="明文迁移必须指定与旧加密主/副目录隔离的独立目标目录。",
+            suggestion="请提供新的独立 Google Drive 目标文件夹 ID。",
+        )
+
+        # Build an isolated candidate plaintext rclone config (zero crypt, zero password).
+        raw_setup = policy.profile(
+            read(self.config.directory / "setup-rclone.conf").decode(), "setup"
+        )
+        check(
+            b"scope = drive.readonly" not in raw_setup,
+            "drive_config",
+            field="primary",
+            label="配置盘授权",
+            reason="当前配置盘 rclone 授权为只读（drive.readonly），无法向明文目标目录上传。",
+        )
+        candidate_conf_bytes = policy.drive_remote(raw_setup, "history", resolved_target_primary)
+        check(
+            b"type = crypt" not in candidate_conf_bytes and b"password" not in candidate_conf_bytes,
+            "migration_verify",
+        )
+        candidate_conf = private / "history.plaintext-candidate.conf"
+        write(candidate_conf, candidate_conf_bytes)
+
         stage_root = (
             Path(staging_dir)
             if staging_dir is not None
@@ -1453,12 +1504,12 @@ class Production:
         stage_root.mkdir(parents=True, exist_ok=True)
         migrator = catalog.PlaintextHistoryMigrator(self.run / "plaintext-migration.json")
 
-        def _rclone_legacy(*args: str) -> bytes:
+        def _rclone_with(conf_path: Path, *args: str) -> bytes:
             return subprocess.run(
                 [
                     "/usr/bin/rclone",
                     "--config",
-                    str(legacy_conf),
+                    str(conf_path),
                     "--drive-skip-shortcuts",
                     *args,
                 ],
@@ -1469,110 +1520,273 @@ class Production:
                 env={"PATH": "/usr/bin:/bin", "HOME": str(self.root)},
             ).stdout
 
-        if partitions is None:
-            raw_list = _rclone_legacy("lsf", "history:", "-R", "--files-only")
-            partitions = sorted(
-                line.strip() for line in raw_list.decode("utf-8").splitlines() if line.strip()
-            )
-        check(bool(partitions), "migration_empty")
+        def _rclone_legacy(*args: str) -> bytes:
+            return _rclone_with(legacy_conf, *args)
 
-        def _default_read_legacy(pid: str) -> bytes:
-            return _rclone_legacy("cat", "history:" + pid)
+        def _rclone_target(*args: str) -> bytes:
+            return _rclone_with(candidate_conf, *args)
 
-        def _default_write_staging(pid: str, data: bytes) -> None:
-            dst = (stage_root / pid).resolve()
-            check(dst.is_relative_to(stage_root.resolve()), "unsafe")
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(data)
+        def _safe_rel(base_dir: Path, rel_path: str) -> Path:
+            dst = (base_dir / rel_path).resolve()
+            check(dst.is_relative_to(base_dir.resolve()), "unsafe")
+            return dst
 
-        def _default_read_staging(pid: str) -> bytes:
-            dst = (stage_root / pid).resolve()
-            check(dst.is_relative_to(stage_root.resolve()) and dst.is_file(), "migration_verify")
-            return dst.read_bytes()
+        def _verify_finance_candidate_conf() -> bool:
+            parser = ConfigParser(interpolation=None)
+            try:
+                parser.read_string(read(candidate_conf, 256 * 1024).decode("utf-8"))
+            except Exception:
+                return False
+            if parser.defaults() or set(parser.sections()) != {"history"}:
+                return False
+            sec = parser["history"]
+            if (
+                sec.get("type") != "drive"
+                or sec.get("root_folder_id") != resolved_target_primary
+                or "password" in sec
+            ):
+                return False
+            finance_py = self.release / "finance/python"
+            hs_file = finance_py / "fertile_finance/data_layer/history_storage.py"
+            if hs_file.is_file():
+                inserted = False
+                if str(finance_py) not in sys.path:
+                    sys.path.insert(0, str(finance_py))
+                    inserted = True
+                try:
+                    import importlib
 
-        def _default_finance_verify(pid: str, data: bytes) -> bool:
-            if not data:
+                    hs = importlib.import_module("fertile_finance.data_layer.history_storage")
+                    reps = hs.replicas(
+                        {"rclone_config": str(candidate_conf), "timeout_seconds": 120},
+                        self.root,
+                    )
+                    if len(reps) != 1:
+                        return False
+                    drive_folders_fn = getattr(hs, "drive_folders", None)
+                    if callable(drive_folders_fn) and drive_folders_fn(candidate_conf) != (
+                        resolved_target_primary,
+                    ):
+                        return False
+                except Exception:
+                    return False
+                finally:
+                    if inserted and str(finance_py) in sys.path:
+                        sys.path.remove(str(finance_py))
+            return True
+
+        def _verify_payload_structure(pid: str, raw: bytes) -> bool:
+            if not raw:
                 return False
             if pid.endswith(".parquet"):
-                return len(data) >= 8 and data[:4] == b"PAR1" and data[-4:] == b"PAR1"
+                return catalog.verify_parquet_bytes(raw)
             if pid.endswith(".json"):
                 try:
-                    json.loads(data.decode("utf-8"))
+                    json.loads(raw.decode("utf-8"))
                     return True
                 except (UnicodeDecodeError, ValueError):
                     return False
             return True
 
-        def _default_research_verify(pid: str, data: bytes) -> bool:
-            # Keyless read directly from staging directory without any crypt key or host daemon.
-            reader = read_staging or _default_read_staging
-            on_disk = reader(pid)
-            return isinstance(on_disk, (bytes, bytearray)) and bytes(on_disk) == data
-
-        stage_res = migrator.migrate_partitions(
-            partitions,
-            read_legacy_plaintext=read_legacy_plaintext or _default_read_legacy,
-            write_staging=write_staging or _default_write_staging,
-            read_staging=read_staging or _default_read_staging,
-            limit=limit,
-        )
-        if stage_res["status"] != "ready_to_switch":
-            return {
-                **stage_res,
-                "legacy_encrypted": True,
-                "switched": False,
-                "staging_dir": str(stage_root),
-            }
-
-        def _switch_target(manifest_partitions: dict) -> None:
-            manifest = {
-                "schema": "plaintext-history-manifest.v1",
-                "version": f"migrated-{time.time_ns()}",
-                "requires_archive_key": False,
-                "partitions": manifest_partitions,
-            }
-            (stage_root / "manifest.v1.json").write_bytes(policy.encode(manifest))
-            if read_staging is None:
-                verified = catalog.verify_plaintext_history_store(stage_root)
-                check(verified["verified"], "migration_verify")
-            # Preserve legacy crypt rclone config alongside original ciphertext for rollback.
-            write(private / "history.legacy-crypt.conf", legacy_conf_bytes)
-            next_cfg = {k: v for k, v in cfg.items() if k != "legacy"}
-            next_cfg["history_encryption"] = "plaintext"
-            next_cfg["password"] = ""
-            if target_primary:
-                next_cfg["primary"] = policy.folder(
-                    target_primary, field_name="primary", field_label="历史主目录"
+        try:
+            if partitions is None:
+                raw_list = _rclone_legacy("lsf", "history:", "-R", "--files-only")
+                partitions = sorted(
+                    line.strip() for line in raw_list.decode("utf-8").splitlines() if line.strip()
                 )
-            elif not next_cfg.get("primary"):
-                auto_primary = policy.resolve_history_primary_from_layout(self.config)
-                if auto_primary:
-                    next_cfg["primary"] = auto_primary
-            encoded_cfg = policy.validate(next_cfg)
-            write(self.config.production, encoded_cfg)
-            # Mark switched before re-materializing so drive_profile writes verified plaintext history.conf.
-            migrator_journal = migrator.load_journal()
-            migrator_journal["state"] = "switched"
-            migrator_journal["switched_at_ns"] = time.time_ns()
-            migrator_journal["legacy_preserved"] = True
-            migrator_journal["legacy_conf_backup"] = str(private / "history.legacy-crypt.conf")
-            migrator._save_journal(migrator_journal)
-            policy.materialize(self.config, next_cfg, with_research=False)
+            check(bool(partitions), "migration_empty")
 
-        switch_res = migrator.commit_switch(
-            read_staging=read_staging or _default_read_staging,
-            switch_target=_switch_target,
-            verify_finance_reader=verify_finance_reader or _default_finance_verify,
-            verify_research_reader=verify_research_reader or _default_research_verify,
-        )
-        self.changed()
-        return {
-            **switch_res,
-            "legacy_encrypted": False,
-            "switched": True,
-            "staging_dir": str(stage_root),
-            "legacy_conf_backup": str(private / "history.legacy-crypt.conf"),
-        }
+            def _default_read_legacy(pid: str) -> bytes:
+                return _rclone_legacy("cat", "history:" + pid)
+
+            def _default_write_target(pid: str, data: bytes) -> None:
+                # Write local staging copy first, then upload directly to target remote via rclone.
+                local_dst = _safe_rel(stage_root, pid)
+                local_dst.parent.mkdir(parents=True, exist_ok=True)
+                local_dst.write_bytes(data)
+                _rclone_target("copyto", str(local_dst), "history:" + pid)
+
+            def _default_read_target(pid: str) -> bytes:
+                # NEVER read local stage_root; always pull fresh bytes from target remote!
+                return _rclone_target("cat", "history:" + pid)
+
+            effective_write = write_staging or _default_write_target
+            effective_read = read_staging or _default_read_target
+
+            stage_res = migrator.migrate_partitions(
+                partitions,
+                read_legacy_plaintext=read_legacy_plaintext or _default_read_legacy,
+                write_staging=effective_write,
+                read_staging=effective_read,
+                limit=limit,
+                target_primary=resolved_target_primary,
+            )
+            if stage_res["status"] != "ready_to_switch":
+                return {
+                    **stage_res,
+                    "legacy_encrypted": True,
+                    "switched": False,
+                    "target_primary": resolved_target_primary,
+                    "staging_dir": str(stage_root),
+                }
+
+            manifest_holder: dict[str, bytes] = {}
+            manifest_expected_parts: dict[str, dict] = {}
+            research_downloaded: set[str] = set()
+
+            with (
+                tempfile.TemporaryDirectory(
+                    dir=self.run, prefix="migrate-finance-verify-"
+                ) as fin_tmp,
+                tempfile.TemporaryDirectory(
+                    dir=self.run, prefix="migrate-research-verify-"
+                ) as res_tmp,
+            ):
+                fin_verify_dir = Path(fin_tmp)
+                res_verify_dir = Path(res_tmp)
+
+                def _verify_remote_manifest(manifest_partitions: dict) -> bool:
+                    manifest = {
+                        "schema": "plaintext-history-manifest.v1",
+                        "version": f"migrated-{time.time_ns()}",
+                        "requires_archive_key": False,
+                        "target_primary": resolved_target_primary,
+                        "partitions": manifest_partitions,
+                    }
+                    manifest_bytes = policy.encode(manifest)
+                    manifest_local = stage_root / "manifest.v1.json"
+                    manifest_local.write_bytes(manifest_bytes)
+                    manifest_holder["bytes"] = manifest_bytes
+                    manifest_expected_parts.clear()
+                    manifest_expected_parts.update(manifest_partitions)
+                    if write_staging is None:
+                        _rclone_target("copyto", str(manifest_local), "history:manifest.v1.json")
+                        remote_list_raw = _rclone_target("lsf", "history:", "-R", "--files-only")
+                        remote_files = {
+                            line.strip()
+                            for line in remote_list_raw.decode("utf-8").splitlines()
+                            if line.strip()
+                        }
+                        if "manifest.v1.json" not in remote_files:
+                            return False
+                        if not set(manifest_partitions).issubset(remote_files):
+                            return False
+                        remote_manifest = _rclone_target("cat", "history:manifest.v1.json")
+                        if (
+                            len(remote_manifest) != len(manifest_bytes)
+                            or sha256(remote_manifest).hexdigest()
+                            != sha256(manifest_bytes).hexdigest()
+                        ):
+                            return False
+                    return True
+
+                def _default_finance_verify(pid: str, data: bytes) -> bool:
+                    if not _verify_finance_candidate_conf():
+                        return False
+                    # Pull fresh bytes from target remote into isolated verification dir (no stage cache).
+                    fresh = (
+                        _rclone_target("cat", "history:" + pid)
+                        if read_staging is None
+                        else effective_read(pid)
+                    )
+                    if (
+                        not isinstance(fresh, (bytes, bytearray))
+                        or len(fresh) != len(data)
+                        or sha256(fresh).hexdigest() != sha256(data).hexdigest()
+                    ):
+                        return False
+                    dst = _safe_rel(fin_verify_dir, pid)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(bytes(fresh))
+                    on_disk = dst.read_bytes()
+                    return len(on_disk) == len(data) and _verify_payload_structure(pid, on_disk)
+
+                def _default_research_verify(pid: str, data: bytes) -> bool:
+                    # Independent keyless research reader: zero local staging cache, zero crypt password.
+                    if read_staging is None:
+                        remote_manifest_raw = _rclone_target("cat", "history:manifest.v1.json")
+                        remote_part_raw = _rclone_target("cat", "history:" + pid)
+                    else:
+                        remote_manifest_raw = manifest_holder.get("bytes", b"")
+                        remote_part_raw = effective_read(pid)
+                    if not remote_manifest_raw or not isinstance(
+                        remote_part_raw, (bytes, bytearray)
+                    ):
+                        return False
+                    try:
+                        parsed_manifest = json.loads(remote_manifest_raw.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        return False
+                    if parsed_manifest.get("requires_archive_key") is not False:
+                        return False
+                    expected = (parsed_manifest.get("partitions") or {}).get(pid)
+                    if not isinstance(expected, dict):
+                        return False
+                    part_bytes = bytes(remote_part_raw)
+                    if (
+                        len(part_bytes) != len(data)
+                        or len(part_bytes) != int(expected.get("size", -1))
+                        or sha256(part_bytes).hexdigest() != expected.get("sha256")
+                        or sha256(part_bytes).hexdigest() != sha256(data).hexdigest()
+                    ):
+                        return False
+                    if not _verify_payload_structure(pid, part_bytes):
+                        return False
+                    (res_verify_dir / "manifest.v1.json").write_bytes(remote_manifest_raw)
+                    dst = _safe_rel(res_verify_dir, pid)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(part_bytes)
+                    research_downloaded.add(pid)
+                    if research_downloaded >= set(manifest_expected_parts):
+                        store_check = catalog.verify_plaintext_history_store(res_verify_dir)
+                        if not store_check["verified"]:
+                            return False
+                    return True
+
+                def _switch_target(_manifest_partitions: dict) -> None:
+                    # Preserve legacy crypt rclone config alongside original ciphertext for rollback.
+                    write(private / "history.legacy-crypt.conf", legacy_conf_bytes)
+                    next_cfg = {k: v for k, v in cfg.items() if k != "legacy"}
+                    next_cfg["history_encryption"] = "plaintext"
+                    next_cfg["password"] = ""
+                    next_cfg["primary"] = resolved_target_primary
+                    # Plaintext storage does not require a secondary folder; never carry legacy crypt backup.
+                    next_cfg["backup"] = ""
+                    encoded_cfg = policy.validate(next_cfg)
+                    write(self.config.production, encoded_cfg)
+                    # Mark switched before re-materializing so drive_profile writes verified plaintext history.conf.
+                    migrator_journal = migrator.load_journal()
+                    migrator_journal["state"] = "switched"
+                    migrator_journal["switched_at_ns"] = time.time_ns()
+                    migrator_journal["legacy_preserved"] = True
+                    migrator_journal["remote_uploaded"] = True
+                    migrator_journal["remote_readback_verified"] = True
+                    migrator_journal["target_primary"] = resolved_target_primary
+                    migrator_journal["legacy_conf_backup"] = str(
+                        private / "history.legacy-crypt.conf"
+                    )
+                    migrator._save_journal(migrator_journal)
+                    policy.materialize(self.config, next_cfg, with_research=False)
+
+                switch_res = migrator.commit_switch(
+                    read_staging=effective_read,
+                    switch_target=_switch_target,
+                    verify_finance_reader=verify_finance_reader or _default_finance_verify,
+                    verify_research_reader=verify_research_reader or _default_research_verify,
+                    verify_remote_manifest=_verify_remote_manifest,
+                    target_primary=resolved_target_primary,
+                )
+            self.changed()
+            return {
+                **switch_res,
+                "legacy_encrypted": False,
+                "switched": True,
+                "target_primary": resolved_target_primary,
+                "staging_dir": str(stage_root),
+                "legacy_conf_backup": str(private / "history.legacy-crypt.conf"),
+            }
+        finally:
+            candidate_conf.unlink(missing_ok=True)
 
     def loop(self):
         try:

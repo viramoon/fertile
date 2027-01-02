@@ -44,6 +44,8 @@ DEFAULTS = dict(
 MINI_MODES = ("off", "live_only", "history_only", "live_and_history")
 END_MODES = ("continuous", "fixed")
 TICK_MODES = ("off", "live", "history", "live_and_history")
+SUPPORTED_TICK_MODES = ("off", "live")
+UNSUPPORTED_HISTORY_TICK_MODES = ("history", "live_and_history")
 PRODUCTS = {
     "mini": ("equs.mini", "bars.1m", "2023-03-28"),
     "daily": ("equs.summary", "bars.1d", "2018-01-01"),
@@ -215,7 +217,72 @@ def history_starts(cfg):
     return {alias: info["effective_start"] for alias, info in history_ranges(cfg).items()}
 
 
-def equity_collection_plan(cfg, ledger: Path | None = None, *, cost_estimator=None) -> dict:
+def detect_legacy_history_ticks(raw_cfg: object) -> list[dict[str, str]]:
+    """Detect unsupported legacy historical Trades/MBP-1 modes so migration surfaces explicit notices."""
+    if not isinstance(raw_cfg, dict):
+        return []
+    notices: list[dict[str, str]] = []
+    for key, label in (
+        ("eq_tick_trades_mode", "逐笔成交（Trades）"),
+        ("eq_tick_mbp1_mode", "事件级一档盘口（MBP-1）"),
+    ):
+        val = raw_cfg.get(key)
+        if val in UNSUPPORTED_HISTORY_TICK_MODES:
+            downgraded = "live" if val == "live_and_history" else "off"
+            notices.append(
+                {
+                    "field": key,
+                    "label": label,
+                    "previous_mode": str(val),
+                    "effective_mode": downgraded,
+                    "reason": (
+                        f"旧配置中的 {label} 模式「{val}」包含历史逐笔/盘口回补，"
+                        f"当前适配器暂不支持历史逐笔/盘口回补，已安全降级为「{downgraded}」。"
+                    ),
+                }
+            )
+    return notices
+
+
+def downgrade_legacy_history_ticks(cfg: dict) -> dict:
+    """Safely downgrade persisted legacy historical Tick modes without silently discarding live streams."""
+    out = dict(cfg)
+    changed = False
+    for key in ("eq_tick_trades_mode", "eq_tick_mbp1_mode"):
+        val = out.get(key)
+        if val == "history":
+            out[key] = "off"
+            changed = True
+        elif val == "live_and_history":
+            out[key] = "live"
+            changed = True
+    if changed:
+        out["eq_l1"] = out.get("eq_tick_mbp1_mode") == "live"
+    profiles = out.get("source_profiles")
+    if isinstance(profiles, dict):
+        eq_prof = profiles.get("equity")
+        if isinstance(eq_prof, dict):
+            db_prof = eq_prof.get("databento")
+            if isinstance(db_prof, dict) and isinstance(db_prof.get("ticks"), dict):
+                ticks = dict(db_prof["ticks"])
+                for tk in ("trades", "mbp1"):
+                    if ticks.get(tk) == "history":
+                        ticks[tk] = "off"
+                    elif ticks.get(tk) == "live_and_history":
+                        ticks[tk] = "live"
+                db_prof = {**db_prof, "ticks": ticks}
+                eq_prof = {**eq_prof, "databento": db_prof}
+                out["source_profiles"] = {**profiles, "equity": eq_prof}
+    return out
+
+
+def equity_collection_plan(
+    cfg,
+    ledger: Path | None = None,
+    *,
+    cost_estimator=None,
+    legacy_tick_notices: list[dict[str, str]] | None = None,
+) -> dict:
     """Compute pre-save & runtime equity collection plan without mutating user settings."""
     mode = effective_mini_mode(cfg)
     today = str(market_day())
@@ -288,9 +355,22 @@ def equity_collection_plan(cfg, ledger: Path | None = None, *, cost_estimator=No
     mini_live = mode in ("live_only", "live_and_history")
     trades_mode = cfg.get("eq_tick_trades_mode", "off")
     mbp1_mode = cfg.get("eq_tick_mbp1_mode", "live" if cfg.get("eq_l1") else "off")
-    mbp1_needs_mini_live = mbp1_mode in ("live", "live_and_history")
+    trades_live = trades_mode == "live"
+    mbp1_live = mbp1_mode == "live"
+    live_schemas: list[str] = []
+    if mini_live:
+        live_schemas.append("ohlcv-1m")
+    if mbp1_live:
+        live_schemas.append("mbp-1")
+    if trades_live:
+        live_schemas.append("trades")
     return {
         "enabled": bool(cfg.get("databento")),
+        "live_schemas": live_schemas,
+        "history_schemas": [
+            *(["ohlcv-1m"] if mini_hist else []),
+            *(["ohlcv-1d"] if daily_hist else []),
+        ],
         "mini": {
             "mode": mode,
             "live": mini_live,
@@ -319,20 +399,38 @@ def equity_collection_plan(cfg, ledger: Path | None = None, *, cost_estimator=No
                 "mode": trades_mode,
                 "data_type": "trades",
                 "label": "逐笔成交（Trades）",
-                "supported_by_adapter": False,
+                "live_supported": True,
+                "history_supported": False,
+                "supported_modes": list(SUPPORTED_TICK_MODES),
+                "unsupported_modes": list(UNSUPPORTED_HISTORY_TICK_MODES),
+                "supported_by_adapter": trades_mode in SUPPORTED_TICK_MODES,
                 "substitutable_by_mbp1": False,
-                "status": "adapter_unavailable",
-                "note": "逐笔成交（Trades）独立于 MBP-1，当前适配器暂不可用，不可用 MBP-1 代替。",
+                "status": (
+                    "live_available"
+                    if trades_mode == "live"
+                    else ("off" if trades_mode == "off" else "history_unsupported")
+                ),
+                "note": "实时逐笔成交（Trades）可用，独立于 MBP-1 且互不替代；当前适配器暂不支持历史逐笔/盘口回补。",
             },
             "mbp1": {
                 "mode": mbp1_mode,
                 "data_type": "mbp-1",
                 "label": "事件级一档盘口（MBP-1）",
-                "supported_by_adapter": mbp1_mode in ("off", "live"),
-                "requires_mini_live": mbp1_needs_mini_live,
-                "dependency_met": (not mbp1_needs_mini_live) or mini_live,
-                "note": "MBP-1 实时一档依赖 MINI 实时分钟流；历史 MBP-1 当前适配器暂不可用。",
+                "live_supported": True,
+                "history_supported": False,
+                "supported_modes": list(SUPPORTED_TICK_MODES),
+                "unsupported_modes": list(UNSUPPORTED_HISTORY_TICK_MODES),
+                "supported_by_adapter": mbp1_mode in SUPPORTED_TICK_MODES,
+                "requires_mini_live": mbp1_live,
+                "dependency_met": (not mbp1_live) or mini_live,
+                "status": (
+                    "live_available"
+                    if mbp1_mode == "live"
+                    else ("off" if mbp1_mode == "off" else "history_unsupported")
+                ),
+                "note": "实时一档盘口（MBP-1）可用（依赖 MINI 实时分钟流）；当前适配器暂不支持历史逐笔/盘口回补。",
             },
+            "legacy_history_tick_notices": list(legacy_tick_notices or []),
         },
     }
 
@@ -371,13 +469,22 @@ def validate(cfg):
         ("eq_tick_trades_mode", "逐笔成交（Trades）"),
         ("eq_tick_mbp1_mode", "事件级一档盘口（MBP-1）"),
     ):
+        tick_val = cfg.get(key, "off")
         check(
-            cfg.get(key, "off") in TICK_MODES,
+            tick_val not in UNSUPPORTED_HISTORY_TICK_MODES,
+            "market_grant",
+            field=key,
+            label=label,
+            reason=f"{label}当前适配器暂不支持历史逐笔/盘口回补（历史计划仅支持 OHLCV）。",
+            suggestion="请选择「关闭」或「仅实时」。",
+        )
+        check(
+            tick_val in SUPPORTED_TICK_MODES,
             "market_grant",
             field=key,
             label=label,
             reason=f"{label}模式无效。",
-            suggestion="请选择关闭、实时、历史或实时及历史。",
+            suggestion="请选择「关闭」或「仅实时」。",
         )
     mode = effective_mini_mode(cfg)
     mini_live = mode in ("live_only", "live_and_history")
@@ -592,15 +699,18 @@ def materialize(cfg, private, key, save):
     rows = []
     unified_db = private.parents[1] / "data/universe/catalog-v1.sqlite"
     used_unified = False
+    unified_active_symbols: set[str] | None = None
     if unified_db.is_file():
         from production_catalog import UnifiedEquityCatalog
 
         catalog = UnifiedEquityCatalog(private.parents[1])
-        if catalog.summary()["total_count"] > 0:
+        cat_sum = catalog.summary()
+        if cat_sum["total_count"] > 0:
             text = catalog.export_definitions_csv()
             rows = definitions(text, verified=True)
             save(roster, text.encode("utf-8"))
             used_unified = True
+            unified_active_symbols = set(cat_sum["active_symbols"])
     if not used_unified:
         if cfg.get("eq_official"):
             from production_listings import published
@@ -638,6 +748,8 @@ def materialize(cfg, private, key, save):
         credential=str(key),
     )
     active_syms = live_symbols(rows)
+    if unified_active_symbols is not None:
+        active_syms = [s for s in active_syms if s in unified_active_symbols]
     if live_schemas and active_syms:
         data["live"] = dict(
             series="mini",
