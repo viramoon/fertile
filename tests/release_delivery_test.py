@@ -2725,7 +2725,15 @@ class HttpsUfwAndProxyDiagnostics(Workspace):
         install_args.setup = install_args.with_gateway = True
         install_args.entry = access.select(install_args, False)
         preflight_out = StringIO()
+        # Isolate the simulated host from the test runner's init system.
+        marker = self.path / "run/systemd/system"
+
+        def host_path(*parts):
+            path = Path(*parts)
+            return marker if path == Path("/run/systemd/system") else path
+
         with (
+            patch.object(cli, "Path", side_effect=host_path),
             patch.object(host, "check_os", return_value=("ubuntu", "24.04")),
             patch.object(host, "resources"),
             patch.object(trx, "current", return_value=REV),
@@ -2734,6 +2742,9 @@ class HttpsUfwAndProxyDiagnostics(Workspace):
             patch.object(cli, "check_remote"),
             redirect_stdout(preflight_out),
         ):
+            with self.assertRaisesRegex(ValueError, "systemd"):
+                cli.preflight(install_args, "v1.1.1")
+            marker.mkdir(parents=True)
             cli.preflight(install_args, "v1.1.1")
         self.assertIn("防火墙预检提醒", preflight_out.getvalue())
         self.assertIn("sudo ufw allow 80/tcp && sudo ufw allow 443/tcp", preflight_out.getvalue())
