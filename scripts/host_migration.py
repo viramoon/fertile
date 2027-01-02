@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from host_config import (
+    drive_write_blocked,
     Refused,
     check,
     databento_value,
@@ -140,6 +141,27 @@ def _encode_json(obj: Any) -> bytes:
     return json.dumps(obj, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode(
         "utf-8"
     )
+
+
+def local_config_proof(payload: dict, plain: dict, meta: dict) -> str:
+    """Local only. Bind the exact staged field inventory and values to one verified commit."""
+    # The revision timestamp is regenerated at extraction. Only stable business fields
+    # are compared. Missing credentials, budget files and deliberate revocations differ.
+    evidence = {
+        "binding": {
+            k: str(meta.get(k) or "")
+            for k in (
+                "revision",
+                "batch_id",
+                "recipient_fingerprint",
+                "ciphertext_sha256",
+                "plain_sha256",
+            )
+        },
+        "protected": {k: payload.get(k) for k in ("credentials", "collection", "research_v4")},
+        "ordinary": {k: plain.get(k, default) for k, default in DEFAULT_PLAIN_CONFIG.items()},
+    }
+    return _sha256_hex(_encode_json(evidence))
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -1380,6 +1402,7 @@ class MigrationManager:
         """Upload via rclone and unconditionally read back to verify length, SHA-256, revision, and batch_id."""
         expected_sha = _sha256_hex(data)
         expected_len = len(data)
+        check(not drive_write_blocked(self.directory), "migration_unlock_required")
         self.console.drive.run("rcat", "setup:" + remote_rel, body=data)
         readback = self.console.drive.run(
             "cat", "setup:" + remote_rel, "--count", str(max(MAX_AGE_BYTES, expected_len) + 1)
@@ -1688,6 +1711,32 @@ class MigrationManager:
             expected_revision=revision,
             expected_batch_id=batch_id,
         )
+        # Defense-in-depth (#311 Recheck #5): if an upgraded root manifest.json with
+        # previous_committed exists, record this post-switch config/revocation commit too.
+        try:
+            manifest_raw = self._drive_cat_optional("manifest.json", limit=MAX_AGE_BYTES)
+            if manifest_raw is not None:
+                manifest_doc = decode(manifest_raw)
+                if (
+                    isinstance(manifest_doc, dict)
+                    and manifest_doc.get("schema") == "fertile-drive-manifest.v1"
+                    and isinstance(manifest_doc.get("previous_committed"), dict)
+                ):
+                    writes = list(manifest_doc.get("post_switch_writes") or [])
+                    writes.append(
+                        {
+                            "kind": "config_or_revocation_commit",
+                            "path": REMOTE_COMMIT_LATEST,
+                            "batch_id": batch_id,
+                            "revision": revision,
+                            "revoked_credentials": list(meta.get("revoked_credentials") or []),
+                            "recorded_at": _utc_now(),
+                        }
+                    )
+                    manifest_doc["post_switch_writes"] = writes
+                    self._upload_and_verify("manifest.json", _encode_json(manifest_doc))
+        except Exception:
+            pass
         return commit_doc
 
     # ------------------------------------------------------------------
@@ -1849,6 +1898,10 @@ class MigrationManager:
                 "plain_sha256": meta["plain_sha256"],
             }
 
+        # Save the exact ordinary projection used by the offline upgrade reader.
+        # Keep the proof with the staged bytes. Rebuilding on retry could bless a
+        # credential lost between staging and successful upload.
+        write(self.plain_path, _encode_json({k: plain_doc[k] for k in DEFAULT_PLAIN_CONFIG}))
         # Persist pending_sync atomically BEFORE network I/O so crash/offline never drops a revision
         staged_dir = private_dir(self.candidates_dir)
         plain_stage = staged_dir / f"{revision}.plain.json"
@@ -1861,6 +1914,7 @@ class MigrationManager:
             "schema": "fertile-pending-sync.v1",
             "reason": reason,
             "is_candidate": False,
+            "local_config_proof": local_config_proof(payload, plain_doc, meta),
             "batch_id": batch_id,
             "revision": revision,
             "generation": next_gen,
@@ -1968,6 +2022,7 @@ class MigrationManager:
                     "generation": pending["generation"],
                     "state": "uploaded_verified",
                     "remote_base": base,
+                    "local_config_proof": pending.get("local_config_proof", ""),
                     "plain_sha256": pending["plain_sha256"],
                     "ciphertext_sha256": pending["ciphertext_sha256"],
                     "ciphertext_bytes": pending["ciphertext_bytes"],
@@ -2001,6 +2056,7 @@ class MigrationManager:
 
             state["generation"] = int(pending["generation"])
             state["last_committed_revision"] = rev
+            state["local_config_proof"] = pending.get("local_config_proof", "")
             state["last_committed_batch_id"] = batch_id
             state["last_committed_plain_sha256"] = pending["plain_sha256"]
             state["last_committed_ciphertext_sha256"] = pending["ciphertext_sha256"]
@@ -2062,9 +2118,16 @@ class MigrationManager:
             }
         return self._execute_pending_sync(pending)
 
+    def _drive_format_write_blocked(self) -> bool:
+        return drive_write_blocked(self.directory)
+
     def auto_retry_pending_sync(self) -> dict[str, Any] | None:
-        """Background/startup automatic idempotent resume when network returns. Never writes from blank host or over conflicts."""
-        if self.is_blank_host() or not self.console.drive.path.exists():
+        """Background/startup automatic idempotent resume when network returns. Never writes from blank host, pending takeover, or over conflicts."""
+        if (
+            self.is_blank_host()
+            or self._drive_format_write_blocked()
+            or not self.console.drive.path.exists()
+        ):
             return None
         pending = self.load_pending_sync()
         if pending is None:
@@ -2159,6 +2222,7 @@ class MigrationManager:
         pending_record = {
             "schema": "fertile-pending-sync.v1",
             "reason": "upgrade_candidate",
+            "local_config_proof": local_config_proof(migrated, plain_doc, meta),
             "is_candidate": True,
             "batch_id": batch_id,
             "revision": revision,
@@ -2223,6 +2287,7 @@ class MigrationManager:
         state["candidate_batches"] = batches
         state["generation"] = int(batch["generation"])
         state["last_committed_revision"] = expected_revision
+        state["local_config_proof"] = batch.get("local_config_proof", "")
         state["last_committed_batch_id"] = batch_id
         state["last_committed_plain_sha256"] = batch["plain_sha256"]
         state["last_committed_ciphertext_sha256"] = batch["ciphertext_sha256"]
@@ -2256,7 +2321,13 @@ class MigrationManager:
         local_rev = state.get("last_committed_revision", "")
         remote_meta = state.get("remote_latest_meta") or {}
         committed_rev = str(remote_meta.get("revision") or local_rev)
-        local_complete = local_payload_override is not None or not self.is_blank_host()
+        local_complete = local_payload_override is not None
+        if not local_complete and not self.is_blank_host():
+            from drive_migration import HostDriveAdapter, inspect_local_host_config_state
+
+            local_complete = inspect_local_host_config_state(
+                self.root, backend=HostDriveAdapter(self.console.drive, readonly=True)
+            )["local_config_complete"]
         decision = plan_upgrade_encryption_action(
             from_layout_version=int(remote_meta.get("layout_version", LAYOUT_VERSION)),
             to_layout_version=LAYOUT_VERSION,
@@ -2593,6 +2664,7 @@ class MigrationManager:
                 "payload": payload,
                 "plain_doc": plain_doc,
                 "explicit_revision": revision is not None,
+                "identity_text": identity_text,
             },
         )
         creds = payload["credentials"]
@@ -2647,7 +2719,7 @@ class MigrationManager:
         assert_no_sensitive_leaks(preview)
         return preview
 
-    def apply_age_unlock(
+    def validate_age_unlock(
         self,
         *,
         ticket: str,
@@ -2655,7 +2727,7 @@ class MigrationManager:
         confirm_overwrite: bool = False,
         identity_text: str | None = None,
     ) -> dict[str, Any]:
-        """Re-check remote commit, apply unlocked bundle to real business stores, materialize consumer plans, and run 3-layer takeover checks."""
+        """Validate unlock ticket, overwrite confirmation, and remote commit.json consistency without mutating local files."""
         # Never overwrite while any trade channel is armed/executing!
         check(not any(self.console.strategy.subaccounts.armed_channels.values()), "busy")
         old = self.unlock_ticket
@@ -2669,72 +2741,95 @@ class MigrationManager:
             derived_recipient, derived_fp, meta, payload, plain_doc = (
                 self._decrypt_and_upgrade_remote(identity_text)
             )
-            bundle = {
+            return {
                 "derived_recipient": derived_recipient,
                 "derived_fp": derived_fp,
                 "meta": meta,
                 "payload": payload,
                 "plain_doc": plain_doc,
                 "explicit_revision": False,
+                "identity_text": identity_text,
             }
-        else:
-            check(old is not None, "changed")
-            assert old is not None
-            binding, saved_ticket, expires_at, bundle = old
-            meta = bundle["meta"]
-            expected_binding = (
-                session_digest,
-                self.config.revision(),
-                str(meta["ciphertext_sha256"]),
-            )
-            check(
-                binding == expected_binding
-                and hmac.compare_digest(saved_ticket, ticket)
-                and self.console._now() < expires_at,
-                "changed",
-            )
-            if self.has_existing_local_config():
-                check(confirm_overwrite is True, "overwrite_confirmation_required")
 
-            # MANDATORY remote commit re-verification before applying preview!
-            if not bundle.get("explicit_revision"):
-                current_batch = self._load_consistent_remote_batch()
-                current_meta = current_batch["meta"] if current_batch is not None else None
-                if current_meta is None or (
-                    current_meta.get("batch_id") != meta.get("batch_id")
-                    or current_meta.get("revision") != meta.get("revision")
-                    or current_meta.get("ciphertext_sha256") != meta.get("ciphertext_sha256")
-                    or current_meta.get("plain_sha256") != meta.get("plain_sha256")
-                ):
-                    remote_bid = (
-                        str(current_meta.get("batch_id", "")) if current_meta is not None else ""
-                    )
-                    remote_rev = (
-                        str(current_meta.get("revision", "")) if current_meta is not None else ""
-                    )
-                    raise Refused(
-                        "remote_changed_refresh_preview",
-                        details=[
-                            {
-                                "field": "batch_id",
-                                "label": "远端提交批次",
-                                "reason": (
-                                    f"预览后远端提交已变更为批次 {remote_bid or '缺失'}（修订 {remote_rev or '无'}），"
-                                    f"已拒绝应用过期预览（批次 {meta.get('batch_id')} / 修订 {meta.get('revision')}）。"
-                                ),
-                                "suggestion": "请刷新远端备份并重新预览最新批次后再确认恢复。",
-                            }
-                        ],
-                        current_state={
-                            "remote_batch_id": remote_bid,
-                            "remote_revision": remote_rev,
-                            "preview_batch_id": str(meta.get("batch_id", "")),
-                            "preview_revision": str(meta.get("revision", "")),
-                        },
-                    )
-                if current_batch is not None and current_batch.get("plain") is not None:
-                    bundle["plain_doc"] = current_batch["plain"]
+        check(old is not None, "changed")
+        assert old is not None
+        binding, saved_ticket, expires_at, bundle = old
+        meta = bundle["meta"]
+        expected_binding = (
+            session_digest,
+            self.config.revision(),
+            str(meta["ciphertext_sha256"]),
+        )
+        check(
+            binding == expected_binding
+            and hmac.compare_digest(saved_ticket, ticket)
+            and self.console._now() < expires_at,
+            "changed",
+        )
+        if self.has_existing_local_config():
+            check(confirm_overwrite is True, "overwrite_confirmation_required")
 
+        # MANDATORY remote commit re-verification before applying preview!
+        if not bundle.get("explicit_revision"):
+            current_batch = self._load_consistent_remote_batch()
+            current_meta = current_batch["meta"] if current_batch is not None else None
+            if current_meta is None or (
+                current_meta.get("batch_id") != meta.get("batch_id")
+                or current_meta.get("revision") != meta.get("revision")
+                or current_meta.get("ciphertext_sha256") != meta.get("ciphertext_sha256")
+                or current_meta.get("plain_sha256") != meta.get("plain_sha256")
+            ):
+                remote_bid = (
+                    str(current_meta.get("batch_id", "")) if current_meta is not None else ""
+                )
+                remote_rev = (
+                    str(current_meta.get("revision", "")) if current_meta is not None else ""
+                )
+                raise Refused(
+                    "remote_changed_refresh_preview",
+                    details=[
+                        {
+                            "field": "batch_id",
+                            "label": "远端提交批次",
+                            "reason": (
+                                f"预览后远端提交已变更为批次 {remote_bid or '缺失'}（修订 {remote_rev or '无'}），"
+                                f"已拒绝应用过期预览（批次 {meta.get('batch_id')} / 修订 {meta.get('revision')}）。"
+                            ),
+                            "suggestion": "请刷新远端备份并重新预览最新批次后再确认恢复。",
+                        }
+                    ],
+                    current_state={
+                        "remote_batch_id": remote_bid,
+                        "remote_revision": remote_rev,
+                        "preview_batch_id": str(meta.get("batch_id", "")),
+                        "preview_revision": str(meta.get("revision", "")),
+                    },
+                )
+            if current_batch is not None and current_batch.get("plain") is not None:
+                bundle["plain_doc"] = current_batch["plain"]
+        if identity_text is not None:
+            bundle["identity_text"] = identity_text
+        return bundle
+
+    def apply_age_unlock(
+        self,
+        *,
+        ticket: str,
+        session_digest: str,
+        confirm_overwrite: bool = False,
+        identity_text: str | None = None,
+    ) -> dict[str, Any]:
+        """Re-check remote commit, apply unlocked bundle to real business stores, materialize consumer plans, and run 3-layer takeover checks."""
+        bundle = self.validate_age_unlock(
+            ticket=ticket,
+            session_digest=session_digest,
+            confirm_overwrite=confirm_overwrite,
+            identity_text=identity_text,
+        )
+        return self.apply_unlocked_bundle(bundle)
+
+    def apply_unlocked_bundle(self, bundle: dict[str, Any]) -> dict[str, Any]:
+        """Apply a validated (and optionally #311 format-migrated) bundle to real business stores."""
         payload = bundle["payload"]
         meta = bundle["meta"]
         plain_doc = bundle.get("plain_doc")
@@ -2849,6 +2944,7 @@ class MigrationManager:
             int(local_state.get("generation", 0)), int(meta.get("generation", 1))
         )
         local_state["last_committed_revision"] = str(meta["revision"])
+        local_state["local_config_proof"] = local_config_proof(payload, plain_doc or {}, meta)
         local_state["last_committed_batch_id"] = str(meta["batch_id"])
         local_state["last_committed_plain_sha256"] = str(meta.get("plain_sha256", ""))
         local_state["last_committed_ciphertext_sha256"] = str(meta["ciphertext_sha256"])
@@ -2963,9 +3059,37 @@ class MigrationManager:
         legacy_bin_only = bool(state.get("legacy_bin_snapshots")) and not bool(
             state.get("remote_has_snapshot")
         )
+        mig_state_doc: dict[str, Any] | None = None
+        mig_state_path = self.directory / "fresh-host-migration.json"
+        if mig_state_path.is_file():
+            try:
+                loaded_mig = decode(read(mig_state_path, MAX_PLAIN_BYTES))
+                if isinstance(loaded_mig, dict):
+                    mig_state_doc = loaded_mig
+            except Exception:
+                mig_state_doc = {"state": "blocked", "business_writes_allowed": False}
+        drive_fmt_state = str((mig_state_doc or {}).get("state", ""))
+        manifest_summary = (mig_state_doc or {}).get("manifest_summary")
+        manifest_published = bool((mig_state_doc or {}).get("manifest_published", False))
+        steps_executed = list((mig_state_doc or {}).get("steps_executed") or [])
+        config_converted = bool((mig_state_doc or {}).get("config_conversion_executed", False))
+
         mig_status = "not_required"
         mig_note = "远端配置与历史库均为当前格式，无需格式转换。"
-        if hist_enc == "legacy_crypt":
+        if drive_fmt_state in (
+            "pending_unlock",
+            "pending_unlock_direct_restore",
+            "pending_unlock_no_snapshot",
+            "preview_only_old_writer_active",
+            "stale_plan_re_preflight_required",
+            "pending_recovery",
+            "migrating",
+            "blocked",
+        ):
+            mig_status = "pending_unlock"
+            mig_note = f"远端格式转换尚未完成（当前状态：{drive_fmt_state}），业务写入保持封锁。"
+            pending_verification.append(mig_note)
+        elif hist_enc == "legacy_crypt":
             mig_status = "required"
             mig_note = "检测到旧版加密历史主盘，需经 #311 逐分区校验迁移至明文格式后才算完成转换。"
             pending_verification.append(mig_note)
@@ -2975,14 +3099,18 @@ class MigrationManager:
         elif legacy_bin_only:
             mig_status = "required"
             mig_note = "远端仅存在旧版口令快照（fertile-v1-*.bin），需先解锁并迁移至 age 快照格式。"
-        elif (
+        elif config_converted or (
             effective_meta is not None
             and int(effective_meta.get("payload_version", PAYLOAD_VERSION)) < PAYLOAD_VERSION
         ):
             mig_status = "completed"
-            mig_note = f"配置结构已由 v{effective_meta.get('payload_version')} 相邻转换至 v{PAYLOAD_VERSION}。"
+            mig_note = f"配置结构与远端清单已逐版转换并发布（当前 v{PAYLOAD_VERSION}）。"
         format_migration = {
             "status": mig_status,
+            "drive_format_state": drive_fmt_state or "not_initialized",
+            "manifest_published": manifest_published,
+            "manifest_summary": manifest_summary,
+            "steps_executed": steps_executed,
             "history_encryption": hist_enc,
             "layout_version": int((effective_meta or {}).get("layout_version", LAYOUT_VERSION)),
             "payload_version": int((effective_meta or {}).get("payload_version", PAYLOAD_VERSION)),

@@ -26,7 +26,18 @@ sys.path.insert(0, str(HERE.parent))
 if __name__ == "__main__":
     base = HERE.parents[1] if (HERE.parents[1] / ".git").exists() else HERE.parents[2]
     sys.path.insert(0, str(base / "finance/python"))
-from host_config import Config, Refused, check, decode, private_dir, read, sync, write
+from host_config import (
+    Config,
+    Refused,
+    check,
+    decode,
+    drive_write_blocked,
+    private_dir,
+    read,
+    sync,
+    unique,
+    write,
+)
 from production_policy import (
     AUTO_MACRO_SOURCE,
     FUNDAMENTALS_SOURCES,
@@ -1254,6 +1265,7 @@ def research_snapshot(root: Path) -> None:
     import time
     from host_config import decode
 
+    check(not drive_write_blocked(root / "secrets"), "migration_unlock_required")
     snap_mod = import_module("fertile_finance.data_layer.research_drive_snapshot")
     obj_mod = import_module("fertile_finance.core.object_ref")
     LicensePolicy = obj_mod.LicensePolicy
@@ -1353,6 +1365,7 @@ def research_snapshot(root: Path) -> None:
     ):
         if not rows:
             return
+        check(not drive_write_blocked(root / "secrets"), "migration_unlock_required")
         entry = sources[product]
         license_policy = license_for(product)
         resolved_source = source_name or entry.get("source", product)
@@ -1555,6 +1568,7 @@ def catalog_patrol(
     from production_policy import save
 
     config = Config(root)
+    check(not drive_write_blocked(config.directory), "migration_unlock_required")
     cat = UnifiedEquityCatalog(root)
     obs_path = root / "data/universe/patrol-observations.json"
     pending_obs: list[dict] = []
@@ -1570,7 +1584,8 @@ def catalog_patrol(
         discovered_count = len(discovered_obs)
         pending_obs.extend(discovered_obs)
         if obs_path.is_file():
-            loaded = decode(read(obs_path, 4 * 1024 * 1024))
+            loaded = json.loads(read(obs_path, 4 * 1024 * 1024), object_pairs_hook=unique)
+            check(isinstance(loaded, (dict, list)), "invalid")
             if isinstance(loaded, list):
                 pending_obs.extend(loaded)
                 consumed_file = True

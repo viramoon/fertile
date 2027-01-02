@@ -106,6 +106,43 @@ def parser():
         choices=(*trx.CORE, "host-setup", "finance-research-dispatcher", "research"),
     )
     commands.add_parser("status").add_argument("--json", action="store_true")
+    dm = commands.add_parser(
+        "drive-migrate",
+        help="独立执行 Drive 远端格式只读预演、逐版转换提交、断点续做或回滚检查",
+    )
+    dm_mode = dm.add_mutually_exclusive_group()
+    dm_mode.add_argument("--dry-run", action="store_true", help="只读预演，零远端写入、不请求私钥")
+    dm_mode.add_argument(
+        "--execute",
+        action="store_true",
+        help="执行隔离暂存逐版转换、配置同步回读与持久化切换提交（支持断点续做与重复幂等）",
+    )
+    dm_mode.add_argument(
+        "--recover",
+        action="store_true",
+        help="按持久化切换日志恢复中断的切流事务",
+    )
+    dm_mode.add_argument(
+        "--rollback-check",
+        action="store_true",
+        help="只读检查切换后是否存在新增写入及是否允许直接回滚",
+    )
+    dm_mode.add_argument(
+        "--rollback",
+        action="store_true",
+        help="在确认无新增写入时回滚至升级前清单（已有新写入则阻断）",
+    )
+    dm.add_argument("--rclone-config", type=Path, help="受保护的 rclone 配置文件路径")
+    dm.add_argument("--local-remote", type=Path, help="本地模拟远端目录（rclone local 后端）")
+    dm.add_argument("--remote-name", default="setup", help="rclone 远端段名，默认 setup")
+    dm.add_argument(
+        "--state-dir", type=Path, help="持久化进度与切换日志目录（默认取已安装主机的 secrets/）"
+    )
+    dm.add_argument("--host-id", default="", help="本次迁移写者标识")
+    dm.add_argument(
+        "--allow-empty-init", action="store_true", help="显式允许在空远端初始化根目录清单"
+    )
+    dm.add_argument("--maintenance", action="store_true", help="按维护窗口条件评估预演")
     return cli
 
 
@@ -729,6 +766,93 @@ def check_role(record, role, root):
 def main():
     os.umask(0o022)
     args = parser().parse_args()
+    if args.action == "drive-migrate":
+        import drive_migration
+
+        mode_selected = (
+            "dry-run"
+            if args.dry_run
+            else "execute"
+            if args.execute
+            else "recover"
+            if args.recover
+            else "rollback-check"
+            if args.rollback_check
+            else "rollback"
+            if args.rollback
+            else ""
+        )
+        if not mode_selected:
+            raise ValueError(
+                "请显式指定 --dry-run、--execute、--recover、--rollback-check 或 --rollback"
+            )
+        rclone_cfg = args.rclone_config
+        rec_root = (
+            Path(json.loads(ROOT_RECORD.read_bytes())["root"]) if ROOT_RECORD.exists() else None
+        )
+        if rclone_cfg is None and args.local_remote is None and rec_root is not None:
+            candidate = rec_root / "secrets/setup-rclone.conf"
+            if candidate.is_file():
+                rclone_cfg = candidate
+        state_dir = args.state_dir or ((rec_root / "secrets") if rec_root is not None else None)
+        is_readonly = mode_selected in ("dry-run", "rollback-check")
+        backend = drive_migration.RcloneBackend(
+            rclone_config=rclone_cfg,
+            remote_name=args.remote_name,
+            local_root=args.local_remote,
+            readonly=is_readonly,
+        )
+        try:
+            if mode_selected == "dry-run":
+                plan = drive_migration.dry_run_upgrade(backend, maintenance=args.maintenance)
+                print(json.dumps(plan, ensure_ascii=False, sort_keys=True))
+                return
+            if state_dir is None:
+                raise ValueError(
+                    "执行 --execute / --recover / --rollback-check / --rollback 时需提供 --state-dir 或已安装生产机"
+                )
+            local_state = (
+                drive_migration.inspect_local_host_config_state(
+                    rec_root, state_dir=Path(state_dir), backend=backend
+                )
+                if rec_root is not None
+                else {}
+            )
+            host_id = args.host_id or str(local_state.get("host_id") or "fertile-admin")
+            hooks = (
+                drive_migration.build_host_config_upgrade_hooks(
+                    rec_root,
+                    backend,
+                    state_dir=Path(state_dir),
+                    host_id=host_id,
+                )
+                if rec_root is not None
+                and mode_selected == "execute"
+                and bool(local_state.get("local_config_complete"))
+                and bool(local_state.get("recipient"))
+                else None
+            )
+            orch = drive_migration.DriveUpgradeOrchestrator(
+                backend=backend,
+                state_dir=Path(state_dir),
+                host_id=host_id,
+            )
+            if mode_selected == "execute":
+                res = orch.run_upgrade(
+                    local_state=local_state or None,
+                    hooks=hooks,
+                    allow_empty_init=bool(args.allow_empty_init),
+                )
+            elif mode_selected == "recover":
+                res = orch.recover_switch_journal()
+            elif mode_selected == "rollback-check":
+                res = orch.evaluate_rollback()
+            else:
+                res = orch.execute_rollback()
+            print(json.dumps(res, ensure_ascii=False, sort_keys=True))
+        finally:
+            backend.close()
+        return
     if args.action == "install":
         if args.migrate_controller:
             require(

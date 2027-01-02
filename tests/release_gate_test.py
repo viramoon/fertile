@@ -1663,6 +1663,22 @@ class Workflow(unittest.TestCase):
                             step["uses"], r"^actions/[a-z-]+@[a-f0-9]{40}$"
                         )
 
+    def test_drive_format_migration_release_gate_blocks_missing_evidence(self):
+        import drive_migration
+
+        spec = drive_migration.build_release_drive_format_spec(ROOT)
+        self.assertTrue(drive_migration.validate_release_gate(spec, repo_root=ROOT)["passed"])
+        for mutate in (
+            lambda s: s.update(predecessors=[]),
+            lambda s: s["predecessors"][0].update(artifact_sha256="bad"),
+            lambda s: s.update(adjacent_steps=[]),
+            lambda s: s["verification"].update(fresh_host_phased_restore_drill=False),
+        ):
+            broken = copy.deepcopy(spec)
+            mutate(broken)
+            with self.assertRaises(drive_migration.MigrationError):
+                drive_migration.validate_release_gate(broken, repo_root=ROOT)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -490,6 +490,48 @@ class TwoStepMigrationTests(unittest.TestCase):
                 _synthetic_paper()["account"],
             )
 
+    def test_hot_upgrade_proof_is_bound_to_staged_files_even_after_offline_retry(self):
+        import drive_migration as dm
+
+        host = self._new_host("source-proof")
+        store = InMemoryDriveStore({"config/.keep": b"", "data/history/.keep": b""})
+        _, recipient = hm.generate_ephemeral_keypair(prefer_cli=True)
+        with store.patch():
+            host.invoke(
+                "drive", profile=_make_rclone_section("setup", "fertile-root-folder-10")
+            )
+            host.invoke("databento", value="dbk-initial-123456")
+            host.invoke("theta", value="thk-initial-123456")
+            cfg = policy.current(host.app.config)
+            write(host.app.config.production, policy.validate(cfg))
+            host.invoke("age-bind", recipient=recipient)
+            be = dm.HostDriveAdapter(host.app.drive, readonly=True)
+
+            def inspect():
+                return dm.inspect_local_host_config_state(host.root, backend=be)
+
+            self.assertTrue(
+                inspect()["local_config_complete"], inspect()["missing_reasons"]
+            )
+            self.assertFalse(
+                any(b"local_config_proof" in obj for obj in store.files.values())
+            )
+            store.fail_mode = "offline"
+            host.invoke("databento", value="dbk-new-123456")
+            theta = host.app.config.theta
+            data = theta.read_bytes()
+            theta.unlink()
+            store.fail_mode = None
+            self.assertTrue(host.app.migration.retry_pending_sync()["synced"])
+            self.assertIn("local_config_proof_mismatch", inspect()["missing_reasons"])
+            write(theta, data)
+            self.assertTrue(inspect()["local_config_complete"])
+            host.invoke_holder("remove-credential", confirm=True, source="theta")
+            self.assertFalse(theta.exists())
+            self.assertTrue(
+                inspect()["local_config_complete"], inspect()["missing_reasons"]
+            )
+
     def test_history_switch_syncs_verified_target_and_retries_offline(self) -> None:
         host = self._new_host("switch")
         store = InMemoryDriveStore({"config/.keep": b"", "data/history/.keep": b""})
@@ -831,7 +873,10 @@ class TwoStepMigrationTests(unittest.TestCase):
             self.assertTrue(preview["items"]["smtp"])
 
             apply_res = host_b.invoke(
-                "age-unlock-apply", ticket=preview["ticket"], confirm_overwrite=False
+                "age-unlock-apply",
+                ticket=preview["ticket"],
+                confirm_overwrite=False,
+                confirm_takeover_isolated=True,
             )
             unlock = apply_res["unlock"]
             self.assertTrue(unlock["restored"])
@@ -1072,7 +1117,10 @@ class TwoStepMigrationTests(unittest.TestCase):
             empty_c.invoke("drive", profile=setup_conf)
             prev = empty_c.invoke("age-unlock-preview", identity=recip_a_id)["preview"]
             done = empty_c.invoke(
-                "age-unlock-apply", ticket=prev["ticket"], confirm_overwrite=False
+                "age-unlock-apply",
+                ticket=prev["ticket"],
+                confirm_overwrite=False,
+                confirm_takeover_isolated=True,
             )["unlock"]
             self.assertEqual(done["verification_state"], "decrypt_restore_verified")
             self.assertEqual(
@@ -1182,8 +1230,11 @@ class TwoStepMigrationTests(unittest.TestCase):
                 host_b.invoke("age-unlock-preview", identity=id_a)
             store.files[hm.REMOTE_COMMIT_LATEST] = good_commit_bytes
 
-            # Existing local config -> requires diff preview & explicit confirm_overwrite=True!
-            host_b.invoke("databento", value="dbk-existing-local-val")
+            # Pending-unlock host MUST block business writes (Finding #4: zero remote writes before unlock!)
+            with self.assertRaisesRegex(Refused, "migration_unlock_required"):
+                host_b.invoke("databento", value="dbk-existing-local-val")
+            # Existing local config on disk (pre-existing prior to unlock) -> requires diff preview & explicit confirm_overwrite=True!
+            host_b.app.config.save({"databento": "dbk-existing-local-val"})
             prev_existing = host_b.invoke("age-unlock-preview", identity=id_a)[
                 "preview"
             ]
@@ -1194,6 +1245,7 @@ class TwoStepMigrationTests(unittest.TestCase):
                     "age-unlock-apply",
                     ticket=prev_existing["ticket"],
                     confirm_overwrite=False,
+                    confirm_takeover_isolated=True,
                 )
             # Re-preview and confirm overwrite=True
             prev_existing2 = host_b.invoke("age-unlock-preview", identity=id_a)[
@@ -1203,6 +1255,7 @@ class TwoStepMigrationTests(unittest.TestCase):
                 "age-unlock-apply",
                 ticket=prev_existing2["ticket"],
                 confirm_overwrite=True,
+                confirm_takeover_isolated=True,
             )
             self.assertEqual(
                 read(host_b.app.config.databento).decode(), "dbk-initial-123456"
@@ -1219,7 +1272,10 @@ class TwoStepMigrationTests(unittest.TestCase):
             store.files[good_ct_path] = good_ct_bytes
             prev_rev = host_b.invoke("age-unlock-preview", identity=id_a)["preview"]
             host_b.invoke(
-                "age-unlock-apply", ticket=prev_rev["ticket"], confirm_overwrite=True
+                "age-unlock-apply",
+                ticket=prev_rev["ticket"],
+                confirm_overwrite=True,
+                confirm_takeover_isolated=True,
             )
             self.assertFalse(
                 host_b.app.config.theta.exists(),
@@ -1311,7 +1367,10 @@ class TwoStepMigrationTests(unittest.TestCase):
             prev_b = host_b.invoke("age-unlock-preview", identity=id_a)["preview"]
             self.assertEqual(prev_b["batch_id"], batch1_id)
             done_b = host_b.invoke(
-                "age-unlock-apply", ticket=prev_b["ticket"], confirm_overwrite=False
+                "age-unlock-apply",
+                ticket=prev_b["ticket"],
+                confirm_overwrite=False,
+                confirm_takeover_isolated=True,
             )["unlock"]
             self.assertEqual(done_b["batch_id"], batch1_id)
             self.assertEqual(
@@ -1484,6 +1543,7 @@ class TwoStepMigrationTests(unittest.TestCase):
                     "age-unlock-apply",
                     ticket=prev1["ticket"],
                     confirm_overwrite=False,
+                    confirm_takeover_isolated=True,
                 )
             self.assertEqual(str(ctx.exception), "remote_changed_refresh_preview")
             self.assertEqual(ctx.exception.current_state["remote_batch_id"], batch2_id)
@@ -1498,6 +1558,7 @@ class TwoStepMigrationTests(unittest.TestCase):
                 "age-unlock-apply",
                 ticket=prev2["ticket"],
                 confirm_overwrite=False,
+                confirm_takeover_isolated=True,
             )["unlock"]
             self.assertEqual(done2["batch_id"], batch2_id)
             b_prod = policy.current(host_b.app.config)
@@ -1660,7 +1721,10 @@ class TwoStepMigrationTests(unittest.TestCase):
             self.assertTrue(step1["migrationProbe"]["has_age_snapshot"])
             prev = host_b.invoke("age-unlock-preview", identity=raw_id_a)["preview"]
             done = host_b.invoke(
-                "age-unlock-apply", ticket=prev["ticket"], confirm_overwrite=False
+                "age-unlock-apply",
+                ticket=prev["ticket"],
+                confirm_overwrite=False,
+                confirm_takeover_isolated=True,
             )["unlock"]
             self.assertEqual(done["verification_state"], "decrypt_restore_verified")
 
@@ -2120,7 +2184,10 @@ class TwoStepMigrationTests(unittest.TestCase):
             # Order A step 2: age unlock & restore
             prev = host_b.invoke("age-unlock-preview", identity=id_a)["preview"]
             done = host_b.invoke(
-                "age-unlock-apply", ticket=prev["ticket"], confirm_overwrite=False
+                "age-unlock-apply",
+                ticket=prev["ticket"],
+                confirm_overwrite=False,
+                confirm_takeover_isolated=True,
             )["unlock"]
             self.assertEqual(done["verification_state"], "decrypt_restore_verified")
             self.assertFalse(db_b.exists())
@@ -2224,7 +2291,10 @@ class TwoStepMigrationTests(unittest.TestCase):
             # Order B step 3: age unlock & restore
             prev = host_b.invoke("age-unlock-preview", identity=id_a)["preview"]
             done = host_b.invoke(
-                "age-unlock-apply", ticket=prev["ticket"], confirm_overwrite=False
+                "age-unlock-apply",
+                ticket=prev["ticket"],
+                confirm_overwrite=False,
+                confirm_takeover_isolated=True,
             )["unlock"]
             self.assertEqual(done["verification_state"], "decrypt_restore_verified")
 
@@ -2347,7 +2417,10 @@ class TwoStepMigrationTests(unittest.TestCase):
             host_after.invoke("drive", profile=exported_rclone)
             prev = host_after.invoke("age-unlock-preview", identity=id_a)["preview"]
             host_after.invoke(
-                "age-unlock-apply", ticket=prev["ticket"], confirm_overwrite=False
+                "age-unlock-apply",
+                ticket=prev["ticket"],
+                confirm_overwrite=False,
+                confirm_takeover_isolated=True,
             )
             db_after = host_after.app.strategy.subaccounts.path
             private_dir(db_after.parent)

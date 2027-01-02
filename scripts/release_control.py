@@ -22,9 +22,11 @@ HANDOFF_CONTROL = (
     "scripts/controller-protocol.json",
     "scripts/admin_upgrade.py",
 )
+DRIVE_MIGRATION_CONTROL = ("scripts/drive_migration.py",)
 CONTROL = (
     *HANDOFF_CONTROL,
     *NODE_CONTROL,
+    *DRIVE_MIGRATION_CONTROL,
     "scripts/admin_access.py",
     "scripts/fertile_admin.py",
     "scripts/admin_host.py",
@@ -58,6 +60,8 @@ def controller_id(directory):
         files = tuple(name for name in files if name not in HANDOFF_CONTROL)
     if not any(os.path.lexists(directory / name) for name in NODE_CONTROL):
         files = tuple(name for name in files if name not in NODE_CONTROL)
+    if not any(os.path.lexists(directory / name) for name in DRIVE_MIGRATION_CONTROL):
+        files = tuple(name for name in files if name not in DRIVE_MIGRATION_CONTROL)
     if not os.path.lexists(directory / "scripts/admin_access.py"):
         files = tuple(name for name in files if name != "scripts/admin_access.py")
     return fingerprint({name: digest(directory / name) for name in files})

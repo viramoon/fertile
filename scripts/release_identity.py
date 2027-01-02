@@ -678,6 +678,12 @@ def handoff_digests(root):
     return values
 
 
+def drive_format_spec(root):
+    import drive_migration
+
+    return drive_migration.build_release_drive_format_spec(root / "fertile")
+
+
 def create(root, common, scratch, wheel):
     proof = json.loads((root / "runtime/nautilus.json").read_bytes())
     recipe = proof["inputs"]
@@ -708,6 +714,7 @@ def create(root, common, scratch, wheel):
         "toolchain": compiler(root, recipe),
         "dependency_sha256": lock_digests,
         "handoff": handoff_digests(root),
+        "drive_format": drive_format_spec(root),
     }
     if portable:
         value["build_source"]["builder"] = candidate_builder(root, recipe)
@@ -720,6 +727,12 @@ def verify(root, common, manifest, *, reuse):
     require(seal == fingerprint(unsigned), "release manifest digest mismatch")
     if "handoff" in manifest:
         require(handoff_digests(root) == manifest["handoff"], "service handoff digest mismatch")
+    if "drive_format" in manifest or (root / "fertile/scripts/drive_migration.py").is_file():
+        import drive_migration
+
+        recorded_df = manifest.get("drive_format")
+        require(recorded_df == drive_format_spec(root), "drive format migration manifest mismatch")
+        drive_migration.validate_release_gate(recorded_df, repo_root=root / "fertile")
     proof_path = root / "runtime/nautilus.json"
     require(proof_path.is_file() and not proof_path.is_symlink(), "missing wheel evidence")
     proof = json.loads(proof_path.read_bytes())

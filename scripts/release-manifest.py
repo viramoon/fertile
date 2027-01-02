@@ -152,6 +152,14 @@ def main():
     if command == "wheel":
         print(wheel_for(args[0]))
         return
+    if command == "check-drive-format":
+        import drive_migration
+
+        target_root = Path(args[0]).resolve() if args else Path(__file__).resolve().parents[1]
+        spec = drive_migration.build_release_drive_format_spec(target_root)
+        result = drive_migration.validate_release_gate(spec, repo_root=target_root)
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        return
     directory, ref, finance, web, frontend, *extra = args
     root = Path(directory)
     services = root / "fertile/deploy/services.yaml"
@@ -205,6 +213,8 @@ def main():
                     raise ValueError("missing host console component: production_references.py")
         for name in (
             *(["host_holder.py"] if b"holder_service" in console else []),
+            *(["host_migration.py"] if b"host_migration" in console else []),
+            *(["drive_migration.py"] if b"drive_migration" in console else []),
             "host_drive.py",
             "host_config.py",
             *(["host_smtp.py"] if b"host_smtp" in console else []),

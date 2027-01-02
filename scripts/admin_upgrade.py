@@ -69,6 +69,17 @@ def differences(previous, target):
         old = previous.get(key, {}).get(field)
         if not old or old != target.get(key, {}).get(field):
             reasons.append(f"{key}.{field} 变化")
+    if isinstance(previous.get("drive_format"), dict) and isinstance(
+        target.get("drive_format"), dict
+    ):
+        import drive_migration
+
+        try:
+            prev_fmt = previous["drive_format"].get("format_versions") or {}
+            tgt_fmt = target["drive_format"].get("format_versions") or {}
+            drive_migration.default_step_registry().plan_chain(prev_fmt, tgt_fmt)
+        except drive_migration.MigrationError as err:
+            reasons.append(f"Drive 远端格式转换链不满足 ({err.code})")
     return {"changed": changed, "services": services, "maintenance_reasons": reasons}
 
 
@@ -77,17 +88,24 @@ def preview(identity, *, maintenance=False, hot=False):
     old = trx.current()
     require(old, "没有可升级的实例")
     base = trx.read(old)
+    import drive_migration
+
+    drive_plan = drive_migration.preview_for_host_root(
+        host.ROOT, base["manifest"], identity, maintenance=maintenance
+    )
     plan = {
         "previous": old,
         "installed": base["version"],
         "mode": "maintenance" if maintenance else "hot",
         "free_bytes": shutil.disk_usage(host.ROOT).free,
+        "drive_migration": drive_plan,
         "requires_before_switch": [
             "现场完整性与控制器",
             "交易开关与运行配置",
             "SQLx 台账与队列",
             "systemd 单元与逐服务指针",
             "进程身份与持久水位",
+            "Drive 远端格式基线、候选配置回读与单写证明",
         ],
         "rollback": "保留两版。新增写入或迁移不兼容时先隔离恢复并对账。",
     }
@@ -548,7 +566,266 @@ def advance(change, *, resume=False):
     return change
 
 
-def recover(change):
+def _drive_local_state(root, *, backend=None, state_dir=None):
+    import drive_migration
+
+    return drive_migration.inspect_local_host_config_state(
+        Path(root), state_dir=state_dir, backend=backend
+    )
+
+
+def execute_drive_upgrade(
+    before_manifest,
+    after_manifest,
+    *,
+    maintenance=False,
+    backend=None,
+    local_state=None,
+    hooks=None,
+    state_dir=None,
+    allow_empty_init=False,
+    switch_local_app=None,
+    journal_extra=None,
+):
+    """Run DriveUpgradeOrchestrator (staged conversion, immediate config sync, single-writer check,
+    incremental catch-up, and persistent switch journal commit) when Drive is configured on host."""
+    import drive_migration
+
+    rclone_conf = host.ROOT / "secrets/setup-rclone.conf"
+    if backend is None and not rclone_conf.is_file():
+        return {"configured": False, "status": "skipped_no_remote"}
+
+    target_spec = (after_manifest or {}).get("drive_format")
+    target_versions = (
+        target_spec.get("format_versions")
+        if isinstance(target_spec, dict) and isinstance(target_spec.get("format_versions"), dict)
+        else drive_migration.CURRENT_FORMAT_VERSIONS
+    )
+    app_version = str(
+        (after_manifest or {}).get("fertile_version")
+        or (target_spec or {}).get("app_version")
+        or "1.1.1"
+    )
+    eff_state_dir = Path(state_dir) if state_dir is not None else (host.ROOT / "secrets")
+
+    owned_backend = backend is None
+    eff_backend = (
+        drive_migration.RcloneBackend(
+            rclone_config=rclone_conf, remote_name="setup", readonly=False
+        )
+        if owned_backend
+        else backend
+    )
+    try:
+        lstate = (
+            local_state
+            if local_state is not None
+            else _drive_local_state(host.ROOT, backend=eff_backend, state_dir=eff_state_dir)
+        )
+        host_id = str(lstate.get("host_id") or "production-host")
+
+        base_hooks = hooks
+        if base_hooks is None:
+
+            def _verify_safety() -> None:
+                host.helper("upgrade-safety")
+
+            base_hooks = drive_migration.UpgradeHooks(
+                verify_host_safety=_verify_safety,
+                switch_local_app=switch_local_app,
+            )
+        elif switch_local_app is not None and base_hooks.switch_local_app is None:
+            base_hooks = drive_migration.UpgradeHooks(
+                pause_writers=base_hooks.pause_writers,
+                resume_writers=base_hooks.resume_writers,
+                verify_host_safety=base_hooks.verify_host_safety,
+                on_event=base_hooks.on_event,
+                crash_at_journal_phase=base_hooks.crash_at_journal_phase,
+                check_local_config_revision=base_hooks.check_local_config_revision,
+                extract_local_payload=base_hooks.extract_local_payload,
+                sync_candidate_config=base_hooks.sync_candidate_config,
+                commit_candidate_batch=base_hooks.commit_candidate_batch,
+                switch_local_app=switch_local_app,
+            )
+
+        # Auto-wire default pubkey-only config extraction/sync/commit callbacks from host.ROOT
+        # whenever the caller did not supply explicit config hooks and local host config exists.
+        if hooks is None or (
+            base_hooks.extract_local_payload is None
+            and base_hooks.sync_candidate_config is None
+            and base_hooks.commit_candidate_batch is None
+            and bool(lstate.get("local_config_complete"))
+            and bool(lstate.get("recipient"))
+        ):
+            eff_hooks = drive_migration.build_host_config_upgrade_hooks(
+                host.ROOT,
+                eff_backend,
+                state_dir=eff_state_dir,
+                host_id=host_id,
+                base_hooks=base_hooks,
+            )
+        else:
+            eff_hooks = base_hooks
+
+        eff_target_versions = (
+            target_versions
+            if target_versions is not None
+            else drive_migration.CURRENT_FORMAT_VERSIONS
+        )
+        orch = drive_migration.DriveUpgradeOrchestrator(
+            backend=eff_backend,
+            state_dir=eff_state_dir,
+            host_id=host_id,
+            target_versions=eff_target_versions,
+            app_version=app_version,
+        )
+        result = orch.run_upgrade(
+            local_state=lstate,
+            hooks=eff_hooks,
+            allow_empty_init=allow_empty_init,
+            journal_extra=journal_extra,
+        )
+        return {"configured": True, "maintenance": bool(maintenance), **result}
+    finally:
+        if owned_backend and hasattr(eff_backend, "close"):
+            eff_backend.close()
+
+
+def recover_drive_upgrade(*, backend=None, hooks=None, state_dir=None):
+    """Reconcile any interrupted Drive switch journal deterministically during host recovery."""
+    import drive_migration
+
+    eff_state_dir = Path(state_dir) if state_dir is not None else (host.ROOT / "secrets")
+    pause_marker = eff_state_dir / drive_migration.UPGRADE_PAUSE_MARKER
+    journal_path = eff_state_dir / "drive-switch-journal.json"
+    if not journal_path.is_file():
+        pause_marker.unlink(missing_ok=True)
+        return {"configured": False, "status": "clean", "recovered": False}
+
+    rclone_conf = host.ROOT / "secrets/setup-rclone.conf"
+    if backend is None and not rclone_conf.is_file():
+        return {"configured": False, "status": "missing_rclone_config", "recovered": False}
+
+    owned_backend = backend is None
+    eff_backend = (
+        drive_migration.RcloneBackend(
+            rclone_config=rclone_conf, remote_name="setup", readonly=False
+        )
+        if owned_backend
+        else backend
+    )
+    try:
+        lstate = _drive_local_state(host.ROOT, backend=eff_backend, state_dir=eff_state_dir)
+        orch = drive_migration.DriveUpgradeOrchestrator(
+            backend=eff_backend,
+            state_dir=eff_state_dir,
+            host_id=str(lstate.get("host_id") or "production-host"),
+        )
+        journal = orch.load_journal()
+        eff_hooks = hooks
+        if (
+            journal is not None
+            and journal.get("phase") == "manifest_published"
+            and (eff_hooks is None or eff_hooks.switch_local_app is None)
+            and journal.get("target_release")
+        ):
+            target_rel = str(journal["target_release"])
+            prev_rel = str(journal.get("previous_release") or "")
+            up_mode = str(journal.get("upgrade_mode") or "maintenance")
+            up_services = list(journal.get("services") or [])
+
+            def _recover_local_switch(_batch_id, _manifest):
+                if up_mode == "maintenance":
+                    if trx.current() != target_rel:
+                        trx.apply(target_rel)
+                elif up_mode == "hot":
+                    if trx.PENDING.exists():
+                        advance(json.loads(trx.PENDING.read_bytes()), resume=True)
+                    elif trx.current() != target_rel and prev_rel:
+                        info = trx.check_running(prev_rel)
+                        start(prev_rel, target_rel, up_services, info)
+
+            if eff_hooks is None:
+                eff_hooks = drive_migration.UpgradeHooks(switch_local_app=_recover_local_switch)
+            else:
+                eff_hooks = drive_migration.UpgradeHooks(
+                    pause_writers=eff_hooks.pause_writers,
+                    resume_writers=eff_hooks.resume_writers,
+                    verify_host_safety=eff_hooks.verify_host_safety,
+                    on_event=eff_hooks.on_event,
+                    crash_at_journal_phase=eff_hooks.crash_at_journal_phase,
+                    check_local_config_revision=eff_hooks.check_local_config_revision,
+                    extract_local_payload=eff_hooks.extract_local_payload,
+                    sync_candidate_config=eff_hooks.sync_candidate_config,
+                    commit_candidate_batch=eff_hooks.commit_candidate_batch,
+                    switch_local_app=_recover_local_switch,
+                )
+        res = {"configured": True, **orch.recover_switch_journal(hooks=eff_hooks)}
+        pause_marker.unlink(missing_ok=True)
+        return res
+    finally:
+        if owned_backend and hasattr(eff_backend, "close"):
+            eff_backend.close()
+
+
+def rollback_drive_upgrade(
+    *,
+    lossless_reverse_proven=False,
+    evaluate_only=False,
+    backend=None,
+    state_dir=None,
+    switch_local_app=None,
+):
+    """Evaluate or execute Drive format rollback, strictly blocking when post-switch writes exist."""
+    import drive_migration
+
+    rclone_conf = host.ROOT / "secrets/setup-rclone.conf"
+    if backend is None and not rclone_conf.is_file():
+        return {"configured": False, "status": "skipped_no_remote"}
+
+    eff_state_dir = Path(state_dir) if state_dir is not None else (host.ROOT / "secrets")
+    owned_backend = backend is None
+    eff_backend = (
+        drive_migration.RcloneBackend(
+            rclone_config=rclone_conf, remote_name="setup", readonly=bool(evaluate_only)
+        )
+        if owned_backend
+        else backend
+    )
+    try:
+        lstate = _drive_local_state(host.ROOT, backend=eff_backend, state_dir=eff_state_dir)
+        orch = drive_migration.DriveUpgradeOrchestrator(
+            backend=eff_backend,
+            state_dir=eff_state_dir,
+            host_id=str(lstate.get("host_id") or "production-host"),
+        )
+        if evaluate_only:
+            return {
+                "configured": True,
+                **orch.evaluate_rollback(lossless_reverse_proven=lossless_reverse_proven),
+            }
+        return {
+            "configured": True,
+            **orch.execute_rollback(
+                lossless_reverse_proven=lossless_reverse_proven,
+                switch_local_app=switch_local_app,
+            ),
+        }
+    finally:
+        if owned_backend and hasattr(eff_backend, "close"):
+            eff_backend.close()
+
+
+def recover(change=None, *, drive_backend=None, drive_state_dir=None):
+    import drive_migration
+
+    eff_state_dir = (
+        Path(drive_state_dir) if drive_state_dir is not None else (host.ROOT / "secrets")
+    )
+    journal_path = eff_state_dir / "drive-switch-journal.json"
+    if change is None:
+        require(journal_path.is_file(), "invalid hot recovery")
+        return recover_drive_upgrade(backend=drive_backend, state_dir=eff_state_dir)
     require(
         change.get("kind") == "hot"
         and not change["new_schema"]
@@ -557,18 +834,71 @@ def recover(change):
     )
     trx.verify(change["previous"])
     trx.verify(change["target"])
-    return advance(change, resume=True)
+    if journal_path.is_file():
+        journal_doc = json.loads(journal_path.read_bytes().decode("utf-8"))
+        if journal_doc.get("phase") in ("staged_verified", "config_promoted"):
+            recover_drive_upgrade(backend=drive_backend, state_dir=eff_state_dir)
+    result = advance(change, resume=True)
+    if journal_path.is_file():
+        recover_drive_upgrade(
+            backend=drive_backend,
+            state_dir=eff_state_dir,
+            hooks=drive_migration.UpgradeHooks(switch_local_app=lambda _bid, _m: None),
+        )
+    return result
 
 
-def apply(target, *, maintenance=False, hot=False):
+def apply(
+    target,
+    *,
+    maintenance=False,
+    hot=False,
+    drive_backend=None,
+    drive_hooks=None,
+    drive_state_dir=None,
+):
     """The caller holds both operation.lock and control.lock throughout staging and handoff."""
     require(not (maintenance and hot), "热升级与维护窗口互斥")
     previous = trx.current()
     require(previous and not trx.PENDING.exists(), "缺少基准或已有中断事务")
     host.helper("upgrade-safety")
+    drive_configured = (
+        drive_backend is not None or (host.ROOT / "secrets/setup-rclone.conf").is_file()
+    )
     if maintenance:
-        trx.apply(target)
-        return {"phase": "accepted", "mode": "maintenance", "target": target}
+        drive_res = {"configured": False, "status": "skipped_no_remote"}
+        local_switched = False
+
+        def _do_maint_switch(_bid=None, _manifest=None):
+            nonlocal local_switched
+            trx.apply(target)
+            local_switched = True
+
+        if drive_configured:
+            before_m = (
+                trx.read(previous).get("manifest", {}) if trx.receipt(previous).is_file() else {}
+            )
+            after_m = trx.read(target).get("manifest", {}) if trx.receipt(target).is_file() else {}
+            drive_res = execute_drive_upgrade(
+                before_m,
+                after_m,
+                maintenance=True,
+                backend=drive_backend,
+                hooks=drive_hooks,
+                state_dir=drive_state_dir,
+                switch_local_app=_do_maint_switch,
+                journal_extra={
+                    "upgrade_mode": "maintenance",
+                    "previous_release": previous,
+                    "target_release": target,
+                },
+            )
+        if not local_switched:
+            _do_maint_switch()
+        res = {"phase": "accepted", "mode": "maintenance", "target": target}
+        if drive_res.get("configured"):
+            res["drive_migration"] = drive_res
+        return res
     before = trx.verify(previous)["manifest"]
     after = trx.verify(target)["manifest"]
     trx.owned(previous)
@@ -583,7 +913,35 @@ def apply(target, *, maintenance=False, hot=False):
     host.resources(host.ROOT, False)
     units.rebase(host.ROOT, previous, target, host.USER, host.USER)
     host.helper("check-pins")
-    return start(previous, target, plan["services"], info)
+
+    hot_result_box: dict = {}
+
+    def _do_hot_switch(_bid=None, _manifest=None):
+        hot_result_box["result"] = start(previous, target, plan["services"], info)
+
+    drive_res = {"configured": False, "status": "skipped_no_remote"}
+    if drive_configured:
+        drive_res = execute_drive_upgrade(
+            before,
+            after,
+            maintenance=False,
+            backend=drive_backend,
+            hooks=drive_hooks,
+            state_dir=drive_state_dir,
+            switch_local_app=_do_hot_switch,
+            journal_extra={
+                "upgrade_mode": "hot",
+                "previous_release": previous,
+                "target_release": target,
+                "services": list(plan["services"]),
+            },
+        )
+    if "result" not in hot_result_box:
+        _do_hot_switch()
+    result = hot_result_box["result"]
+    if isinstance(result, dict) and drive_res.get("configured"):
+        result["drive_migration"] = drive_res
+    return result
 
 
 def start(previous, target, services, info):

@@ -96,6 +96,30 @@ def read(path, limit=65536):
     return data
 
 
+def drive_migration_state(directory):
+    path = directory / "fresh-host-migration.json"
+    if not os.path.lexists(path):
+        return None
+    try:
+        state = decode(read(path, 256 * 1024))
+        if isinstance(state, dict):
+            return state
+    except (OSError, ValueError):
+        pass
+    return {"state": "blocked", "business_writes_allowed": False}
+
+
+def drive_write_blocked(directory):
+    """Shared by UI, scheduled jobs and in-flight publishers. Unknown states stay read-only."""
+    if os.path.lexists(directory / "drive-upgrade-paused.json"):
+        return True
+    state = drive_migration_state(directory)
+    return state is not None and (
+        state.get("state") not in ("ready_to_initialize_empty", "completed")
+        or state.get("business_writes_allowed") is not True
+    )
+
+
 def sync(path):
     fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
     try:

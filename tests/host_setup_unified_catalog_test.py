@@ -1407,6 +1407,86 @@ class UnifiedCatalogAndSourcesTests(unittest.TestCase):
     # collector catalog_patrol lifecycle (new listing/retry/halt/delist),
     # and #316 paused external source actually skipped by production_jobs.
     # ------------------------------------------------------------------
+    def test_catalog_publish_rechecks_migration_before_schedule_entry_and_writes(self):
+        import drive_migration as dm
+        import production_jobs as jobs
+
+        drive = InMemoryDrive()
+        state = self.secrets / "fresh-host-migration.json"
+        pause = self.secrets / dm.UPGRADE_PAUSE_MARKER
+        observations = [
+            {
+                "kind": "new_listing",
+                "symbol": "ADD",
+                "venue": "XNYS",
+                "asset": "stock",
+                "effective_date": "2025-03-01",
+            }
+        ]
+        pending = self.root / "data/universe/patrol-observations.json"
+        private_dir(pending.parent)
+        write(pending, encode(observations))
+        (pending.parent / "reference_listings").mkdir()
+        for mode in (
+            "pending_unlock",
+            "preview_only_old_writer_active",
+            "pending_unlock_direct_restore",
+            "pause",
+        ):
+            with self.subTest(mode=mode):
+                marker = pause if mode == "pause" else state
+                write(marker, encode({"state": mode, "business_writes_allowed": False}))
+                scheduled = []
+                with (
+                    patch.object(
+                        self.owner,
+                        "job",
+                        side_effect=lambda name, *a, **k: (
+                            scheduled.append(name) or "waiting"
+                        ),
+                    ),
+                    patch.object(self.owner, "done", return_value=False),
+                ):
+                    self.owner.tick()
+                self.assertNotIn("catalog-patrol", scheduled)
+                with self.assertRaises(Refused) as refused:
+                    jobs.catalog_patrol(self.root, drive=drive)
+                self.assertEqual(refused.exception.code, "migration_unlock_required")
+                self.assertTrue(pending.is_file())
+                self.assertFalse(drive.files)
+                marker.unlink()
+        real_run = drive.run
+
+        def pause_after_remote_read(*args, **kw):
+            contents = real_run(*args, **kw)
+            if args[0] == "lsjson":
+                write(pause, encode({"active": True}))
+            return contents
+
+        with patch.object(drive, "run", side_effect=pause_after_remote_read):
+            interrupted = jobs.catalog_patrol(self.root, drive=drive)
+        self.assertEqual(interrupted["pending_sync_count"], 1)
+        self.assertFalse(drive.files)
+        pause.unlink()
+        drive.put(
+            dm.WRITER_LOCK_PATH,
+            encode(
+                {
+                    "schema": dm.WRITER_LOCK_SCHEMA,
+                    "active": True,
+                    "host_id": "old-writer",
+                }
+            ),
+        )
+        conflict = jobs.catalog_patrol(self.root, drive=drive, observations=[])
+        self.assertEqual(conflict["sync_result"]["error"], "writer_conflict")
+        self.assertEqual(set(drive.files), {dm.WRITER_LOCK_PATH})
+        del drive.files[dm.WRITER_LOCK_PATH]
+        resumed = jobs.catalog_patrol(self.root, drive=drive, observations=[])
+        self.assertEqual(resumed["pending_sync_count"], 0)
+        self.assertEqual(resumed["sync_result"]["status"], "synced")
+        self.assertIn(b"ADD", drive.files["data/universe/definitions.csv"])
+
     def test_finding_7_four_class_equity_preview_patrol_delist_restore_errors_and_external_pause(
         self,
     ):
@@ -1536,7 +1616,9 @@ class UnifiedCatalogAndSourcesTests(unittest.TestCase):
 
         # 3. Drive connect auto-restore MUST NOT swallow permission_denied / read_failed!
         def _run_drive_with_restore_effect(effect):
+            # The additional format preflight must also use the isolated test Drive.
             with (
+                patch.object(Drive, "run", side_effect=InMemoryDrive().run),
                 patch.object(Drive, "listing", return_value=[]),
                 patch(
                     "production_catalog.discover_drive_layout",

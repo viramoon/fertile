@@ -217,12 +217,25 @@ sudo fertile upgrade --version "$TAG"
 sudo fertile upgrade --from-source
 sudo fertile upgrade --from-source --commit "$SHA"
 sudo fertile upgrade --package-dir /srv/fertile-release
+sudo fertile drive-migrate --dry-run
+sudo fertile drive-migrate --execute
+sudo fertile drive-migrate --recover
+sudo fertile drive-migrate --rollback-check
 sudo fertile upgrade-status
 sudo fertile doctor
 sudo fertile status --json
 ~~~
 
-`check-update` 查询线上发布及资产，不下载或验签应用。在线升级预演在临时目录核对签名、清单及控制器，不解包应用，不修改实例。离线预演核对全部文件摘要。源码指定 SHA 时，源码构建和组件差异待验证。根据可用证据查看目标、组件、迁移、磁盘、停服范围、采集和回退条件。执行会重新取证，需固定目标时显式传版本。
+`check-update` 查询线上发布及资产，不下载或验签应用。在线升级预演在临时目录核对签名、清单及控制器，不解包应用，不修改实例。离线预演核对全部文件摘要。源码指定 SHA 时，源码构建和组件差异待验证。根据可用证据查看目标、组件、迁移、磁盘、停服范围、采集和回退条件，同时以只读方式列出 Drive 远端格式转换链、受影响对象、需重写数据量、暂存空间、凭据来源、热切换条件及回退条件（零远端写入、不请求私钥、不打印原始数据）。执行会重新取证，需固定目标时显式传版本。
+
+**Drive 远端逐版转换与新机直装绑定旧盘**：
+
+- **版本与前驱锁定**：发布清单显式锁定真实直接前驱版本（如 `v1.1.1` 提交 `e933e0aadd091e07e98278c2a5100c8bbe570e6d`）及制品与转换器摘要，独立记录应用版本、远端目录布局版本、六个数据集（`universe` / `history` / `options` / `macro` / `fundamentals` / `research`）格式版本与三轴配置版本（`layout_version` / `envelope_version` / `payload_version`）。补丁版本格式未变时按校验摘要复用原对象；跨版按相邻转换链（`A → B → C`）逐步执行，缺环、未知来源、远端版本更新或同目录混存未声明格式时立即停止并报告所需版本，禁止猜格式或跳步。
+- 前驱的 `artifact_sha256` 取自 [v1.1.1 正式发布](https://github.com/viramoon/fertile/releases/tag/v1.1.1) 的 `SHA256SUMS` 中 `fertile-v1.1.1-linux-amd64.tar.zst` 一行。核对校验文件的摘要与附注标签一致，再单独核对提交、子模块、文件摘要和格式。发布前检查会拒绝摘要不符、前驱重复和字段缺失的清单。
+- **首次接入既有 `fertile/` 基线与真实分区扫描**：对无 `manifest.json` 的存量目录扫描全部文件，读取 `.parquet` 魔数与 Footer/Schema（覆盖不同列结构的活动分区与冷分区）及 `.json` 分区，同时明确区分 `data/universe/catalog-manifest.v1.json`、`data/universe/snapshots/*.json`、`data/universe/definitions.csv`、`data/universe/*.sqlite` 等目录元数据与索引、`config/*.csv` 配置清单、`registry/releases/*` 研究与策略发布登记目录及历史恢复点；遇未知扩展名、损坏 Parquet 或未声明对象立即阻断，绝不按空集放行。转换时自动补齐根清单、暂存区与版本化配置目录，绝不对根目录执行删除远端独有文件的镜像同步；重复执行严格幂等。
+- **隔离暂存、立即配置同步与持久化切换日志**：受管升级入口（`admin_upgrade.py` 与 `sudo fertile drive-migrate --execute` / `--recover`）严格核验本机受保护业务配置、凭据文件、普通配置及已绑定 age 公钥与远端已提交修订和摘要一致（绝不以修订非空替代本机完整性）；缺少字段或修订不一致时立即阻断并保留旧版清单，等待持有人在受信环境解锁。完整同修订时默认自动装配公钥配置回调（无需私钥），从当前已提交基线在 `.fertile-staging/<batch_id>/` 隔离生成目标格式并分批落盘断点，校验清单、行数、时间范围、稳定标识、精确数值语义、Parquet 数据页与列结构、引用关系、SHA-256 及新版只读回读；每个相邻步骤生成并校验候选配置后立即上传至候选位置并强制回读确认，提交根 `manifest.json` 前强制回读验证远端配置已达目标版本且摘要一致（缺回调或回读未确认一律 fail-closed 阻断）。切换前暂停写者、验证单写与基线未被并发改写、追平增量及最终配置修订，经持久化切换日志协调远端与本机提交（含远端提交与本机切换之间中断的幂等恢复）；崩溃重启按日志幂等完成或撤销，新读者绝不见半转换目录。
+- **新机直装最新版绑定旧格式或同格式 Drive 与待接管期全局写入封锁**：安装器准备离线迁移工具与本机恢复入口，不要求私钥即可正常结束。新机导入 rclone 后先调用独立远端迁移入口只读预检（`sudo fertile drive-migrate --dry-run` 或本机管理页 `drive-migration-preflight`），不依赖旧实例；**无论跨版本还是同格式，预检均优先核验活动写者标记**，检测到旧机活动写者时进入 `preview_only_old_writer_active`（只读预览、零远端写入）。待接管期间 `host_setup.py` 全局拦截所有业务配置写入与后台自动重试同步（返回 `migration_unlock_required`，保证零远端写入）。持有人在「备份与恢复」预览并确认 `age-unlock-apply` 时，**`confirm_takeover_isolated` 缺省、非布尔或为 `false` 一律按拒绝处理**（绝不视为同意），且跨版本解锁迁移与同格式直接恢复两条路径在提交前均重新实时核验远端修订与活动写者（含预览后新出现的活动写者）；任一条件不满足即拒绝并维持只读与零远端写入。校验通过后执行同一套相邻链（`A → B → C`）发布根 `manifest.json`（若存在 v1.1.1 旧 `crypt` 历史目录则协调独立暂存迁移校验后再切换，不误判明文），将状态推进至 `completed` 并分开回报 `files_restored`、`format_migration` 与 `business_effective`，保持 `#308` 交易授权默认关闭；失败时回滚保留旧远端状态并维持写入封锁。
+- **回滚保护**：切换提交时在根清单与切换日志持久化受管目录（`data/`、`config/`、`backups/`、`research/`）全量对象基线快照（`post_switch_baseline_objects`）。`sudo fertile drive-migrate --rollback-check` 与正式回滚前均扫描真实远端受管目录树并逐项比对基线，尚无新增、修改或删除对象时才允许安全回退到旧程序与旧清单（`--rollback`）；一旦检测到任何新增历史分区/文件、修改或删除对象、新增配置修订或凭据撤销记录（即使未显式登记写入日志）且无法证明无损反向转换，系统保留新数据并阻止直接回滚，转隔离恢复与对账。历史恢复点独立登记、按需解锁逐版转换，不批量改写；回滚窗口结束且恢复能力验证通过后才清理未引用旧对象。
 
 默认升级和 `--hot` 均禁止退化为整栈停机。缺少依赖摘要、涉及写入端变更或有迁移时停止，先核对[热升级边界](hot-upgrade.md)。使用 `upgrade-status` 区分 current、下次启动选定版本和实际进程，未确认的版本保持未知。采集水位与缺口只证明核验过的来源和时间段。无法证明连续性时先保护现场。
 

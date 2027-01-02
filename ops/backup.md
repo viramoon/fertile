@@ -144,6 +144,12 @@ python3 -B tests/backup_schedule.py
 
 将 PostgreSQL 17 的服务端和客户端工具加入 `PATH` 并设 `FERTILE_TEST_POSTGRES=1`，可在 `backup_remote_test.py` 中一并演练独立 Unix socket 上的空库恢复。`FERTILE_BACKUP_TEST_WAL` 可选择指定本地 F3 CLI 的绝对路径，用合成封段验证真实 CLI 的恢复和再读取。`backup_schedule.py` 使用控制端的 PyYAML，模拟时钟和子进程检查日、小时调度及告警。
 
+### 跨版本历史恢复点与热升级留存清理
+
+远端格式升级（见 [安装与升级手册](../deploy/installation.md#已登记实例的操作)）将历史恢复点（`backups/history`、`backups/system`、`fertile-v1-*.bin` 与 `config/age/revisions/*`）以及研究/策略发布登记目录（`registry/releases/*`）与活动数据集独立登记，绝不混入活动目录或批量改写旧密文恢复点。需要从早期版本的加密配置恢复点恢复时，仅对所选单个恢复点在受信本机解锁，并经相邻版本转换函数（`A → B → C`）按需逐步转换，远端其余历史恢复点保持原字节不变。
+
+热升级产生的新旧对象按迁移批次（`batch_id`）绑定。未引用旧暂存或被替代对象的清理，仅在**回滚窗口已结束**且**新版恢复能力已完成验证**后才允许执行；清理绝不删除当前生效清单仍引用的分区或历史恢复点。可用真实 `rclone` 本地后端运行 `python3 -I -B tests/drive_format_migration_test.py -v` 验证前版迁移、加密公钥升级、空机恢复、故障注入与回滚保护。
+
 ## 非活动旧 SPY catalog 的单独备份
 
 日常 `scripts/backup.sh` 的行情与队列备份以当前活动 `FERTILE_DATA_ROOT` 为准。本机活动根是 `data-paper`，因此日常快照不包含非活动 catalog 下 `$FERTILE_ROOT/data/catalog/data/bar/SPY.XNAS-1-DAY-LAST-EXTERNAL` 的固定 21:00 UTC 日线及同一 catalog 下的 `data/equity/SPY.XNAS`。

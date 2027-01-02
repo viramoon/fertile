@@ -24,7 +24,7 @@
 
 已检出 finance 时，可用 `bash tests/colab-setup.sh` 在临时目录验证真实下载、重复安装和离线研究。测试不会连接 Google。Colab CLI 的直接依赖在 [requirements-colab.in](requirements-colab.in) 中指定。更新时须核对 finance 对 CLI 的精确版本要求，用总仓锁定的 uv 按 [requirements-colab.txt](requirements-colab.txt) 文件头的命令重新生成哈希，提交两份文件。更新 uv 或 rclone 发布包时同步核对 [colab-tools.sh](colab-tools.sh) 中的 SHA-256。
 
-受管生产机从任意目录使用 `sudo fertile upgrade --dry-run` 核对目标、签名进度、组件差异和停服范围。[控制器交接](controller_handoff.py)保留进程和两把锁，核对受信目标及恢复协议。[受管热升级](admin_upgrade.py)计算计划并核对进程、租约和采集进度。默认仅做可验证的热升级。原手动接口继续用于未接管的部署。使用 `python3 -IB tests/controller_handoff_test.py` 和 `python3 -IB tests/admin_upgrade_test.py` 回归控制器和计划，双系统整机交接在完整候选验收执行。
+受管生产机从任意目录使用 `sudo fertile upgrade --dry-run` 核对目标、签名进度、组件差异、停服范围及 Drive 远端格式转换预演；新机或独立排查可使用 `sudo fertile drive-migrate --dry-run`（或 `python3 -B scripts/drive_migration.py dry-run`）只读检查远端目录、`.parquet`/`.json` 活动与冷分区格式、`catalog-manifest.v1.json` 目录元数据、转换链与暂存空间，并支持 `--execute`、`--recover`、`--rollback-check`、`--rollback`。[控制器交接](controller_handoff.py)保留进程和两把锁，核对受信目标及恢复协议。[受管热升级](admin_upgrade.py)计算计划并核对进程、租约和采集进度，同时在正式升级与恢复中协调 Drive 远端转换与持久化切换日志。[Drive 格式迁移引擎](drive_migration.py)维护真实 `v1.1.1` 前驱锁定、相邻逐版转换链、既有 `fertile/` 基线导入、新机分阶段预检与 `pending_unlock` 全局写入封锁、解锁真升级、持久化切换日志与回滚保护，并与 [release-manifest.py](release-manifest.py)（`check-drive-format`）、[host_setup.py](host_setup.py) 及 [host_migration.py](host_migration.py) 协同。默认仅做可验证的热升级。原手动接口继续用于未接管的部署。使用 `python3 -IB tests/controller_handoff_test.py`、`python3 -IB tests/admin_upgrade_test.py` 与 `python3 -IB tests/drive_format_migration_test.py -v` 回归控制器、计划与 Drive 格式迁移，双系统整机交接在完整候选验收执行。
 
 ## 命令索引
 

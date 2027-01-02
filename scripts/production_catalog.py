@@ -13,7 +13,16 @@ import stat
 import time
 from typing import Any
 
-from host_config import Refused, check, decode, exclusive, private_dir, read, write
+from host_config import (
+    Refused,
+    check,
+    decode,
+    drive_write_blocked,
+    exclusive,
+    private_dir,
+    read,
+    write,
+)
 from host_drive import folder_id
 from production_references import cash_candidate
 
@@ -85,6 +94,8 @@ def _valid_day(value: str) -> date:
 
 def _classify_drive_error(exc: Exception) -> str:
     msg = str(exc).lower()
+    if msg in ("writer_conflict", "migration_unlock_required"):
+        return msg
     if any(
         token in msg
         for token in (
@@ -1009,9 +1020,32 @@ class UnifiedEquityCatalog:
             rev = manifest["revision"]
             csv_bytes = self.export_definitions_csv().encode("utf-8")
             try:
-                drive.run("rcat", f"{prefix}/snapshots/{rev}.json", body=raw_snap)
-                drive.run("rcat", f"{prefix}/definitions.csv", body=csv_bytes)
-                drive.run("rcat", f"{prefix}/catalog-manifest.v1.json", body=raw_manifest)
+                # A preflight can become stale while observations are being processed.
+                # Keep local rows pending if takeover or another writer wins the race.
+                for path, content in (
+                    (f"snapshots/{rev}.json", raw_snap),
+                    ("definitions.csv", csv_bytes),
+                    ("catalog-manifest.v1.json", raw_manifest),
+                ):
+                    check(
+                        not drive_write_blocked(self.root / "secrets"), "migration_unlock_required"
+                    )
+                    from drive_migration import WRITER_LOCK_PATH
+
+                    status, entries = _lsjson_safe(drive, "setup:")
+                    check(status in ("present", "empty"), "drive")
+                    locks = [item for item in entries if item.get("Name") == WRITER_LOCK_PATH]
+                    if locks:
+                        check(len(locks) == 1 and locks[0].get("IsDir") is False, "writer_conflict")
+                        lock = decode(drive.run("cat", "setup:" + WRITER_LOCK_PATH))
+                        check(
+                            isinstance(lock, dict) and lock.get("active") is False,
+                            "writer_conflict",
+                        )
+                    check(
+                        not drive_write_blocked(self.root / "secrets"), "migration_unlock_required"
+                    )
+                    drive.run("rcat", f"{prefix}/{path}", body=content)
                 # Mandatory read-back verification before marking synced!
                 readback_manifest = drive.run("cat", f"{prefix}/catalog-manifest.v1.json")
                 readback_snap = drive.run("cat", f"{prefix}/snapshots/{rev}.json")
