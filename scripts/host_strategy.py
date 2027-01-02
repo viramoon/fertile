@@ -222,6 +222,7 @@ class Strategy:
             "sync",
             150,
         )
+        self.last_pull_result = "ok"
 
     @staticmethod
     def check_policy(policy, plan, target):
@@ -366,6 +367,41 @@ class Strategy:
     def poll(self):
         self.subaccounts.poll()
 
+    def library_status(self):
+        dedicated = (self.config.directory / "paper-strategies.conf").exists()
+        discovered_path = None
+        version = None
+        layout_path = self.root / "run/production/drive-layout.json"
+        if layout_path.is_file():
+            try:
+                layout = decode(read(layout_path, 2 * 1024 * 1024))
+                dirs = layout.get("directories") or {}
+                strat_dir = dirs.get("strategies")
+                if isinstance(strat_dir, dict) and strat_dir.get("status") == "present":
+                    discovered_path = str(strat_dir.get("path", "strategies"))
+                    version = strat_dir.get("version") or f"entries:{strat_dir.get('entries', 0)}"
+            except (OSError, ValueError, Refused):
+                pass
+        if not discovered_path and (self.config.directory / "setup-rclone.conf").exists():
+            discovered_path = "strategies"
+        if dedicated:
+            source = "dedicated"
+            sync_status = "manual_readonly" if self.manual_sync_allowed() else "managed_sync"
+        elif discovered_path:
+            source = "discovered"
+            sync_status = "discovered_from_drive"
+        else:
+            source = "none"
+            sync_status = "unconfigured"
+        return {
+            "source": source,
+            "discoveredPath": discovered_path,
+            "version": version,
+            "syncStatus": sync_status,
+            "lastPullResult": getattr(self, "last_pull_result", "none"),
+            "grantsTradingAuthority": False,
+        }
+
     def status(self):
         try:
             summary = self.summary()
@@ -390,4 +426,5 @@ class Strategy:
             "probed": False,
             "failure": self.failure,
             "channels": self.subaccounts.summary(),
+            "strategyLibrary": self.library_status(),
         }

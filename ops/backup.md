@@ -47,7 +47,7 @@
 - `$FERTILE_ROOT/secrets/backup.env` 填写 `AGE_RECIPIENT` 和 `DRIVE_ACCOUNT`。`AGE_RECIPIENT` 是 vira 离线生成的原生 age X25519 recipient 公钥，`DRIVE_ACCOUNT` 是授权给 rclone 的私人 Drive 账户邮箱。 [公钥与账户模板](../deploy/backup.env.example)
 - `$FERTILE_ROOT/secrets/backup-rclone.conf` 只配置一个命名的 `drive` 后端，必须将 `root_folder_id` 指向私人 Drive 专用目录，OAuth 令牌来自上述账户。`FERTILE_BACKUP_REMOTE` 填写该命名目标，可指定其下的专用子目录。 [传输模板](../deploy/backup-rclone.conf.example)
 
-把 age 私钥与部署盘分开保管。恢复材料包括私钥、公钥、Drive 账户、专用目录定位信息、在新主机重新取得读权限的方法，以及经独立可信渠道保存的发布记录。在隔离空目录验证可用后记录演练日期与结果。每个备份目标在首次上传数据前绑定当前 recipient。更换 recipient 时，为新配置分配独立的 Drive 目录和命名目标，保留旧私钥和对应恢复点，直至在新目标上验证独立全量。开发预览中已有数据但未绑定 recipient 的目标同样需要新的备份目录。T2b 旧格式应留在独立的归档目录。如需恢复旧格式，在隔离环境用对应旧版工具和离线保存的旧解密材料操作。切换到 age 后，盒子的传输配置仅保留 Drive 后端。
+把 age 私钥与部署盘分开保管。若个人电脑仅保留了私钥文件（即使不含 `# public key:` 注释行），可随时离线执行 `age-keygen -y /path/to/offline-age-key.txt` 导出对应的 `age1...` 公钥，切勿将私钥提交到服务器、日志或聊天。生产机两步迁移（独立于整机灾备）由 [主机配置页](host-setup.md#首次连接或从云盘迁移) 管理：rclone 授权 JSON 单独导出/导入且绝不进入 age 恢复包，敏感凭据、逐产品采集参数与 Colab CU 设置仅用 age 公钥自动增量同步并在强制远端回读校验后发布；升级阶段支持复用未变密文或仅持公钥从同修订完整本机配置转换重加密（区分「密文已校验」与「实际解密恢复已验证」），候选配置未整批提交前不替代最新恢复点。恢复材料包括私钥、公钥、Drive 账户、专用目录定位信息、在新主机重新取得读权限的方法，以及经独立可信渠道保存的发布记录。在隔离空目录验证可用后记录演练日期与结果。每个备份目标在首次上传数据前绑定当前 recipient。更换 recipient 时，为新配置分配独立的 Drive 目录和命名目标，保留旧私钥和对应恢复点，直至在新目标上验证独立全量。开发预览中已有数据但未绑定 recipient 的目标同样需要新的备份目录。T2b 旧格式应留在独立的归档目录。如需恢复旧格式，在隔离环境用对应旧版工具和离线保存的旧解密材料操作。切换到 age 后，盒子的传输配置仅保留 Drive 后端。
 
 ### 调度、状态与轮转
 

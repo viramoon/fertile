@@ -24,7 +24,10 @@ const FORM_LABELS = {
   channelGrant: "通道交易授权",
   stopFence: "停止新增委托",
   libraryForm: "策略库连接",
-  orderForm: "旧委托对账"
+  orderForm: "旧委托对账",
+  ageBindForm: "绑定 age 公钥",
+  ageRotateForm: "更换 age 公钥",
+  ageUnlockForm: "解锁并恢复 age 备份"
 };
 let session = "", state = null, busy = false, timer, expiry, polling;
 let sessionExpiresAt = 0, lastRenewAt = 0, lastActivityAt = 0, renewTimer, renewInFlight = null;
@@ -33,6 +36,7 @@ const dirtyForms = new Map();
 const conflictedForms = new Map();
 let collectBaseline = new Map();
 let marketChannelBaseline = "";
+let pendingUnlockTicket = null;
 const errors = {
   invalid: "请核对文件格式、字段和本机环境。未确认结果时请先刷新状态。",
   auth: "管理员密钥无效或会话已过期，请重新验证。",
@@ -129,7 +133,26 @@ const errors = {
   expired: "实盘委托授权已到期。请先在券商端核对订单和持仓。",
   confirm: "确认文字与当前账户类型不一致。",
   resume: "恢复信号失败，已保持停止。请核对本机配置后手动启动。",
-  network: "未收到明确结果，请先刷新并对账。请勿重复提交。"
+  network: "未收到明确结果，请先刷新并对账。请勿重复提交。",
+  google_oauth_client_json: "检测到 Google Cloud OAuth 客户端凭据 JSON（缺少用户 OAuth 授权令牌和根目录 ID）。请从老机「下载当前 rclone 配置」导出 Fertile JSON，或上传已完成授权的单段 rclone.conf。",
+  oauth_revoked: "Google Drive OAuth 授权已过期或被撤销。请重新导入有效 rclone 配置修复连接，无需重填业务配置。",
+  drive_permission_denied: "Google Drive 目录或子目录访问权限不足，请检查共享与授权范围。",
+  drive_readback_mismatch: "远端回读校验未通过（修订、长度或摘要不匹配），已保留上一可用版本，请重试同步。",
+  age_recipient: "请填写以 age1 开头的有效原生 age X25519 公钥。",
+  age_secret_key_rejected: "检测到 age 私钥！已在本机拦截并清空，未发送任何请求。此处只需填写以 age1 开头的公钥，私钥请离线保管。",
+  age_identity: "请填写有效的原生 age 私钥（支持不含公钥注释行的单行私钥）。",
+  age_decrypt_failed: "age 私钥无法解密此快照或密文已损坏，未改动第一步已恢复内容。",
+  recipient_mismatch: "私钥对应的公钥指纹与该快照的可信收件人指纹不符，已阻止恢复且不会自动换钥或覆盖。",
+  recipient_rotate_confirm: "更换 age 公钥须勾选单独确认并重新验证管理员身份。",
+  ciphertext_corrupted: "远端加密快照损坏或摘要不符，已保留第一步已恢复内容。",
+  version_incompatible: "快照版本不兼容或不受支持，已保留现有配置。",
+  publisher_untrusted: "快照发布者记录未通过可信核验，已阻止替换或回退。",
+  remote_conflict: "检测到双机并发写入冲突，已阻止覆盖远端较新版本，请核对可信版本后再处理。",
+  blank_host_write_blocked: "空白机器在完成远端探测与解锁前禁止向 Drive 写入默认配置。",
+  remote_snapshot_pending_unlock: "远端已存在 age 备份，请先解锁并恢复，勿用新公钥覆盖旧快照。",
+  overwrite_confirmation_required: "本机已有配置，请先查看差异预览并明确确认后再覆盖。",
+  require_holder_unlock: "本机字段缺失或与远端修订冲突，已保留原件与旧服务，请由持有人受信解锁。",
+  sensitive_leak_blocked: "检测到敏感凭据或明文账号，已阻止写入明文配置或元数据。"
 };
 function message(value, bad=false) {
   clearTimeout(timer);
@@ -686,8 +709,12 @@ function clearConsole() {
   text("fenceReport","");
   for(const id of ["channelBindings","routeInfo","paperChannel","liveChannel","paperProgress","liveProgress","channelHelp","orderAlert",
     "paperAuthState","paperExecState","paperBlockReasons","liveAuthState","liveExecState","liveBlockReasons",
-    "selectedAuthState","selectedExecState","selectedBlockReasons"]) {
+    "selectedAuthState","selectedExecState","selectedBlockReasons","derivedPubkeyValue","ageDiffPreview"]) {
     if($(id)) text(id,"");
+  }
+  pendingUnlockTicket=null;
+  for(const id of ["ageDiffPreviewBox","derivedPubkeyBox","ageSecretKeyAlert","takeoverReportBox"]) {
+    if($(id)) $(id).hidden=true;
   }
   $("channelTarget").replaceChildren();
   delete $("channelTarget").dataset.options;
@@ -2284,6 +2311,152 @@ function render(s) {
     $("broker").querySelector("button").disabled=running || managed || $("legacyBroker").hidden;
     $("retiredControls").hidden=!info;
   }
+  renderMigration(s, running);
+  renderDiscoveredLibrary(s);
+}
+const AGE_SECRET_KEY_PATTERN = /age-secret-key-1/i;
+function isAgeSecretKeyText(value) {
+  return typeof value === "string" && AGE_SECRET_KEY_PATTERN.test(value);
+}
+function renderListItems(el, items, emptyText) {
+  if (!el) return;
+  const list = Array.isArray(items) && items.length ? items : [emptyText];
+  el.replaceChildren(...list.map(item => {
+    const li = document.createElement("li");
+    li.textContent = String(item);
+    return li;
+  }));
+}
+function renderTakeoverReport(report) {
+  const box = $("takeoverReportBox");
+  if (!box) return;
+  if (!report) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  renderListItems($("takeoverRestored"), report.restored, "暂无已恢复项");
+  renderListItems($("takeoverPending"), report.pending_verification, "无待验证项");
+  renderListItems($("takeoverBlocked"), report.blocked_reasons, "无阻断项");
+}
+function renderMigration(s, running) {
+  const m = s.migration;
+  const exportBtn = $("exportDriveBtn");
+  if (exportBtn) exportBtn.disabled = !s.drive || running;
+  const notice = $("driveMigrationNotice");
+  const confirmRootBtn = $("confirmCommonRootBtn");
+  if (notice && m) {
+    const msgs = [];
+    if (m.oauthStatus === "revoked") msgs.push("检测到 Google Drive OAuth 已过期或被撤销，请重新导入有效连接修复（无需重填业务配置）。");
+    else if (m.oauthStatus === "denied") msgs.push("检测到 Google Drive 子目录权限不足，请检查权限范围。");
+    if (m.rootConfirmationRequired) {
+      const rootMap = {
+        setup_root_config_only: "当前连接仅指向旧版 config/ 目录，请确认一次共同根目录（系统不会擅自扩大权限）。",
+        setup_root_data_only: "当前连接仅指向旧版 data/ 目录，请确认一次共同根目录（系统不会擅自扩大权限）。",
+        setup_root_ambiguous: "检测到 Drive 根目录结构存在歧义，请确认共同根目录。"
+      };
+      msgs.push(rootMap[m.rootNotice] || "请确认 Drive 共同根目录。");
+    }
+    notice.hidden = msgs.length === 0;
+    notice.textContent = msgs.join(" ");
+  }
+  if (confirmRootBtn && m) {
+    confirmRootBtn.hidden = !m.rootConfirmationRequired;
+    confirmRootBtn.disabled = running;
+  }
+  const panelEl = $("ageMigrationPanel");
+  if (!panelEl || !m) return;
+  const mode = m.pageMode || "first_bind";
+  if ($("ageFirstBindBox")) $("ageFirstBindBox").hidden = mode !== "first_bind";
+  if ($("ageBoundBox")) $("ageBoundBox").hidden = mode !== "bound_auto_backup";
+  if ($("ageUnlockBox")) $("ageUnlockBox").hidden = mode !== "unlock_restore";
+  if ($("ageRotateKeyRow")) $("ageRotateKeyRow").hidden = viaWeb;
+  if ($("ageFingerprint")) text("ageFingerprint", m.recipientFingerprint || "—");
+  if ($("ageLastSync")) text("ageLastSync", m.lastSyncedAt || "尚未同步");
+  const syncLabels = {
+    idle: "未同步",
+    pending_sync: "待同步",
+    uploaded_verified: "已上传并校验",
+    active: "已生效",
+    conflict: "冲突待核对",
+    failed: "同步失败"
+  };
+  const verifyLabels = {
+    unverified: "未校验",
+    ciphertext_verified: "密文已校验",
+    decrypt_restore_verified: "实际解密恢复已验证"
+  };
+  if ($("ageSyncState")) {
+    const label = syncLabels[m.syncState] || m.syncState || "未同步";
+    text("ageSyncState", label);
+    $("ageSyncState").className = "state " + (m.syncState === "active" ? "ok" : m.syncState === "conflict" || m.syncState === "failed" ? "bad" : "");
+  }
+  if ($("ageVerifyState")) text("ageVerifyState", verifyLabels[m.verificationState] || m.verificationState || "未校验");
+  if ($("agePendingSyncNote")) {
+    if (m.hasPendingSync) {
+      text("agePendingSyncNote", "存在待续传修订：" + (m.pendingSyncRevision || "—") + "（状态：" + (syncLabels[m.pendingSyncState] || m.pendingSyncState || "待同步") + "）。断网或重启后可幂等重试，不会覆盖较新修订。");
+    } else if (m.lastSyncError) {
+      text("agePendingSyncNote", "上次同步异常：" + (errors[m.lastSyncError] || m.lastSyncError));
+    } else if (m.lastCommittedRevision) {
+      text("agePendingSyncNote", "当前已生效修订：" + m.lastCommittedRevision + "（第 " + m.generation + " 代）。");
+    } else {
+      text("agePendingSyncNote", "保存任意凭据、采集参数或 Colab CU 设置后自动生成加密快照并回读校验。");
+    }
+  }
+  if ($("ageRetrySyncBtn")) $("ageRetrySyncBtn").disabled = !s.drive || running;
+  if ($("takeoverVerifyBtn")) $("takeoverVerifyBtn").disabled = running;
+  if ($("plainRestoredSummary")) {
+    const pr = m.plainRestored;
+    if (pr) {
+      const budget = pr.storage_budget ? pr.storage_budget.budget_gib + " GiB" : "—";
+      text("plainRestoredSummary", "已自动恢复普通配置（修订 " + (pr.revision || "—") + "）：风控规则 " + (pr.risk_rules_count ?? 0) + " 项、策略绑定 " + (pr.strategy_bindings_count ?? 0) + " 项、存储预算 " + budget + "、研究目录映射与通知规则。不含任何敏感凭据。");
+    } else {
+      text("plainRestoredSummary", "连接 Drive 后自动读取普通配置（风控、策略绑定、存储预算、研究目录映射与通知规则）。");
+    }
+  }
+  renderListItems($("pendingUnlockSummary"), [
+    "IBKR Paper / Live 双通道凭据与只读行情通道",
+    "Databento / ThetaData API Key 与 SMTP 邮件草稿",
+    "四类资产逐产品采集参数（含固定截止日、持续更新与关闭项）",
+    "Colab v4 调度参数（CU 预算上限、低余额阈值与最大并发）"
+  ], "无待解锁项");
+  const missingBox = $("missingSnapshotBox");
+  if (missingBox) {
+    const rep = m.missingSnapshotReport;
+    missingBox.hidden = !(m.remoteProbed && !m.remoteHasSnapshot && rep);
+    if (rep) {
+      if ($("missingSnapshotNote")) text("missingSnapshotNote", rep.note || "");
+      renderListItems($("missingSnapshotList"), rep.unrestorable_items, "无");
+    }
+  }
+  renderTakeoverReport(m.takeoverReport);
+}
+function renderDiscoveredLibrary(s) {
+  const lib = s.strategyLibrary;
+  if (!$("discoveredLibraryBox") || !lib) return;
+  const sourceLabels = {
+    discovered: "已从 fertile/ 连接自动发现",
+    dedicated: "已绑定独立策略库连接",
+    none: "未连接"
+  };
+  const syncLabels = {
+    discovered_from_drive: "已自动发现（默认只读）",
+    manual_readonly: "手工只读拉取模式",
+    managed_sync: "后台受管同步",
+    unconfigured: "未配置"
+  };
+  if ($("discoveredLibraryBadge")) {
+    text("discoveredLibraryBadge", sourceLabels[lib.source] || "未连接");
+    $("discoveredLibraryBadge").className = "state " + (lib.source === "none" ? "" : "ok");
+  }
+  if ($("discoveredLibraryDetail")) {
+    text("discoveredLibraryDetail",
+      "目录：" + (lib.discoveredPath || "—")
+      + " · 版本：" + (lib.version || "未检测到已发布版本")
+      + " · 同步状态：" + (syncLabels[lib.syncStatus] || lib.syncStatus || "—")
+      + " · 最近只读拉取：" + (lib.lastPullResult === "ok" ? "成功" : "尚未执行")
+      + " · 交易授权：否（导入策略不等于授权交易）");
+  }
 }
 function confirmSensitive() {
   const dialog=$("reconfirm"), form=$("reconfirmForm");
@@ -2300,7 +2473,7 @@ function confirmSensitive() {
     dialog.showModal();
   });
 }
-const sensitive = new Set(["ibkr-channel","databento","theta","production","market-intent","market-permission","catalog-restore","catalog-sync","external-source-toggle","migrate-history-plaintext","drive","library","restore","remove-credential"]);
+const sensitive = new Set(["ibkr-channel","databento","theta","production","market-intent","market-permission","catalog-restore","catalog-sync","external-source-toggle","migrate-history-plaintext","drive","drive-export","age-bind","age-rotate","age-unlock-apply","plain-config-save","library","restore","remove-credential"]);
 async function syncStatusAfterConflict(conflictForm) {
   if(!session || closingAttempt) return;
   const auth=session;
@@ -2545,10 +2718,157 @@ if(viaWeb) $("logout").onclick=webLogout;
 else click("logout",async()=>{try{await request("logout");}finally{lock();}});
 $("refresh").onclick=()=>refresh(false);
 submit("connect",async data=>{
-  await request("drive",{profile:await file(data,"profile")});
+  const res=await request("drive",{profile:await file(data,"profile",65536)});
   panel("history");
-  return "已连接配置盘，已读取可用快照";
+  if(res?.migrationProbe?.has_age_snapshot) {
+    return "第一步完成：已接入 Google Drive 并自动恢复普通配置；请在下方输入一次 age 私钥解锁凭据与运行参数。";
+  }
+  return "已连接配置盘并完成远端探测";
 });
+if($("exportDriveBtn")) {
+  click("exportDriveBtn",async()=>{
+    const args=viaWeb ? {} : {key:await confirmSensitive()};
+    const res=await request("drive-export",args);
+    const jsonText=JSON.stringify(res.export,null,2);
+    if(typeof Blob==="function" && typeof URL?.createObjectURL==="function") {
+      const blob=new Blob([jsonText],{type:"application/json"});
+      const href=URL.createObjectURL(blob);
+      const a=document.createElement("a");
+      a.href=href;
+      a.download="fertile-rclone-migration.v1.json";
+      document.body?.append?.(a);
+      a.click?.();
+      a.remove?.();
+      setTimeout(()=>URL.revokeObjectURL(href),1000);
+    }
+    return "已导出当前 rclone 配置 JSON（含 Drive 刷新令牌，请单独安全保管，切勿上传至公共位置或聊天）。";
+  });
+}
+if($("confirmCommonRootBtn")) {
+  click("confirmCommonRootBtn",async()=>{
+    await request("drive-confirm-root",{confirmed:true});
+    return "已确认共同根目录，未擅自扩大权限。";
+  });
+}
+function interceptSecretKeyInPublicField(inputEl,alertEl) {
+  if(!inputEl) return false;
+  if(!isAgeSecretKeyText(inputEl.value)) return false;
+  inputEl.value="";
+  if(alertEl) {
+    alertEl.hidden=false;
+    alertEl.textContent=errors.age_secret_key_rejected;
+  }
+  message(errors.age_secret_key_rejected,true);
+  return true;
+}
+for(const inputId of ["ageRecipientInput","ageRotateInput"]) {
+  const el=$(inputId);
+  if(el) {
+    el.addEventListener("input",()=>interceptSecretKeyInPublicField(el,$("ageSecretKeyAlert")));
+    el.addEventListener("paste",()=>setTimeout(()=>interceptSecretKeyInPublicField(el,$("ageSecretKeyAlert")),0));
+  }
+}
+if($("ageBindForm")) {
+  submit("ageBindForm",async data=>{
+    const input=$("ageRecipientInput");
+    const raw=String(data.get("recipient") || "").trim();
+    if(isAgeSecretKeyText(raw)) {
+      if(input) input.value="";
+      if($("ageSecretKeyAlert")) {
+        $("ageSecretKeyAlert").hidden=false;
+        text("ageSecretKeyAlert",errors.age_secret_key_rejected);
+      }
+      throw new Error("age_secret_key_rejected");
+    }
+    if($("ageSecretKeyAlert")) $("ageSecretKeyAlert").hidden=true;
+    await request("age-bind",{recipient:raw});
+    if(input) input.value="";
+    return "已绑定 age 公钥并启用自动备份（请离线安全保管对应私钥）。";
+  });
+}
+if($("ageRotateForm")) {
+  submit("ageRotateForm",async data=>{
+    const input=$("ageRotateInput");
+    const raw=String(data.get("recipient") || "").trim();
+    if(isAgeSecretKeyText(raw)) {
+      if(input) input.value="";
+      throw new Error("age_secret_key_rejected");
+    }
+    const args={recipient:raw,confirm:data.has("confirm")};
+    if(!viaWeb) args.key=String(data.get("key") || "");
+    await request("age-rotate",args);
+    if(input) input.value="";
+    return "已更换 age 公钥并重新同步加密快照。";
+  });
+}
+if($("ageRetrySyncBtn")) {
+  click("ageRetrySyncBtn",async()=>{
+    const res=await request("age-retry-sync",{});
+    if(res?.sync?.synced) return "同步并远端回读校验通过。";
+    return "同步尚未完成（状态："+(res?.sync?.state || "待同步")+"），已保留上一可用版本。";
+  });
+}
+if($("takeoverVerifyBtn")) {
+  click("takeoverVerifyBtn",async()=>{
+    const res=await request("takeover-verify",{});
+    if(res?.takeover) renderTakeoverReport(res.takeover);
+    return "接管状态核验已更新（实盘交易保持阻断直至人工完成对账与授权）。";
+  });
+}
+function finishUnlockDisplay(unlock) {
+  pendingUnlockTicket=null;
+  if($("ageDiffPreviewBox")) $("ageDiffPreviewBox").hidden=true;
+  if($("ageIdentityInput")) $("ageIdentityInput").value="";
+  if(unlock?.derived_recipient && $("derivedPubkeyBox") && $("derivedPubkeyValue")) {
+    $("derivedPubkeyBox").hidden=false;
+    text("derivedPubkeyValue",unlock.derived_recipient);
+  }
+  if(unlock?.takeover) renderTakeoverReport(unlock.takeover);
+}
+if($("ageUnlockForm")) {
+  submit("ageUnlockForm",async data=>{
+    const identity=String(data.get("identity") || "");
+    if($("ageIdentityInput")) $("ageIdentityInput").value="";
+    const {preview}=await request("age-unlock-preview",{identity});
+    if(preview?.existing_config_present) {
+      pendingUnlockTicket=preview.ticket;
+      if($("ageDiffPreviewBox")) $("ageDiffPreviewBox").hidden=false;
+      if($("ageDiffPreview")) {
+        const lines=(preview.diff || []).map(d=>d.field+": 本机="+JSON.stringify(d.local)+" -> 远端="+JSON.stringify(d.incoming));
+        text("ageDiffPreview",lines.length ? lines.join("\n") : "本机已有配置，确认后将应用远端快照。");
+      }
+      return "检测到本机已有配置，请核对上方差异预览并点击「确认以远端快照覆盖本机」。";
+    }
+    const res=await request("age-unlock-apply",{ticket:preview.ticket,confirm_overwrite:false});
+    finishUnlockDisplay(res?.unlock);
+    return "第二步完成：已解锁并恢复凭据、逐产品采集参数与 Colab CU 设置，已自动沿用对应公钥继续备份。实盘交易与研究派单保持关闭待核验。";
+  });
+}
+if($("ageConfirmOverwriteBtn")) {
+  click("ageConfirmOverwriteBtn",async()=>{
+    if(!pendingUnlockTicket) throw new Error("changed");
+    const ticket=pendingUnlockTicket;
+    const res=await request("age-unlock-apply",{ticket,confirm_overwrite:true});
+    finishUnlockDisplay(res?.unlock);
+    return "已确认覆盖并完成恢复，实盘交易与研究派单保持关闭待核验。";
+  });
+}
+if($("ageCancelOverwriteBtn")) {
+  $("ageCancelOverwriteBtn").onclick=()=>{
+    pendingUnlockTicket=null;
+    if($("ageDiffPreviewBox")) $("ageDiffPreviewBox").hidden=true;
+    message("已取消覆盖，保留本机现有配置与第一步已恢复内容。");
+  };
+}
+if($("copyDerivedPubkeyBtn")) {
+  $("copyDerivedPubkeyBtn").onclick=async()=>{
+    const val=$("derivedPubkeyValue")?.textContent || "";
+    if(val && navigator?.clipboard?.writeText) {
+      try { await navigator.clipboard.writeText(val); message("已复制 age 公钥"); return; } catch {}
+    }
+    message("请手动复制上方显示的 age 公钥。");
+  };
+}
 submit("eqForm",async data=>{
   await request("databento",{value:data.get("key")});
   return "凭据已保存。请到「采集与存储」开启对应采集并核对进程与实际收数。";

@@ -51,8 +51,14 @@
 <option value="paper">Paper</option><option value="live">Live</option>
 </select></label><button class="danger">移除所选凭据</button></form></div>
 <div class="row"><div><h2>rclone · Google Drive <span id="drive" class="state"></span></h2>
-<p>连接私有配置文件夹后，可在「备份与恢复」选择已有快照。请使用只含一个 Drive 后端的配置文件，包含文件夹 ID 和 OAuth 授权。</p></div>
-<form id="connect" method="post" autocomplete="off"><label>配置盘授权文件<input type="file" name="profile" required></label><button class="primary">连接并查找历史配置</button></form></div>
+<p>第一步：导入老机导出的 Fertile rclone 连接 JSON（或原生单段 <code>rclone.conf</code>），自动接入 Google Drive、发现标准目录并恢复普通配置。rclone 文件不进入 age 恢复包，也不作为普通配置同步到 Drive。</p>
+<p id="driveExportNotice" class="smallNote">下载的 rclone JSON 含可访问 Google Drive 的刷新令牌，请单独安全保管，切勿上传到公共位置或聊天。导出前须重新验证管理员身份，响应禁止缓存。</p>
+<p id="driveMigrationNotice" class="smallNote" role="status" hidden></p>
+<div class="actions">
+<button type="button" id="exportDriveBtn" disabled>下载当前 rclone 配置</button>
+<button type="button" id="confirmCommonRootBtn" hidden>确认共同根目录</button>
+</div></div>
+<form id="connect" method="post" autocomplete="off"><label>导入 rclone 配置（Fertile JSON 或单段 rclone.conf）<input type="file" name="profile" accept=".json,.conf" required></label><button class="primary">导入 rclone 配置并探测远端</button></form></div>
 <div class="row"><div><h2>IBKR 行情 <span id="ibkr" class="state"></span></h2>
 <p id="marketSource"></p>
 <p>到「双通道与停单」分别保存 Paper、Live 账户。需要 IBKR 行情时，选择一个已保存的通道，再到「采集与存储」配置订阅。</p>
@@ -426,10 +432,12 @@
 </section>
 <section id="v4" class="panel" hidden>
 <div class="row"><div><h2>正式研究调度 · v4</h2>
-<p>只接收 Agent 通过 Drive 投递的计划。开发快照在采集页单独发布。这里不提交单次计算，也不开启旧任务或常驻研究机。</p>
-<p>准备专用 Drive 配置，research-dev 与 research-in 只读，research-out 使用 drive.file。Colab 账号须与专用 CLI 已授权身份一致。</p></div>
+<p>只接收 Agent 通过 Drive 投递的计划。开发快照在采集页单独发布。这里不提交单次计算，也不开启旧任务或常驻研究机。仅采集或查看数据无需启用调度。</p>
+<p>连接 Drive 后自动恢复目录映射，解锁 age 后还原 CU 预算上限、低余额阈值与最大并发（实际 CU 余额、已消耗与在途费用从服务端与账本重新核对）。复用可用受限授权：<code>research-dev</code> 与 <code>research-in</code> 仅只读，<code>research-out</code> 使用 <code>drive.file</code>，绝不将生产机整盘读写授权交给研究任务。</p>
+<p id="v4DriveMapping" class="smallNote" role="status"></p>
+<p id="v4MissingScopes" class="warnText" role="alert" hidden></p></div>
 <form id="v4Form" autocomplete="off" method="post">
-<label>调度专用三目录配置<input name="drive" type="file" required></label>
+<label>调度专用三目录配置（已绑定受限授权时可留空复用）<input name="drive" type="file"></label>
 <label>获准的 Colab 账号<input type="email" name="email" maxlength="254" required></label>
 <label>已签发的 v4 策略许可（留空保留原授权）<input type="file" name="policy"></label>
 <div class="pair"><label>预算上限 · CU<input name="budget" inputmode="decimal" required></label>
@@ -445,15 +453,82 @@
 <button class="primary">启用隔离调度</button></form></div></div>
 </section>
 <section id="history" class="panel" hidden>
-<div class="row"><div><h2>恢复主机配置快照</h2>
-<p>先核对主机配置快照内容，再确认覆盖对应凭据与采集设置。未包含的项目保持不变。历史行情主目录采用 Drive 明文存储，无需从本快照获取行情解密密钥。恢复不会启动策略或授权委托。</p>
+<div id="ageMigrationPanel">
+<div class="row" id="ageFirstBindBox">
+<div><h2>两步迁移与 age 自动备份 <span id="ageBindBadge" class="state">未绑定公钥</span></h2>
+<p>生产机仅保存 <strong>age 公钥</strong>（以 <code>age1</code> 开头），不存私钥。任意凭据、逐产品采集参数或 Colab CU 设置变更后立即加密同步并强制远端回读校验。请离线安全保管私钥；个人电脑可用 <code>age-keygen -y</code> 从私钥离线导出公钥。</p>
+<p id="ageSecretKeyAlert" class="warnText" role="alert" hidden></p></div>
+<form id="ageBindForm" method="post" autocomplete="off">
+<label>age 公钥（以 age1 开头）<input id="ageRecipientInput" name="recipient" placeholder="age1..." autocomplete="off" spellcheck="false" required></label>
+<button id="ageBindSubmit" class="primary">启用自动备份</button>
+</form></div>
+
+<div class="row" id="ageBoundBox" hidden>
+<div><h2>age 自动备份状态 <span id="ageSyncState" class="state"></span></h2>
+<p>公钥指纹：<code id="ageFingerprint">—</code></p>
+<p>最近成功同步：<strong id="ageLastSync">—</strong> · 校验状态：<strong id="ageVerifyState">—</strong></p>
+<p id="agePendingSyncNote" class="smallNote" role="status"></p>
+<div class="actions">
+<button type="button" id="ageRetrySyncBtn">手动重试同步</button>
+<button type="button" id="takeoverVerifyBtn">复核接管状态</button>
+</div></div>
+<div>
+<details id="ageRotateDetails"><summary>更换 age 公钥（需单独确认）</summary>
+<p class="smallNote">更换收件人公钥须单独确认，绝不从未经核验的远端文件改写。请确认离线保管新私钥。</p>
+<form id="ageRotateForm" method="post" autocomplete="off">
+<label>新 age 公钥（以 age1 开头）<input id="ageRotateInput" name="recipient" placeholder="age1..." autocomplete="off" spellcheck="false" required></label>
+<label class="check"><input type="checkbox" name="confirm" required>我已离线保存对应新私钥并确认更换公钥</label>
+<label id="ageRotateKeyRow">重新验证管理员密钥<input type="password" name="key" autocomplete="off"></label>
+<button class="danger">确认更换公钥</button>
+</form></details>
+</div></div>
+
+<div class="row" id="ageUnlockBox" hidden>
+<div><h2>第二步：解锁并恢复 age 备份 <span id="ageUnlockBadge" class="state">待解锁</span></h2>
+<p>第一步导入 rclone JSON 后已自动恢复普通配置；输入一次 age 私钥即可解锁敏感凭据、逐产品采集参数与 Colab CU 设置，无需第二个恢复口令。私钥仅在受信本机内存中解锁，不持久化、不上传 Drive、不写入日志；支持不含公钥注释行的原始私钥，解锁后自动沿用对应公钥继续备份。</p>
+<div class="catalogBox"><strong>第一步已恢复（普通配置，零凭据）</strong><p id="plainRestoredSummary">—</p></div>
+<div class="catalogBox"><strong>待 age 私钥解锁项</strong><ul id="pendingUnlockSummary"></ul></div>
+<div class="catalogBox" id="derivedPubkeyBox" hidden><strong>已从私钥核对并沿用的 age 公钥</strong><code id="derivedPubkeyValue"></code><button type="button" id="copyDerivedPubkeyBtn">复制公钥</button></div>
+</div>
+<div>
+<form id="ageUnlockForm" method="post" autocomplete="off">
+<label>age 私钥（仅本机内存解锁，支持原始单行私钥）<input id="ageIdentityInput" name="identity" type="password" autocomplete="off" spellcheck="false" required></label>
+<button id="ageUnlockSubmit" class="primary">解锁并恢复</button>
+</form>
+<div id="ageDiffPreviewBox" class="previewBox" hidden>
+<strong>本机已有配置差异预览（确认后覆盖）</strong>
+<pre id="ageDiffPreview"></pre>
+<div class="actions">
+<button type="button" id="ageConfirmOverwriteBtn" class="danger">确认以远端快照覆盖本机</button>
+<button type="button" id="ageCancelOverwriteBtn">取消</button>
+</div></div>
+</div></div>
+
+<div class="row" id="missingSnapshotBox" hidden>
+<div><h2>远端未发现 age 快照</h2>
+<p id="missingSnapshotNote"></p></div>
+<div><strong>未恢复项（绝不用默认值冒充）</strong><ul id="missingSnapshotList"></ul></div>
+</div>
+
+<div class="row" id="takeoverReportBox" hidden>
+<div><h2>接管核验报告</h2>
+<p class="smallNote">恢复不自动开启实盘交易，也不重置 Colab 消耗或重复派单。</p></div>
+<div>
+<strong>已恢复</strong><ul id="takeoverRestored"></ul>
+<strong>待验证</strong><ul id="takeoverPending"></ul>
+<strong>阻断原因</strong><ul id="takeoverBlocked"></ul>
+</div></div>
+</div>
+
+<div class="row"><div><h2>旧版口令快照（fertile-v1-*.bin）· 原恢复口令</h2>
+<p>兼容读取 v1.1.1 旧版口令快照，使用原恢复口令预览并确认覆盖对应凭据与采集设置。读取迁移后建议在上方绑定 age 公钥启用自动备份。恢复不会启动策略或授权委托。</p>
 <button id="reload">重新查找快照</button></div>
 <form id="restore" method="post" autocomplete="off">
-<label>主机配置快照 · UTC<select name="name" id="snapshots" required><option value="">请先连接配置盘</option></select></label>
-<label>独立恢复口令<input name="password" type="password" autocomplete="off" minlength="16" required></label>
+<label>旧版主机配置快照 · UTC<select name="name" id="snapshots" required><option value="">请先连接配置盘</option></select></label>
+<label>原恢复口令<input name="password" type="password" autocomplete="off" minlength="16" required></label>
 <button class="primary">预览并确认恢复</button></form></div>
-<div class="row"><div><h2>创建主机配置快照</h2>
-<p>仅加密备份本机数据源凭据、SMTP 草稿与本机采集配置（不含明文历史行情目录密钥；旧版加密主盘迁移时另行保留原密钥）。Paper 和 Live 通道凭据、行情通道选择、管理员密钥、云盘授权、策略、委托权限与账本均留在本机。</p><p>请单独保管恢复口令，遗失后无法解密。</p></div>
+<div class="row"><div><h2>创建旧版口令快照（兼容）</h2>
+<p>兼容创建 v1.1.1 口令加密快照（scrypt + AES-GCM）。日常迁移推荐上方 age 公钥自动备份。请单独保管恢复口令，遗失后无法解密。</p></div>
 <form id="backup" method="post" autocomplete="off">
 <label>新恢复口令<input type="password" name="password" placeholder="至少 16 位，请勿复用管理员密钥" minlength="16" autocomplete="new-password" required></label>
 <label>重复恢复口令<input type="password" name="repeat" minlength="16" autocomplete="new-password" required></label>
@@ -545,6 +620,9 @@
 </form></div></section>
 <section id="strategy" class="panel" hidden>
 <div class="notice" id="strategyInfo"></div>
+<div class="row" id="discoveredLibraryBox"><div><h2>策略库（自动发现）<span id="discoveredLibraryBadge" class="state">未连接</span></h2>
+<p id="discoveredLibraryStatus">默认从已有 <code>fertile/</code> Drive 连接自动发现策略库，无需重复上传连接文件。<strong>导入策略不等于授权交易</strong>，请到「双通道与停单」独立核验并管理账户授权。</p></div>
+<div><p id="discoveredLibraryDetail" class="smallNote"></p></div></div>
 <div class="row" id="sourceRow" hidden><div><h2>旧策略行情</h2>
 <p>请先停止策略和网关，核对未结委托与持仓。本机账本将保留。</p></div>
 <div class="actions"><button id="strategySource">停用策略专用 IB 行情</button></div></div>

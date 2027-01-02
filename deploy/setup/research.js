@@ -29,6 +29,8 @@
     if (!value) {
       text("v4State", "");
       text("v4Reason", "");
+      if ($("v4DriveMapping")) text("v4DriveMapping", "");
+      if ($("v4MissingScopes")) $("v4MissingScopes").hidden = true;
       $("v4").hidden = true;
       return;
     }
@@ -39,12 +41,49 @@
       + "。本轮核验通过 " + (value.verified ?? "未知") + "，阻断 " + (value.blocked ?? "未知")
       + "。最近对账 " + (value.at ?? "未知"));
     text("v4Reason", value.reasons.map(key => descriptions[key]).filter(Boolean).join("。"));
+    const mappingEl = $("v4DriveMapping");
+    if (mappingEl) {
+      if (value.driveMapping) {
+        const m = value.driveMapping;
+        mappingEl.textContent = "已自动发现研究目录映射：开发快照 " + (m.development || "research/development")
+          + "（只读） · 计划收件箱 " + (m.inbox || "research/inbox")
+          + "（只读） · 结果目录 " + (m.results || "research/results")
+          + "（受限写） · 留出集 " + (m.holdout || "research/holdout") + "（物理隔离）。"
+          + (value.restrictedDriveReady ? "已绑定独立受限授权，更新 CU 参数时可留空复用。" : "");
+      } else {
+        mappingEl.textContent = "尚未连接 Google Drive。仅采集或查看数据无需启用研究调度。";
+      }
+    }
+    const missingEl = $("v4MissingScopes");
+    if (missingEl) {
+      const missing = Array.isArray(value.missingScopes) ? value.missingScopes : [];
+      missingEl.hidden = missing.length === 0;
+      missingEl.textContent = missing.length
+        ? "缺少研究专用受限权限（绝不将整盘读写权限交给研究任务），请仅补齐缺项：" + missing.join("、")
+        : "";
+    }
+    const form = $("v4Form");
+    if (form) {
+      const driveInput = form.elements.namedItem("drive");
+      if (driveInput) driveInput.required = !value.restrictedDriveReady;
+      const dirty = typeof isFormDirty === "function" && isFormDirty(form);
+      if (!dirty) {
+        const budgetEl = form.elements.namedItem("budget");
+        const thresholdEl = form.elements.namedItem("threshold");
+        const sessionsEl = form.elements.namedItem("sessions");
+        if (budgetEl && value.cuBudgetLimit) budgetEl.value = String(value.cuBudgetLimit);
+        if (thresholdEl && value.lowCuThreshold) thresholdEl.value = String(value.lowCuThreshold);
+        if (sessionsEl && value.maxConcurrentSessions) sessionsEl.value = String(value.maxConcurrentSessions);
+      }
+    }
   };
   submit("v4Form", async data => {
     const policy = data.get("policy");
+    const driveFile = data.get("drive");
+    const driveText = driveFile && driveFile.size ? await file(data, "drive", 49152) : "";
     await request("research-save", {
-      drive: await file(data,"drive",49152), email:data.get("email"), sessions:Number(data.get("sessions")),
-      policy:policy.size ? await file(data,"policy",32768) : "", authorization:data.has("authorization"),
+      drive: driveText, email:data.get("email"), sessions:Number(data.get("sessions")),
+      policy:policy && policy.size ? await file(data,"policy",32768) : "", authorization:data.has("authorization"),
       budget:data.get("budget"), threshold:data.get("threshold"), key:data.get("key")
     });
     return "已保存调度配置，保持停派。请先做离线预检。";

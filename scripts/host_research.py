@@ -229,6 +229,34 @@ class Manager:
                         reasons.append(key)
             if saved and (not remote or None in pending.values()):
                 reasons.append("release_unknown")
+            restricted_drive_ready = self.drive.is_file()
+            missing_scopes: list[str] = []
+            if not restricted_drive_ready:
+                missing_scopes = [
+                    "research-dev (drive.readonly)",
+                    "research-in (drive.readonly)",
+                    "research-out (drive.file)",
+                ]
+            plain_map = {
+                "development": "research/development",
+                "inbox": "research/inbox",
+                "results": "research/results",
+                "holdout": "research/holdout",
+            }
+            plain_path = self.directory / "plain-migration-config.json"
+            if os.path.lexists(plain_path):
+                try:
+                    plain_cfg = decode(read(plain_path, 256 * 1024))
+                    if isinstance(plain_cfg.get("research_directories"), dict):
+                        plain_map.update(
+                            {
+                                k: str(v)
+                                for k, v in plain_cfg["research_directories"].items()
+                                if k in plain_map and isinstance(v, str) and v
+                            }
+                        )
+                except (OSError, ValueError, Refused):
+                    pass
             return dict(
                 saved=saved,
                 enabled=desired,
@@ -241,6 +269,16 @@ class Manager:
                 active=remote["active_colab_sessions"] if remote else None,
                 **pending,
                 reasons=reasons,
+                cuBudgetLimit=cfg.get("cu_budget_limit", ""),
+                lowCuThreshold=cfg.get("low_cu_threshold", ""),
+                maxConcurrentSessions=cfg.get("max_concurrent_sessions"),
+                desiredDispatchChoice=cfg.get("desired_dispatch_choice", "paused"),
+                colabEmailConfigured=bool(cfg.get("colab_account_email")),
+                restrictedDriveReady=restricted_drive_ready,
+                driveMapping=plain_map
+                if (self.directory / "setup-rclone.conf").exists() or restricted_drive_ready
+                else None,
+                missingScopes=missing_scopes,
             )
         except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, AttributeError):
             return dict(reasons=["unreadable"], status="unknown")
@@ -264,7 +302,13 @@ class Manager:
             check(cu(args["budget"]) > cu(args["threshold"]), "research_budget")
         except ValueError:
             raise Refused("research_budget") from None
-        raw = remotes(args["drive"])
+        # Reuse existing restricted 3-role Drive config when updating CU/budget without re-uploading,
+        # never reusing setup-rclone.conf's full-drive read/write authorization!
+        drive_text = args["drive"]
+        if drive_text == "" and self.drive.is_file():
+            raw = remotes(read(self.drive, 49152).decode())
+        else:
+            raw = remotes(drive_text)
         previous = self.profile()
         if previous:
             prior = self.status()

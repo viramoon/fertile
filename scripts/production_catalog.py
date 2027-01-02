@@ -216,6 +216,15 @@ def discover_drive_layout(
                     "entries": len(sub),
                     **({"folder_id": fid} if FOLDER_ID_RE.fullmatch(fid) else {}),
                 }
+        if "strategies" in root_dirs:
+            st, sub = _lsjson_safe(drive, "setup:strategies")
+            sfid = str(root_dirs["strategies"].get("ID", ""))
+            directories["strategies"] = {
+                "path": "strategies",
+                "status": st,
+                "entries": len(sub),
+                **({"folder_id": sfid} if FOLDER_ID_RE.fullmatch(sfid) else {}),
+            }
         if has_data_dir:
             data_st, data_rows = _lsjson_safe(drive, "setup:data")
             if data_st in ("permission_denied", "read_failed", "incompatible"):
