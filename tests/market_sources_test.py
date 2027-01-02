@@ -64,6 +64,23 @@ class Sources(unittest.TestCase):
         self.owner.source_states = {"databento": "running"}
         return db, market.feed_id(cfg, "mini")
 
+    def test_legacy_l1_only_migrates_when_mbp1_choice_is_absent(self):
+        self.remote()
+        self.invoke("databento", value="fixture-api-key")
+        legacy = dict(policy.DEFAULT, **GRANT, eq_l1=True)
+        for key in ("eq_mini_mode", "eq_tick_trades_mode", "eq_tick_mbp1_mode"):
+            del legacy[key]
+        self.assertEqual(policy.upgrade(legacy)["eq_tick_mbp1_mode"], "live")
+        for choice, expected in ((None, ["ohlcv-1m", "mbp-1"]), ("off", ["ohlcv-1m"])):
+            with self.subTest(choice=choice):
+                raw = legacy if choice is None else dict(legacy, eq_tick_mbp1_mode=choice)
+                self.invoke("production", value=raw)
+                self.assertEqual(policy.current(self.cfg)["eq_l1"], choice is None)
+                private = policy.materialize(self.cfg, policy.current(self.cfg))
+                self.assertEqual(
+                    json.loads(read(private / "equities.json"))["live"]["schemas"], expected
+                )
+
     def test_mini_first_setup_suggestion_is_not_a_grant_or_upgrade_override(self):
         self.invoke("databento", value="fixture-api-key")
         view = policy.summary(self.cfg)

@@ -869,8 +869,8 @@ def upgrade(cfg):
     """Only the complete pre-research shape receives defaults. Never repair partial grants."""
     check(type(cfg) is dict, "production")
     # Upgrade persisted folder bindings in memory. There is no second scheduler.
-    cfg = {**market.DEFAULTS, **cfg}
-    cfg = market.upgrade_equity_fields(cfg)
+    # A missing MBP-1 choice on v1.1.1 is distinct from an explicit "off".
+    cfg = {**market.DEFAULTS, **market.upgrade_equity_fields(cfg)}
     for name in MARKET_REQUESTS:
         previous = name.replace("market_requests_", "data_only_")
         if previous in cfg:
@@ -1489,6 +1489,10 @@ def prepare(config, raw_values, *, uploaded=None):
         if equity_mode_explicit and key in ("eq_mini", "eq_live", "eq_mini_live_only"):
             continue
         if tick_mbp1_explicit and key == "eq_l1":
+            continue
+        if key == "eq_tick_mbp1_mode" and "eq_l1" in raw_values:
+            # Keep the migrated L1 choice from an older console. Copying the
+            # prior tick mode here would silently undo a legacy edit.
             continue
         if key == "eq_mini_mode" and (
             raw_values.keys() & {"eq_mini", "eq_live", "eq_mini_live_only", "eq_start"}
