@@ -26,6 +26,7 @@ SENSITIVE = {
     "catalog-restore",
     "catalog-sync",
     "external-source-toggle",
+    "migrate-history-plaintext",
     "drive",
     "library",
     "restore",

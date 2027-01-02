@@ -515,7 +515,11 @@ def research_snapshot_enabled(cfg):
 
 
 def _with_optional_defaults(values, *, allow_internal) -> dict:
-    merged = dict(OPTIONAL, **upgrade(values))
+    upgraded = upgrade(values)
+    merged = dict(OPTIONAL, **upgraded)
+    if (upgraded.get("password") or "legacy" in upgraded) and "history_encryption" not in values:
+        # Never misclassify an unmigrated v1.1.1 encrypted vault as plaintext.
+        merged["history_encryption"] = "legacy_crypt"
     expected = set(DEFAULT)
     if allow_internal:
         expected |= {"key", "password"}
@@ -523,6 +527,57 @@ def _with_optional_defaults(values, *, allow_internal) -> dict:
             expected.add("legacy")
     fields(merged, *expected)
     return merged
+
+
+def _plaintext_migration_switched(config) -> bool:
+    mig_path = config.root / "run/production/plaintext-migration.json"
+    if not mig_path.is_file():
+        return False
+    try:
+        journal = decode(read(mig_path, 4 * 1024 * 1024))
+    except (OSError, ValueError, Refused):
+        return False
+    return isinstance(journal, dict) and journal.get("state") == "switched"
+
+
+def effective_history_encryption(config, cfg) -> str:
+    """Distinguish legacy_crypt (v1.1.1 encrypted vault) from verified/new plaintext history."""
+    if "legacy" in cfg:
+        return "legacy_crypt"
+    switched = _plaintext_migration_switched(config)
+    if bool(cfg.get("password")) and not (
+        cfg.get("history_encryption") == "plaintext" and switched
+    ):
+        return "legacy_crypt"
+    if cfg.get("history_encryption") == "legacy_crypt":
+        return "legacy_crypt"
+    if not switched and cfg.get("key"):
+        conf_path = config.directory / "production/history.conf"
+        if conf_path.is_file():
+            try:
+                if b"type = crypt" in read(conf_path, 256 * 1024):
+                    return "legacy_crypt"
+            except (OSError, ValueError, Refused):
+                return "legacy_crypt"
+    return "plaintext"
+
+
+def resolve_history_primary_from_layout(config) -> str:
+    """Resolve data/history folder ID from fertile/ standard layout when bound once."""
+    layout_path = config.root / "run/production/drive-layout.json"
+    if not layout_path.is_file():
+        return ""
+    try:
+        layout = decode(read(layout_path, 2 * 1024 * 1024))
+    except (OSError, ValueError, Refused):
+        return ""
+    if not isinstance(layout, dict) or layout.get("layout_mode") != "standard":
+        return ""
+    hist = (layout.get("directories") or {}).get("history")
+    if not isinstance(hist, dict):
+        return ""
+    fid = hist.get("folder_id", "")
+    return fid if isinstance(fid, str) and FOLDER.fullmatch(fid) else ""
 
 
 def folder(value, *, field_name=None, field_label=None):
@@ -552,22 +607,41 @@ def folder(value, *, field_name=None, field_label=None):
 
 
 def check_folders(cfg):
-    targets = [cfg["primary"], cfg["backup"], *(cfg[k] for k in RESEARCH_FOLDERS if cfg[k])]
-    for key, label in (("primary", "历史主目录"), ("backup", "历史副本目录")):
+    needs_backup = (
+        "legacy" in cfg
+        or cfg.get("history_encryption") == "legacy_crypt"
+        or bool(cfg.get("password"))
+    )
+    check(
+        type(cfg["primary"]) is str and FOLDER.fullmatch(cfg["primary"]),
+        "drive_folder",
+        field="primary",
+        label="历史主目录",
+        reason="历史主目录未填写或格式无效（已绑定 fertile/ 共同根目录时可自动解析 data/history）。",
+        suggestion="请绑定包含 data/history 的 fertile/ 根目录，或填写有效的独立 Google Drive 文件夹链接或 ID。",
+    )
+    if needs_backup or cfg["backup"]:
         check(
-            type(cfg[key]) is str and FOLDER.fullmatch(cfg[key]),
+            type(cfg["backup"]) is str and FOLDER.fullmatch(cfg["backup"]),
             "drive_folder",
-            field=key,
-            label=label,
-            reason=f"{label}未填写或格式无效。",
-            suggestion="请填写有效的独立 Google Drive 文件夹链接或 ID。",
+            field="backup",
+            label="历史副本目录",
+            reason="历史副本目录未填写或格式无效。",
+            suggestion="请填写有效的独立 Google Drive 文件夹链接或 ID，或在明文模式下留空不启用独立副本。",
         )
+    targets = [
+        cfg["primary"],
+        *([cfg["backup"]] if cfg["backup"] else []),
+        *(cfg[k] for k in RESEARCH_FOLDERS if cfg[k]),
+    ]
     check(
         all(type(v) is str and FOLDER.fullmatch(v) for v in targets)
         and len(set(targets)) == len(targets),
         "drive_folder",
-        field="backup" if cfg["primary"] == cfg["backup"] else "primary",
-        label="历史副本目录" if cfg["primary"] == cfg["backup"] else "历史主目录 / 历史副本目录",
+        field="backup" if cfg["backup"] and cfg["primary"] == cfg["backup"] else "primary",
+        label="历史副本目录"
+        if cfg["backup"] and cfg["primary"] == cfg["backup"]
+        else "历史主目录 / 历史副本目录",
         reason="历史主目录、历史副本目录及研究目录不能重复使用同一个 Google Drive 文件夹。",
         suggestion="请为每个目录分别指定不同的独立 Google Drive 文件夹。",
     )
@@ -679,8 +753,38 @@ def option_history_scope(tier, cfg=None):
     """Use the same subscription bounds for the collector and research requests."""
     if cfg is not None:
         items = effective_theta_items(cfg)
+        tier_start = START[tier]
+        raw_start = cfg.get("theta_history_start") or tier_start
+        shared_start = tier_start if raw_start < tier_start else raw_start
+        end_mode = cfg.get("theta_history_end_mode", "continuous")
+        shared_end = cfg.get("theta_history_end") or None if end_mode == "fixed" else None
+        items_payload: dict[str, dict] = {}
+        key_map = (
+            ("chain", "chain"),
+            ("daily_oi", "daily_oi"),
+            ("minute_ohlcv", "minute_ohlcv"),
+            ("historical_trade_quote", "historical_trades_quotes"),
+            ("eod_greeks", "eod_greeks"),
+            ("minute_greeks", "minute_greeks"),
+            ("live_trades", "live_trades"),
+        )
+        for src_key, dst_key in key_map:
+            info = items[src_key]
+            if info["live_only"]:
+                items_payload[dst_key] = {"enabled": bool(info["enabled"])}
+            else:
+                item_end = info["history_end"] or shared_end
+                items_payload[dst_key] = {
+                    "enabled": bool(info["enabled"]),
+                    "history_start": info["history_start"] or shared_start,
+                    "history_end": item_end,
+                    "history_end_mode": "fixed" if item_end else "continuous",
+                }
         return dict(
-            history_start=items["chain"]["history_start"] or START[tier],
+            tier=tier,
+            history_start=shared_start,
+            history_end=shared_end,
+            history_end_mode="fixed" if shared_end else "continuous",
             trade_quotes=items["historical_trade_quote"]["enabled"],
             daily_greeks=items["eod_greeks"]["enabled"],
             minutes=items["minute_greeks"]["enabled"],
@@ -688,6 +792,7 @@ def option_history_scope(tier, cfg=None):
             chain=items["chain"]["enabled"],
             daily_oi=items["daily_oi"]["enabled"],
             minute_ohlcv=items["minute_ohlcv"]["enabled"],
+            items=items_payload,
         )
     return dict(
         history_start=START[tier],
@@ -1149,6 +1254,7 @@ def summary(config) -> dict:
         if k not in ("references_only", "eq_mini_mode")
     ) and cfg.get("eq_mini_mode", "") in ("", "off")
     sources = effective_asset_sources(cfg)
+    enc_mode = effective_history_encryption(config, cfg)
     # Never return folder identifiers, storage paths, or key material.
     return dict(
         {
@@ -1158,6 +1264,10 @@ def summary(config) -> dict:
             and k
             not in ("primary", "backup", "cache", "research_dev", "research_holdout", *DATA_FOLDERS)
         },
+        history_encryption=enc_mode,
+        legacy_encrypted=enc_mode == "legacy_crypt",
+        history_primary_auto=bool(resolve_history_primary_from_layout(config)),
+        has_history_backup=bool(cfg.get("backup")),
         asset_sources=sources,
         theta_effective_items=effective_theta_items(cfg),
         ibkr_shared_budget=ibkr_shared_budget(cfg),
@@ -1458,6 +1568,21 @@ def prepare(config, raw_values, *, uploaded=None):
             )
     if disabled_new_grants:
         raise Refused("license", details=disabled_new_grants)
+    if effective_history_encryption(config, old) == "legacy_crypt":
+        # Never silently rewrite an unmigrated v1.1.1 encrypted vault to plaintext via form save.
+        if raw_values.get("history_encryption") == "plaintext":
+            raise Refused(
+                "legacy_migration_required",
+                details=[
+                    dict(
+                        field="history_encryption",
+                        label="历史归档加密格式",
+                        reason="检测到未完成校验迁移的旧版 v1.1.1 加密历史库，禁止直接切换为明文模式。",
+                        suggestion="请先执行逐分区明文迁移并完成 Finance 与无密钥研究读取校验后再切换。",
+                    )
+                ],
+            )
+        cfg["history_encryption"] = "legacy_crypt"
     if uploaded is not None:
         restore.import_history(cfg, uploaded, CHANNELS, REMOTE, product)
         cfg["history_encryption"] = "legacy_crypt"
@@ -1490,6 +1615,10 @@ def prepare(config, raw_values, *, uploaded=None):
         )
     fresh = remote_enabled(cfg) and not cfg["key"]
     if fresh:
+        if not cfg["primary"] and cfg.get("history_encryption") != "legacy_crypt":
+            auto_primary = resolve_history_primary_from_layout(config)
+            if auto_primary:
+                cfg["primary"] = auto_primary
         check_folders(cfg)
         drive_template(config, cfg)
         cfg["key"] = secrets.token_hex(32)
@@ -1582,11 +1711,9 @@ def drive_profile(config, cfg):
     """Build Drive remotes for history storage: plaintext by default, crypt only for legacy vaults."""
     raw = drive_template(config, cfg)
     result = b""
-    use_crypt = "legacy" in cfg or (
-        cfg.get("history_encryption") == "legacy_crypt" and bool(cfg.get("password"))
-    )
-    for name, key in (("history", "primary"), ("history-backup", "backup")):
-        if use_crypt:
+    use_crypt = effective_history_encryption(config, cfg) == "legacy_crypt"
+    if use_crypt:
+        for name, key in (("history", "primary"), ("history-backup", "backup")):
             result += drive_remote(raw, name + "-drive", cfg[key])
             crypt = (
                 cfg["legacy"]["remotes"][name] if "legacy" in cfg else {"password": cfg["password"]}
@@ -1594,8 +1721,10 @@ def drive_profile(config, cfg):
             result += f"[{name}]\ntype = crypt\nremote = {name}-drive:\n".encode()
             for option, value in sorted(crypt.items()):
                 result += f"{option} = {value}\n".encode()
-        else:
-            result += drive_remote(raw, name, cfg[key])
+        return result
+    result += drive_remote(raw, "history", cfg["primary"])
+    if cfg.get("backup"):
+        result += drive_remote(raw, "history-backup", cfg["backup"])
     return result
 
 

@@ -208,7 +208,13 @@ def discover_drive_layout(
         for key in ("config", "backups", "research"):
             if key in root_dirs:
                 st, sub = _lsjson_safe(drive, f"setup:{key}")
-                directories[key] = {"path": key, "status": st, "entries": len(sub)}
+                fid = str(root_dirs[key].get("ID", ""))
+                directories[key] = {
+                    "path": key,
+                    "status": st,
+                    "entries": len(sub),
+                    **({"folder_id": fid} if FOLDER_ID_RE.fullmatch(fid) else {}),
+                }
         if has_data_dir:
             data_st, data_rows = _lsjson_safe(drive, "setup:data")
             if data_st in ("permission_denied", "read_failed", "incompatible"):
@@ -227,10 +233,12 @@ def discover_drive_layout(
                 for key in ("history", "macro", "fundamentals", "universe"):
                     if key in data_dirs:
                         sub_st, sub_rows = _lsjson_safe(drive, f"setup:data/{key}")
+                        fid = str(data_dirs[key].get("ID", ""))
                         directories[key] = {
                             "path": f"data/{key}",
                             "status": sub_st,
                             "entries": len(sub_rows),
+                            **({"folder_id": fid} if FOLDER_ID_RE.fullmatch(fid) else {}),
                         }
     elif layout_mode == "legacy_config":
         directories["config"] = {
@@ -242,7 +250,13 @@ def discover_drive_layout(
         for key in ("macro", "fundamentals"):
             if key in root_dirs:
                 sub_st, sub_rows = _lsjson_safe(drive, f"setup:{key}")
-                directories[key] = {"path": key, "status": sub_st, "entries": len(sub_rows)}
+                fid = str(root_dirs[key].get("ID", ""))
+                directories[key] = {
+                    "path": key,
+                    "status": sub_st,
+                    "entries": len(sub_rows),
+                    **({"folder_id": fid} if FOLDER_ID_RE.fullmatch(fid) else {}),
+                }
 
     external_sources, anomalies = discover_external_sources(
         drive,
@@ -403,7 +417,9 @@ class UnifiedEquityCatalog:
 
     def __init__(self, root: Path):
         self.root = root
-        private_dir(root / "data")
+        data_dir = root / "data"
+        check(not data_dir.is_symlink(), "unsafe")
+        data_dir.mkdir(exist_ok=True)
         self.directory = private_dir(root / "data/universe")
         self.path = self.directory / "catalog-v1.sqlite"
         self.lock = self.directory / "catalog.lock"
@@ -1055,6 +1071,115 @@ class UnifiedEquityCatalog:
             "symbols": rows,
         }
 
+    def record_restore_status(self, state: str, error: str = "") -> dict[str, Any]:
+        """Persist explicit restore/connect error states (never swallow exceptions silently)."""
+        check(
+            state
+            in (
+                "restored",
+                "remote_empty",
+                "read_failed",
+                "permission_denied",
+                "local_preserved",
+                "uninitialized",
+            ),
+            "production",
+        )
+        with exclusive(self.lock, create=True), closing(self._connect()) as db, db:
+            db.execute(
+                "UPDATE sync_meta SET last_restore_state=?, last_error=? WHERE id=1",
+                (state, str(error)[:256]),
+            )
+        return {"status": state, "error": str(error)[:256]}
+
+    def apply_listing_observations(
+        self,
+        observations: list[dict[str, Any]],
+        *,
+        drive: Any = None,
+        remote_prefix: str = "setup:data/universe",
+    ) -> dict[str, Any]:
+        """Collector patrol hook: auto-record verified new listings & confirmed delistings, ignore halts, sync Drive."""
+        before_active = set(self.summary()["active_symbols"])
+        new_listings: list[str] = []
+        delistings: list[str] = []
+        anomalies_recorded: list[str] = []
+        skipped: list[dict[str, str]] = []
+        now = time.time_ns()
+
+        for obs in observations:
+            if not isinstance(obs, dict):
+                continue
+            event = str(obs.get("event") or obs.get("kind") or "").strip().lower()
+            symbol = str(obs.get("symbol") or "").strip().upper()
+            venue = str(obs.get("venue") or "XNYS").strip().upper()
+            if not symbol:
+                continue
+            if event in ("new_listing", "listed"):
+                asset = str(obs.get("asset") or "equity").strip().lower()
+                eff_date = str(obs.get("effective_date") or "").strip()
+                first_known_ns = int(obs.get("first_known_ns") or now)
+                source = str(obs.get("source") or "collector_patrol").strip()
+                version = str(obs.get("version") or "v1").strip()
+                res = self.record_new_listing(
+                    symbol,
+                    venue,
+                    asset,
+                    eff_date,
+                    first_known_ns=first_known_ns,
+                    source=source,
+                    version=version,
+                )
+                if res.get("created"):
+                    new_listings.append(symbol)
+            elif event in ("halt", "missing_row", "source_error", "temporary_gap"):
+                self.observe_anomaly(
+                    symbol,
+                    kind=event,
+                    observed_ns=int(obs.get("observed_ns") or now),
+                    source=str(obs.get("source") or "collector_patrol"),
+                    detail=str(obs.get("detail") or ""),
+                )
+                anomalies_recorded.append(symbol)
+            elif event in ("delisted", "confirmed_delisting"):
+                confirmed_by = str(obs.get("confirmed_by") or "").strip()
+                delist_date = str(obs.get("delist_date") or "").strip()
+                if not confirmed_by or not delist_date:
+                    skipped.append({"symbol": symbol, "reason": "unconfirmed_delisting"})
+                    continue
+                res = self.record_delisting(
+                    symbol,
+                    venue,
+                    delist_date,
+                    confirmed_by=confirmed_by,
+                    observed_ns=int(obs.get("observed_ns") or now),
+                    security_id=obs.get("security_id"),
+                )
+                if res.get("status") == "delisted":
+                    delistings.append(symbol)
+            else:
+                skipped.append({"symbol": symbol, "reason": f"unknown_event:{event}"})
+
+        after = self.summary()
+        after_active = set(after["active_symbols"])
+        sync_result: dict[str, Any] | None = None
+        if drive is not None and after["pending_sync_count"] > 0:
+            sync_result = self.sync_to_drive(drive, remote_prefix=remote_prefix)
+            after = self.summary()
+            after_active = set(after["active_symbols"])
+
+        return {
+            "new_listings": new_listings,
+            "delistings": delistings,
+            "anomalies_recorded": anomalies_recorded,
+            "skipped": skipped,
+            "sync_result": sync_result,
+            "active_symbols_changed": before_active != after_active,
+            "active_symbols": after["active_symbols"],
+            "delisted_symbols": after["delisted_symbols"],
+            "pending_sync_count": after["pending_sync_count"],
+        }
+
 
 class PlaintextHistoryMigrator:
     """Partition-by-partition verified migration from v1.1.1 rclone crypt vault to plaintext Drive."""
@@ -1158,8 +1283,10 @@ class PlaintextHistoryMigrator:
         *,
         read_staging: Any,
         switch_target: Any,
+        verify_finance_reader: Any = None,
+        verify_research_reader: Any = None,
     ) -> dict[str, Any]:
-        """Re-verify every staged partition before switching; original ciphertext remains preserved."""
+        """Re-verify every staged partition (including Finance & keyless research readers) before switching."""
         journal = self.load_journal()
         parts = journal["partitions"]
         if not parts or any(p["status"] != "staged_verified" for p in parts.values()):
@@ -1176,6 +1303,18 @@ class PlaintextHistoryMigrator:
                 journal["state"] = "failed_rollback_ready"
                 self._save_journal(journal)
                 raise Refused("migration_verify")
+            if verify_finance_reader is not None and not verify_finance_reader(pid, bytes(data)):
+                entry["status"] = "failed"
+                entry["error"] = "finance_reader_verify_failed"
+                journal["state"] = "failed_rollback_ready"
+                self._save_journal(journal)
+                raise Refused("migration_verify")
+            if verify_research_reader is not None and not verify_research_reader(pid, bytes(data)):
+                entry["status"] = "failed"
+                entry["error"] = "research_reader_verify_failed"
+                journal["state"] = "failed_rollback_ready"
+                self._save_journal(journal)
+                raise Refused("migration_verify")
             manifest_partitions[pid] = {
                 "sha256": entry["sha256"],
                 "size": entry["size"],
@@ -1185,11 +1324,15 @@ class PlaintextHistoryMigrator:
         journal["state"] = "switched"
         journal["switched_at_ns"] = time.time_ns()
         journal["legacy_preserved"] = True
+        journal["finance_reader_verified"] = verify_finance_reader is not None
+        journal["research_reader_verified"] = verify_research_reader is not None
         self._save_journal(journal)
         return {
             "status": "switched",
             "partitions": len(manifest_partitions),
             "ciphertext_preserved": True,
+            "finance_reader_verified": journal["finance_reader_verified"],
+            "research_reader_verified": journal["research_reader_verified"],
         }
 
     def rollback(self) -> dict[str, Any]:

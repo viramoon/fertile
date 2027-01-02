@@ -169,8 +169,10 @@ def upgrade_equity_fields(cfg: dict) -> dict:
 
 def selected(cfg):
     mode = effective_mini_mode(cfg)
+    trades_mode = cfg.get("eq_tick_trades_mode", "off")
+    mbp1_mode = cfg.get("eq_tick_mbp1_mode", "live" if cfg.get("eq_l1") else "off")
     result = []
-    if mode != "off":
+    if mode != "off" or trades_mode != "off" or mbp1_mode != "off" or cfg.get("eq_l1"):
         result.append("mini")
     if cfg.get("eq_daily"):
         result.append("daily")
@@ -589,32 +591,45 @@ def materialize(cfg, private, key, save):
         return
     rows = []
     unified_db = private.parents[1] / "data/universe/catalog-v1.sqlite"
-    if cfg.get("eq_official"):
-        from production_listings import published
-
-        try:
-            roster, text, _ = published(private.parents[1], cfg)
-            rows = definitions(text, verified=True)
-        except (ValueError, KeyError, OSError):
-            settings.unlink(missing_ok=True)
-            return
-    elif cfg.get("eq_definitions"):
-        rows = definitions(cfg["eq_definitions"])
-        save(roster, (HEADER + "\n" + "".join(",".join(row) + "\n" for row in rows)).encode())
-    elif unified_db.is_file():
+    used_unified = False
+    if unified_db.is_file():
         from production_catalog import UnifiedEquityCatalog
 
         catalog = UnifiedEquityCatalog(private.parents[1])
-        text = catalog.export_definitions_csv()
-        rows = definitions(text, verified=True)
-        save(roster, text.encode("utf-8"))
-    else:
-        save(roster, (HEADER + "\n").encode("utf-8"))
+        if catalog.summary()["total_count"] > 0:
+            text = catalog.export_definitions_csv()
+            rows = definitions(text, verified=True)
+            save(roster, text.encode("utf-8"))
+            used_unified = True
+    if not used_unified:
+        if cfg.get("eq_official"):
+            from production_listings import published
+
+            try:
+                roster, text, _ = published(private.parents[1], cfg)
+                rows = definitions(text, verified=True)
+            except (ValueError, KeyError, OSError):
+                settings.unlink(missing_ok=True)
+                return
+        elif cfg.get("eq_definitions"):
+            rows = definitions(cfg["eq_definitions"])
+            save(roster, (HEADER + "\n" + "".join(",".join(row) + "\n" for row in rows)).encode())
+        else:
+            save(roster, (HEADER + "\n").encode("utf-8"))
 
     mode = effective_mini_mode(cfg)
     mini_live = mode in ("live_only", "live_and_history")
+    trades_mode = cfg.get("eq_tick_trades_mode", "off")
     mbp1_mode = cfg.get("eq_tick_mbp1_mode", "live" if cfg.get("eq_l1") else "off")
+    trades_live = trades_mode in ("live", "live_and_history")
     mbp1_live = bool(cfg.get("eq_l1") or mbp1_mode in ("live", "live_and_history"))
+    live_schemas: list[str] = []
+    if mini_live:
+        live_schemas.append("ohlcv-1m")
+    if mbp1_live:
+        live_schemas.append("mbp-1")
+    if trades_live:
+        live_schemas.append("trades")
     data: dict = dict(
         version=1,
         history=str(private / "history.json"),
@@ -622,13 +637,15 @@ def materialize(cfg, private, key, save):
         series=selected(cfg),
         credential=str(key),
     )
-    if mini_live and live_symbols(rows):
+    active_syms = live_symbols(rows)
+    if live_schemas and active_syms:
         data["live"] = dict(
             series="mini",
-            symbols=live_symbols(rows),
-            schemas=["ohlcv-1m", "mbp-1"] if mbp1_live else ["ohlcv-1m"],
+            symbols=active_syms,
+            schemas=live_schemas,
         )
     ranges = history_ranges(cfg)
+    fixed_ends: dict[str, str] = {}
     if ranges:
         data["unmetered_only"] = True
         data["history_start"] = {alias: info["effective_start"] for alias, info in ranges.items()}
@@ -639,9 +656,19 @@ def materialize(cfg, private, key, save):
         }
         if fixed_ends:
             data["history_end"] = fixed_ends
-    if cfg.get("eq_tick_trades_mode", "off") != "off" or mbp1_mode != "off":
+            data["history_end_mode"] = {
+                alias: ("fixed" if info["effective_end"] is not None else "continuous")
+                for alias, info in ranges.items()
+            }
+    has_extended_ticks = (
+        trades_mode != "off"
+        or mbp1_mode in ("history", "live_and_history")
+        or (mbp1_live and not mini_live)
+    )
+    if has_extended_ticks or fixed_ends:
+        data["mini_mode"] = mode
         data["ticks"] = {
-            "trades": cfg.get("eq_tick_trades_mode", "off"),
+            "trades": trades_mode,
             "mbp1": mbp1_mode,
         }
     save(settings, json.dumps(data, sort_keys=True).encode())
@@ -652,6 +679,17 @@ def supported(release):
     return module.is_file() and not module.is_symlink()
 
 
+def supports_extended_options(release):
+    module = release / "finance/python/fertile_finance/data_layer/databento.py"
+    if not module.is_file() or module.is_symlink():
+        return False
+    try:
+        text = module.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return "history_end" in text and "request_plan" in text
+
+
 def schedule(owner, cfg, private):
     if not cfg["databento"] or not owner.config.databento.exists():
         return "unconfigured"
@@ -659,54 +697,92 @@ def schedule(owner, cfg, private):
         return "version"
     try:
         read(owner.config.databento, 4096)
-        if cfg.get("eq_official"):
-            from production_listings import published
-            from production_policy import save
+        from production_policy import save
 
-            if not (
-                owner.release / "finance/python/fertile_finance/data_layer/listing_directory.py"
-            ).is_file():
-                return "version"
-            owner.job(
-                "listing-directory",
-                [
-                    owner.env["FINANCE_PYTHON"],
-                    "-I",
-                    "-B",
-                    owner.scripts / "production_listings.py",
-                    owner.root,
-                ],
-                21600,
-            )
-            info = (owner.data / "universe/head.json").stat()
-            grant = (owner.config.directory / "universe-policy.json").stat()
-            signature = (info.st_ctime_ns, grant.st_ctime_ns)
-            if (
-                getattr(owner, "equity_signature", None) != signature
-                or not (private / "equities.json").exists()
-            ):
-                _, text, head = published(owner.root, cfg)
-                owner.stop("equities")
-                materialize(cfg, private, owner.config.databento, save)
-                owner.official_definitions = definitions(text, verified=True)
-                owner.equity_signature = signature
-            from production_listings import permission
-
-            permission(owner.config, cfg)
-            scope = owner.official_definitions
-        elif cfg.get("eq_definitions"):
-            scope = definitions(cfg["eq_definitions"])
-        elif (owner.root / "data/universe/catalog-v1.sqlite").is_file():
+        unified_db = owner.root / "data/universe/catalog-v1.sqlite"
+        used_unified = False
+        scope = []
+        if unified_db.is_file():
             from production_catalog import UnifiedEquityCatalog
 
-            scope = definitions(
-                UnifiedEquityCatalog(owner.root).export_definitions_csv(), verified=True
+            catalog = UnifiedEquityCatalog(owner.root)
+            cat_summary = catalog.summary()
+            if cat_summary["total_count"] > 0:
+                cat_sig = (
+                    cat_summary["remote_revision"],
+                    tuple(cat_summary["active_symbols"]),
+                    tuple(cat_summary["delisted_symbols"]),
+                )
+                if (
+                    getattr(owner, "unified_catalog_signature", None) != cat_sig
+                    or not (private / "equities.json").exists()
+                ):
+                    owner.stop("equities")
+                    materialize(cfg, private, owner.config.databento, save)
+                    owner.unified_catalog_signature = cat_sig
+                scope = definitions(catalog.export_definitions_csv(), verified=True)
+                used_unified = True
+        if not used_unified:
+            if cfg.get("eq_official"):
+                from production_listings import published
+
+                if not (
+                    owner.release / "finance/python/fertile_finance/data_layer/listing_directory.py"
+                ).is_file():
+                    return "version"
+                owner.job(
+                    "listing-directory",
+                    [
+                        owner.env["FINANCE_PYTHON"],
+                        "-I",
+                        "-B",
+                        owner.scripts / "production_listings.py",
+                        owner.root,
+                    ],
+                    21600,
+                )
+                info = (owner.data / "universe/head.json").stat()
+                grant = (owner.config.directory / "universe-policy.json").stat()
+                signature = (info.st_ctime_ns, grant.st_ctime_ns)
+                if (
+                    getattr(owner, "equity_signature", None) != signature
+                    or not (private / "equities.json").exists()
+                ):
+                    _, text, head = published(owner.root, cfg)
+                    owner.stop("equities")
+                    materialize(cfg, private, owner.config.databento, save)
+                    owner.official_definitions = definitions(text, verified=True)
+                    owner.equity_signature = signature
+                from production_listings import permission
+
+                permission(owner.config, cfg)
+                scope = owner.official_definitions
+            elif cfg.get("eq_definitions"):
+                scope = definitions(cfg["eq_definitions"])
+            else:
+                scope = []
+        eq_path = private / "equities.json"
+        if eq_path.is_file():
+            eq_cfg = json.loads(read(eq_path, 1024 * 1024))
+            needs_extended = bool(
+                eq_cfg.get("history_end")
+                or eq_cfg.get("ticks")
+                or eq_cfg.get("mini_mode")
+                or "trades" in (eq_cfg.get("live") or {}).get("schemas", [])
             )
-        else:
-            scope = []
+            if needs_extended and not supports_extended_options(owner.release):
+                return "version"
         mode = effective_mini_mode(cfg)
         mini_live = mode in ("live_only", "live_and_history")
-        if mini_live and not live_symbols(scope) and not history_starts(cfg):
+        trades_live = cfg.get("eq_tick_trades_mode", "off") in ("live", "live_and_history")
+        mbp1_live = bool(
+            cfg.get("eq_l1") or cfg.get("eq_tick_mbp1_mode", "off") in ("live", "live_and_history")
+        )
+        if (
+            (mini_live or trades_live or mbp1_live)
+            and not live_symbols(scope)
+            and not history_starts(cfg)
+        ):
             return "scope_changed"
         # Finance history uses all prior approved definitions. Never reuse a
         # broader roster silently after the holder narrows or changes scope.

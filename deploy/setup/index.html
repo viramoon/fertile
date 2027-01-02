@@ -342,13 +342,13 @@
 <label class="check"><input name="archive_ib" type="checkbox">IBKR 行情和名录</label>
 <label class="check"><input name="archive_theta" type="checkbox">ThetaData 逐笔、期权链和研究明细</label>
 </fieldset>
-<div id="historyFolders"><label>历史主目录<input name="primary" placeholder="Google Drive 文件夹链接或 ID"></label>
-<label>历史副本目录<input name="backup" placeholder="另一个文件夹链接或 ID"></label>
+<div id="historyFolders"><label>历史主目录（默认从 fertile/ 共同根目录自动解析 data/history，可留空）<input name="primary" placeholder="留空自动使用 fertile/data/history，或填写独立 Drive 文件夹链接/ID"></label>
+<label>独立历史副本目录（可选，不填则仅使用单主目录）<input name="backup" placeholder="可选：如需独立备份再填另一个 Drive 文件夹链接/ID"></label>
 <details><summary>从旧版 v1.1.1 加密历史配置恢复 / 迁移</summary>
 <p>保留旧版 rclone crypt 密文只读恢复能力，支持逐分区校验迁移至明文存储并可随时回退，绝不向研究端传递归档密钥。</p>
 <label>原历史配置<input type="file" id="legacyHistory" accept=".json"></label>
 <label>原历史归档连接<input type="file" id="legacyRemotes" accept=".conf"></label></details></div>
-<p id="historySaved" hidden>已绑定历史主目录与副本目录。关闭归档会保留远端数据。</p>
+<p id="historySaved" hidden>已绑定历史归档目录（单主目录或主+可选副本）。关闭归档会保留远端数据。</p>
 <div class="second">
 <label class="check"><input type="checkbox" name="research_snapshot">启用增量 Drive 研究数据快照（物理隔离 dev 与 holdout）</label>
 <div id="researchFolders"><label>研究开发目录（dev）<input name="research_dev" placeholder="独立 Google Drive 文件夹链接或 ID"></label>
@@ -460,16 +460,17 @@
 </div><div><label>绑定该通道的实体别名<select id="channelTarget" name="target" form="channelGrant"></select></label>
 <p id="channelBindings" aria-live="polite"></p>
 <div class="catalogBox" id="tradableTargetsBox"><strong>策略派生交易范围（只读核对）</strong><pre id="tradableTargetsView">暂无绑定策略派生的交易标的。</pre></div></div></div>
-<div class="row" id="routeRow" hidden><div><h2>交易合约</h2>
+<div class="row" id="routeRow" hidden><div><h2>策略派生执行路由</h2>
 <p id="routeInfo" aria-live="polite"></p>
-<p>导入已核对的标的与 IBKR conId 对照表。只填交易标的，不填参考输入。必须具备独立的本机 EQUS.MINI 一档非展示用途许可。</p>
+<p>工作进程路由（<code>account-routes.v1</code>）由上方已绑定策略的版本与参数自动推导并同步，无需手工导入 IBKR conId 对照表。执行仍须具备本机 EQUS.MINI 一档非展示用途许可与锁定版执行 SDK。</p>
 <button id="routeSdk">安装锁定版执行 SDK</button></div>
+<details id="legacyRouteCompat"><summary>旧版兼容：仅无策略规格时手工管理合约路由</summary>
 <form id="routeForm" method="post" autocomplete="off">
 <label>合约对照表 · JSON<input name="contracts" type="file" accept=".json" required></label>
-<p>格式示例 <code>{"SYN.XNYS":37}</code>。保存会替换当前通道的整份对照表。</p>
+<p>仅在尚未部署策略规格时作旧版兼容使用（格式示例 <code>{"SYN.XNYS":37}</code>）。策略已绑定时以自动推导结果为准。</p>
 <label class="check"><input name="approved" type="checkbox" required>已核对所选实体、合约及本机非展示交易用途许可</label>
-<div class="actions"><button id="routeSave">保存合约</button><button id="routeRemove" type="button">撤销合约并停用对应许可</button></div>
-</form></div>
+<div class="actions"><button id="routeSave">保存兼容合约</button><button id="routeRemove" type="button">撤销合约并停用对应许可</button></div>
+</form></details></div>
 <div class="row"><div><h2 id="channelTitle">持久交易授权</h2>
 <p>Paper 与 Live 按绑定账户独立维护持久交易授权开关，取消固定到期时间和强制续期；管理会话过期不会改变交易授权。首次默认关闭，旧版临时许可不会静默升级。</p>
 <p>重启、升级或网关重连后会保留开启选择，但恢复执行前会重新核验账户身份、持仓、未决订单、资金、策略绑定与风控；任一项失败或结果不明时保持阻断新增委托。</p>

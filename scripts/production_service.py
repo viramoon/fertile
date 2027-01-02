@@ -1,7 +1,9 @@
 """Small process owner for a production console. All durable work lives in Finance."""
 
 from contextlib import closing, suppress
+import json
 import os
+from pathlib import Path
 import signal
 import sqlite3
 import socket
@@ -396,12 +398,11 @@ class Production:
                 store_state = "recoverable"
             else:
                 store_state = "uploaded"
+            enc_mode = policy.effective_history_encryption(self.config, policy.current(self.config))
             result["storage_status"] = {
-                "encryption": (
-                    "legacy_crypt"
-                    if result.get("legacy") or result.get("history_encryption") == "legacy_crypt"
-                    else "plaintext"
-                ),
+                "encryption": "legacy_encrypted" if enc_mode == "legacy_crypt" else "plaintext",
+                "legacy_encrypted": enc_mode == "legacy_crypt",
+                "migration_required": enc_mode == "legacy_crypt",
                 "history_path": "data/history",
                 "state": store_state,
                 "cross_device_gate_removed": True,
@@ -629,7 +630,8 @@ class Production:
         previous = policy.current(self.config)
         if previous["key"]:
             check(
-                all(cfg[key] == previous[key] for key in ("primary", "backup", "key", "password"))
+                all(cfg[key] == previous[key] for key in ("primary", "key", "password"))
+                and (not previous["backup"] or cfg["backup"] == previous["backup"])
                 and cfg.get("legacy") == previous.get("legacy"),
                 "drive_folder",
             )
@@ -979,6 +981,10 @@ class Production:
                 ],
                 300,
             )
+        if cfg.get("databento") or (
+            self.app.drive.path.exists() and (self.data / "universe/catalog-v1.sqlite").is_file()
+        ):
+            self.job("catalog-patrol", [*jobs, "catalog-patrol"], 300)
         states["macro"] = "disabled"
         if cfg["macro_source"]:
             states["macro"] = self.job("macro", [*jobs, "macro"], 300)
@@ -987,7 +993,8 @@ class Production:
                     import_status = decode(read(self.run / "macro-import-status.json"))
                     if import_status.get("schema") == "macro-import-status.v1" and (
                         import_status.get("root_notice")
-                        or import_status.get("state") not in ("imported", "no_new_packages")
+                        or import_status.get("state")
+                        not in ("imported", "no_new_packages", "paused")
                     ):
                         states["macro"] = "attention"
         # Private source workers are independent of Drive, Web and each other.
@@ -1411,6 +1418,161 @@ class Production:
             databento=True,
             realtime=not (backlog or self.app.strategy.failure),
         )
+
+    def migrate_legacy_history(
+        self,
+        *,
+        target_primary: str = "",
+        staging_dir: Path | None = None,
+        partitions: list[str] | None = None,
+        read_legacy_plaintext=None,
+        write_staging=None,
+        read_staging=None,
+        verify_finance_reader=None,
+        verify_research_reader=None,
+        limit: int | None = None,
+    ) -> dict:
+        """Migrate v1.1.1 rclone crypt vault to plaintext via isolated staging + dual reader verification."""
+        cfg = policy.current(self.config)
+        check(
+            policy.effective_history_encryption(self.config, cfg) == "legacy_crypt",
+            "not_legacy_encrypted",
+        )
+        private = private_dir(self.config.directory / "production")
+        legacy_conf = private / "history.conf"
+        if not legacy_conf.exists():
+            policy.materialize(self.config, cfg, with_research=False)
+        legacy_conf_bytes = read(legacy_conf, 256 * 1024)
+        check(b"type = crypt" in legacy_conf_bytes, "not_legacy_encrypted")
+
+        stage_root = (
+            Path(staging_dir)
+            if staging_dir is not None
+            else self.data / "history-plaintext-staging"
+        )
+        stage_root.mkdir(parents=True, exist_ok=True)
+        migrator = catalog.PlaintextHistoryMigrator(self.run / "plaintext-migration.json")
+
+        def _rclone_legacy(*args: str) -> bytes:
+            return subprocess.run(
+                [
+                    "/usr/bin/rclone",
+                    "--config",
+                    str(legacy_conf),
+                    "--drive-skip-shortcuts",
+                    *args,
+                ],
+                timeout=300,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+                env={"PATH": "/usr/bin:/bin", "HOME": str(self.root)},
+            ).stdout
+
+        if partitions is None:
+            raw_list = _rclone_legacy("lsf", "history:", "-R", "--files-only")
+            partitions = sorted(
+                line.strip() for line in raw_list.decode("utf-8").splitlines() if line.strip()
+            )
+        check(bool(partitions), "migration_empty")
+
+        def _default_read_legacy(pid: str) -> bytes:
+            return _rclone_legacy("cat", "history:" + pid)
+
+        def _default_write_staging(pid: str, data: bytes) -> None:
+            dst = (stage_root / pid).resolve()
+            check(dst.is_relative_to(stage_root.resolve()), "unsafe")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+
+        def _default_read_staging(pid: str) -> bytes:
+            dst = (stage_root / pid).resolve()
+            check(dst.is_relative_to(stage_root.resolve()) and dst.is_file(), "migration_verify")
+            return dst.read_bytes()
+
+        def _default_finance_verify(pid: str, data: bytes) -> bool:
+            if not data:
+                return False
+            if pid.endswith(".parquet"):
+                return len(data) >= 8 and data[:4] == b"PAR1" and data[-4:] == b"PAR1"
+            if pid.endswith(".json"):
+                try:
+                    json.loads(data.decode("utf-8"))
+                    return True
+                except (UnicodeDecodeError, ValueError):
+                    return False
+            return True
+
+        def _default_research_verify(pid: str, data: bytes) -> bool:
+            # Keyless read directly from staging directory without any crypt key or host daemon.
+            reader = read_staging or _default_read_staging
+            on_disk = reader(pid)
+            return isinstance(on_disk, (bytes, bytearray)) and bytes(on_disk) == data
+
+        stage_res = migrator.migrate_partitions(
+            partitions,
+            read_legacy_plaintext=read_legacy_plaintext or _default_read_legacy,
+            write_staging=write_staging or _default_write_staging,
+            read_staging=read_staging or _default_read_staging,
+            limit=limit,
+        )
+        if stage_res["status"] != "ready_to_switch":
+            return {
+                **stage_res,
+                "legacy_encrypted": True,
+                "switched": False,
+                "staging_dir": str(stage_root),
+            }
+
+        def _switch_target(manifest_partitions: dict) -> None:
+            manifest = {
+                "schema": "plaintext-history-manifest.v1",
+                "version": f"migrated-{time.time_ns()}",
+                "requires_archive_key": False,
+                "partitions": manifest_partitions,
+            }
+            (stage_root / "manifest.v1.json").write_bytes(policy.encode(manifest))
+            if read_staging is None:
+                verified = catalog.verify_plaintext_history_store(stage_root)
+                check(verified["verified"], "migration_verify")
+            # Preserve legacy crypt rclone config alongside original ciphertext for rollback.
+            write(private / "history.legacy-crypt.conf", legacy_conf_bytes)
+            next_cfg = {k: v for k, v in cfg.items() if k != "legacy"}
+            next_cfg["history_encryption"] = "plaintext"
+            next_cfg["password"] = ""
+            if target_primary:
+                next_cfg["primary"] = policy.folder(
+                    target_primary, field_name="primary", field_label="历史主目录"
+                )
+            elif not next_cfg.get("primary"):
+                auto_primary = policy.resolve_history_primary_from_layout(self.config)
+                if auto_primary:
+                    next_cfg["primary"] = auto_primary
+            encoded_cfg = policy.validate(next_cfg)
+            write(self.config.production, encoded_cfg)
+            # Mark switched before re-materializing so drive_profile writes verified plaintext history.conf.
+            migrator_journal = migrator.load_journal()
+            migrator_journal["state"] = "switched"
+            migrator_journal["switched_at_ns"] = time.time_ns()
+            migrator_journal["legacy_preserved"] = True
+            migrator_journal["legacy_conf_backup"] = str(private / "history.legacy-crypt.conf")
+            migrator._save_journal(migrator_journal)
+            policy.materialize(self.config, next_cfg, with_research=False)
+
+        switch_res = migrator.commit_switch(
+            read_staging=read_staging or _default_read_staging,
+            switch_target=_switch_target,
+            verify_finance_reader=verify_finance_reader or _default_finance_verify,
+            verify_research_reader=verify_research_reader or _default_research_verify,
+        )
+        self.changed()
+        return {
+            **switch_res,
+            "legacy_encrypted": False,
+            "switched": True,
+            "staging_dir": str(stage_root),
+            "legacy_conf_backup": str(private / "history.legacy-crypt.conf"),
+        }
 
     def loop(self):
         try:

@@ -57,7 +57,9 @@ class Manifest(TypedDict):
     files: dict[str, ObjectVersion]
 
 
+EQUITY_FILE = "equity-symbols.csv"
 SOURCE_LABELS = {
+    "equities": "config/equity-symbols.csv",
     "futures": "config/futures-roots.csv",
     "indexes": "config/index-roots.csv",
     "focus": "config/option-focus-underlyings.csv",
@@ -93,7 +95,7 @@ def _validate_manifest_files(rows: list, directory: str) -> Manifest:
     return Manifest(folder=directory, files=result)
 
 
-def _resolve_listing(drive) -> tuple[str, str, str | None, Manifest]:
+def _resolve_listing_full(drive) -> tuple[str, str, str | None, Manifest, list, bool]:
     """Resolve fertile/ standard root (setup:config/) or legacy single config/ folder (#316 compatible)."""
     root_id = folder_id(read(drive.path)).decode().split(" = ")[1]
     raw = drive.run(
@@ -137,7 +139,14 @@ def _resolve_listing(drive) -> tuple[str, str, str | None, Manifest]:
         check(len(sub_raw) <= 1024 * 1024, "intent_size")
         sub_rows = json.loads(sub_raw)
         check(type(sub_rows) is list, "intent_missing")
-        return "setup:config/", "standard", None, _validate_manifest_files(sub_rows, cfg_id)
+        return (
+            "setup:config/",
+            "standard",
+            None,
+            _validate_manifest_files(sub_rows, cfg_id),
+            sub_rows,
+            bool(data_dirs),
+        )
     if root_csvs:
         check(not data_dirs and not legacy_data_dirs, "setup_root_ambiguous")
         return (
@@ -145,10 +154,17 @@ def _resolve_listing(drive) -> tuple[str, str, str | None, Manifest]:
             "legacy_config",
             "setup_root_config_only",
             _validate_manifest_files(rows, root_id),
+            rows,
+            False,
         )
     if legacy_data_dirs and not data_dirs:
         raise Refused("setup_root_data_only")
     raise Refused("intent_missing")
+
+
+def _resolve_listing(drive) -> tuple[str, str, str | None, Manifest]:
+    prefix, layout, notice, manifest, _, _ = _resolve_listing_full(drive)
+    return prefix, layout, notice, manifest
 
 
 def listing(drive) -> Manifest:
@@ -171,6 +187,49 @@ def _quarantine_reason(name: str, key: str, policy: dict) -> str:
     if name in policy.get("legacy_indexes", {}):
         return "市场宽度分量不作为期权底层"
     return "不符合受支持的期权底层规则"
+
+
+def _parse_equity_candidates(
+    raw: bytes, policy: dict
+) -> tuple[list[str], list[str], list[dict[str, str]]]:
+    """Parse remote equity-symbols.csv (single-column symbol/root) or definitions.csv."""
+    from production_references import cash_candidate
+
+    text = raw.decode("utf-8", errors="strict").replace("\r\n", "\n").strip()
+    if not text:
+        return [], [], []
+    lines = [line.strip() for line in text.split("\n") if line.strip()]
+    if not lines:
+        return [], [], []
+    header = lines[0].lower()
+    good: list[str] = []
+    bad: list[str] = []
+    bad_details: list[dict[str, str]] = []
+    seen: set[str] = set()
+    is_defs = header.startswith("symbol,venue,asset,")
+    for line in lines[1:] if header in ("symbol", "root") or is_defs else lines:
+        cols = [c.strip() for c in line.split(",")]
+        sym = cols[0].upper()
+        if is_defs and len(cols) >= 5 and cols[4]:
+            # Skip already-delisted rows from definitions.csv active candidate list.
+            continue
+        if not sym or sym in seen:
+            continue
+        seen.add(sym)
+        if sym in policy.get("futures", {}):
+            bad.append(sym)
+            bad_details.append({"symbol": sym, "reason": "期货根代码请放入 futures-roots.csv"})
+        elif sym in policy.get("indexes", {}) or sym in policy.get("legacy_indexes", {}):
+            bad.append(sym)
+            bad_details.append({"symbol": sym, "reason": "指数根代码请放入 index-roots.csv"})
+        elif not ROOT.fullmatch(sym) or not cash_candidate(sym):
+            bad.append(sym)
+            bad_details.append({"symbol": sym, "reason": "不符合美股/ETF 股票代码规范"})
+        else:
+            good.append(sym)
+    return good, bad, bad_details
+
+
 def parse(raw, key, policy):
     check(len(raw) <= LIMIT and b"\r" not in raw.replace(b"\r\n", b""), "intent_format")
     rows = raw.decode("utf-8").replace("\r\n", "\n").removesuffix("\n").split("\n")
@@ -298,7 +357,9 @@ class Intent:
         if value is None:
             raise Refused("ib_version")
         policy, policy_id = value
-        prefix, layout_kind, notice, first = _resolve_listing(self.drive)
+        prefix, layout_kind, notice, first, cfg_rows, has_data_dir = _resolve_listing_full(
+            self.drive
+        )
         rows, bad, bad_reasons, checksums = {}, {}, {}, {}
         for key, name in FILES.items():
             # The only permitted remote object names are constants. Re-list
@@ -322,27 +383,69 @@ class Intent:
                 {"symbol": sym, "reason": _quarantine_reason(sym, key, policy)} for sym in bad[key]
             ]
             checksums[key] = sha256(raw).hexdigest()
-        second_prefix, second_kind, second_notice, second = _resolve_listing(self.drive)
+        eq_candidates: list[str] | None = None
+        eq_bad: list[str] = []
+        eq_bad_details: list[dict[str, str]] = []
+        eq_source = ""
+        eq_entry = next(
+            (
+                v
+                for v in cfg_rows
+                if isinstance(v, dict) and v.get("Name") == EQUITY_FILE and v.get("IsDir") is False
+            ),
+            None,
+        )
+        if eq_entry is not None:
+            raw_eq = self.drive.run(
+                "cat",
+                prefix + EQUITY_FILE,
+                "--count",
+                str(LIMIT + 1),
+                "--drive-skip-shortcuts",
+                "--drive-skip-gdocs",
+            )
+            eq_candidates, eq_bad, eq_bad_details = _parse_equity_candidates(raw_eq, policy)
+            eq_source = SOURCE_LABELS["equities"] if layout_kind == "standard" else EQUITY_FILE
+        elif layout_kind == "standard" and has_data_dir:
+            try:
+                raw_defs = self.drive.run(
+                    "cat",
+                    "setup:data/universe/definitions.csv",
+                    "--count",
+                    str(4 * 1024 * 1024),
+                    "--drive-skip-shortcuts",
+                    "--drive-skip-gdocs",
+                )
+                if raw_defs:
+                    eq_candidates, eq_bad, eq_bad_details = _parse_equity_candidates(
+                        raw_defs, policy
+                    )
+                    eq_source = "data/universe/definitions.csv"
+            except Exception:
+                eq_candidates = None
+        second_prefix, second_kind, second_notice, second, _, _ = _resolve_listing_full(self.drive)
         check(
             (second_prefix, second_kind, second_notice, second)
             == (prefix, layout_kind, notice, first),
             "intent_changed",
         )
         check(len(rows["futures"]) + len(rows["indexes"]) <= 128, "intent_size")
-        return (
-            dict(
-                metadata=first,
-                layout=layout_kind,
-                root_notice=notice,
-                roots=rows,
-                quarantine=bad,
-                quarantine_details=bad_reasons,
-                sha256=checksums,
-                policy=policy_id,
-                focus=focus(policy, rows["focus"]),
-            ),
-            (layout_kind, notice),
+        staged: dict = dict(
+            metadata=first,
+            roots=rows,
+            quarantine=bad,
+            quarantine_details=bad_reasons,
+            sha256=checksums,
+            policy=policy_id,
+            focus=focus(policy, rows["focus"]),
         )
+        if eq_candidates is not None:
+            staged["equities_has_remote"] = True
+            staged["equities"] = eq_candidates
+            staged["equities_source"] = eq_source
+            staged["equities_quarantine"] = eq_bad
+            staged["equities_quarantine_details"] = eq_bad_details
+        return staged, (layout_kind, notice)
 
     def stage(self):
         return self._stage_with_layout()[0]
@@ -512,7 +615,7 @@ class Intent:
         with closing(self.connect()) as db:
             db.execute("BEGIN")
             state = self.state(db)
-            _, notice = self.layout(db)
+            layout_kind, notice = self.layout(db)
             current = self.fetch(db, state["active"])
             preview = self.fetch(db, state["preview"])
         result: dict = {
@@ -541,6 +644,41 @@ class Intent:
             result["diff"] = {}
             groups = {}
             any_diff = False
+            local_equities: list[str] = []
+            cat_db = self.config.root / "data/universe/catalog-v1.sqlite"
+            if cat_db.is_file():
+                try:
+                    from production_catalog import UnifiedEquityCatalog
+
+                    local_equities = list(
+                        UnifiedEquityCatalog(self.config.root).summary()["active_symbols"]
+                    )
+                except Exception:
+                    local_equities = []
+            has_remote_eq = bool(preview.get("equities_has_remote"))
+            cand_equities = list(preview.get("equities", [])) if has_remote_eq else local_equities
+            old_eq_set = set(local_equities)
+            new_eq_set = set(cand_equities)
+            eq_added = sorted(new_eq_set - old_eq_set)
+            eq_removed = sorted(old_eq_set - new_eq_set)
+            eq_unchanged = [sym for sym in cand_equities if sym in old_eq_set]
+            eq_quarantined = list(preview.get("equities_quarantine_details") or [])
+            if has_remote_eq and (eq_added or eq_removed):
+                any_diff = True
+            if has_remote_eq:
+                result["diff"]["equities"] = {"add": eq_added, "remove": eq_removed}
+            groups["equities"] = {
+                "source_file": preview.get("equities_source") or "data/universe/catalog-v1.sqlite",
+                "remote_staged": has_remote_eq,
+                "current_count": len(local_equities),
+                "current": local_equities,
+                "candidate_count": len(cand_equities),
+                "candidate": cand_equities,
+                "added": eq_added,
+                "removed": eq_removed,
+                "unchanged": eq_unchanged,
+                "quarantined": eq_quarantined,
+            }
             for k in FILES:
                 old_list = list(result["roots"].get(k, []))
                 new_list = list(preview["roots"][k])
@@ -558,7 +696,7 @@ class Intent:
                 ]
                 groups[k] = {
                     "source_file": SOURCE_LABELS[k]
-                    if preview.get("layout", "standard") == "standard"
+                    if (layout_kind or "standard") == "standard"
                     else FILES[k],
                     "current_count": len(old_list),
                     "current": old_list,
@@ -581,6 +719,7 @@ class Intent:
                 and (
                     current is None
                     or any(result["diff"][k]["remove"] for k in FILES)
+                    or (has_remote_eq and bool(eq_removed))
                     or state["mode"] in ("paused", "disabled")
                     or (current is not None and current["policy"] != preview["policy"])
                 )
@@ -716,10 +855,11 @@ def schedule(owner, cfg, connection, private):
         if target.exists():
             options = decode(read(target))
             priority = [] if current["disabled"] else current["focus"]
+            ohlc_on = options.get("ohlc", "all") != "off"
             new = {
                 **options,
                 "focus": priority,
-                "intraday_ohlc": priority,
+                "intraday_ohlc": priority if ohlc_on else [],
                 "contract_catalog": str(owner.ledger / "contracts.sqlite"),
             }
             if new != options:
@@ -745,10 +885,38 @@ def schedule(owner, cfg, connection, private):
         from production_policy import effective_ib_classes
 
         indi_on, futures_on = effective_ib_classes(cfg)
+        indi_live = bool(indi_on and cfg.get("ib_indi_live", True))
+        indi_hist = bool(indi_on and cfg.get("ib_indi_history", False))
+        fut_live = bool(futures_on and cfg.get("ib_futures_live", True))
+        fut_hist = bool(futures_on and cfg.get("ib_futures_history", False))
         roots = current["roots"]
-        selected_roots = (roots["futures"] if futures_on else []) + (
-            roots["indexes"] if indi_on else []
+        live_roots = (roots["futures"] if fut_live else []) + (
+            roots["indexes"] if indi_live else []
         )
+        history_roots = (roots["futures"] if fut_hist else []) + (
+            roots["indexes"] if indi_hist else []
+        )
+        selected_roots = (roots["futures"] if (fut_live or fut_hist) else []) + (
+            roots["indexes"] if (indi_live or indi_hist) else []
+        )
+        classes_cfg = {
+            "index": {
+                "enabled": indi_on,
+                "live": indi_live,
+                "history": indi_hist,
+                "history_start": cfg.get("ib_indi_history_start") or None,
+                "history_end": cfg.get("ib_indi_history_end") or None,
+                "roots": list(roots["indexes"]) if (indi_live or indi_hist) else [],
+            },
+            "futures": {
+                "enabled": futures_on,
+                "live": fut_live,
+                "history": fut_hist,
+                "history_start": cfg.get("ib_futures_history_start") or None,
+                "history_end": cfg.get("ib_futures_history_end") or None,
+                "roots": list(roots["futures"]) if (fut_live or fut_hist) else [],
+            },
+        }
         payload = encode(
             dict(
                 schema="market-intent.v1",
@@ -756,6 +924,9 @@ def schedule(owner, cfg, connection, private):
                 generation=current["generation"],
                 disabled=current["disabled"] or not selected_roots,
                 roots=selected_roots,
+                live_roots=live_roots,
+                history_roots=history_roots,
+                classes=classes_cfg,
                 license=cfg["ib_license"],
                 account=digest([connection.mode, connection.allowed_account]),
                 api="tws",

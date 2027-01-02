@@ -231,10 +231,11 @@ def preparer(private, work, sources, publisher, cutoff, licenses, reserve):
         def resolve(self, part, rule, *, as_of_ns, now_ns, data_only=False):
             resolve = super().resolve
             args = dict(as_of_ns=as_of_ns, now_ns=now_ns, data_only=data_only)
+            tier_start = tier["history_start"] if tier is not None else None
             if (
                 part.asset.kind == "option"
-                and tier is not None
-                and str(part.day) < tier["history_start"]
+                and isinstance(tier_start, str)
+                and str(part.day) < tier_start
             ):
                 raise Blocked("outside_lifecycle")
             if part.asset.kind not in ("stock", "etf"):

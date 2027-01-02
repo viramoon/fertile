@@ -89,26 +89,59 @@ def plan(cfg, contracts, *, today=None):
         reason="行情线总额须在 1–100 之间且严格大于预留额度。",
         suggestion="请调整行情线总额或减少其他客户端预留额度。",
     )
-    history = {name: str(EARLIEST) for name in names}
-    core = list(names)
+    raw_sources = cfg.get("asset_sources") or {}
+    if "indi" in raw_sources or "futures" in raw_sources:
+        indi_on = raw_sources.get("indi") == "ibkr"
+        futures_on = raw_sources.get("futures") == "ibkr"
+    elif cfg.get("ib_indi_enabled") or cfg.get("ib_futures_enabled"):
+        indi_on = bool(cfg.get("ib_indi_enabled"))
+        futures_on = bool(cfg.get("ib_futures_enabled"))
+    else:
+        indi_on = bool(cfg.get("ib", True))
+        futures_on = bool(cfg.get("ib", True))
+
+    explicit_mode = (
+        (not cfg.get("ib_indi_live", True))
+        or bool(cfg.get("ib_indi_history"))
+        or bool(cfg.get("ib_indi_history_start"))
+        or bool(cfg.get("ib_indi_history_end"))
+        or (not cfg.get("ib_futures_live", True))
+        or bool(cfg.get("ib_futures_history"))
+        or bool(cfg.get("ib_futures_history_start"))
+        or bool(cfg.get("ib_futures_history_end"))
+    )
+    indi_live = indi_on and (bool(cfg.get("ib_indi_live", True)) if explicit_mode else True)
+    indi_hist = indi_on and (bool(cfg.get("ib_indi_history", False)) if explicit_mode else True)
+    fut_live = futures_on and (bool(cfg.get("ib_futures_live", True)) if explicit_mode else True)
+    fut_hist = futures_on and (
+        bool(cfg.get("ib_futures_history", False)) if explicit_mode else True
+    )
+
+    indi_start = cfg.get("ib_indi_history_start") or str(EARLIEST)
+    fut_start_override = cfg.get("ib_futures_history_start") or ""
+
+    history = {name: indi_start for name in names} if indi_hist else {}
+    core = list(names) if indi_live else []
     dated = {}
-    if cfg["vx"]:
-        for symbol, since in contracts.items():
+    if futures_on:
+        if cfg["vx"]:
+            for symbol, since in contracts.items():
+                end = expiration(symbol)
+                check(
+                    symbol.startswith("VX-") and EARLIEST <= date.fromisoformat(since) < end,
+                    "ib_contract",
+                    field="vx",
+                    label="CFE Enhanced · VX 标准月",
+                    reason="自动 VX 合约日期范围无效。",
+                )
+                dated[symbol] = (end, since)
+        for symbol in cfg["ib_futures"]:
             end = expiration(symbol)
-            check(
-                symbol.startswith("VX-") and EARLIEST <= date.fromisoformat(since) < end,
-                "ib_contract",
-                field="vx",
-                label="CFE Enhanced · VX 标准月",
-                reason="自动 VX 合约日期范围无效。",
-            )
-            dated[symbol] = (end, since)
-    for symbol in cfg["ib_futures"]:
-        end = expiration(symbol)
-        dated.setdefault(symbol, (end, str(max(EARLIEST, end - timedelta(days=275)))))
+            dated.setdefault(symbol, (end, str(max(EARLIEST, end - timedelta(days=275)))))
     for symbol, (end, since) in sorted(dated.items()):
-        history[symbol] = since
-        if today < end:
+        if fut_hist:
+            history[symbol] = fut_start_override or since
+        if fut_live and today < end:
             core.append(symbol)
     check(
         len(core) <= lines - reserve,

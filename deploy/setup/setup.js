@@ -835,7 +835,7 @@ function renderDriveLayout(cfg) {
 function renderIntent(s,cfg) {
   const info=cfg.market_intent;
   const status=cfg.reference_status;
-  const label={futures:"期货",indexes:"指数",focus:"期权底层"};
+  const label={equities:"Equity（股票及 ETF）",futures:"期货",indexes:"指数",focus:"期权底层"};
   const format=ns=>ns?new Date(ns/1e6).toLocaleString("zh-CN"):"暂无";
   $("intentPanel").hidden=!info || !!cfg.manual || !!cfg.invalid;
   text("oldScope",[...(cfg.indexes||[]),...(cfg.ib_futures||[]),...(cfg.vx?["VX 自动目录"]:[])].join(" · ")||"未设置");
@@ -903,9 +903,11 @@ function renderIntent(s,cfg) {
         const oldText = [...(cfg.indexes || []), ...(cfg.ib_futures || []), ...(cfg.vx ? ["VX 自动目录"] : [])].join(", ") || "无旧静态范围";
         pLines.push("首次应用接管范围：应用后将由统一 Drive 清单接管原有范围（" + oldText + "），不改写数据源选择或交易授权。");
       }
-      pLines.push("Equity（股票及 ETF · data/universe）：在采 " + (eqCat.active_count || 0) + " · 已退市 " + (eqCat.delisted_count || 0) + " · 待同步 " + (eqCat.pending_sync_count || 0) + (eqCat.active_symbols?.length ? " ｜ 代码：" + eqCat.active_symbols.join(", ") : ""));
       const groups = info.preview_groups || {};
-      for (const key of ["futures", "indexes", "focus"]) {
+      if (!groups.equities) {
+        pLines.push("Equity（股票及 ETF · data/universe）：在采 " + (eqCat.active_count || 0) + " · 已退市 " + (eqCat.delisted_count || 0) + " · 待同步 " + (eqCat.pending_sync_count || 0) + (eqCat.active_symbols?.length ? " ｜ 代码：" + eqCat.active_symbols.join(", ") : ""));
+      }
+      for (const key of ["equities", "futures", "indexes", "focus"]) {
         const g = groups[key];
         if (!g) continue;
         pLines.push(
@@ -1210,7 +1212,8 @@ function renderAssetPanels(s, cfg, form) {
   // Storage plaintext status
   if ($("storageEncryptionStatus") && cfg.storage_status) {
     const st = cfg.storage_status;
-    const encLabel = st.encryption === "legacy_crypt" ? "旧版加密主盘（支持逐分区校验迁移至明文并保留回退）" : "明文存储（data/history 无 rclone crypt，研究与 Colab 可直接校验读取）";
+    const isLegacy = st.encryption === "legacy_encrypted" || st.encryption === "legacy_crypt" || !!st.legacy_encrypted;
+    const encLabel = isLegacy ? "旧版加密主盘（支持逐分区校验迁移至明文并保留回退）" : "明文存储（data/history 无 rclone crypt，研究与 Colab 可直接校验读取）";
     const stateLabel = { not_uploaded: "未上传", uploaded: "已上传", verified: "已校验", recoverable: "可恢复" }[st.state] || st.state;
     text("storageEncryptionStatus", "存储格式：" + encLabel + " ｜ 状态：" + stateLabel + (st.migration?.state && st.migration.state !== "idle" ? " ｜ 迁移状态：" + st.migration.state : ""));
   }

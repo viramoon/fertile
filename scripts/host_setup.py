@@ -78,6 +78,7 @@ AUDITED = frozenset(
         "catalog-restore",
         "catalog-sync",
         "external-source-toggle",
+        "migrate-history-plaintext",
         "theta",
         "remove-credential",
         "drive",
@@ -412,6 +413,22 @@ class Console:
             check(self.drive.path.exists(), "drive")
             synced = UnifiedEquityCatalog(self.root).sync_to_drive(self.drive)
             return {"sync": synced}
+        if action == "migrate-history-plaintext":
+            fields(
+                args,
+                *(["target_primary"] if "target_primary" in args else []),
+                *(["limit"] if "limit" in args else []),
+            )
+            if self.production is None or self.production.manual:
+                raise Refused("production")
+            target_primary = args.get("target_primary", "")
+            limit = args.get("limit")
+            check(isinstance(target_primary, str), "invalid")
+            check(limit is None or (type(limit) is int and limit > 0), "invalid")
+            result = self.production.migrate_legacy_history(
+                target_primary=target_primary, limit=limit
+            )
+            return {"migration": result}
         if action == "external-source-toggle":
             from production_policy import current, encode, prepare
 
@@ -750,29 +767,72 @@ class Console:
                     self.production.check_drive(raw)
                 if action == "drive":
                     snapshots = self.drive.listing(raw)
+                    restore_res: dict | None = None
                     if self.production:
-                        try:
-                            from production_catalog import (
-                                UnifiedEquityCatalog,
-                                discover_drive_layout,
-                            )
-                            from production_policy import current, encode
+                        from production_catalog import (
+                            UnifiedEquityCatalog,
+                            _classify_drive_error,
+                            discover_drive_layout,
+                        )
+                        from production_policy import current, encode
 
-                            cfg = current(self.config)
+                        cfg = current(self.config)
+                        cat = UnifiedEquityCatalog(self.root)
+                        try:
                             layout = discover_drive_layout(
                                 self.drive,
                                 paused_sources=cfg.get("external_source_paused", []),
                             )
-                            write(self.production.run / "drive-layout.json", encode(layout))
-                            if (
-                                layout.get("directories", {}).get("universe", {}).get("status")
-                                == "present"
-                            ):
-                                UnifiedEquityCatalog(self.root).auto_restore_from_drive(self.drive)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            err_state = _classify_drive_error(exc)
+                            restore_state = (
+                                "permission_denied"
+                                if err_state == "permission_denied"
+                                else "read_failed"
+                            )
+                            restore_res = cat.record_restore_status(
+                                restore_state, str(exc) or type(exc).__name__
+                            )
+                            layout = {
+                                "schema": "drive-layout.v1",
+                                "layout_mode": restore_state,
+                                "root_notice": restore_state,
+                                "needs_root_selection": False,
+                                "directories": {},
+                                "external_sources": [],
+                                "anomalies": [],
+                                "auto_restore": restore_res,
+                            }
+                        else:
+                            uni_status = (
+                                layout.get("directories", {})
+                                .get("universe", {})
+                                .get("status", "missing")
+                            )
+                            if uni_status == "present":
+                                try:
+                                    restore_res = cat.auto_restore_from_drive(self.drive)
+                                except Exception as exc:
+                                    err_state = _classify_drive_error(exc)
+                                    restore_state = (
+                                        "permission_denied"
+                                        if err_state == "permission_denied"
+                                        else "read_failed"
+                                    )
+                                    restore_res = cat.record_restore_status(
+                                        restore_state, str(exc) or type(exc).__name__
+                                    )
+                            elif uni_status in ("permission_denied", "read_failed"):
+                                restore_res = cat.record_restore_status(uni_status, uni_status)
+                            elif uni_status in ("missing", "empty"):
+                                restore_res = cat.record_restore_status("remote_empty", "")
+                            layout["auto_restore"] = restore_res
+                        write(self.production.run / "drive-layout.json", encode(layout))
                         self.production.changed()
-                    return {"snapshots": snapshots}
+                    return {
+                        "snapshots": snapshots,
+                        **({"catalogRestore": restore_res} if restore_res is not None else {}),
+                    }
                 check(self.strategy.manual_sync_allowed(), "sync_mode")
                 write(library, raw)
             elif action == "list":

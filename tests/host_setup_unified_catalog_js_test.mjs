@@ -474,8 +474,9 @@ function makeStatus(prodOverrides = {}, channelOverrides = {}) {
       roots: { futures: ["ES"], indexes: ["SPX"], focus: ["SPY"] },
       active_focus: ["SPY"],
       focus: ["SPY", "QQQ"],
-      diff: { futures: { add: ["NQ"], remove: [] }, indexes: { add: ["VIX"], remove: [] }, focus: { add: ["QQQ"], remove: [] } },
+      diff: { equities: { add: ["MSFT"], remove: [] }, futures: { add: ["NQ"], remove: [] }, indexes: { add: ["VIX"], remove: [] }, focus: { add: ["QQQ"], remove: [] } },
       preview_groups: {
+        equities: { source_file: "fertile/config/equity-symbols.csv", remote_staged: true, candidate_count: 3, candidate: ["AAPL", "MSFT", "SPY"], added: ["MSFT"], removed: [], unchanged: ["AAPL", "SPY"], quarantined: [{ symbol: "BAD!EQ", reason: "股票/ETF 代码格式不合法" }] },
         futures: { source_file: "fertile/config/futures-roots.csv", candidate_count: 2, candidate: ["ES", "NQ"], added: ["NQ"], removed: [], unchanged: ["ES"], quarantined: [{ symbol: "BADFUT", reason: "不在受支持策略范围内" }] },
         indexes: { source_file: "fertile/config/index-roots.csv", candidate_count: 2, candidate: ["SPX", "VIX"], added: ["VIX"], removed: [], unchanged: ["SPX"], quarantined: [] },
         focus: { source_file: "fertile/config/option-focus-underlyings.csv", candidate_count: 2, candidate: ["SPY", "QQQ"], added: ["QQQ"], removed: [], unchanged: ["SPY"], quarantined: [] },
@@ -668,6 +669,8 @@ assert.match(doc.getElementById("activeCatalogView").textContent, /Futures.*ES/)
 assert.match(doc.getElementById("activeCatalogView").textContent, /Indi.*SPX/);
 assert.match(doc.getElementById("activeCatalogView").textContent, /Option.*SPY/);
 assert.equal(doc.getElementById("previewCatalogPanel").hidden, false);
+assert.match(doc.getElementById("previewCatalogView").textContent, /fertile\/config\/equity-symbols\.csv/);
+assert.match(doc.getElementById("previewCatalogView").textContent, /BAD!EQ.*股票\/ETF 代码格式不合法/);
 assert.match(doc.getElementById("previewCatalogView").textContent, /fertile\/config\/futures-roots\.csv/);
 assert.match(doc.getElementById("previewCatalogView").textContent, /BADFUT.*不在受支持策略范围内/);
 assert.match(doc.getElementById("previewCatalogView").textContent, /推导出的期权优先系列：SPY, QQQ/);
@@ -675,6 +678,10 @@ assert.match(doc.getElementById("previewCatalogView").textContent, /当前实际
 assert.match(doc.getElementById("trackSubscriptionReceipt").textContent, /待核验/);
 assert.equal(doc.getElementById("intentPreview").textContent, "从 Drive 读取并预览");
 assert.equal(doc.getElementById("intentActivate").textContent, "确认应用变更");
+assert.ok(doc.getElementById("legacyRouteCompat"), "legacy manual conId import must be folded under #legacyRouteCompat");
+assert.equal(doc.getElementById("legacyRouteCompat").open, false);
+assert.match(doc.getElementById("routeRow").textContent, /策略派生执行路由/);
+assert.match(indexHtml, /自动解析 data\/history/);
 
 // Cancel preview hides candidate preview panel
 doc.getElementById("intentCancelPreview").dispatchEvent({ type: "click" });

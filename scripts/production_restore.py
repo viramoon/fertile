@@ -17,6 +17,8 @@ def empty_folders(config, cfg):
     # roots, before generating keys or opening any append-only catalog.
     drive = Drive(config)
     for name in ("primary", "backup"):
+        if not cfg.get(name):
+            continue
         check(
             not drive.run(
                 "lsf",

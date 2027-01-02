@@ -792,6 +792,14 @@ class DualChannelSubAccountSupervisor:
         if target:
             initial = not self.simulated and self.workers.requested and channel == "live"
             identity = self._target(channel, target, before_probe=initial)
+            sync_res = self.sync_derived_routes(channel, target)
+            if sync_res["status"] == "blocked":
+                block_code = (
+                    "contract_ambiguous"
+                    if "contract_ambiguous" in sync_res.get("block_reasons", [])
+                    else "contract_unresolved"
+                )
+                raise Refused(block_code)
             if self.workers.requested:
                 pin = self.workers.pin(channel, target)
                 if initial and identity[0][3] is None:
@@ -994,6 +1002,14 @@ class DualChannelSubAccountSupervisor:
                         reasons.append("pending_orders_detected")
             except (OSError, Refused, sqlite3.Error):
                 reasons.append("ledger_unreadable")
+
+        if alias and "entity_binding_missing" not in reasons:
+            try:
+                sync_res = self.sync_derived_routes(channel, alias)
+                if sync_res["status"] == "blocked":
+                    reasons.extend(sync_res.get("block_reasons") or ["contract_unresolved"])
+            except (Refused, OSError, ValueError, sqlite3.Error):
+                reasons.append("routes_or_quote_invalid")
 
         if self.workers.requested and alias and "entity_binding_missing" not in reasons:
             try:
@@ -1755,7 +1771,9 @@ class DualChannelSubAccountSupervisor:
                 if isinstance(contracts, dict):
                     for sym, cid in contracts.items():
                         if isinstance(sym, str) and isinstance(cid, int) and 0 < cid < 2**31 - 1:
-                            resolved.setdefault(sym.strip().upper(), []).append(cid)
+                            key = sym.strip().upper()
+                            if key not in resolved:
+                                resolved[key] = [cid]
             except (OSError, ValueError, Refused):
                 pass
         return {k: sorted(set(v)) for k, v in resolved.items()}
@@ -1814,6 +1832,95 @@ class DualChannelSubAccountSupervisor:
             else self._load_contract_resolver(channel)
         )
         return resolve_strategy_trade_targets(bindings, specs, resolver)
+
+    def sync_derived_routes(
+        self,
+        channel: str,
+        alias: str,
+        *,
+        strategy_specs: dict[str, dict[str, Any]] | None = None,
+        contract_resolver: dict[str, list[int]] | Any | None = None,
+    ) -> dict[str, Any]:
+        """Auto-generate/update/clear account-routes.v1 from bound strategy versions (no manual conId)."""
+        check(channel in PORTS, "account")
+        specs = strategy_specs if strategy_specs is not None else self._load_strategy_specs()
+        resolver = (
+            contract_resolver
+            if contract_resolver is not None
+            else self._load_contract_resolver(channel)
+        )
+        targets = self.resolve_tradable_targets(
+            channel, alias, strategy_specs=specs, contract_resolver=resolver
+        )
+        route_path = self.workers.routes[channel]
+        if targets["has_blocked_targets"]:
+            block_reasons = sorted(
+                {
+                    str(t.get("block_reason") or "contract_unresolved")
+                    for t in targets["blocked_targets"]
+                }
+            )
+            if route_path.exists():
+                route_path.unlink(missing_ok=True)
+            return {
+                "status": "blocked",
+                "contracts": {},
+                "blocked_targets": targets["blocked_targets"],
+                "block_reasons": block_reasons,
+                "reference_inputs": targets["reference_input_symbols"],
+            }
+        matched_specs = bool(targets["trade_targets"] or targets["reference_inputs"])
+        if matched_specs:
+            approved = {
+                str(t["symbol"]): int(t["con_id"])
+                for t in targets["trade_targets"]
+                if t.get("order_allowed") and isinstance(t.get("con_id"), int)
+            }
+            if not approved:
+                if route_path.exists():
+                    route_path.unlink(missing_ok=True)
+                return {
+                    "status": "cleared",
+                    "contracts": {},
+                    "blocked_targets": [],
+                    "block_reasons": [],
+                    "reference_inputs": targets["reference_input_symbols"],
+                }
+            if not self.workers.grant.exists():
+                return {
+                    "status": "quote_grant_missing",
+                    "contracts": approved,
+                    "blocked_targets": [],
+                    "block_reasons": ["quote_grant"],
+                    "reference_inputs": targets["reference_input_symbols"],
+                }
+            route_sha = self.workers.save_derived(channel, alias, approved)
+            return {
+                "status": "synced",
+                "contracts": approved,
+                "route_sha256": route_sha,
+                "route_path": str(route_path),
+                "blocked_targets": [],
+                "block_reasons": [],
+                "reference_inputs": targets["reference_input_symbols"],
+            }
+        # If specs exist on host but entity has zero active strategy bindings, clear stale derived route.
+        if specs and route_path.exists():
+            route_path.unlink(missing_ok=True)
+            return {
+                "status": "cleared",
+                "contracts": {},
+                "blocked_targets": [],
+                "block_reasons": [],
+                "reference_inputs": [],
+            }
+        return {
+            "status": "legacy_preserved",
+            "contracts": {},
+            "blocked_targets": [],
+            "block_reasons": [],
+            "reference_inputs": [],
+        }
 
     def summary(self) -> dict[str, Any]:
         self.poll()
@@ -1874,6 +1981,16 @@ class DualChannelSubAccountSupervisor:
                         entity_targets_map[alias] = resolve_strategy_trade_targets(
                             children, strategy_specs, contract_resolver
                         )
+                        if strategy_specs:
+                            try:
+                                self.sync_derived_routes(
+                                    ch,
+                                    alias,
+                                    strategy_specs=strategy_specs,
+                                    contract_resolver=contract_resolver,
+                                )
+                            except (Refused, OSError, ValueError, sqlite3.Error):
+                                pass
                         entities.append(
                             dict(
                                 id=alias,
