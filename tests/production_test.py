@@ -328,7 +328,13 @@ class MacroInbox(unittest.TestCase):
 class Production(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        for name in ("run", "config", "cache", "data/replay", "data/research/research-v2"):
+        for name in (
+            "run",
+            "config",
+            "cache",
+            "data/replay",
+            "data/research/research-v2",
+        ):
             (self.root / name).mkdir(parents=True)
         (self.root / "run/control.lock").touch(mode=0o600)
         (self.root / "config/runtime.env").write_text(
@@ -346,17 +352,22 @@ class Production(unittest.TestCase):
 
     def test_dispatch_backlog_counts_only_claimable_jobs(self):
         from production_service import dispatch_backlog
+
         cfg = dict(ib=False, theta="value")
         db = sqlite3.connect(self.root / "options-v1.sqlite")
         db.execute("CREATE TABLE work(state, next_ns)")
-        db.executemany("INSERT INTO work VALUES ('waiting',?)", [(i,) for i in range(391)])
+        db.executemany(
+            "INSERT INTO work VALUES ('waiting',?)", [(i,) for i in range(391)]
+        )
         db.commit()
         db.close()
-        for n in (0,50,51):
+        for n in (0, 50, 51):
             self.assertEqual(dispatch_backlog(self.root, cfg, self.root, n - 1), n)
 
     def invoke(self, name, **args):
-        return self.app.dispatch(name, args, self.cfg.revision(), self.session)["status"]
+        return self.app.dispatch(name, args, self.cfg.revision(), self.session)[
+            "status"
+        ]
 
     def policy(self, **kw):
         return self.invoke("production", value=dict(policy.DEFAULT, **kw))
@@ -365,7 +376,10 @@ class Production(unittest.TestCase):
         self.invoke(
             "ibkr",
             value=dict(
-                mode="paper", account="DU" + str(1324), username="synthetic", password="test login"
+                mode="paper",
+                account="DU" + str(1324),
+                username="synthetic",
+                password="test login",
             ),
         )
         self.invoke("theta", value="synthetic-only")
@@ -373,7 +387,9 @@ class Production(unittest.TestCase):
     def remote(self):
         write(self.app.drive.path, DRIVE)
         with (
-            patch("production_policy.subprocess.run", return_value=Mock(stdout=b"a" * 45)),
+            patch(
+                "production_policy.subprocess.run", return_value=Mock(stdout=b"a" * 45)
+            ),
             patch.object(Drive, "run", return_value=b""),
         ):
             return self.policy(
@@ -449,7 +465,11 @@ class Production(unittest.TestCase):
     def test_existing_production_config_is_upgraded_in_memory_without_rotation(self):
         self.accounts()
         self.remote()
-        old = {k: v for k, v in policy.current(self.cfg).items() if k not in policy.RESEARCH}
+        old = {
+            k: v
+            for k, v in policy.current(self.cfg).items()
+            if k not in policy.RESEARCH
+        }
         old.update(ib_license="existing-ib", theta_license="existing-theta")
         write(self.cfg.production, policy.encode(old))
         ledger = self.owner.ledger / "local-only"
@@ -477,7 +497,12 @@ class Production(unittest.TestCase):
         self.invoke("library", profile=library.decode())
         before = read(self.cfg.production)
         for key in policy.RESEARCH_FOLDERS:
-            for other in ("history-only", "second-folder", "test-folder-only", "paper-synthetic"):
+            for other in (
+                "history-only",
+                "second-folder",
+                "test-folder-only",
+                "paper-synthetic",
+            ):
                 with (
                     self.subTest(key=key, other=other),
                     self.assertRaisesRegex(Refused, "drive_folder"),
@@ -492,7 +517,9 @@ class Production(unittest.TestCase):
         cfg = policy.current(self.cfg)
         public = status["production"]
         self.assertIs(public["drive_colab_enabled"], True)
-        self.assertEqual(public.keys() & policy.RESEARCH.keys(), {"drive_colab_enabled"})
+        self.assertEqual(
+            public.keys() & policy.RESEARCH.keys(), {"drive_colab_enabled"}
+        )
         for key in (
             "primary",
             "backup",
@@ -502,14 +529,17 @@ class Production(unittest.TestCase):
             "colab_env",
             *policy.RESEARCH_FOLDERS,
         ):
-            self.assertNotIn(cfg[key], json.dumps(status))
+            if cfg[key]:
+                self.assertNotIn(cfg[key], json.dumps(status))
         private = policy.materialize(self.cfg, cfg)
         path = private / "research.conf"
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         raw = read(path).decode()
         profiles = ConfigParser(interpolation=None)
         profiles.read_string(raw)
-        self.assertEqual(profiles.sections(), ["research-in", "research-data", "research-out"])
+        self.assertEqual(
+            profiles.sections(), ["research-in", "research-data", "research-out"]
+        )
         for key in policy.RESEARCH_FOLDERS:
             profile = profiles[key.replace("_", "-")]
             self.assertEqual(set(profile), {"type", "root_folder_id", "token"})
@@ -519,7 +549,8 @@ class Production(unittest.TestCase):
             for action in ("drive", "library"):
                 with self.assertRaisesRegex(Refused, "drive_folder"):
                     self.invoke(
-                        action, profile=DRIVE.decode().replace("test-folder-only", cfg[key])
+                        action,
+                        profile=DRIVE.decode().replace("test-folder-only", cfg[key]),
                     )
         for value in (
             "crypt",
@@ -532,13 +563,15 @@ class Production(unittest.TestCase):
             cfg["primary"],
             cfg["backup"],
         ):
-            self.assertNotIn(value, raw)
+            if value:
+                self.assertNotIn(value, raw)
         self.update(**{k: "" for k in RESEARCH if type(RESEARCH[k]) is str})
         self.assertEqual(cfg, policy.current(self.cfg))
         self.update(drive_colab_enabled=False, approved_research_data=False)
         policy.materialize(self.cfg, policy.current(self.cfg))
         self.assertFalse(path.exists())
-        self.assertEqual(read(private / "history.conf").count(b"type = crypt"), 2)
+        self.assertEqual(read(private / "history.conf").count(b"type = drive"), 2)
+        self.assertEqual(read(private / "history.conf").count(b"type = crypt"), 0)
 
     def setup_exchange(self):
         self.remote()
@@ -564,15 +597,26 @@ class Production(unittest.TestCase):
         setup = self.setup_exchange()
         for provider in ("thetadata", "ibkr", "databento"):
             with self.subTest(provider=provider):
-                settings = dict(setup, databento=provider == "databento",
-                                eq_cross_device=provider == "databento",
-                                ib_cross_device=provider == "ibkr",
-                                theta_cross_device=provider == "thetadata",
-                                eq_summary=False, eq_mini=True,
-                                market_requests_priority=8, market_requests_ttl_days=7)
+                settings = dict(
+                    setup,
+                    databento=provider == "databento",
+                    ib=provider == "ibkr",
+                    archive_ib=provider == "ibkr",
+                    theta="standard" if provider == "thetadata" else "off",
+                    archive_theta=provider == "thetadata",
+                    macro_source="",
+                    macro_license="",
+                    macro_until="",
+                    eq_summary=False,
+                    eq_mini=True,
+                    market_requests_priority=8,
+                    market_requests_ttl_days=7,
+                )
                 view = self.update(**settings)["production"]
-                self.assertEqual([k for k,v in view["market_request_sources"].items() if v],
-                                 [provider])
+                self.assertEqual(
+                    [k for k, v in view["market_request_sources"].items() if v],
+                    [provider],
+                )
                 cfg = policy.current(self.cfg)
                 private = policy.materialize(self.cfg, cfg)
                 spec = json.loads(read(private / "research-snapshot.json"))
@@ -580,20 +624,29 @@ class Production(unittest.TestCase):
                 self.assertEqual(spec["market_requests"]["default_priority"], 8)
                 self.assertEqual(spec["market_requests"]["default_ttl_days"], 7)
                 self.assertFalse(cfg["drive_colab_enabled"])
-        for invalid in (dict(market_requests_priority=True), dict(market_requests_priority=10),
-                        dict(market_requests_ttl_days=0), dict(market_requests_ttl_days=8)):
+        for invalid in (
+            dict(market_requests_priority=True),
+            dict(market_requests_priority=10),
+            dict(market_requests_ttl_days=0),
+            dict(market_requests_ttl_days=8),
+        ):
             with self.assertRaises(Refused):
                 self.update(**invalid)
 
     def test_previous_exchange_folders_upgrade_once_without_a_second_grant(self):
         self.update(**self.setup_exchange())
         values = json.loads(read(self.cfg.production))
-        legacy = {k.replace("market_requests_", "data_only_"): v for k, v in values.items()
-                  if k not in ("market_requests_priority", "market_requests_ttl_days")}
+        legacy = {
+            k.replace("market_requests_", "data_only_"): v
+            for k, v in values.items()
+            if k not in ("market_requests_priority", "market_requests_ttl_days")
+        }
         write(self.cfg.production, policy.encode(legacy))
         cfg = policy.current(self.cfg)
         self.assertEqual(cfg["market_requests_in"], values["market_requests_in"])
-        self.assertFalse(policy.current(self.cfg, collection_only=True)["market_requests_enabled"])
+        self.assertFalse(
+            policy.current(self.cfg, collection_only=True)["market_requests_enabled"]
+        )
         self.assertFalse(any(k.startswith("data_only_") for k in cfg))
         self.assertEqual(cfg["market_requests_priority"], 1)
         self.assertEqual(cfg["market_requests_ttl_days"], 1)
@@ -605,8 +658,6 @@ class Production(unittest.TestCase):
         before = read(self.cfg.production)
         for bad in (
             dict(research_snapshot=False),
-            dict(eq_cross_device=False),
-            dict(eq_unmetered=False),
             dict(market_requests_in=setup["research_dev"]),
             dict(market_requests_out=setup["research_holdout"]),
             dict(market_requests_out=setup["market_requests_in"]),
@@ -638,7 +689,7 @@ class Production(unittest.TestCase):
                 outbox="synthetic-market-out",
             ),
         )
-        self.assertFalse(spec["sources"]["databento"]["hosted_colab"])
+        self.assertTrue(spec["sources"]["databento"]["hosted_colab"])
         profile = read(private / "research-snapshot.conf")
         self.assertEqual(profile.count(b"type = drive"), 4)
         self.assertNotIn(b"type = crypt", profile)
@@ -669,7 +720,11 @@ class Production(unittest.TestCase):
         restored = values["production"]
         for key in policy.DATA_FOLDERS:
             self.assertEqual(restored[key], setup[key])
-        for key in ("market_requests_enabled", "market_requests_new_history", "market_requests_feedback"):
+        for key in (
+            "market_requests_enabled",
+            "market_requests_new_history",
+            "market_requests_feedback",
+        ):
             self.assertFalse(restored[key])
         self.assertTrue(policy.current(self.cfg)["market_requests_enabled"])
         policy.validate(restored)
@@ -745,7 +800,10 @@ class Production(unittest.TestCase):
         before = read(self.cfg.production)
         for key in policy.RESEARCH_FOLDERS:
             for field in ("research_dev", "research_holdout"):
-                with self.subTest(key=key, field=field), self.assertRaisesRegex(Refused, "drive_folder"):
+                with (
+                    self.subTest(key=key, field=field),
+                    self.assertRaisesRegex(Refused, "drive_folder"),
+                ):
                     self.update(**{**RESEARCH, **snapshot, field: RESEARCH[key]})
         write(
             self.secrets / "research-dispatcher-rclone.conf",
@@ -757,11 +815,25 @@ class Production(unittest.TestCase):
             self.secrets / "research-exchange.conf",
             b"[exchange]\nroot_folder_id = exchange-input\n",
         )
-        for forbidden in ("dispatcher-input", "dispatcher-output", "exchange-input", "synthetic-dev"):
-            with self.subTest(folder=forbidden), self.assertRaisesRegex(Refused, "drive_folder"):
+        for forbidden in (
+            "dispatcher-input",
+            "dispatcher-output",
+            "exchange-input",
+            "synthetic-dev",
+        ):
+            with (
+                self.subTest(folder=forbidden),
+                self.assertRaisesRegex(Refused, "drive_folder"),
+            ):
                 self.update(**{**RESEARCH, "research_in": forbidden})
         with self.assertRaisesRegex(Refused, "drive_folder"):
-            self.update(**{**snapshot, "research_dev": "other-dev", "research_holdout": "synthetic-dev"})
+            self.update(
+                **{
+                    **snapshot,
+                    "research_dev": "other-dev",
+                    "research_holdout": "synthetic-dev",
+                }
+            )
         self.assertEqual(read(self.cfg.production), before)
         # Only the read-only dev consumer may share the snapshot publisher's dev folder.
         status = self.update(**RESEARCH, **snapshot)
@@ -788,7 +860,10 @@ class Production(unittest.TestCase):
             ("running", "disabled", "running"),
         ):
             detail = dict(
-                coverage=[], symbols=[], storage={}, research_dispatcher={"status": dispatcher}
+                coverage=[],
+                symbols=[],
+                storage={},
+                research_dispatcher={"status": dispatcher},
             )
             with (
                 self.subTest(drive=drive, dispatcher=dispatcher),
@@ -798,10 +873,16 @@ class Production(unittest.TestCase):
                 self.owner.refresh = 0
                 self.owner.tick()
                 status = json.loads(read(self.owner.run / "status.json"))
-                self.assertEqual(status["research_dispatcher"], detail["research_dispatcher"])
-                self.assertEqual(status["services"], [dict(component="research", state=expected)])
+                self.assertEqual(
+                    status["research_dispatcher"], detail["research_dispatcher"]
+                )
+                self.assertEqual(
+                    status["services"], [dict(component="research", state=expected)]
+                )
 
-    def test_plaintext_and_execution_require_approval_and_a_matching_history_source(self):
+    def test_plaintext_and_execution_require_approval_and_a_matching_history_source(
+        self,
+    ):
         self.remote()
         for invalid in (
             dict(approved_research_data=False),
@@ -858,7 +939,11 @@ class Production(unittest.TestCase):
             patch.object(health, "memory_bytes", return_value=(2**33, 2**20)),
             patch.object(health, "load_bps", return_value=5100),
             patch.object(health.shutil, "disk_usage", return_value=Mock(free=2**34)),
-            patch.object(health, "delay", side_effect=lambda d: 5 if d == self.owner.ledger else 8),
+            patch.object(
+                health,
+                "delay",
+                side_effect=lambda d: 5 if d == self.owner.ledger else 8,
+            ),
             patch.object(health, "clock_error", return_value=1) as clock,
         ):
             write(path, b"stale")
@@ -868,7 +953,8 @@ class Production(unittest.TestCase):
             sample()
             first = path.lstat()
             self.assertEqual(
-                (first.st_uid, first.st_nlink, stat.S_IMODE(first.st_mode)), (os.getuid(), 1, 0o600)
+                (first.st_uid, first.st_nlink, stat.S_IMODE(first.st_mode)),
+                (os.getuid(), 1, 0o600),
             )
             self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
             self.assertEqual(
@@ -921,7 +1007,9 @@ class Production(unittest.TestCase):
             sample()
             self.assertTrue(path.exists())
             now += 10
-            with patch("host_config.os.replace", side_effect=OSError("interrupted publish")):
+            with patch(
+                "host_config.os.replace", side_effect=OSError("interrupted publish")
+            ):
                 sample()
             self.assertFalse(path.exists())
             self.assertEqual(list(path.parent.iterdir()), [])
@@ -949,7 +1037,9 @@ class Production(unittest.TestCase):
                 CREATE TABLE listings(until_day);
                 CREATE TABLE jobs(day,state,source,actual,archive);
             """)
-            db.execute("INSERT INTO handoff VALUES(?, ?)", (1, policy.DEFAULT["ib_license"]))
+            db.execute(
+                "INSERT INTO handoff VALUES(?, ?)", (1, policy.DEFAULT["ib_license"])
+            )
         self.enterContext(patch("production_service.signal_group"))
 
         def launch(*args, **kwargs):
@@ -969,7 +1059,10 @@ class Production(unittest.TestCase):
             listening.return_value = True
             owner.tick()
             reset.assert_called_once()
-            running = {name: owner.jobs[name].process for name in ("radar", "options", "terminal")}
+            running = {
+                name: owner.jobs[name].process
+                for name in ("radar", "options", "terminal")
+            }
             for enabled in (True, False):
                 self.update(**(RESEARCH if enabled else policy.RESEARCH))
                 owner.tick()
@@ -981,17 +1074,26 @@ class Production(unittest.TestCase):
             reset.assert_called_once()
 
     def test_manual_owner_only_runs_the_unified_sampler(self):
-        module = self.root / "candidate/finance/python/fertile_finance/data_layer/backfill.py"
+        module = (
+            self.root
+            / "candidate/finance/python/fertile_finance/data_layer/backfill.py"
+        )
         module.parent.mkdir(parents=True)
         module.touch()
         self.app.strategy.release = self.root / "candidate"
-        with patch.dict(self.app.strategy.settings, {"FERTILE_ENABLE_MARKET_RADAR": "1"}):
+        with patch.dict(
+            self.app.strategy.settings, {"FERTILE_ENABLE_MARKET_RADAR": "1"}
+        ):
             manual = service.Production(self.app)
             self.addCleanup(manual.close)
             self.assertTrue(manual.summary()["manual"])
             with (
                 patch.object(manual.thread, "start") as start,
-                patch.object(manual.backfill, "sample", side_effect=lambda *a, **kw: manual.shutdown.set()) as sample,
+                patch.object(
+                    manual.backfill,
+                    "sample",
+                    side_effect=lambda *a, **kw: manual.shutdown.set(),
+                ) as sample,
                 patch.object(manual, "job") as job,
             ):
                 manual.start()
@@ -1000,7 +1102,9 @@ class Production(unittest.TestCase):
                 sample.assert_called_once()
                 job.assert_not_called()
 
-    def test_coordinator_capability_health_and_failure_do_not_interrupt_collection(self):
+    def test_coordinator_capability_health_and_failure_do_not_interrupt_collection(
+        self,
+    ):
         # Exercise the closed v1 contract even after the next version bump.
         self.app.strategy.release = self.root / "legacy-release"
         self.accounts()
@@ -1027,7 +1131,12 @@ class Production(unittest.TestCase):
             self.assertEqual(self.services()["research"], "disabled")
             sample.assert_not_called()
             running = owner.jobs
-            for name in ("resume-ib", "resume-theta", "install-terminal", "install-gateway"):
+            for name in (
+                "resume-ib",
+                "resume-theta",
+                "install-terminal",
+                "install-gateway",
+            ):
                 running[name].process.poll.return_value = 0
             owner.tick()
             listening.return_value = True
@@ -1037,20 +1146,32 @@ class Production(unittest.TestCase):
                     CREATE TABLE listings(until_day);
                     CREATE TABLE jobs(day,state,source,actual,archive);
                 """)
-                db.execute("INSERT INTO handoff VALUES(?, ?)", (1, policy.DEFAULT["ib_license"]))
+                db.execute(
+                    "INSERT INTO handoff VALUES(?, ?)",
+                    (1, policy.DEFAULT["ib_license"]),
+                )
             owner.tick()
-            self.assertNotIn("FINANCE_BACKFILL_HEALTH", running["options"].process.options["env"])
+            self.assertNotIn(
+                "FINANCE_BACKFILL_HEALTH", running["options"].process.options["env"]
+            )
             terminal = running["terminal"].process
             self.update(**RESEARCH)
             owner.tick()
             self.assertEqual(self.services()["research"], "waiting")
             self.assertNotIn("drive-colab", running)
             self.assertIs(terminal, running["terminal"].process)
-            market = {name: running[name].process for name in ("radar", "options", "archive-ib")}
+            market = {
+                name: running[name].process
+                for name in ("radar", "options", "archive-ib")
+            }
             for name in ("radar", "options"):
                 env = market[name].options["env"]
-                self.assertEqual(env["FINANCE_BACKFILL_HEALTH"], str(owner.backfill.path))
-            self.assertNotIn("FINANCE_BACKFILL_HEALTH", market["archive-ib"].options["env"])
+                self.assertEqual(
+                    env["FINANCE_BACKFILL_HEALTH"], str(owner.backfill.path)
+                )
+            self.assertNotIn(
+                "FINANCE_BACKFILL_HEALTH", market["archive-ib"].options["env"]
+            )
             capable.return_value = True
             owner.tick()
             self.assertEqual(self.services()["research"], "unconfigured")
@@ -1061,14 +1182,20 @@ class Production(unittest.TestCase):
             process = running["drive-colab"].process
             self.assertEqual(process.args[-1], "drive-colab")
             self.assertEqual(process.options["cwd"], str(cli / "home"))
-            self.assertEqual(set(process.options["env"]), {"PATH", "HOME", "LANG", "FERTILE_ROOT"})
+            self.assertEqual(
+                set(process.options["env"]), {"PATH", "HOME", "LANG", "FERTILE_ROOT"}
+            )
             self.assertNotIn(self.key, str(process.options))
             self.assertNotIn("setup-rclone.conf", str(process.args))
             owner.tick()
             self.assertEqual(self.services()["research"], "running")
-            self.assertEqual(len([p for p in spawned if p.args[-1] == "drive-colab"]), 1)
+            self.assertEqual(
+                len([p for p in spawned if p.args[-1] == "drive-colab"]), 1
+            )
             self.assertFalse(sample.call_args.kwargs["ibkr"])
-            self.assertTrue(sample.call_args.kwargs["theta"])  # Pro history needs no radar socket.
+            self.assertTrue(
+                sample.call_args.kwargs["theta"]
+            )  # Pro history needs no radar socket.
             with patch.object(Path, "is_socket", return_value=True):
                 owner.tick()
                 self.assertTrue(sample.call_args.kwargs["theta"])
@@ -1086,7 +1213,9 @@ class Production(unittest.TestCase):
             owner.tick()
             self.assertEqual(self.services()["research"], "retrying")
             owner.tick()
-            self.assertEqual(len([p for p in spawned if p.args[-1] == "drive-colab"]), 1)
+            self.assertEqual(
+                len([p for p in spawned if p.args[-1] == "drive-colab"]), 1
+            )
             running["drive-colab"].next = 0
             owner.tick()
             restarted = running["drive-colab"].process
@@ -1125,7 +1254,9 @@ class Production(unittest.TestCase):
             active.wait.side_effect = None
             owner.tick()
             owner.tick()
-            self.assertIn(b"another-synthetic-pool", read(owner.private / "research.conf"))
+            self.assertIn(
+                b"another-synthetic-pool", read(owner.private / "research.conf")
+            )
             self.assertIsNot(active, running["drive-colab"].process)
             active = running["drive-colab"].process
             self.update(drive_colab_enabled=False, approved_research_data=False)
@@ -1136,10 +1267,14 @@ class Production(unittest.TestCase):
             self.assertIs(terminal, running["terminal"].process)
             self.assertFalse((owner.private / "research.conf").exists())
             for key in ("radar", "options"):
-                self.assertNotIn("FINANCE_BACKFILL_HEALTH", running[key].process.options["env"])
+                self.assertNotIn(
+                    "FINANCE_BACKFILL_HEALTH", running[key].process.options["env"]
+                )
             owner.stop(*running)
 
-    def test_release_grace_is_nonblocking_until_shutdown_and_not_extended_by_retries(self):
+    def test_release_grace_is_nonblocking_until_shutdown_and_not_extended_by_retries(
+        self,
+    ):
         owner = self.owner
         child = Mock()
         child.wait.side_effect = subprocess.TimeoutExpired("synthetic", 0)
@@ -1188,14 +1323,18 @@ class Production(unittest.TestCase):
             spawn.return_value.poll.return_value = None
             self.owner.tick()
             self.assertEqual(self.services()["research"], "attention")
-            self.assertTrue({"resume-ib", "resume-theta", "macro"} <= self.owner.jobs.keys())
+            self.assertTrue(
+                {"resume-ib", "resume-theta", "macro"} <= self.owner.jobs.keys()
+            )
             self.assertNotIn("drive-colab", self.owner.jobs)
             write(path, policy.encode(original))
             (self.owner.private / "research.conf").symlink_to(self.secrets / "web.env")
             self.owner.tick()
             self.assertEqual(self.services()["research"], "attention")
             self.assertEqual(admin_token(self.secrets), self.key)
-            self.assertTrue({"resume-ib", "resume-theta", "macro"} <= self.owner.jobs.keys())
+            self.assertTrue(
+                {"resume-ib", "resume-theta", "macro"} <= self.owner.jobs.keys()
+            )
             self.assertNotIn("drive-colab", self.owner.jobs)
             self.owner.stop(*self.owner.jobs)
 
@@ -1205,7 +1344,12 @@ class Production(unittest.TestCase):
         cfg = policy.current(self.cfg)
         env = self.cli()
         cli = env / "bin/colab"
-        for path, mode in ((env, 0o755), (env / "home", 0o750), (env / "bin", 0o770), (cli, 0o777)):
+        for path, mode in (
+            (env, 0o755),
+            (env / "home", 0o750),
+            (env / "bin", 0o770),
+            (cli, 0o777),
+        ):
             path.chmod(mode)
             with self.assertRaisesRegex(Refused, "colab"):
                 jobs.colab_environment(self.root, cfg)
@@ -1215,7 +1359,9 @@ class Production(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "colab"):
             jobs.colab_environment(self.root, cfg)
 
-    def test_isolated_release_entry_gets_local_paths_and_only_the_authorized_options_source(self):
+    def test_isolated_release_entry_gets_local_paths_and_only_the_authorized_options_source(
+        self,
+    ):
         self.accounts()
         self.remote()
         env = self.cli()
@@ -1235,7 +1381,9 @@ class Production(unittest.TestCase):
         ):
             shutil.copyfile(REPO / f"scripts/{name}.py", scripts / f"{name}.py")
         self.assertFalse(jobs.has_coordinator(release))
-        module = release / "finance/python/fertile_finance/runtime/research/drive_colab.py"
+        module = (
+            release / "finance/python/fertile_finance/runtime/research/drive_colab.py"
+        )
         module.parent.mkdir(parents=True)
         package = module.with_suffix("")
         package.mkdir()
@@ -1267,8 +1415,16 @@ def main(argv):
             execution = jobs.colab_environment(self.root, cfg)
             with self.subTest(ib=ib, theta=theta):
                 result = subprocess.run(
-                    [sys.executable, "-I", "-B", scripts / "production_jobs.py", "drive-colab"],
-                    env=dict(execution, FERTILE_ROOT=str(self.root), WEB_ADMIN_TOKEN=self.key),
+                    [
+                        sys.executable,
+                        "-I",
+                        "-B",
+                        scripts / "production_jobs.py",
+                        "drive-colab",
+                    ],
+                    env=dict(
+                        execution, FERTILE_ROOT=str(self.root), WEB_ADMIN_TOKEN=self.key
+                    ),
                     cwd=env / "home",
                     capture_output=True,
                     timeout=15,
@@ -1306,7 +1462,9 @@ def main(argv):
         with self.assertRaisesRegex(ValueError, "其他安装根"):
             cli.check_role(record, "production", self.root / "other")
         with (
-            patch.object(sys, "argv", ["fertile", "install", "production", "--dry-run"]),
+            patch.object(
+                sys, "argv", ["fertile", "install", "production", "--dry-run"]
+            ),
             patch.object(cli.host, "check_os"),
             patch.object(cli, "ROOT_RECORD", self.root / "absent"),
             patch.object(cli.host, "safe_root", return_value=self.root),
@@ -1369,7 +1527,10 @@ def main(argv):
             ib_cross_device=True,
         )
         with (
-            patch("production_service.production_macro.schedule", return_value=("prices", "web")) as schedule,
+            patch(
+                "production_service.production_macro.schedule",
+                return_value=("prices", "web"),
+            ) as schedule,
             patch("production_service.has_coordinator", return_value=True),
             patch.object(self.owner.backfill, "sample"),
             patch.object(self.owner, "job", return_value="running") as job,
@@ -1382,28 +1543,41 @@ def main(argv):
                 call = calls["macro-" + name]
                 self.assertEqual(call.args[1][-2:], ["macro-feed", name])
                 self.assertEqual(call.args[2], 3600 if name == "report" else 30)
-                self.assertEqual(set(call.kwargs["env"]), {"HOME", "PATH", "FERTILE_ROOT"})
+                self.assertEqual(
+                    set(call.kwargs["env"]), {"HOME", "PATH", "FERTILE_ROOT"}
+                )
             self.assertEqual(self.services()["research"], "running")
             schedule.side_effect = ValueError("unavailable")
             job.reset_mock()
             self.owner.tick()
             self.assertEqual(self.services()["macro"], "attention")
             self.assertEqual(self.services()["research"], "running")
-            self.assertFalse(any(c.args[0].startswith("macro-") for c in job.call_args_list))
+            self.assertFalse(
+                any(c.args[0].startswith("macro-") for c in job.call_args_list)
+            )
 
-    def test_macro_status_includes_each_source_once_and_keeps_the_highest_priority(self):
+    def test_macro_status_includes_each_source_once_and_keeps_the_highest_priority(
+        self,
+    ):
         jobs = private_dir(self.root / "macro-jobs")
         labor = private_dir(jobs / "labor")
         prices = private_dir(jobs / "prices")
         write(labor / "health.json", b'{"status":"limited"}')
         with (
-            patch("production_service.production_macro.schedule", return_value=("labor", "prices")),
+            patch(
+                "production_service.production_macro.schedule",
+                return_value=("labor", "prices"),
+            ),
             patch.object(self.owner, "job", return_value="running") as job,
         ):
             self.owner.tick()
             self.assertEqual(self.services()["macro"], "attention")
-            sources = [c.args[0] for c in job.call_args_list if c.args[0].startswith("macro-")]
-            self.assertCountEqual(sources, ["macro-labor", "macro-prices", "macro-report"])
+            sources = [
+                c.args[0] for c in job.call_args_list if c.args[0].startswith("macro-")
+            ]
+            self.assertCountEqual(
+                sources, ["macro-labor", "macro-prices", "macro-report"]
+            )
             write(prices / "pending", b"1")
             self.owner.tick()
             self.assertEqual(self.services()["macro"], "retrying")
@@ -1412,7 +1586,9 @@ def main(argv):
             self.owner.tick()
             self.assertEqual(self.services()["macro"], "retrying")
 
-    def test_macro_schedule_launches_isolated_source_and_reports_persisted_failure(self):
+    def test_macro_schedule_launches_isolated_source_and_reports_persisted_failure(
+        self,
+    ):
         cfg = {
             "schema": "macro-schedule.v1",
             "web": False,
@@ -1428,12 +1604,18 @@ def main(argv):
             self.assertIn("report", jobs)
             command = jobs["labor"]
             self.assertEqual(command.args[0][1:3], ["-I", "-B"])
-            self.assertEqual(Path(command.args[0][-3]), self.owner.scripts / "production_jobs.py")
+            self.assertEqual(
+                Path(command.args[0][-3]), self.owner.scripts / "production_jobs.py"
+            )
             self.assertEqual(command.args[0][-2:], ["macro-feed", "labor"])
             self.assertTrue(command.kwargs["start_new_session"])
             self.assertEqual(
                 command.kwargs["env"],
-                {"PATH": "/usr/bin:/bin", "HOME": str(self.root), "FERTILE_ROOT": str(self.root)},
+                {
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": str(self.root),
+                    "FERTILE_ROOT": str(self.root),
+                },
             )
         status = json.loads(read(self.owner.run / "status.json"))
         services = {s["component"]: s["state"] for s in status["services"]}
@@ -1488,7 +1670,9 @@ def main(argv):
         self.assertIn("VX-20250219", contracts)
         radar = policy.radar(policy.current(self.cfg), True, False, contracts)
         self.assertNotIn("theta", radar)
-        self.assertEqual(set(radar["ib"]["full_market"]["references"]), {"SPX", "VIX", *contracts})
+        self.assertEqual(
+            set(radar["ib"]["full_market"]["references"]), {"SPX", "VIX", *contracts}
+        )
         self.assertEqual(radar["ib"]["full_market"]["max_in_flight"], 3)
 
     def test_backup_preserves_both_crypt_roots_and_recovery_key_without_ui_leak(self):
@@ -1504,12 +1688,13 @@ def main(argv):
         self.assertNotEqual(storage["cache"], macro["cache"])
         raw = read(private / "history.conf").decode()
         for key in ("primary", "backup", "key", "password"):
-            self.assertNotIn(cfg[key], json.dumps(result))
+            if cfg[key]:
+                self.assertNotIn(cfg[key], json.dumps(result))
         self.assertNotIn("example", json.dumps(result))
-        self.assertIn("[history-backup-drive]", raw)
-        self.assertIn("[history-drive]", raw)
-        self.assertEqual(raw.count("type = crypt"), 2)
-        self.assertEqual(raw.count("password = "), 2)
+        self.assertIn("[history-backup]", raw)
+        self.assertIn("[history]", raw)
+        self.assertEqual(raw.count("type = drive"), 2)
+        self.assertEqual(raw.count("type = crypt"), 0)
         self.assertNotIn("test-folder-only", raw)
         self.assertFalse(self.app.strategy.children)
         with self.assertRaisesRegex(Refused, "drive_folder"):
@@ -1536,13 +1721,27 @@ def main(argv):
         old["series"]["ib-bars"]["hot_sessions"] = 31
         old["protected"] = ["SPY"]
         old["cache"] = "/opt/no-longer-mounted"
-        remotes = read(private / "history.conf").decode().replace("example", "old-token")
-        remotes += "password2 = " + "b" * 45 + "\n"
+        remotes = (
+            '[history-drive]\ntype = drive\nroot_folder_id = history-only\ntoken = {"access_token":"old-token","refresh_token":"old-token"}\n\n'
+            "[history]\ntype = crypt\nremote = history-drive:\npassword = "
+            + "a"
+            * 45
+            + "\n\n"
+            '[history-backup-drive]\ntype = drive\nroot_folder_id = second-folder\ntoken = {"access_token":"old-token","refresh_token":"old-token"}\n\n'
+            "[history-backup]\ntype = crypt\nremote = history-backup-drive:\npassword = "
+            + "a"
+            * 45
+            + "\n"
+            "password2 = " + "b" * 45 + "\n"
+        )
         self.cfg.production.unlink()
-        cfg = dict(policy.DEFAULT, ib=True, archive_ib=True, theta="pro", archive_theta=True)
+        cfg = dict(
+            policy.DEFAULT, ib=True, archive_ib=True, theta="pro", archive_theta=True
+        )
         upload = {"history": json.dumps(old), "remotes": remotes}
         with patch(
-            "production_restore.empty_folders", side_effect=AssertionError("not a new disk")
+            "production_restore.empty_folders",
+            side_effect=AssertionError("not a new disk"),
         ):
             result = self.invoke("production", value=cfg, restore=upload)
         migrated = policy.current(self.cfg)
@@ -1563,27 +1762,46 @@ def main(argv):
             self.app.save({"production": dict(migrated, key="f" * 64)})
         self.assertEqual(before, read(self.cfg.production))
 
-    def test_new_archive_must_have_two_empty_folders_and_conflicting_roots_fail_closed(self):
+    def test_new_archive_must_have_two_empty_folders_and_conflicting_roots_fail_closed(
+        self,
+    ):
         write(self.app.drive.path, DRIVE)
         with (
-            patch("production_policy.subprocess.run", return_value=Mock(stdout=b"y" * 45)),
-            patch.object(Drive, "run", side_effect=[b"", b"opaque-old-root/\n"]) as listing,
+            patch(
+                "production_policy.subprocess.run", return_value=Mock(stdout=b"y" * 45)
+            ),
+            patch.object(
+                Drive, "run", side_effect=[b"", b"opaque-old-root/\n"]
+            ) as listing,
         ):
             with self.assertRaisesRegex(Refused, "archive_exists"):
                 self.policy(
-                    ib=True, archive_ib=True, primary="first-folder", backup="second-folder"
+                    ib=True,
+                    archive_ib=True,
+                    primary="first-folder",
+                    backup="second-folder",
                 )
             self.assertFalse(self.cfg.production.exists())
             self.assertEqual(listing.call_count, 2)
         with patch.object(Drive, "run", side_effect=AssertionError("no Drive")):
             with self.assertRaisesRegex(Refused, "drive_folder"):
-                self.policy(ib=True, archive_ib=True, primary="same-folder", backup="same-folder")
+                self.policy(
+                    ib=True,
+                    archive_ib=True,
+                    primary="same-folder",
+                    backup="same-folder",
+                )
 
     def test_same_folder_link_and_id_are_rejected_before_key_generation(self):
         write(self.app.drive.path, DRIVE)
         with (
-            patch.object(policy.secrets, "token_hex", side_effect=AssertionError("no new key")),
-            patch("production_policy.subprocess.run", side_effect=AssertionError("no rclone")),
+            patch.object(
+                policy.secrets, "token_hex", side_effect=AssertionError("no new key")
+            ),
+            patch(
+                "production_policy.subprocess.run",
+                side_effect=AssertionError("no rclone"),
+            ),
             self.assertRaisesRegex(Refused, "drive_folder"),
         ):
             self.policy(
@@ -1602,7 +1820,9 @@ def main(argv):
                 CREATE TABLE source_days(released INTEGER);
                 CREATE TABLE cold_study(day TEXT,root TEXT);
             """)
-            db.execute("INSERT INTO option_owner VALUES (?,?)", (1, "approved-existing"))
+            db.execute(
+                "INSERT INTO option_owner VALUES (?,?)", (1, "approved-existing")
+            )
             db.execute("INSERT INTO work VALUES (?,?)", ("2000-01-03", "done"))
             db.execute("INSERT INTO source_days VALUES (?)", (1,))
             db.executemany(
@@ -1624,8 +1844,10 @@ def main(argv):
                 CREATE TABLE definitions(symbol,since,until_day,available);
                 CREATE TABLE received(feed,day,symbol,actual,expected,archive);
             """)
-            db.execute("INSERT INTO definitions VALUES (?,?,?,?)",
-                       ("SYN", "2024-01-01", "9999-12-31", 1))
+            db.execute(
+                "INSERT INTO definitions VALUES (?,?,?,?)",
+                ("SYN", "2024-01-01", "9999-12-31", 1),
+            )
         child = Mock()
         child.poll.return_value = None
         with (
@@ -1640,7 +1862,10 @@ def main(argv):
                 primary = json.loads(read(self.owner.run / "status.json"))
                 host = self.owner.summary()
                 self.assertIn(
-                    {"component": "databento", "state": host["source_states"]["databento"]},
+                    {
+                        "component": "databento",
+                        "state": host["source_states"]["databento"],
+                    },
                     primary["services"],
                 )
                 self.assertTrue(primary["symbols_known"])
@@ -1681,17 +1906,21 @@ def main(argv):
             """)
             db.executemany(
                 "INSERT INTO definitions VALUES (?,?,?,?)",
-                [("OLD", "2021-01-01", "9999-12-31", 1),
-                 ("OLD", "2021-01-01", "2022-01-01", 2),
-                 ("FUTURE", "2021-01-01", "9999-12-31", 9_000_000_000_000_000_000)],
+                [
+                    ("OLD", "2021-01-01", "9999-12-31", 1),
+                    ("OLD", "2021-01-01", "2022-01-01", 2),
+                    ("FUTURE", "2021-01-01", "9999-12-31", 9_000_000_000_000_000_000),
+                ],
             )
         known, errors = snapshot()
         self.assertFalse(errors)
         self.assertTrue(known["symbols_known"])
         self.assertEqual(known["symbols"], 0)
         with sqlite3.connect(path) as db:
-            db.execute("INSERT INTO definitions VALUES (?,?,?,?)",
-                       ("PRIVATE", "2025-01-01", "9999-12-31", 1))
+            db.execute(
+                "INSERT INTO definitions VALUES (?,?,?,?)",
+                ("PRIVATE", "2025-01-01", "9999-12-31", 1),
+            )
             db.executemany(
                 "INSERT INTO received VALUES (?,?, 'PRIVATE',?,?,?)",
                 [
@@ -1701,7 +1930,9 @@ def main(argv):
                     ("retired", "2025-01-07", 390, 390, "retired"),
                 ],
             )
-            db.execute("INSERT INTO archive_review VALUES (?,'2025-01-06','PRIVATE')", (feed,))
+            db.execute(
+                "INSERT INTO archive_review VALUES (?,'2025-01-06','PRIVATE')", (feed,)
+            )
         status, errors = snapshot()
         self.assertFalse(errors)
         self.assertEqual(status["symbols"], 1)
@@ -1726,7 +1957,8 @@ def main(argv):
         with patch.object(policy, "summary", return_value={**policy.DEFAULT, **cfg}):
             host = self.owner.summary()
             self.assertEqual(
-                host["databento_status"], dict(symbols=1, coverage=status["coverage"][0])
+                host["databento_status"],
+                dict(symbols=1, coverage=status["coverage"][0]),
             )
             self.assertEqual(host["source_states"]["databento"], "running")
         with sqlite3.connect(path) as db:
@@ -1742,7 +1974,9 @@ def main(argv):
                 CREATE TABLE listings(until_day);
                 CREATE TABLE jobs(day,state,source,actual,archive);
             """)
-            db.executemany("INSERT INTO listings VALUES (?)", [(None,), (None,), ("2024-12-31",)])
+            db.executemany(
+                "INSERT INTO listings VALUES (?)", [(None,), (None,), ("2024-12-31",)]
+            )
             db.executemany(
                 "INSERT INTO jobs VALUES (?,?,?,?,?)",
                 [
@@ -1773,7 +2007,9 @@ def main(argv):
         )
         self.assertEqual(detail["storage"]["budget_mib"], 32768)
         self.assertNotIn("private-digest", json.dumps(detail))
-        (self.owner.ledger / "options-v1.sqlite").symlink_to(self.cfg.directory / "web.env")
+        (self.owner.ledger / "options-v1.sqlite").symlink_to(
+            self.cfg.directory / "web.env"
+        )
         self.assertIn("options", observe(self.owner.ledger, cache, 32)[1])
 
     def test_unified_manual_sampler_uses_the_standalone_writer_directory(self):
@@ -1782,13 +2018,20 @@ def main(argv):
         ledger = self.app.strategy.data / "market-radar"
         self.owner.unified = True
         with (
-            patch.object(health, "option_pressure", return_value=(True, False)) as pressure,
+            patch.object(
+                health, "option_pressure", return_value=(True, False)
+            ) as pressure,
             patch.object(self.owner.backfill, "sample") as sample,
         ):
             self.owner.manual_sample()
             pressure.assert_called_once_with(ledger)
             sample.assert_called_once_with(
-                ledger, self.root / "cache", ibkr=True, theta=True, databento=True, realtime=True
+                ledger,
+                self.root / "cache",
+                ibkr=True,
+                theta=True,
+                databento=True,
+                realtime=True,
             )
 
     def test_full_roster_survives_encrypted_backup_and_restore(self):
@@ -1796,7 +2039,8 @@ def main(argv):
 
         self.remote()
         roster = "\n".join(
-            f"ABCD{i:04d},XNYS,stock,2025-01-01,,1735690000000000000,d1" for i in range(580)
+            f"ABCD{i:04d},XNYS,stock,2025-01-01,,1735690000000000000,d1"
+            for i in range(580)
         )
         self.update(eq_definitions=roster)
         drive = self.app.drive
@@ -1820,7 +2064,9 @@ def main(argv):
     def test_legacy_manual_options_use_v1_without_starting_collectors(self):
         strategy = self.app.strategy
         strategy.release = self.root / "legacy-release"
-        strategy.settings.update(FERTILE_ENABLE_MARKET_RADAR="1", FERTILE_ENABLE_OPTION_HISTORY="1")
+        strategy.settings.update(
+            FERTILE_ENABLE_MARKET_RADAR="1", FERTILE_ENABLE_OPTION_HISTORY="1"
+        )
         replay = service.Production(self.app)
         with patch.object(replay.thread, "start") as start:
             replay.start()
@@ -1858,13 +2104,17 @@ def main(argv):
                     strategy.failure = failure
                     owner.manual_sample()
                     pressure.assert_called_with(ledger)
-                    self.assertEqual(measure.call_args.args[:2], (ledger, self.root / "cache"))
+                    self.assertEqual(
+                        measure.call_args.args[:2], (ledger, self.root / "cache")
+                    )
                     signal = json.loads(read(path))
                     self.assertEqual(signal["schema"], "production-backfill.v1")
                     self.assertFalse(signal["ibkr_ready"])
                     self.assertIs(signal["theta_ready"], ready)
                     self.assertNotIn("databento_ready", signal)
-            with patch.object(owner.shutdown, "wait", side_effect=lambda _: owner.request_shutdown()) as wait:
+            with patch.object(
+                owner.shutdown, "wait", side_effect=lambda _: owner.request_shutdown()
+            ) as wait:
                 owner.loop()
                 wait.assert_called_once_with(health.INTERVAL)
             self.assertFalse(path.exists())
@@ -1875,7 +2125,10 @@ def main(argv):
         self.accounts()
         self.policy(ib=True, theta="standard")
         for flag in ("FERTILE_ENABLE_MARKET_RADAR", "FERTILE_ENABLE_OPTION_HISTORY"):
-            with self.subTest(flag=flag), patch.dict(self.app.strategy.settings, {flag: "1"}):
+            with (
+                self.subTest(flag=flag),
+                patch.dict(self.app.strategy.settings, {flag: "1"}),
+            ):
                 manual = service.Production(self.app)
                 self.assertEqual(manual.summary(), {"manual": True})
                 with (
@@ -1980,16 +2233,31 @@ def main(argv):
         with (
             redirect_stdout(logs),
             patch.object(service.time, "monotonic", return_value=0) as clock,
-            patch.object(service.subprocess, "Popen", side_effect=OSError("private path")) as spawn,
+            patch.object(
+                service.subprocess, "Popen", side_effect=OSError("private path")
+            ) as spawn,
         ):
-            for now, delay in ((0, 60), (60, 120), (180, 240), (420, 480), (900, 900), (1800, 900)):
+            for now, delay in (
+                (0, 60),
+                (60, 120),
+                (180, 240),
+                (420, 480),
+                (900, 900),
+                (1800, 900),
+            ):
                 clock.return_value = now
-                self.assertEqual(job.tick({}, self.root, ["private argument"]), "retrying")
+                self.assertEqual(
+                    job.tick({}, self.root, ["private argument"]), "retrying"
+                )
                 self.assertEqual(job.next, now + delay)
                 clock.return_value = job.next - 1
-                self.assertEqual(job.tick({}, self.root, ["private argument"]), "retrying")
+                self.assertEqual(
+                    job.tick({}, self.root, ["private argument"]), "retrying"
+                )
         self.assertEqual(spawn.call_count, 6)
-        self.assertIn("production archive-ib start_failed retry_in=900s", logs.getvalue())
+        self.assertIn(
+            "production archive-ib start_failed retry_in=900s", logs.getvalue()
+        )
         self.assertNotIn("private", logs.getvalue())
 
     def test_opt_in_source_directory_is_local_and_never_inherited(self):
@@ -2014,17 +2282,29 @@ def main(argv):
             patch.object(service.time, "monotonic", side_effect=lambda: now),
             patch.object(service.subprocess, "Popen", return_value=child) as spawn,
         ):
-            self.assertEqual(job.tick({}, self.root, ["synthetic"], interval=0), "starting")
-            self.assertEqual(job.tick({}, self.root, ["synthetic"], interval=0), "retrying")
-            self.assertEqual(job.tick({}, self.root, ["synthetic"], interval=0), "retrying")
+            self.assertEqual(
+                job.tick({}, self.root, ["synthetic"], interval=0), "starting"
+            )
+            self.assertEqual(
+                job.tick({}, self.root, ["synthetic"], interval=0), "retrying"
+            )
+            self.assertEqual(
+                job.tick({}, self.root, ["synthetic"], interval=0), "retrying"
+            )
             self.assertEqual(spawn.call_count, 1)
             now += service.RETRY
-            self.assertEqual(job.tick({}, self.root, ["synthetic"], interval=0), "starting")
+            self.assertEqual(
+                job.tick({}, self.root, ["synthetic"], interval=0), "starting"
+            )
             child.poll.return_value = 0
-            self.assertEqual(job.tick({}, self.root, ["synthetic"], interval=0), "running")
+            self.assertEqual(
+                job.tick({}, self.root, ["synthetic"], interval=0), "running"
+            )
             self.assertTrue(job.success)
             now += 9999
-            self.assertEqual(job.tick({}, self.root, ["synthetic"], interval=0), "running")
+            self.assertEqual(
+                job.tick({}, self.root, ["synthetic"], interval=0), "running"
+            )
             self.assertEqual(spawn.call_count, 2)
 
 

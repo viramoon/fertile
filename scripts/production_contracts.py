@@ -52,10 +52,8 @@ def project(config, dev, holdout, cutoff, state, *, clock=time.time_ns):
                 and decode(read(private / "research-cutoff.json")) == {"dev_cutoff_ns": cutoff}
                 and cfg["research_snapshot"]
                 and cfg["archive_" + key]
-                and cfg[key + "_cross_device"]
                 and (cfg["ib"] if is_ib else cfg["theta"] != "off")
                 and entry["license_id"] == cfg[key + "_license"]
-                and ("hosted" not in entry["rights"] or cfg[key + "_hosted_colab"])
                 and (
                     not is_ib
                     or (cfg["references_only"] is True and entry["references_only"] is True)
@@ -130,7 +128,6 @@ def receipt(owner, cfg, dataset, symbol, start, end, *, clock=time.time_ns):
             and grant["starts"] <= current_time < grant["expires"]
             and grant["license_id"] == cfg[key + "_license"]
             and cfg["research_snapshot"]
-            and cfg[key + "_cross_device"]
             and cfg["archive_" + key]
             and (cfg["theta"] != "off" if key == "theta" else cfg["ib"] and cfg["references_only"])
         ):

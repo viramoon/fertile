@@ -82,12 +82,28 @@ input:is([type=checkbox],[type=radio]){accent-color:var(--green);width:17px;heig
 #collection p,#marketResult{overflow-wrap:anywhere}
 #collection pre{white-space:pre-wrap}
 #collection textarea{display:block;width:100%;max-width:100%;margin-top:6px;border:1px solid #c4d4ce;border-radius:7px;padding:10px 12px;color:#223f35;background:#fcfdfd;resize:vertical}
-#collection :is(#intentPanel,#permissionsPanel) > *,#initialReferences{min-width:0}
-#collection :is(#intentPanel,#permissionsPanel) pre,#oldScope{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;color:#315247;font:inherit;font-size:14px}
+#collection :is(#intentPanel) > *,#initialReferences{min-width:0}
+#collection :is(#intentPanel) pre,#oldScope,.miniPre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;color:#315247;font:inherit;font-size:13px;margin:6px 0 0}
 #intentPanel summary{cursor:pointer;color:var(--green);font-weight:600;font-size:14px}
-#intentPanel .actions{margin:16px 0 12px}
+#intentPanel .actions{margin:14px 0 12px}
 #intentPanel :is(#intentCoverage,#intentStatus){color:#203f35;font-weight:600}
-#permissionForm .actions{margin-top:16px}
+.trackGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:12px 0}
+.trackCard{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#fafcfb;min-width:0}
+.trackCard span{display:block;font-size:11px;color:#60736e}
+.trackCard strong{display:block;font-size:13px;line-height:1.45;margin-top:2px;overflow-wrap:anywhere}
+.catalogBox,.previewBox,.planPreview{border:1px solid var(--line);border-radius:9px;padding:12px 14px;background:#fafcfb;margin:10px 0 14px;min-width:0}
+.previewBox{border-color:#9ccab8;background:#f4fbf8}
+.catalogBox strong,.previewBox strong{font-size:14px;margin:0 0 6px}
+.catalogSummary,.smallNote{font-size:13px;color:#466159;margin:6px 0}
+.warnText{color:#9a3412;font-weight:600;font-size:13px;margin:6px 0}
+.providerPanel{border:1px solid var(--line);border-radius:10px;padding:14px;background:#fafcfb;margin-top:10px}
+.subPanel{border:1px solid #d5e2dd;border-radius:8px;padding:12px;margin:12px 0;background:white}
+.subPanel legend{font-size:13px;font-weight:650;color:#123f34;padding:0 4px}
+.itemTable{width:100%;border-collapse:collapse;font-size:13px;margin:10px 0;table-layout:fixed}
+.itemTable th,.itemTable td{border-bottom:1px solid var(--line);padding:7px 6px;text-align:left;vertical-align:middle;overflow-wrap:anywhere}
+.itemTable th{font-size:12px;color:#526961;font-weight:600;background:#f3f7f5}
+.itemTable button{padding:5px 10px;font-size:12px}
+#tradableTargetsBox pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;font-size:13px;color:#27463d;margin:6px 0 0}
 .channelStatus{border-left:3px solid var(--line);padding-left:12px;overflow-wrap:anywhere}
 .channelStatus:has(.ready){border-color:var(--green)}
 .channelStatus strong{font-size:16px}
@@ -121,4 +137,4 @@ label.fieldInvalid{color:#8f3026;background:#fff5f2;border-radius:6px;padding:4p
 .authTriplet strong.stateExecuting{color:var(--green)}
 .authTriplet strong.stateBlocked{color:#a93427}
 .boundaryNotice{padding:10px 12px;border-radius:8px;border:1px solid #e6cb8e;background:#fff8e6;color:#79541c;font-size:13px;line-height:1.6}
-@media(max-width:720px){.marketChoices,.authTriplet{grid-template-columns:1fr}}
+@media(max-width:720px){.marketChoices,.authTriplet,.trackGrid{grid-template-columns:1fr}.itemTable{font-size:12px}}

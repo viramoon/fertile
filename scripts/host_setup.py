@@ -74,6 +74,11 @@ AUDITED = frozenset(
         "production",
         "market-intent",
         "market-permission",
+        "drive-discover",
+        "catalog-restore",
+        "catalog-sync",
+        "external-source-toggle",
+        "migrate-history-plaintext",
         "theta",
         "remove-credential",
         "drive",
@@ -361,7 +366,109 @@ class Console:
                 cfg = current(self.config)
                 check(not cfg["ib"] or cfg["references_only"], "ib_migrate")
             self.production.intent.command(args["operation"], args["generation"])
+            if args["operation"] == "preview" and self.drive.path.exists():
+                self.production.intent.drive = self.drive
+                self.production.intent.synchronize()
             return {}
+        if action == "source-switch-preview":
+            from production_policy import current, source_switch_preview
+
+            fields(args, "asset_class", "target_source")
+            if self.production is None or self.production.manual:
+                raise Refused("production")
+            return {
+                "preview": source_switch_preview(
+                    current(self.config), args["asset_class"], args["target_source"]
+                )
+            }
+        if action == "drive-discover":
+            from production_catalog import discover_drive_layout
+            from production_policy import current, encode
+
+            fields(args)
+            if self.production is None or self.production.manual:
+                raise Refused("production")
+            check(self.drive.path.exists(), "drive")
+            cfg = current(self.config)
+            layout = discover_drive_layout(
+                self.drive, paused_sources=cfg.get("external_source_paused", [])
+            )
+            write(self.production.run / "drive-layout.json", encode(layout))
+            return {"layout": layout}
+        if action == "catalog-restore":
+            from production_catalog import UnifiedEquityCatalog
+
+            fields(args)
+            if self.production is None or self.production.manual:
+                raise Refused("production")
+            check(self.drive.path.exists(), "drive")
+            restore = UnifiedEquityCatalog(self.root).auto_restore_from_drive(self.drive)
+            return {"restore": restore}
+        if action == "catalog-sync":
+            from production_catalog import UnifiedEquityCatalog
+
+            fields(args)
+            if self.production is None or self.production.manual:
+                raise Refused("production")
+            check(self.drive.path.exists(), "drive")
+            synced = UnifiedEquityCatalog(self.root).sync_to_drive(self.drive)
+            return {"sync": synced}
+        if action == "migrate-history-plaintext":
+            fields(
+                args,
+                *(["target_primary"] if "target_primary" in args else []),
+                *(["limit"] if "limit" in args else []),
+            )
+            if self.production is None or self.production.manual:
+                raise Refused("production")
+            target_primary = args.get("target_primary", "")
+            limit = args.get("limit")
+            check(isinstance(target_primary, str), "invalid")
+            check(limit is None or (type(limit) is int and limit > 0), "invalid")
+            result = self.production.migrate_legacy_history(
+                target_primary=target_primary, limit=limit
+            )
+            return {"migration": result}
+        if action == "external-source-toggle":
+            from production_policy import current, encode, prepare
+
+            fields(args, "source", "paused")
+            if self.production is None or self.production.manual:
+                raise Refused("production")
+            src_name = args["source"]
+            paused_flag = args["paused"]
+            check(
+                isinstance(src_name, str)
+                and 0 < len(src_name.strip()) <= 64
+                and type(paused_flag) is bool,
+                "invalid",
+            )
+            src_name = src_name.strip()
+            cfg = current(self.config)
+            paused_set = set(cfg.get("external_source_paused", []))
+            if paused_flag:
+                paused_set.add(src_name)
+            else:
+                paused_set.discard(src_name)
+            next_cfg = {k: v for k, v in cfg.items() if k not in ("key", "password", "legacy")}
+            next_cfg["external_source_paused"] = sorted(paused_set)
+            self.save({"production": prepare(self.config, next_cfg)})
+            layout_path = self.production.run / "drive-layout.json"
+            if layout_path.is_file():
+                try:
+                    layout = decode(read(layout_path, 2 * 1024 * 1024))
+                    for item in layout.get("external_sources", []):
+                        if isinstance(item, dict) and item.get("source") == src_name:
+                            item["paused"] = paused_flag
+                            item["status"] = (
+                                "paused"
+                                if paused_flag
+                                else ("ok" if item.get("package_count", 0) > 0 else "empty")
+                            )
+                    write(layout_path, encode(layout))
+                except (OSError, ValueError, Refused):
+                    pass
+            return {"source": src_name, "paused": paused_flag}
         if action == "market-availability":
             from production_market import availability
 
@@ -660,9 +767,72 @@ class Console:
                     self.production.check_drive(raw)
                 if action == "drive":
                     snapshots = self.drive.listing(raw)
+                    restore_res: dict | None = None
                     if self.production:
+                        from production_catalog import (
+                            UnifiedEquityCatalog,
+                            _classify_drive_error,
+                            discover_drive_layout,
+                        )
+                        from production_policy import current, encode
+
+                        cfg = current(self.config)
+                        cat = UnifiedEquityCatalog(self.root)
+                        try:
+                            layout = discover_drive_layout(
+                                self.drive,
+                                paused_sources=cfg.get("external_source_paused", []),
+                            )
+                        except Exception as exc:
+                            err_state = _classify_drive_error(exc)
+                            restore_state = (
+                                "permission_denied"
+                                if err_state == "permission_denied"
+                                else "read_failed"
+                            )
+                            restore_res = cat.record_restore_status(
+                                restore_state, str(exc) or type(exc).__name__
+                            )
+                            layout = {
+                                "schema": "drive-layout.v1",
+                                "layout_mode": restore_state,
+                                "root_notice": restore_state,
+                                "needs_root_selection": False,
+                                "directories": {},
+                                "external_sources": [],
+                                "anomalies": [],
+                                "auto_restore": restore_res,
+                            }
+                        else:
+                            uni_status = (
+                                layout.get("directories", {})
+                                .get("universe", {})
+                                .get("status", "missing")
+                            )
+                            if uni_status == "present":
+                                try:
+                                    restore_res = cat.auto_restore_from_drive(self.drive)
+                                except Exception as exc:
+                                    err_state = _classify_drive_error(exc)
+                                    restore_state = (
+                                        "permission_denied"
+                                        if err_state == "permission_denied"
+                                        else "read_failed"
+                                    )
+                                    restore_res = cat.record_restore_status(
+                                        restore_state, str(exc) or type(exc).__name__
+                                    )
+                            elif uni_status in ("permission_denied", "read_failed"):
+                                restore_res = cat.record_restore_status(uni_status, uni_status)
+                            elif uni_status in ("missing", "empty"):
+                                restore_res = cat.record_restore_status("remote_empty", "")
+                            layout["auto_restore"] = restore_res
+                        write(self.production.run / "drive-layout.json", encode(layout))
                         self.production.changed()
-                    return {"snapshots": snapshots}
+                    return {
+                        "snapshots": snapshots,
+                        **({"catalogRestore": restore_res} if restore_res is not None else {}),
+                    }
                 check(self.strategy.manual_sync_allowed(), "sync_mode")
                 write(library, raw)
             elif action == "list":

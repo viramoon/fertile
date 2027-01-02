@@ -142,19 +142,37 @@ class AccountWorkers:
             approved = contracts(decode(raw))
         except (ValueError, RecursionError):
             raise Refused("route") from None
+        return self.save_derived(channel, target, approved, check_runtime=False)
+
+    def save_derived(
+        self,
+        channel: str,
+        target: str,
+        raw_contracts: dict[str, int],
+        *,
+        check_runtime: bool = False,
+    ) -> str:
+        """Persist validated strategy-derived tradable targets into account-routes.v1."""
+        if check_runtime:
+            self._runtime()
+        try:
+            approved = contracts(raw_contracts)
+        except (ValueError, RecursionError):
+            raise Refused("route") from None
         digest, _ = self._quote()
-        write(
-            self.routes[channel],
-            encode(
-                dict(
-                    schema="account-routes.v1",
-                    channel=channel,
-                    account_id=target,
-                    contracts=approved,
-                    quote_sha256=digest,
-                )
-            ),
+        payload = encode(
+            dict(
+                schema="account-routes.v1",
+                channel=channel,
+                account_id=target,
+                contracts=approved,
+                quote_sha256=digest,
+            )
         )
+        path = self.routes[channel]
+        if not path.exists() or read(path, 65536) != payload:
+            write(path, payload)
+        return sha256(payload).hexdigest()
 
     def remove(self, channel):
         path = self.routes[channel]

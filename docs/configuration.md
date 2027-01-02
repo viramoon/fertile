@@ -365,7 +365,7 @@ scanner:
 
 `research.v4` 仅在本机已绑定受审程序、准入和计费授权均有效且通过主机健康检查时才允许申请新会话。未绑定程序时报告 `program_required`，已占用会话仍须回收。已有 `colab-task.v1` 代码包走独立协调器。在同一安装使用两种协议前按[研究任务准入与回退](research-acceptance.md)停机登记。
 
-在「采集与存储」配置研究快照时，指定与配置、历史双副本、策略、收发队列完全独立的 `dev` 和 `holdout` 根。另行核对 Drive ACL 和目录树，保证根之间没有父子继承或快捷方式串联。每个源须有 `cross_device` 许可才可导出，托管计算还须有 `hosted_colab`。旧配置默认关闭这些开关。快照作业首次运行将开发截止点（默认当时前 30 天）写到私有的 `secrets/production/research-cutoff.json`。备份时保留该文件及发布水位，重启不能滚动开放历史留出集。不可将一次性导入数据套用 IBKR 许可。发现混合源未释放的行情行时会拒绝发布。
+在「采集与存储」配置研究快照时，指定与配置、明文历史双副本（`data/history` 与纯行情副本不再使用 rclone crypt 加密，研究端与 Colab 可离线校验并重建快照）、策略、收发队列完全独立的 `dev` 和 `holdout` 根。另行核对 Drive ACL 和目录树，保证根之间没有父子继承或快捷方式串联。所有来源已取消 Fertile 额外的 `cross_device` 与 `hosted_colab` 勾选门限（旧配置中的 `false` 或缺失字段平滑放行，仍遵守实际供应商许可与 Drive 身份权限）。快照作业首次运行将开发截止点（默认当时前 30 天）写到私有的 `secrets/production/research-cutoff.json`。备份时保留该文件及发布水位，重启不能滚动开放历史留出集。不可将一次性导入数据套用 IBKR 许可。发现混合源未释放的行情行时会拒绝发布。
 
 未配置时不自动申请计算。显式设置 `FERTILE_ENABLE_RESEARCH_DISPATCHER=0` 会禁止页面启动隔离服务。只允许在支持专用 systemd 挂载隔离的生产机启用。按以下顺序准备，所有路径相对 `FERTILE_ROOT`。
 

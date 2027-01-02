@@ -653,6 +653,17 @@ def _macro_checkpoint(root):
         isinstance(series_cfg, dict) and bool(series_cfg) and set(series_cfg) != {"events"}
     )
     mode = "auto" if multi_source else "single"
+    paused_sources: set[str] = set()
+    try:
+        cfg_obj = Config(root)
+        if cfg_obj.production.exists():
+            paused_sources = {
+                str(s).strip()
+                for s in current(cfg_obj).get("external_source_paused", [])
+                if isinstance(s, str) and s.strip()
+            }
+    except Exception:
+        paused_sources = set()
 
     def drive(*args):
         return subprocess.run(
@@ -755,29 +766,102 @@ def _macro_checkpoint(root):
         alias = "events"
         source = archive.source(alias)
         cat = "fundamentals" if source in FUNDAMENTALS_SOURCES else "macro"
-        # Inbox is restricted to immutable, digest-named evidence for this licensed
-        # source. Neither executable instructions nor destinations come from Drive.
-        folders: tuple[str, ...] = (f"{data_prefix}macro/{source}",)
-        if source in FUNDAMENTALS_SOURCES:
-            folders = (f"{data_prefix}fundamentals/{source}", *folders)
-        selected_folder: str | None = None
-        feed = b""
-        for candidate in folders:
-            try:
-                feed = drive(
-                    "lsf", candidate, "--files-only", "--max-depth", "1", "--include", "/*.zip"
-                ).stdout
-                selected_folder = candidate
-                break
-            except subprocess.CalledProcessError as exc:
-                # Only rclone's directory-not-found status permits legacy fallback.
-                # Empty folders, stale markers, download failures and access errors do not.
-                reason = _classify_drive_error(exc)
-                if reason != "directory_missing":
+        if source in paused_sources:
+            source_reports[source] = dict(
+                category=cat,
+                status="paused",
+                legacy_fallback=False,
+                deduplicated=0,
+            )
+            _write_macro_import_status(
+                work,
+                mode=mode,
+                layout=layout,
+                root_notice=root_notice,
+                state="paused",
+                sources=source_reports,
+                anomalies=anomalies,
+            )
+        else:
+            # Inbox is restricted to immutable, digest-named evidence for this licensed
+            # source. Neither executable instructions nor destinations come from Drive.
+            folders: tuple[str, ...] = (f"{data_prefix}macro/{source}",)
+            if source in FUNDAMENTALS_SOURCES:
+                folders = (f"{data_prefix}fundamentals/{source}", *folders)
+            selected_folder: str | None = None
+            feed = b""
+            for candidate in folders:
+                try:
+                    feed = drive(
+                        "lsf", candidate, "--files-only", "--max-depth", "1", "--include", "/*.zip"
+                    ).stdout
+                    selected_folder = candidate
+                    break
+                except subprocess.CalledProcessError as exc:
+                    # Only rclone's directory-not-found status permits legacy fallback.
+                    # Empty folders, stale markers, download failures and access errors do not.
+                    reason = _classify_drive_error(exc)
+                    if reason != "directory_missing":
+                        source_reports[source] = dict(
+                            category=cat,
+                            status=reason,
+                            legacy_fallback=False,
+                            deduplicated=0,
+                        )
+                        _write_macro_import_status(
+                            work,
+                            mode=mode,
+                            layout=layout,
+                            root_notice=root_notice,
+                            state=reason,
+                            sources=source_reports,
+                            anomalies=anomalies,
+                        )
+                        raise
+            if selected_folder is None:
+                prior = _read_source_progress(opened_repos[alias].root)  # type: ignore[attr-defined]
+                missing_report = dict(
+                    category=cat,
+                    status="directory_missing",
+                    legacy_fallback=False,
+                    deduplicated=0,
+                    imported_count=prior.get("imported_count", 0),
+                )
+                if "last_imported_sha256" in prior:
+                    missing_report["last_imported_sha256"] = prior["last_imported_sha256"]
+                if "last_imported_at" in prior:
+                    missing_report["last_imported_at"] = prior["last_imported_at"]
+                source_reports[source] = missing_report
+                overall = "directory_missing"
+            else:
+                fallback_used = (
+                    source in FUNDAMENTALS_SOURCES
+                    and selected_folder == f"{data_prefix}macro/{source}"
+                )
+                try:
+                    repo, report = _import_one_source_folder(
+                        drive=drive,
+                        work=work,
+                        archive=archive,
+                        alias=alias,
+                        source=source,
+                        category=cat,
+                        folder=selected_folder,
+                        feed=feed,
+                        legacy_fallback=fallback_used,
+                        multi_source=False,
+                        anomalies=anomalies,
+                    )
+                except (subprocess.CalledProcessError, Refused) as exc:
+                    err_state = (
+                        _classify_drive_error(exc)
+                        if isinstance(exc, subprocess.CalledProcessError)
+                        else str(exc)
+                    )
                     source_reports[source] = dict(
                         category=cat,
-                        status=reason,
-                        legacy_fallback=False,
+                        status=err_state,
+                        legacy_fallback=fallback_used,
                         deduplicated=0,
                     )
                     _write_macro_import_status(
@@ -785,78 +869,23 @@ def _macro_checkpoint(root):
                         mode=mode,
                         layout=layout,
                         root_notice=root_notice,
-                        state=reason,
+                        state=err_state,
                         sources=source_reports,
                         anomalies=anomalies,
                     )
                     raise
-        if selected_folder is None:
-            prior = _read_source_progress(opened_repos[alias].root)  # type: ignore[attr-defined]
-            missing_report = dict(
-                category=cat,
-                status="directory_missing",
-                legacy_fallback=False,
-                deduplicated=0,
-                imported_count=prior.get("imported_count", 0),
+                opened_repos[alias] = repo
+                source_reports[source] = report
+                overall = str(report["status"])
+            _write_macro_import_status(
+                work,
+                mode=mode,
+                layout=layout,
+                root_notice=root_notice,
+                state=overall,
+                sources=source_reports,
+                anomalies=anomalies,
             )
-            if "last_imported_sha256" in prior:
-                missing_report["last_imported_sha256"] = prior["last_imported_sha256"]
-            if "last_imported_at" in prior:
-                missing_report["last_imported_at"] = prior["last_imported_at"]
-            source_reports[source] = missing_report
-            overall = "directory_missing"
-        else:
-            fallback_used = (
-                source in FUNDAMENTALS_SOURCES and selected_folder == f"{data_prefix}macro/{source}"
-            )
-            try:
-                repo, report = _import_one_source_folder(
-                    drive=drive,
-                    work=work,
-                    archive=archive,
-                    alias=alias,
-                    source=source,
-                    category=cat,
-                    folder=selected_folder,
-                    feed=feed,
-                    legacy_fallback=fallback_used,
-                    multi_source=False,
-                    anomalies=anomalies,
-                )
-            except (subprocess.CalledProcessError, Refused) as exc:
-                err_state = (
-                    _classify_drive_error(exc)
-                    if isinstance(exc, subprocess.CalledProcessError)
-                    else str(exc)
-                )
-                source_reports[source] = dict(
-                    category=cat,
-                    status=err_state,
-                    legacy_fallback=fallback_used,
-                    deduplicated=0,
-                )
-                _write_macro_import_status(
-                    work,
-                    mode=mode,
-                    layout=layout,
-                    root_notice=root_notice,
-                    state=err_state,
-                    sources=source_reports,
-                    anomalies=anomalies,
-                )
-                raise
-            opened_repos[alias] = repo
-            source_reports[source] = report
-            overall = str(report["status"])
-        _write_macro_import_status(
-            work,
-            mode=mode,
-            layout=layout,
-            root_notice=root_notice,
-            state=overall,
-            sources=source_reports,
-            anomalies=anomalies,
-        )
     else:
         allowed = set(series_cfg)
         category_Listing: dict[str, list[str] | None] = {}
@@ -956,6 +985,14 @@ def _macro_checkpoint(root):
                     discovered.append(("macro", name, f"{data_prefix}macro/{name}", False))
 
         for cat, source, remote_folder, fallback_used in sorted(discovered, key=lambda row: row[1]):
+            if source in paused_sources:
+                source_reports[source] = dict(
+                    category=cat,
+                    status="paused",
+                    legacy_fallback=fallback_used,
+                    deduplicated=0,
+                )
+                continue
             try:
                 feed = drive("lsf", remote_folder, "--files-only", "--max-depth", "1").stdout
             except subprocess.CalledProcessError as exc:
@@ -1018,9 +1055,12 @@ def _macro_checkpoint(root):
         elif any(r["status"] == "imported" for r in source_reports.values()):
             overall = "imported"
         elif anomalies or any(
-            r["status"] not in ("imported", "no_new_packages") for r in source_reports.values()
+            r["status"] not in ("imported", "no_new_packages", "paused")
+            for r in source_reports.values()
         ):
             overall = "attention"
+        elif source_reports and all(r["status"] == "paused" for r in source_reports.values()):
+            overall = "paused"
         else:
             overall = "no_new_packages"
         _write_macro_import_status(
@@ -1270,11 +1310,11 @@ def research_snapshot(root: Path) -> None:
 
     def license_for(product):
         entry = sources[product]
-        check(entry["cross_device"] is True and type(entry["hosted_colab"]) is bool)
+        # #310 Section 4: Legacy cross_device=False / hosted_colab=False or omitted fields never block.
         license_policy = LicensePolicy(
             license_id=entry["license_id"],
-            cross_device=entry["cross_device"],
-            hosted_colab=entry["hosted_colab"],
+            cross_device=True,
+            hosted_colab=True,
             display_allowed=entry["display_allowed"],
             derive_allowed=entry["derive_allowed"],
             expires_at_ns=int(entry["expires_at_ns"]),
@@ -1346,9 +1386,7 @@ def research_snapshot(root: Path) -> None:
                 license_policy=license_policy,
                 dev_cutoff_ns=cutoff,
                 rows=rows,
-                export_target="hosted_colab"
-                if entry["hosted_colab"]
-                else "research_node_cross_device",
+                export_target="hosted_colab",
                 created_at_ns=now_ns,
                 **options,
             )
@@ -1500,6 +1538,87 @@ def research_snapshot(root: Path) -> None:
     )
 
 
+def catalog_patrol(
+    root: Path,
+    *,
+    drive: object | None = None,
+    observations: list[dict] | None = None,
+    upstream_sources: list[Path] | None = None,
+) -> dict:
+    """Collector patrol: auto-discover upstream listing/delisting events, retry Drive sync, refresh equities.json."""
+    from host_drive import Drive
+    from production_catalog import (
+        UnifiedEquityCatalog,
+        collect_upstream_listing_observations,
+    )
+    import production_market as market
+    from production_policy import save
+
+    config = Config(root)
+    cat = UnifiedEquityCatalog(root)
+    obs_path = root / "data/universe/patrol-observations.json"
+    pending_obs: list[dict] = []
+    discovered_sources: list[str] = []
+    discovered_count = 0
+    consumed_file = False
+    if observations is not None:
+        pending_obs = list(observations)
+    else:
+        discovered_obs, discovered_sources = collect_upstream_listing_observations(
+            root, cat, upstream_sources=upstream_sources
+        )
+        discovered_count = len(discovered_obs)
+        pending_obs.extend(discovered_obs)
+        if obs_path.is_file():
+            loaded = decode(read(obs_path, 4 * 1024 * 1024))
+            if isinstance(loaded, list):
+                pending_obs.extend(loaded)
+                consumed_file = True
+            elif isinstance(loaded, dict) and isinstance(loaded.get("observations"), list):
+                pending_obs.extend(loaded["observations"])
+                consumed_file = True
+
+    drive_client = drive
+    if drive_client is None and (config.directory / "setup-rclone.conf").exists():
+        drive_client = Drive(config)
+
+    report = cat.apply_listing_observations(pending_obs, drive=drive_client)
+    report["discovered_sources"] = discovered_sources
+    report["discovered_count"] = discovered_count
+    if consumed_file:
+        obs_path.unlink(missing_ok=True)
+
+    # Refresh Databento definitions & live subscription plan immediately on active symbol changes.
+    if config.production.exists():
+        cfg = current(config)
+        if cfg.get("databento") and (
+            report["active_symbols_changed"]
+            or report["new_listings"]
+            or report["delistings"]
+            or not (config.directory / "production/equities.json").exists()
+        ):
+            private = private_dir(config.directory / "production")
+            market.materialize(cfg, private, config.directory / "databento-key", save)
+            report["equities_rematerialized"] = True
+        else:
+            report["equities_rematerialized"] = False
+    else:
+        report["equities_rematerialized"] = False
+
+    work = private_dir(root / "run/production")
+    write(
+        work / "catalog-patrol-status.json",
+        encode(
+            {
+                "schema": "catalog-patrol-status.v1",
+                "checked_at": _rfc3339_utc_now(),
+                **report,
+            }
+        ),
+    )
+    return report
+
+
 if __name__ == "__main__":
     try:
         os.umask(0o077)
@@ -1514,8 +1633,11 @@ if __name__ == "__main__":
 
             dispatch(root, base, sys.argv[2], now=datetime.now(UTC))
         else:
-            {"vx": contracts, "macro": macro, "research-snapshot": research_snapshot}[sys.argv[1]](
-                root
-            )
+            {
+                "vx": contracts,
+                "macro": macro,
+                "research-snapshot": research_snapshot,
+                "catalog-patrol": catalog_patrol,
+            }[sys.argv[1]](root)
     except Exception:
         sys.exit("production job unavailable")

@@ -716,11 +716,11 @@ async function loginLoopback(doc) {
   const thetaSelect = form.elements.namedItem("theta");
   assert.equal(thetaSelect.value, "pro");
   assert.equal(form.elements.namedItem("archive_theta").checked, true);
-  assert.equal(form.elements.namedItem("theta_cross_device").checked, true);
-  assert.equal(form.elements.namedItem("theta_hosted_colab").checked, true);
+  assert.equal(form.elements.namedItem("theta_cross_device"), null);
+  assert.equal(form.elements.namedItem("theta_hosted_colab"), null);
   assert.equal(doc.getElementById("collectPausedHint").hidden, true);
 
-  // Switch ThetaData to "off" WITHOUT unchecking archive_theta / theta_cross_device / theta_hosted_colab
+  // Switch ThetaData to "off" WITHOUT unchecking archive_theta
   thetaSelect.value = "off";
   thetaSelect.dispatchEvent({ type: "change", target: thetaSelect });
   assert.equal(doc.getElementById("collectPausedHint").hidden, false);
@@ -731,15 +731,13 @@ async function loginLoopback(doc) {
 
   assert.equal(submittedValue.theta, "off");
   assert.equal(submittedValue.archive_theta, true);
-  assert.equal(submittedValue.theta_cross_device, true);
-  assert.equal(submittedValue.theta_hosted_colab, true);
   assert.equal(doc.getElementById("collectError").hidden, true);
   assert.match(doc.getElementById("message").textContent, /已停用 ThetaData.*暂停.*保留/);
   assert.equal(doc.getElementById("collectPausedHint").hidden, false);
   assert.match(doc.getElementById("collectPausedHint").textContent, /ThetaData 当前已停用.*已暂停.*已保留/);
 }
 
-// 2. Disabling IBKR with archive_ib + ib_cross_device + ib_hosted_colab checked
+// 2. Disabling IBKR with archive_ib checked
 {
   let serverProd = makeProductionConfig();
   let revision = "rev-1";
@@ -783,8 +781,6 @@ async function loginLoopback(doc) {
 
   assert.equal(submittedValue.ib, false);
   assert.equal(submittedValue.archive_ib, true);
-  assert.equal(submittedValue.ib_cross_device, true);
-  assert.equal(submittedValue.ib_hosted_colab, true);
   assert.equal(submittedValue.theta, "pro");
   assert.equal(submittedValue.databento, true);
   assert.match(doc.getElementById("message").textContent, /已停用 IBKR.*暂停.*保留/);
@@ -793,7 +789,7 @@ async function loginLoopback(doc) {
 
 // 3. Save failure highlights exact field, shows server running state, preserves edits across 6s polls, and clears on fix
 {
-  let serverProd = makeProductionConfig({ ib_cross_device: false, ib_hosted_colab: false });
+  let serverProd = makeProductionConfig();
   let revision = "rev-1";
   let failOnce = true;
   const { doc, clock } = bootConsole({
@@ -809,14 +805,14 @@ async function loginLoopback(doc) {
         if (failOnce) {
           failOnce = false;
           return jsonResponse(400, {
-            error: "license",
-            fields: ["ib_hosted_colab"],
+            error: "ib_capacity",
+            fields: ["ib_reserve"],
             details: [
               {
-                field: "ib_hosted_colab",
-                label: "IBKR 允许托管计算",
-                reason: "勾选「IBKR 允许托管计算」前须先勾选「IBKR 允许跨机研究」。",
-                suggestion: "请先勾选「IBKR 允许跨机研究」，或取消勾选「IBKR 允许托管计算」。",
+                field: "ib_reserve",
+                label: "其他客户端预留",
+                reason: "预留条数不能大于或等于总行情线。",
+                suggestion: "请调小预留条数。",
               },
             ],
             current_state: {
@@ -841,11 +837,11 @@ async function loginLoopback(doc) {
   await loginLoopback(doc);
   const form = doc.getElementById("collectForm");
   const budget = form.elements.namedItem("budget_gib");
-  const hosted = form.elements.namedItem("ib_hosted_colab");
+  const reserve = form.elements.namedItem("ib_reserve");
   budget.value = "96";
   budget.dispatchEvent({ type: "input", target: budget });
-  hosted.checked = true;
-  hosted.dispatchEvent({ type: "change", target: hosted });
+  reserve.value = "100";
+  reserve.dispatchEvent({ type: "input", target: reserve });
 
   form.dispatchEvent({ type: "submit", preventDefault() {} });
   await flushMicrotasks();
@@ -853,32 +849,32 @@ async function loginLoopback(doc) {
   // Error panel pinpoints exact field + server running state
   const errBox = doc.getElementById("collectError");
   assert.equal(errBox.hidden, false);
-  assert.match(doc.getElementById("collectErrorTitle").textContent, /IBKR 允许托管计算/);
+  assert.match(doc.getElementById("collectErrorTitle").textContent, /其他客户端预留/);
   assert.equal(doc.getElementById("collectErrorFields").children.length, 1);
-  assert.match(doc.getElementById("collectErrorFields").children[0].textContent, /IBKR 允许托管计算.*IBKR 允许跨机研究/);
+  assert.match(doc.getElementById("collectErrorFields").children[0].textContent, /其他客户端预留.*预留条数不能大于或等于总行情线/);
   assert.match(
     doc.getElementById("collectErrorRunning").textContent,
     /服务端当前仍按原配置运行.*Databento 美股与 ETF.*IBKR 参考行情.*ThetaData 期权（pro）.*本次修改未保存/
   );
   // Highlighted field & enclosing label
-  assert.equal(hosted.classList.contains("fieldInvalid"), true);
-  assert.equal(hosted.getAttribute("aria-invalid"), "true");
-  assert.equal(hosted.closest("label").classList.contains("fieldInvalid"), true);
-  assert.equal(hosted.scrolledIntoView, true);
+  assert.equal(reserve.classList.contains("fieldInvalid"), true);
+  assert.equal(reserve.getAttribute("aria-invalid"), "true");
+  assert.equal(reserve.closest("label").classList.contains("fieldInvalid"), true);
+  assert.equal(reserve.scrolledIntoView, true);
   // Toast also pinpoints field (not vague generic text)
-  assert.match(doc.getElementById("message").textContent, /IBKR 允许托管计算.*原配置仍在运行/);
+  assert.match(doc.getElementById("message").textContent, /其他客户端预留.*原配置仍在运行/);
 
   // Unsubmitted edits MUST survive multiple 6s background refreshes
   await clock.advance(18_000);
   assert.equal(budget.value, "96");
-  assert.equal(hosted.checked, true);
+  assert.equal(reserve.value, "100");
   assert.equal(errBox.hidden, false);
 
   // Fixing the invalid field clears its fieldInvalid marker
-  hosted.checked = false;
-  hosted.dispatchEvent({ type: "change", target: hosted });
-  assert.equal(hosted.classList.contains("fieldInvalid"), false);
-  assert.equal(hosted.getAttribute("aria-invalid"), null);
+  reserve.value = "5";
+  reserve.dispatchEvent({ type: "input", target: reserve });
+  assert.equal(reserve.classList.contains("fieldInvalid"), false);
+  assert.equal(reserve.getAttribute("aria-invalid"), null);
 
   // Resubmitting succeeds and clears #collectError
   form.dispatchEvent({ type: "submit", preventDefault() {} });
