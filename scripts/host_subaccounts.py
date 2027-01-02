@@ -123,6 +123,7 @@ class DualChannelSubAccountSupervisor:
         self.channel_access = self.managed or self.simulated or (requested and not production)
         self.path = self.data / "private-subaccounts/subaccounts.sqlite3"
         self.auth_state_path = self.path.parent / "channel-authorizations.json"
+        self.risk_store_path = self.path.parent / "risk-policies.json"
         self.workers = AccountWorkers(
             strategy, self.path, enabled=mode != "off", requested=requested
         )
@@ -2237,3 +2238,406 @@ class DualChannelSubAccountSupervisor:
                 "blockReasons": block_reasons,
             }
         return result
+
+    def _ensure_business_tables(self, db: sqlite3.Connection) -> None:
+        db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS entity_accounts (
+                account_id TEXT PRIMARY KEY,
+                environment TEXT NOT NULL,
+                currency TEXT NOT NULL DEFAULT 'USD',
+                verified_capital TEXT NOT NULL DEFAULT '0',
+                unallocated_cash TEXT NOT NULL DEFAULT '0',
+                execution_enabled INTEGER NOT NULL DEFAULT 0,
+                risk_profile_id TEXT,
+                risk_profile_version INTEGER,
+                risk_profile_digest TEXT,
+                reconciliation_clean INTEGER NOT NULL DEFAULT 0,
+                reconciliation_reason TEXT,
+                external_quarantined INTEGER NOT NULL DEFAULT 0,
+                updated_ns INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS virtual_sub_accounts (
+                account_id TEXT NOT NULL,
+                sub_account_id TEXT NOT NULL,
+                risk_profile_id TEXT,
+                risk_profile_version INTEGER,
+                risk_profile_digest TEXT,
+                allocated_capital TEXT NOT NULL DEFAULT '0',
+                execution_enabled INTEGER NOT NULL DEFAULT 0,
+                updated_ns INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account_id, sub_account_id)
+            );
+            CREATE TABLE IF NOT EXISTS subaccount_strategy_bindings (
+                account_id TEXT NOT NULL,
+                sub_account_id TEXT NOT NULL,
+                binding_revision INTEGER NOT NULL DEFAULT 1,
+                strategy_id TEXT,
+                strategy_version TEXT,
+                strategy_digest TEXT,
+                execution_mode TEXT NOT NULL DEFAULT 'signal_only',
+                switch_state TEXT NOT NULL DEFAULT 'steady',
+                updated_ns INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (account_id, sub_account_id)
+            );
+            CREATE TABLE IF NOT EXISTS entity_connection_status (
+                account_id TEXT PRIMARY KEY,
+                read_only_market_gateway INTEGER NOT NULL DEFAULT 0,
+                preflight_passed INTEGER NOT NULL DEFAULT 0,
+                preflight_at_ns INTEGER,
+                preflight_digest TEXT
+            );
+            CREATE TABLE IF NOT EXISTS stop_new_orders_fences (
+                scope TEXT NOT NULL,
+                account_id TEXT NOT NULL DEFAULT '',
+                sub_account_id TEXT NOT NULL DEFAULT '',
+                active INTEGER NOT NULL DEFAULT 1,
+                reason TEXT,
+                updated_ns INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS symbol_quarantine_fences (
+                account_id TEXT NOT NULL,
+                instrument_symbol TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (account_id, instrument_symbol)
+            );
+            CREATE TABLE IF NOT EXISTS entity_live_grants (
+                account_id TEXT PRIMARY KEY,
+                operator TEXT NOT NULL,
+                parent_profile_digest TEXT NOT NULL,
+                issued_ns INTEGER NOT NULL,
+                armed_ns INTEGER NOT NULL,
+                expires_ns INTEGER NOT NULL,
+                persistent INTEGER NOT NULL DEFAULT 0,
+                account_subject TEXT,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                updated_ns INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS order_reservations (
+                tracking_id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                sub_account_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_ns INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS coordinated_parent_orders (
+                parent_tracking_id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                status TEXT NOT NULL,
+                updated_ns INTEGER NOT NULL
+            );
+            """
+        )
+
+    def _load_risk_store(self) -> dict[str, Any]:
+        if not os.path.lexists(self.risk_store_path):
+            return {"risk_rules": {}, "risk_limits": {}}
+        loaded = decode(read(self.risk_store_path, 256 * 1024))
+        rules = loaded.get("risk_rules")
+        limits = loaded.get("risk_limits")
+        return {
+            "risk_rules": dict(rules) if isinstance(rules, dict) else {},
+            "risk_limits": dict(limits) if isinstance(limits, dict) else {},
+        }
+
+    def export_business_risk_and_bindings(self) -> dict[str, Any]:
+        """Read authoritative risk rules/limits and neutral-ref strategy bindings from business stores."""
+        risk_data = self._load_risk_store()
+        risk_rules: dict[str, Any] = dict(risk_data["risk_rules"])
+        risk_limits: dict[str, Any] = dict(risk_data["risk_limits"])
+        bindings: list[dict[str, Any]] = []
+        if self.path.exists():
+            try:
+                with closing(
+                    sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=1)
+                ) as db:
+                    if _has_table(db, "entity_accounts") and _has_table(db, "virtual_sub_accounts"):
+                        ent_cols = {c[1] for c in db.execute("PRAGMA table_info(entity_accounts)")}
+                        sub_cols = {
+                            c[1] for c in db.execute("PRAGMA table_info(virtual_sub_accounts)")
+                        }
+                        has_bind = _has_table(db, "subaccount_strategy_bindings")
+                        bind_cols = (
+                            {
+                                c[1]
+                                for c in db.execute(
+                                    "PRAGMA table_info(subaccount_strategy_bindings)"
+                                )
+                            }
+                            if has_bind
+                            else set()
+                        )
+                        cur_expr = "e.currency" if "currency" in ent_cols else "'USD'"
+                        alloc_expr = (
+                            "s.allocated_capital" if "allocated_capital" in sub_cols else "'0'"
+                        )
+                        rp_id_expr = (
+                            "s.risk_profile_id" if "risk_profile_id" in sub_cols else "NULL"
+                        )
+                        rp_ver_expr = (
+                            "s.risk_profile_version"
+                            if "risk_profile_version" in sub_cols
+                            else "NULL"
+                        )
+                        rp_dig_expr = (
+                            "s.risk_profile_digest" if "risk_profile_digest" in sub_cols else "NULL"
+                        )
+                        if has_bind:
+                            exec_expr = (
+                                "b.execution_mode"
+                                if "execution_mode" in bind_cols
+                                else "'signal_only'"
+                            )
+                            rows = db.execute(
+                                f"""SELECT e.account_id, e.environment, {cur_expr},
+                                           s.sub_account_id, {alloc_expr},
+                                           {rp_id_expr}, {rp_ver_expr}, {rp_dig_expr},
+                                           b.strategy_id, b.strategy_version, b.strategy_digest,
+                                           b.binding_revision, b.switch_state, {exec_expr}
+                                    FROM virtual_sub_accounts s
+                                    JOIN entity_accounts e USING(account_id)
+                                    LEFT JOIN subaccount_strategy_bindings b
+                                      USING(account_id, sub_account_id)
+                                    ORDER BY e.environment, e.account_id, s.sub_account_id"""
+                            ).fetchall()
+                            for (
+                                acct_id,
+                                env,
+                                currency,
+                                sub_id,
+                                alloc,
+                                rp_id,
+                                rp_ver,
+                                rp_dig,
+                                strat_id,
+                                strat_ver,
+                                strat_dig,
+                                bind_rev,
+                                switch_state,
+                                _exec_mode,
+                            ) in rows:
+                                if not strat_id:
+                                    continue
+                                item: dict[str, Any] = {
+                                    "account_ref": str(acct_id),
+                                    "environment": str(env),
+                                    "currency": str(currency or "USD"),
+                                    "sub_account_id": str(sub_id),
+                                    "strategy": str(strat_id),
+                                    "version": str(strat_ver or ""),
+                                    "strategy_id": str(strat_id),
+                                    "strategy_version": str(strat_ver or ""),
+                                    "strategy_digest": str(strat_dig or ""),
+                                    "binding_revision": int(bind_rev or 1),
+                                    "switch_state": str(switch_state or "steady"),
+                                    "allocated_capital": str(alloc or "0"),
+                                }
+                                if rp_id:
+                                    item["risk_profile_id"] = str(rp_id)
+                                if rp_ver is not None:
+                                    item["risk_profile_version"] = int(rp_ver)
+                                if rp_dig:
+                                    item["risk_profile_digest"] = str(rp_dig)
+                                bindings.append(item)
+            except sqlite3.Error:
+                pass
+        return {
+            "risk_rules": risk_rules,
+            "risk_limits": risk_limits,
+            "strategy_bindings": bindings,
+            "risk_store_present": os.path.lexists(self.risk_store_path),
+            "subaccounts_db_present": self.path.exists(),
+        }
+
+    def apply_business_risk_and_bindings(
+        self,
+        *,
+        risk_rules: dict[str, Any] | None = None,
+        risk_limits: dict[str, Any] | None = None,
+        strategy_bindings: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Persist risk policies and neutral-ref strategy bindings into real business stores (execution ALWAYS disabled)."""
+        private_dir(self.path.parent)
+        current_risk = self._load_risk_store()
+        new_rules = dict(current_risk["risk_rules"]) if risk_rules is None else dict(risk_rules)
+        new_limits = dict(current_risk["risk_limits"]) if risk_limits is None else dict(risk_limits)
+        write(
+            self.risk_store_path,
+            _encode_json(
+                {
+                    "schema": "fertile-risk-policies.v1",
+                    "risk_rules": new_rules,
+                    "risk_limits": new_limits,
+                    "updated_ns": time.time_ns(),
+                }
+            ),
+        )
+        written_bindings = 0
+        if strategy_bindings is not None:
+            now_ns = time.time_ns()
+            normalized: list[dict[str, Any]] = []
+            for entry in strategy_bindings:
+                if not isinstance(entry, dict):
+                    continue
+                acct_ref = str(entry.get("account_ref") or entry.get("account_id") or "").strip()
+                strat_id = str(entry.get("strategy_id") or entry.get("strategy") or "").strip()
+                if not acct_ref or not strat_id:
+                    continue
+                env = str(entry.get("environment") or "paper").strip().lower()
+                if env not in ("paper", "live"):
+                    env = "paper"
+                sub_id = str(entry.get("sub_account_id") or "sub_default").strip()
+                normalized.append(
+                    {
+                        "account_ref": acct_ref,
+                        "environment": env,
+                        "currency": str(entry.get("currency") or "USD").strip().upper(),
+                        "sub_account_id": sub_id,
+                        "strategy_id": strat_id,
+                        "strategy_version": str(
+                            entry.get("strategy_version") or entry.get("version") or "v1"
+                        ),
+                        "strategy_digest": str(entry.get("strategy_digest") or ""),
+                        "binding_revision": int(entry.get("binding_revision") or 1),
+                        "switch_state": str(entry.get("switch_state") or "steady"),
+                        "allocated_capital": str(entry.get("allocated_capital") or "0"),
+                        "risk_profile_id": entry.get("risk_profile_id"),
+                        "risk_profile_version": entry.get("risk_profile_version"),
+                        "risk_profile_digest": entry.get("risk_profile_digest"),
+                    }
+                )
+            if normalized or self.path.exists():
+                if not os.path.lexists(self.path):
+                    fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    os.close(fd)
+                with closing(sqlite3.connect(self.path, timeout=2)) as db:
+                    self._ensure_business_tables(db)
+                    for item in normalized:
+                        # Always restore with execution_enabled=0, reconciliation_clean=0, execution_mode='signal_only'!
+                        db.execute(
+                            """INSERT INTO entity_accounts(
+                                   account_id, environment, currency, execution_enabled,
+                                   risk_profile_id, risk_profile_version, risk_profile_digest,
+                                   reconciliation_clean, updated_ns
+                               ) VALUES (?, ?, ?, 0, ?, ?, ?, 0, ?)
+                               ON CONFLICT(account_id) DO UPDATE SET
+                                   environment=excluded.environment,
+                                   currency=excluded.currency,
+                                   execution_enabled=0,
+                                   risk_profile_id=COALESCE(excluded.risk_profile_id, entity_accounts.risk_profile_id),
+                                   risk_profile_version=COALESCE(excluded.risk_profile_version, entity_accounts.risk_profile_version),
+                                   risk_profile_digest=COALESCE(excluded.risk_profile_digest, entity_accounts.risk_profile_digest),
+                                   updated_ns=excluded.updated_ns""",
+                            (
+                                item["account_ref"],
+                                item["environment"],
+                                item["currency"],
+                                item["risk_profile_id"],
+                                item["risk_profile_version"],
+                                item["risk_profile_digest"],
+                                now_ns,
+                            ),
+                        )
+                        db.execute(
+                            """INSERT INTO virtual_sub_accounts(
+                                   account_id, sub_account_id, risk_profile_id,
+                                   risk_profile_version, risk_profile_digest,
+                                   allocated_capital, execution_enabled, updated_ns
+                               ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                               ON CONFLICT(account_id, sub_account_id) DO UPDATE SET
+                                   risk_profile_id=COALESCE(excluded.risk_profile_id, virtual_sub_accounts.risk_profile_id),
+                                   risk_profile_version=COALESCE(excluded.risk_profile_version, virtual_sub_accounts.risk_profile_version),
+                                   risk_profile_digest=COALESCE(excluded.risk_profile_digest, virtual_sub_accounts.risk_profile_digest),
+                                   allocated_capital=excluded.allocated_capital,
+                                   execution_enabled=0,
+                                   updated_ns=excluded.updated_ns""",
+                            (
+                                item["account_ref"],
+                                item["sub_account_id"],
+                                item["risk_profile_id"],
+                                item["risk_profile_version"],
+                                item["risk_profile_digest"],
+                                item["allocated_capital"],
+                                now_ns,
+                            ),
+                        )
+                        db.execute(
+                            """INSERT INTO subaccount_strategy_bindings(
+                                   account_id, sub_account_id, binding_revision,
+                                   strategy_id, strategy_version, strategy_digest,
+                                   execution_mode, switch_state, updated_ns
+                               ) VALUES (?, ?, ?, ?, ?, ?, 'signal_only', ?, ?)
+                               ON CONFLICT(account_id, sub_account_id) DO UPDATE SET
+                                   binding_revision=excluded.binding_revision,
+                                   strategy_id=excluded.strategy_id,
+                                   strategy_version=excluded.strategy_version,
+                                   strategy_digest=excluded.strategy_digest,
+                                   execution_mode='signal_only',
+                                   switch_state=excluded.switch_state,
+                                   updated_ns=excluded.updated_ns""",
+                            (
+                                item["account_ref"],
+                                item["sub_account_id"],
+                                item["binding_revision"],
+                                item["strategy_id"],
+                                item["strategy_version"],
+                                item["strategy_digest"],
+                                item["switch_state"],
+                                now_ns,
+                            ),
+                        )
+                        written_bindings += 1
+                    db.commit()
+        return {
+            "risk_rules": new_rules,
+            "risk_limits": new_limits,
+            "strategy_bindings_written": written_bindings,
+        }
+
+    def update_risk_policies(
+        self,
+        *,
+        risk_rules: dict[str, Any] | None = None,
+        risk_limits: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Authoritative business entry point for updating host risk rules & limits."""
+        return self.apply_business_risk_and_bindings(risk_rules=risk_rules, risk_limits=risk_limits)
+
+    def upsert_strategy_binding(
+        self,
+        *,
+        account_ref: str,
+        environment: str,
+        sub_account_id: str,
+        strategy_id: str,
+        strategy_version: str,
+        strategy_digest: str = "",
+        binding_revision: int = 1,
+        allocated_capital: str = "0",
+        currency: str = "USD",
+        risk_profile_id: str | None = None,
+        risk_profile_version: int | None = None,
+        risk_profile_digest: str | None = None,
+        switch_state: str = "steady",
+    ) -> dict[str, Any]:
+        """Authoritative business entry point for writing a neutral-ref strategy binding."""
+        return self.apply_business_risk_and_bindings(
+            strategy_bindings=[
+                {
+                    "account_ref": account_ref,
+                    "environment": environment,
+                    "currency": currency,
+                    "sub_account_id": sub_account_id,
+                    "strategy_id": strategy_id,
+                    "strategy_version": strategy_version,
+                    "strategy_digest": strategy_digest,
+                    "binding_revision": binding_revision,
+                    "allocated_capital": allocated_capital,
+                    "risk_profile_id": risk_profile_id,
+                    "risk_profile_version": risk_profile_version,
+                    "risk_profile_digest": risk_profile_digest,
+                    "switch_state": switch_state,
+                }
+            ]
+        )

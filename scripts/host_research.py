@@ -157,11 +157,53 @@ class Manager:
         self.pause = self.state / "paused"
         self.enabled = self.state / "console-enabled"
         self.grants = self.directory / "research-dispatcher-grants"
+        self.directories_path = self.directory / "research-directories.json"
 
     def profile(self):
         if not os.path.lexists(self.path):
             return {}
         return decode(read(self.path))
+
+    def load_directories(self) -> dict[str, str]:
+        plain_map = {
+            "development": "research/development",
+            "inbox": "research/inbox",
+            "results": "research/results",
+            "holdout": "research/holdout",
+        }
+        for candidate in (self.directory / "plain-migration-config.json", self.directories_path):
+            if not os.path.lexists(candidate):
+                continue
+            try:
+                loaded = decode(read(candidate, 256 * 1024))
+                mapping = (
+                    loaded.get("research_directories")
+                    if candidate.name == "plain-migration-config.json"
+                    else loaded.get("directories", loaded)
+                )
+                if isinstance(mapping, dict):
+                    for k, v in mapping.items():
+                        if k in plain_map and isinstance(v, str) and v.strip():
+                            plain_map[k] = v.strip()
+            except (OSError, ValueError, Refused):
+                pass
+        return plain_map
+
+    def save_directories(self, mapping: dict[str, str]) -> dict[str, str]:
+        current = self.load_directories()
+        if isinstance(mapping, dict):
+            for k, v in mapping.items():
+                if k in current and isinstance(v, str) and v.strip():
+                    current[k] = v.strip()
+        write(
+            self.directories_path,
+            json.dumps(
+                {"schema": "fertile-research-directories.v1", "directories": current},
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8"),
+        )
+        return current
 
     def status(self) -> dict:
         try:
@@ -237,26 +279,7 @@ class Manager:
                     "research-in (drive.readonly)",
                     "research-out (drive.file)",
                 ]
-            plain_map = {
-                "development": "research/development",
-                "inbox": "research/inbox",
-                "results": "research/results",
-                "holdout": "research/holdout",
-            }
-            plain_path = self.directory / "plain-migration-config.json"
-            if os.path.lexists(plain_path):
-                try:
-                    plain_cfg = decode(read(plain_path, 256 * 1024))
-                    if isinstance(plain_cfg.get("research_directories"), dict):
-                        plain_map.update(
-                            {
-                                k: str(v)
-                                for k, v in plain_cfg["research_directories"].items()
-                                if k in plain_map and isinstance(v, str) and v
-                            }
-                        )
-                except (OSError, ValueError, Refused):
-                    pass
+            plain_map = self.load_directories()
             return dict(
                 saved=saved,
                 enabled=desired,

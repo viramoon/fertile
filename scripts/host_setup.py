@@ -193,6 +193,7 @@ class Console:
 
             self.production = Production(self)
         self.migration = MigrationManager(self)
+        self.migration.auto_retry_pending_sync()
 
     def _auto_sync_migration(self, reason, *, revoked=None):
         """Trigger immediate incremental age + plain sync after any eligible mutation."""
@@ -669,6 +670,7 @@ class Console:
             fields(args, "channel", "routes")
             s.subaccounts.configure_routes(args["channel"], args["routes"])
             self.channel_probes.pop(args["channel"], None)
+            self._auto_sync_migration("ibkr-routes:" + args["channel"])
         elif action == "ibkr-channel" and "market" in args:
             fields(args, "channel", "market")
             ch = args["channel"]
@@ -972,7 +974,12 @@ class Console:
                     try:
                         migration_probe = self.migration.probe_and_restore_plain(layout)
                     except Refused as exc:
-                        if str(exc) in ("oauth_revoked", "drive_permission_denied"):
+                        if str(exc) in (
+                            "oauth_revoked",
+                            "drive_permission_denied",
+                            "cross_batch_inconsistent",
+                            "batch_inconsistent",
+                        ):
                             raise
                     return {
                         "snapshots": snapshots,
@@ -1132,6 +1139,8 @@ class Console:
                 self.strategy.poll()
                 if not self.closing and not (self.root / "run/restore-journal.json").exists():
                     self.onboarding.monitor()
+                if not self.closing:
+                    self.migration.auto_retry_pending_sync()
                 if self.production:
                     self.production.monitor()
             finally:
