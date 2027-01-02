@@ -126,7 +126,7 @@ def drive_colab(root):
         "--approved-research-data",
         "--follow",
     ]
-    if cfg["archive_theta"]:
+    if cfg["theta"] != "off" and cfg["archive_theta"]:
         args.extend(["--options-config", private / "options.json"])
     if cfg["market_requests_enabled"]:
         args.extend(["--market-inbox-config", private / "research-snapshot.json"])

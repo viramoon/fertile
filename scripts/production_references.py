@@ -72,10 +72,22 @@ def plan(cfg, contracts, *, today=None):
     """Return the exact two sets sent to Finance, including any generated VX."""
     today = today or market_day()
     names = cfg["indexes"]
-    check(all(s in REFERENCES for s in names) and len(set(names)) == len(names), "license")
+    check(
+        all(s in REFERENCES for s in names) and len(set(names)) == len(names),
+        "license",
+        field="indexes",
+        label="迁移前的指数范围",
+        reason="包含不受支持或重复的指数代码。",
+        suggestion="请仅保留受支持的唯一指数代码。",
+    )
     lines, reserve = cfg["ib_lines"], cfg["ib_reserve"]
     check(
-        type(lines) is int and type(reserve) is int and 0 <= reserve < lines <= 100, "ib_capacity"
+        type(lines) is int and type(reserve) is int and 0 <= reserve < lines <= 100,
+        "ib_capacity",
+        field="ib_reserve",
+        label="行情线总额 / 其他客户端预留",
+        reason="行情线总额须在 1–100 之间且严格大于预留额度。",
+        suggestion="请调整行情线总额或减少其他客户端预留额度。",
     )
     history = {name: str(EARLIEST) for name in names}
     core = list(names)
@@ -86,6 +98,9 @@ def plan(cfg, contracts, *, today=None):
             check(
                 symbol.startswith("VX-") and EARLIEST <= date.fromisoformat(since) < end,
                 "ib_contract",
+                field="vx",
+                label="CFE Enhanced · VX 标准月",
+                reason="自动 VX 合约日期范围无效。",
             )
             dated[symbol] = (end, since)
     for symbol in cfg["ib_futures"]:
@@ -95,8 +110,22 @@ def plan(cfg, contracts, *, today=None):
         history[symbol] = since
         if today < end:
             core.append(symbol)
-    check(len(core) <= lines - reserve, "ib_capacity")
-    check(len(history) <= 100, "ib_history")
+    check(
+        len(core) <= lines - reserve,
+        "ib_capacity",
+        field="ib_lines",
+        label="行情线总额",
+        reason="实时参考清单超出可用行情线额度（总额减预留）。",
+        suggestion="请增加行情线总额、减少预留或缩减参考合约清单。",
+    )
+    check(
+        len(history) <= 100,
+        "ib_history",
+        field="indexes",
+        label="参考合约清单",
+        reason="历史参考清单超过 100 条上限。",
+        suggestion="请缩减参考合约清单后再保存。",
+    )
     return core, history
 
 

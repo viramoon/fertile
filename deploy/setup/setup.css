@@ -106,4 +106,12 @@ input:is([type=checkbox],[type=radio]){accent-color:var(--green);width:17px;heig
 #marketChannelReason{margin-top:0;font-size:13px;color:#60736e}
 .ibSummary{margin-top:12px;border-left:3px solid var(--green);padding:6px 0 6px 12px;background:#f7fbf9;border-radius:0 8px 8px 0}
 .ibSummary p{margin:4px 0;font-size:13px;color:#203f35}
+.pausedHint{margin:0 0 12px;padding:10px 14px;border-radius:8px;border:1px solid #b9dcd0;background:#eef8f4;color:#17473a;font-size:13px;line-height:1.65}
+.formError{margin:0 0 12px;padding:12px 14px;border-radius:8px;border:1px solid #e6b3ab;background:#fff5f2;color:#8f3026;font-size:13px;line-height:1.65}
+.formError strong{font-size:14px;color:inherit;margin:0 0 6px}
+.formError ul{margin:6px 0 8px;padding-left:18px}
+.formError li{margin:4px 0}
+.formError p{margin:6px 0 0;font-size:13px;color:inherit}
+label.fieldInvalid{color:#8f3026;background:#fff5f2;border-radius:6px;padding:4px 6px}
+:is(input,select,textarea).fieldInvalid{border-color:#b42318!important;box-shadow:0 0 0 2px #f6c4be}
 @media(max-width:720px){.marketChoices{grid-template-columns:1fr}}

@@ -400,7 +400,14 @@ class Production:
         policy.cache_directory(self.config, cfg)
         for key, value in self.existing_licenses():
             if cfg["ib"] if key == "ib_license" else cfg["theta"] != "off":
-                check(value == cfg[key], "license")
+                check(
+                    value == cfg[key],
+                    "license",
+                    field=key,
+                    label="IBKR 许可标识" if key == "ib_license" else "ThetaData 许可标识",
+                    reason="已有本地账本必须沿用原许可标识。",
+                    suggestion="请恢复原始许可标识后再保存。",
+                )
 
     def check_drive(self, raw):
         cfg = policy.current(self.config)
@@ -652,13 +659,13 @@ class Production:
         ):
             return
         ib = (
-            (self.unified or cfg["archive_ib"])
+            (self.unified or policy.effective_archive_ib(cfg))
             and states["ibkr"] == states["gateway"] == "running"
             and 0 <= time.monotonic() - self.gateway_observed < LIFETIME
             and "ibkr" not in self.errors
         )
         theta = (
-            (self.unified or cfg["archive_theta"])
+            (self.unified or policy.effective_archive_theta(cfg))
             and states["terminal"] == states["options"] == "running"
             and "options" not in self.errors
         )
@@ -770,7 +777,12 @@ class Production:
         archive = []
         for key in ("ib", "theta"):
             alias = key + "-index"
-            if not cfg["archive_" + key]:
+            active_archive = (
+                policy.effective_archive_ib(cfg)
+                if key == "ib"
+                else policy.effective_archive_theta(cfg)
+            )
+            if not active_archive:
                 restored[key] = True
                 continue
             missing = not self.done("resume-" + key)

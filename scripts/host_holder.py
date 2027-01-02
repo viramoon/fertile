@@ -148,7 +148,12 @@ class _Handler(StreamRequestHandler):
             check(0 < len(raw) <= 131072)
             result = invoke(getattr(self.server, "app"), decode(raw))
         except Refused as error:
-            result = {"error": str(error)}
+            result: dict[str, object] = {"error": str(error)}
+            if error.details:
+                result["details"] = error.details
+                result["fields"] = [d["field"] for d in error.details if d.get("field")]
+            if error.current_state is not None:
+                result["current_state"] = error.current_state
         except Exception:
             result = {"error": "invalid"}
         self.wfile.write(json.dumps(result, allow_nan=False).encode())

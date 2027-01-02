@@ -97,25 +97,135 @@ def history_starts(cfg):
 
 
 def validate(cfg):
-    check(not cfg["eq_summary"], "market_grant")
-    check(not cfg["eq_mini_live_only"] or cfg["eq_live"], "market_grant")
-    check(re.fullmatch("[a-z0-9][a-z0-9_.-]{0,63}", cfg["databento_license"]), "license")
-    rows = definitions(cfg["eq_definitions"])
-    check(not cfg["eq_l1"] or cfg["eq_live"], "license")
-    check(not cfg["eq_live"] or cfg["eq_mini"], "license")
-    check(not cfg["eq_hosted_colab"] or cfg["eq_cross_device"], "license")
-    check(not cfg["eq_cross_device"] or cfg["databento"], "license")
+    check(
+        not cfg["eq_summary"],
+        "market_grant",
+        field="eq_daily",
+        label="允许 SUMMARY 日线",
+        reason="旧版 EQUS.SUMMARY 标志已停用。",
+        suggestion="请使用新版「允许 SUMMARY 日线」选项。",
+    )
+    check(
+        not cfg["eq_mini_live_only"] or cfg["eq_live"],
+        "market_grant",
+        field="eq_mini_live_only",
+        label="MINI 只积累实时分钟，不回补历史",
+        reason="仅积累实时分钟需要先开启「订阅 MINI 实时分钟线」。",
+        suggestion="请勾选「订阅 MINI 实时分钟线」，或取消勾选此项。",
+    )
+    check(
+        re.fullmatch("[a-z0-9][a-z0-9_.-]{0,63}", cfg["databento_license"]),
+        "license",
+        field="databento_license",
+        label="Databento 许可标识",
+        reason="许可标识格式无效，仅允许小写字母、数字及 . _ -。",
+        suggestion="请核对并填写有效的 Databento 许可标识。",
+    )
+    try:
+        rows = definitions(cfg["eq_definitions"])
+    except Refused as exc:
+        if not exc.details:
+            raise Refused(
+                str(exc),
+                details=[
+                    dict(
+                        field="eq_definitions",
+                        label="手填名录 CSV",
+                        reason="名录 CSV 格式、标的、市场、资产类型、起止日期、可用时间或版本字段无效。",
+                        suggestion="请按 symbol,venue,asset,since,until,available_ns,version 逐行核对。",
+                    )
+                ],
+            ) from None
+        raise
+    check(
+        not cfg["eq_l1"] or cfg["eq_live"],
+        "license",
+        field="eq_l1",
+        label="另行授权 MINI 实时一档 mbp-1",
+        reason="启用实时一档前须先勾选「订阅 MINI 实时分钟线」。",
+        suggestion="请勾选「订阅 MINI 实时分钟线」，或取消勾选实时一档。",
+    )
+    check(
+        not cfg["eq_live"] or cfg["eq_mini"],
+        "license",
+        field="eq_live",
+        label="订阅 MINI 实时分钟线",
+        reason="订阅实时分钟前须先勾选「允许 MINI 分钟线」。",
+        suggestion="请勾选「允许 MINI 分钟线」，或取消勾选实时订阅。",
+    )
+    check(
+        not cfg["eq_hosted_colab"] or cfg["eq_cross_device"],
+        "license",
+        field="eq_hosted_colab",
+        label="Databento 另行允许托管计算",
+        reason="允许托管计算前须先勾选「另行允许跨机发布已核验的分钟研究快照」。",
+        suggestion="请先勾选跨机发布，或取消勾选托管计算。",
+    )
     if cfg["databento"]:
-        check(cfg["eq_archive"] and selected(cfg), "market_grant")
-        check(rows or cfg.get("eq_official"), "market_range")
+        check(
+            cfg["eq_archive"],
+            "market_grant",
+            field="eq_archive",
+            label="允许本机记录、显示、非展示计算及个人 Drive 双副本加密归档",
+            reason="启用 Databento 时必须勾选个人双副本归档许可。",
+            suggestion="请勾选此归档许可，或先停用 Databento。",
+        )
+        check(
+            selected(cfg),
+            "market_grant",
+            field="eq_mini",
+            label="允许 MINI 分钟线 / 允许 SUMMARY 日线",
+            reason="启用 Databento 时至少须勾选 MINI 分钟线或 SUMMARY 日线之一。",
+            suggestion="请至少勾选一种 Databento 产品，或停用 Databento。",
+        )
+        check(
+            rows or cfg.get("eq_official"),
+            "market_range",
+            field="eq_definitions",
+            label="手填名录 CSV / 官方时点名录",
+            reason="启用 Databento 时须提供有效手填名录或勾选官方时点名录。",
+            suggestion="请填写手填名录 CSV 或勾选「使用经过授权的官方时点名录」。",
+        )
         if cfg["eq_start"] or cfg["eq_daily"] or not cfg["eq_live"]:
-            check(cfg["eq_unmetered"] and cfg["eq_start"], "market_grant")
-            first = day(cfg["eq_start"])
+            check(
+                cfg["eq_unmetered"],
+                "market_grant",
+                field="eq_unmetered",
+                label="已核对历史授权、免计量范围与费用限制",
+                reason="启用历史回补或 SUMMARY 日线时必须确认免计量历史授权。",
+                suggestion="请核对并勾选免计量授权，或改为仅实时分钟并留空历史起点。",
+            )
+            check(
+                cfg["eq_start"],
+                "market_grant",
+                field="eq_start",
+                label="历史起点",
+                reason="启用历史回补或 SUMMARY 日线时必须填写历史起点日期。",
+                suggestion="请填写有效历史起点日期（YYYY-MM-DD）。",
+            )
+            try:
+                first = day(cfg["eq_start"])
+            except Refused:
+                raise Refused(
+                    "market_range",
+                    details=[
+                        dict(
+                            field="eq_start",
+                            label="历史起点",
+                            reason="历史起点日期格式无效。",
+                            suggestion="请使用 YYYY-MM-DD 格式填写历史起点。",
+                        )
+                    ],
+                ) from None
             starts = history_starts(cfg)
             check(
                 starts
                 and min(day(PRODUCTS[a][2]) for a in starts) <= first <= datetime.now(NY).date(),
                 "market_range",
+                field="eq_start",
+                label="历史起点",
+                reason="历史起点超出所选产品的可用历史范围，或晚于当前美东日期。",
+                suggestion="请调整历史起点至所选产品有效覆盖区间内。",
             )
 
 

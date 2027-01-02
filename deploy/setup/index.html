@@ -240,6 +240,8 @@
 <div><details><summary>已有账本的许可标识</summary><p>新安装可保留默认值。迁移时应与原始许可一致，勿填密钥或账号。</p>
 <div class="pair"><label>IBKR<input name="ib_license" value="private-underlying" required></label>
 <label>ThetaData<input name="theta_license" value="private-options" required></label></div></details>
+<div class="pausedHint" id="collectPausedHint" hidden role="status"></div>
+<aside class="formError" id="collectError" hidden role="alert"><strong id="collectErrorTitle">保存失败：本次修改未生效</strong><ul id="collectErrorFields"></ul><p id="collectErrorRunning"></p></aside>
 <button class="primary wide">保存许可与存储设置</button></div></div>
 </form>
 </section>

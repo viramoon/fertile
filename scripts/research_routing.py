@@ -218,7 +218,11 @@ def run_drive(root: Path, api: Any, private: Path, cfg, *, enrolled=True):
             api.release(local, confirm_inactive=True)
             machine = api.DriveColab(local, account)
             history = api.History(private / "history.json")
-            options = api.Settings.load(private / "options.json") if cfg["archive_theta"] else None
+            options = (
+                api.Settings.load(private / "options.json")
+                if cfg["theta"] != "off" and cfg["archive_theta"]
+                else None
+            )
             sources = api.Sources(api.radar_root(root / "data"), history, options)
             inbox, data, outbox = api.folders(local, private / "research.conf", history)
             args = (
