@@ -732,6 +732,112 @@ sys.stdin.buffer.read()
             self.assertFalse(after_reboot["executing"])
             self.assertEqual(after_reboot["worker"]["mode"], "watch")
 
+    def test_manual_restart_reconciles_only_the_original_disconnect(self):
+        root, _, key, clock, app, session, accounts, _, _ = self._build_env(
+            with_workers=True
+        )
+        subs = app.strategy.subaccounts
+
+        def probe():
+            app.dispatch(
+                "probe-channel",
+                {"channel": "live", "target": "entity_live"},
+                app.config.revision(),
+                session,
+            )
+
+        def arm():
+            app.dispatch(
+                "arm-channel-orders",
+                dict(
+                    channel="live",
+                    target="entity_live",
+                    account=accounts["live"],
+                    confirm="LIVE",
+                    key=key,
+                    duration_seconds=600,
+                ),
+                app.config.revision(),
+                session,
+            )
+
+        with (
+            closing(sqlite3.connect(subs.path, isolation_level=None)) as db,
+            patch("host_subaccounts.time.monotonic", side_effect=clock.monotonic),
+            patch("host_subaccounts.time.time_ns", side_effect=clock.time_ns),
+        ):
+            self._enable(app, session, key, "paper", accounts["paper"])
+            insert = (
+                "INSERT INTO coordinated_parent_orders VALUES "
+                "(?, 'entity_live', 'live', 'uncertain_disconnected', 1)"
+            )
+            db.execute(insert, ("original",))
+            with self.assertRaisesRegex(Refused, "pending"):
+                self._enable(app, session, key, "live", accounts["live"])
+            self.assertFalse(subs.is_persistent_enabled("live"))
+            probe()
+            db.execute("UPDATE coordinated_parent_orders SET updated_ns=2")
+            with self.assertRaisesRegex(Refused, "changed"):
+                arm()
+            db.execute(
+                "UPDATE entity_accounts SET execution_enabled=1 WHERE account_id='entity_live'"
+            )
+            probe()
+            with self.assertRaisesRegex(Refused, "pending"):
+                arm()
+            db.execute(
+                "UPDATE entity_accounts SET execution_enabled=0 WHERE account_id='entity_live'"
+            )
+            probe()
+            with (
+                patch.object(
+                    subs, "_has_pending_decision_orders", return_value=(True, False)
+                ),
+                self.assertRaisesRegex(Refused, "pending"),
+            ):
+                arm()
+            self.assertFalse((root / "live-envelopes.jsonl").exists())
+            probe()
+            arm()
+            subs.poll()
+            self.assertTrue(subs.armed_channels["live"])
+            self.assertFalse(subs.is_persistent_enabled("live"))
+            self.assertEqual(
+                db.execute(
+                    "SELECT execution_enabled FROM entity_accounts WHERE account_id='entity_live'"
+                ).fetchone(),
+                (0,),
+            )
+            db.execute(insert, ("new",))
+            subs.poll()
+            self.assertFalse(subs.armed_channels["live"])
+            self.assertTrue(subs.armed_channels["paper"])
+            self.assertNotIn("live", subs._recovering)
+            db.execute(
+                "UPDATE coordinated_parent_orders SET status='filled' WHERE parent_tracking_id='new'"
+            )
+            probe()
+            arm()
+            db.execute(
+                "DELETE FROM coordinated_parent_orders WHERE parent_tracking_id='original'"
+            )
+            subs.poll()
+            self.assertFalse(subs.armed_channels["live"])
+            self.assertTrue(subs.armed_channels["paper"])
+            db.execute(insert, ("original",))
+            probe()
+            arm()
+            db.execute("UPDATE coordinated_parent_orders SET status='filled'")
+            subs.poll()
+            self.assertTrue(subs.armed_channels["live"])
+            self.assertNotIn("live", subs._recovering)
+            db.execute(
+                "UPDATE coordinated_parent_orders SET status='uncertain_disconnected' WHERE parent_tracking_id='original'"
+            )
+            subs.poll()
+            self.assertFalse(subs.armed_channels["live"])
+            self.assertTrue(subs.armed_channels["paper"])
+
     def test_reboot_and_reconnect_preserve_choice_and_gate_on_full_reverification(self):
         root, release, key, clock, app, session, accounts, coord, phase = (
             self._build_env(with_workers=True, finance459=True)
