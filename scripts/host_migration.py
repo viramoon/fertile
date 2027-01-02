@@ -1688,6 +1688,32 @@ class MigrationManager:
             expected_revision=revision,
             expected_batch_id=batch_id,
         )
+        # Defense-in-depth (#311 Recheck #5): if an upgraded root manifest.json with
+        # previous_committed exists, record this post-switch config/revocation commit too.
+        try:
+            manifest_raw = self._drive_cat_optional("manifest.json", limit=MAX_AGE_BYTES)
+            if manifest_raw is not None:
+                manifest_doc = decode(manifest_raw)
+                if (
+                    isinstance(manifest_doc, dict)
+                    and manifest_doc.get("schema") == "fertile-drive-manifest.v1"
+                    and isinstance(manifest_doc.get("previous_committed"), dict)
+                ):
+                    writes = list(manifest_doc.get("post_switch_writes") or [])
+                    writes.append(
+                        {
+                            "kind": "config_or_revocation_commit",
+                            "path": REMOTE_COMMIT_LATEST,
+                            "batch_id": batch_id,
+                            "revision": revision,
+                            "revoked_credentials": list(meta.get("revoked_credentials") or []),
+                            "recorded_at": _utc_now(),
+                        }
+                    )
+                    manifest_doc["post_switch_writes"] = writes
+                    self._upload_and_verify("manifest.json", _encode_json(manifest_doc))
+        except Exception:
+            pass
         return commit_doc
 
     # ------------------------------------------------------------------
@@ -2063,7 +2089,9 @@ class MigrationManager:
         return self._execute_pending_sync(pending)
 
     def _drive_format_write_blocked(self) -> bool:
-        """Return True if #311 fresh-host format migration state forbids remote business writes."""
+        """Return True if #311 fresh-host format migration state or active cutover pause forbids remote business writes."""
+        if (self.directory / "drive-upgrade-paused.json").is_file():
+            return True
         mig_path = self.directory / "fresh-host-migration.json"
         if not mig_path.is_file():
             return False
@@ -2077,6 +2105,7 @@ class MigrationManager:
         if state_name in (
             "pending_unlock",
             "pending_unlock_direct_restore",
+            "ready_direct_restore",
             "pending_unlock_no_snapshot",
             "preview_only_old_writer_active",
             "stale_plan_re_preflight_required",

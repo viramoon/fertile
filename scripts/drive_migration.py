@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -44,6 +45,8 @@ WRITER_LOCK_PATH = ".fertile-writer-lock.json"
 STAGING_PREFIX = ".fertile-staging"
 REMOTE_COMMIT_LATEST = "config/migration/commit.json"
 REMOTE_BATCHES_PREFIX = "config/migration/batches"
+MANAGED_BASELINE_PREFIXES: tuple[str, ...] = ("data", "config", "backups", "research")
+UPGRADE_PAUSE_MARKER = "drive-upgrade-paused.json"
 
 DATASET_NAMES: tuple[str, ...] = (
     "universe",
@@ -480,7 +483,15 @@ class RcloneBackend(DriveBackend):
         clean = rel_dir.strip("/")
         self.operations.append(("walk", clean))
         try:
-            raw = self._run("lsjson", self._target(clean), "-R", "--files-only")
+            raw = self._run(
+                "lsjson",
+                self._target(clean),
+                "-R",
+                "--files-only",
+                "--hash",
+                "--hash-type",
+                "sha256",
+            )
         except MigrationError as exc:
             if exc.code == "not_found":
                 return []
@@ -2597,6 +2608,666 @@ def dry_run_upgrade(
     }
 
 
+def _ensure_scripts_on_path() -> None:
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+
+
+def _host_publisher_secret(secrets_dir: Path) -> bytes:
+    """Read or initialize the host's 0600 migration-publisher.key (shared with host_migration)."""
+    key_path = secrets_dir / "migration-publisher.key"
+    if key_path.is_file():
+        return key_path.read_bytes()
+    secrets_dir.mkdir(parents=True, exist_ok=True)
+    raw = secrets.token_bytes(32)
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, raw)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return raw
+
+
+def _sign_host_publisher_record(
+    secrets_dir: Path,
+    *,
+    publisher_id: str,
+    batch_id: str,
+    revision: str,
+    ciphertext_sha256: str,
+    recip_fp: str,
+    generation: int,
+) -> str:
+    msg = (
+        f"fertile-publisher-v1|{publisher_id}|{batch_id}|{revision}|"
+        f"{ciphertext_sha256}|{recip_fp}|{generation}"
+    ).encode("ascii")
+    return hmac.new(_host_publisher_secret(secrets_dir), msg, hashlib.sha256).hexdigest()
+
+
+def _sign_host_commit_record(
+    secrets_dir: Path,
+    *,
+    publisher_id: str,
+    batch_id: str,
+    revision: str,
+    plain_sha256: str,
+    ciphertext_sha256: str,
+    meta_sha256: str,
+    recip_fp: str,
+    generation: int,
+) -> str:
+    msg = (
+        f"fertile-commit-v1|{publisher_id}|{batch_id}|{revision}|"
+        f"{plain_sha256}|{ciphertext_sha256}|{meta_sha256}|{recip_fp}|{generation}"
+    ).encode("ascii")
+    return hmac.new(_host_publisher_secret(secrets_dir), msg, hashlib.sha256).hexdigest()
+
+
+def _load_host_plain_config(host_root: Path) -> dict[str, Any]:
+    """Read and validate local non-sensitive plain config directly from host_root/secrets."""
+    _ensure_scripts_on_path()
+    import host_migration as hm
+
+    secrets_dir = host_root / "secrets"
+    plain_path = secrets_dir / "plain-migration-config.json"
+    if not plain_path.is_file():
+        raise MigrationError(
+            "missing_local_plain_config",
+            f"本机缺少普通迁移配置文件：{plain_path.name}",
+        )
+    try:
+        loaded = json.loads(plain_path.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        raise MigrationError(
+            "corrupted_local_plain_config",
+            f"本机普通迁移配置损坏：{plain_path.name}",
+        ) from None
+    if not isinstance(loaded, dict):
+        raise MigrationError("corrupted_local_plain_config", "本机普通迁移配置必须是 JSON 对象")
+    merged = {**deepcopy(hm.DEFAULT_PLAIN_CONFIG), **loaded}
+    hm.assert_no_sensitive_leaks(merged)
+    return merged
+
+
+def extract_local_host_payload(
+    host_root: Path,
+    *,
+    revision: str = "",
+    batch_id: str = "",
+    state_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Extract & validate protected local credentials, collection params, and research_v4 config
+    directly from host_root/secrets without requiring any age private key or running Console."""
+    _ensure_scripts_on_path()
+    import host_config as hcfg
+    import host_migration as hm
+    from ibkr_config import CHANNEL_SECRETS, load_ibkr
+    import production_policy as policy
+
+    secrets_dir = host_root / "secrets"
+    cfg = hcfg.Config(host_root)
+
+    ibkr_channels: dict[str, Any] = {}
+    for ch in ("paper", "live"):
+        p = secrets_dir / CHANNEL_SECRETS[ch]
+        if os.path.lexists(p):
+            hcfg.read(p, 8192)
+            icfg = load_ibkr(host_root, channel=ch)
+            ibkr_channels[ch] = {
+                "mode": icfg.mode,
+                "account": icfg.allowed_account,
+                "username": icfg.values["IBKR_USERNAME"],
+                "password": icfg.values["IBKR_PASSWORD"],
+            }
+    ibkr_legacy = None
+    if os.path.lexists(cfg.ib):
+        hcfg.read(cfg.ib, 8192)
+        lcfg = load_ibkr(host_root)
+        ibkr_legacy = {
+            "mode": lcfg.mode,
+            "account": lcfg.allowed_account,
+            "username": lcfg.values["IBKR_USERNAME"],
+            "password": lcfg.values["IBKR_PASSWORD"],
+        }
+    databento_key = None
+    if os.path.lexists(cfg.databento):
+        raw_db = hcfg.read(cfg.databento, 4096).decode("utf-8").strip()
+        hcfg.databento_value(raw_db)
+        databento_key = raw_db
+    theta_key = None
+    if os.path.lexists(cfg.theta):
+        raw_th = hcfg.read(cfg.theta, 4096)
+        key_th = raw_th.decode("utf-8").removeprefix("THETADATA_API_KEY=").rstrip("\n")
+        hcfg.theta_value(key_th)
+        theta_key = key_th
+    smtp_draft = None
+    if os.path.lexists(cfg.smtp):
+        smtp_draft = hcfg.decode(hcfg.read(cfg.smtp, 8192))
+
+    collection: dict[str, Any] = {}
+    if cfg.production.is_file():
+        # Validate via production_policy.current while preserving raw persisted fields
+        policy.current(cfg)
+        raw_prod = json.loads(cfg.production.read_bytes().decode("utf-8"))
+        if not isinstance(raw_prod, dict):
+            raise MigrationError("corrupted_local_production_config", "本机 production.json 非法")
+        collection = deepcopy(raw_prod)
+
+    research_v4: dict[str, Any] = {}
+    rprof_path = secrets_dir / "research-dispatcher.json"
+    if rprof_path.is_file():
+        rprof = hcfg.decode(hcfg.read(rprof_path, 32768))
+        if isinstance(rprof, dict) and rprof:
+            enabled_path = secrets_dir / "research-dispatcher.enabled"
+            pause_path = secrets_dir / "research-dispatcher.pause"
+            desired_enabled = bool(
+                rprof.get("console_revision")
+                and enabled_path.is_file()
+                and hcfg.read(enabled_path).decode("utf-8") == rprof.get("console_revision")
+                and not os.path.lexists(pause_path)
+            )
+            research_v4 = {
+                "colab_account_email": rprof.get("colab_account_email", ""),
+                "cu_budget_limit": rprof.get("cu_budget_limit", ""),
+                "low_cu_threshold": rprof.get("low_cu_threshold", ""),
+                "max_concurrent_sessions": rprof.get("max_concurrent_sessions", 1),
+                "dispatch_choice": "enabled" if desired_enabled else "paused",
+            }
+            grant_path = secrets_dir / "research-dispatcher-policy.json"
+            if grant_path.is_file():
+                research_v4["policy_grant"] = hcfg.decode(hcfg.read(grant_path, 32768))
+
+    state_file = secrets_dir / "migration-state.json"
+    if not state_file.is_file() and state_dir is not None:
+        alt = Path(state_dir) / "migration-state.json"
+        if alt.is_file():
+            state_file = alt
+    revoked_list: list[str] = []
+    if state_file.is_file():
+        try:
+            loaded_st = json.loads(state_file.read_bytes().decode("utf-8"))
+            if isinstance(loaded_st, dict):
+                revoked_list = sorted(
+                    {
+                        str(x)
+                        for x in (loaded_st.get("revoked_credentials") or [])
+                        if isinstance(x, str) and x
+                    }
+                )
+        except (OSError, UnicodeDecodeError, ValueError):
+            pass
+
+    payload: dict[str, Any] = {
+        "schema": hm.AGE_PAYLOAD_SCHEMA,
+        "payload_version": hm.PAYLOAD_VERSION,
+        "revision": revision,
+        "batch_id": batch_id,
+        "created_at": _utc_now(),
+        "credentials": {
+            "ibkr_channels": ibkr_channels,
+            "ibkr_legacy": ibkr_legacy,
+            "ibkr_market_channel": cfg.market_channel,
+            "databento": databento_key,
+            "theta": theta_key,
+            "smtp": smtp_draft,
+            "revoked": revoked_list,
+        },
+        "collection": collection,
+        "research_v4": research_v4,
+    }
+    return payload
+
+
+def inspect_local_host_config_state(
+    host_root: Path,
+    *,
+    state_dir: Path | None = None,
+    backend: DriveBackend | None = None,
+) -> dict[str, Any]:
+    """Strictly verify whether host_root holds a complete, valid local configuration matching
+    the committed remote snapshot revision & digest (NEVER trusts last_committed_revision alone!)."""
+    _ensure_scripts_on_path()
+    import host_migration as hm
+
+    secrets_dir = host_root / "secrets"
+    state_path = secrets_dir / "migration-state.json"
+    if not state_path.is_file() and state_dir is not None:
+        alt = Path(state_dir) / "migration-state.json"
+        if alt.is_file():
+            state_path = alt
+
+    if not state_path.is_file():
+        return {
+            "recipient": "",
+            "recipient_fingerprint": "",
+            "last_committed_revision": "",
+            "last_committed_batch_id": "",
+            "last_committed_ciphertext_sha256": "",
+            "local_config_complete": False,
+            "has_local_config": False,
+            "host_id": "",
+            "missing_reasons": ["missing_migration_state"],
+        }
+
+    try:
+        loaded = json.loads(state_path.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {
+            "recipient": "",
+            "recipient_fingerprint": "",
+            "last_committed_revision": "",
+            "last_committed_batch_id": "",
+            "last_committed_ciphertext_sha256": "",
+            "local_config_complete": False,
+            "has_local_config": False,
+            "host_id": "",
+            "missing_reasons": ["corrupted_migration_state"],
+        }
+    if not isinstance(loaded, dict):
+        return {
+            "recipient": "",
+            "recipient_fingerprint": "",
+            "last_committed_revision": "",
+            "last_committed_batch_id": "",
+            "last_committed_ciphertext_sha256": "",
+            "local_config_complete": False,
+            "has_local_config": False,
+            "host_id": "",
+            "missing_reasons": ["corrupted_migration_state"],
+        }
+
+    missing_reasons: list[str] = []
+    publisher_id = str(loaded.get("publisher_id") or "")
+    recipient_raw = str(loaded.get("recipient") or "")
+    recipient_fp = str(loaded.get("recipient_fingerprint") or "")
+    last_rev = str(loaded.get("last_committed_revision") or "")
+    last_batch = str(loaded.get("last_committed_batch_id") or "")
+    remote_latest_local = loaded.get("remote_latest_meta")
+    local_ct_sha = str(
+        loaded.get("last_committed_ciphertext_sha256")
+        or (
+            remote_latest_local.get("ciphertext_sha256")
+            if isinstance(remote_latest_local, dict)
+            else ""
+        )
+        or ""
+    )
+    local_plain_sha = str(
+        loaded.get("last_committed_plain_sha256")
+        or (
+            remote_latest_local.get("plain_sha256") if isinstance(remote_latest_local, dict) else ""
+        )
+        or ""
+    )
+
+    validated_recipient = ""
+    if not recipient_raw:
+        missing_reasons.append("missing_age_recipient")
+    else:
+        try:
+            validated_recipient = hm.validate_age_recipient(recipient_raw)
+            derived_fp = hm.recipient_fingerprint(validated_recipient)
+            if recipient_fp and derived_fp != recipient_fp:
+                missing_reasons.append("recipient_fingerprint_mismatch")
+            elif not recipient_fp:
+                recipient_fp = derived_fp
+        except Exception:
+            missing_reasons.append("invalid_age_recipient")
+
+    if not last_rev:
+        missing_reasons.append("missing_last_committed_revision")
+
+    if (secrets_dir / "migration-pending-sync.json").is_file():
+        missing_reasons.append("pending_local_sync_uncommitted")
+
+    # Verify actual local protected files exist & pass field integrity validation
+    if not (secrets_dir / "production.json").is_file():
+        missing_reasons.append("missing_local_production_config")
+    try:
+        _load_host_plain_config(host_root)
+    except Exception:
+        missing_reasons.append("missing_or_invalid_plain_config")
+
+    try:
+        payload = extract_local_host_payload(
+            host_root,
+            revision=last_rev or "check-rev",
+            batch_id=last_batch or "check-batch",
+            state_dir=state_dir,
+        )
+        creds = payload.get("credentials") or {}
+        has_any_credential = bool(
+            creds.get("ibkr_channels")
+            or creds.get("ibkr_legacy")
+            or creds.get("databento")
+            or creds.get("theta")
+            or creds.get("smtp")
+        )
+        if not has_any_credential:
+            missing_reasons.append("missing_local_credentials")
+        if not payload.get("collection"):
+            missing_reasons.append("empty_local_collection_config")
+        hm.validate_age_payload_v2(hm._migrate_payload_v1_to_v2(payload))
+    except Exception:
+        missing_reasons.append("invalid_or_incomplete_local_payload")
+
+    # Cross-check revision & digests against live remote commit.json / config/age/latest.json
+    if backend is not None:
+        ro = ReadOnlyBackendView(backend)
+        remote_meta = _load_remote_config_meta(ro)
+        if remote_meta is not None:
+            remote_rev = str(remote_meta.get("revision") or "")
+            remote_fp = str(remote_meta.get("recipient_fingerprint") or "")
+            remote_ct_sha = str(remote_meta.get("ciphertext_sha256") or "")
+            remote_plain_sha = str(remote_meta.get("plain_sha256") or "")
+            remote_batch = str(remote_meta.get("batch_id") or "")
+            if remote_rev and last_rev != remote_rev:
+                missing_reasons.append("remote_revision_mismatch")
+            if remote_fp and recipient_fp != remote_fp:
+                missing_reasons.append("remote_recipient_fingerprint_mismatch")
+            if remote_ct_sha and local_ct_sha != remote_ct_sha:
+                missing_reasons.append("remote_ciphertext_digest_mismatch")
+            if remote_batch and last_batch and last_batch != remote_batch:
+                missing_reasons.append("remote_batch_mismatch")
+            if remote_plain_sha and local_plain_sha and local_plain_sha != remote_plain_sha:
+                missing_reasons.append("remote_plain_digest_mismatch")
+
+    is_complete = len(missing_reasons) == 0
+    return {
+        "recipient": validated_recipient if is_complete else "",
+        "recipient_fingerprint": recipient_fp,
+        "last_committed_revision": last_rev,
+        "last_committed_batch_id": last_batch,
+        "last_committed_ciphertext_sha256": local_ct_sha,
+        "local_config_complete": is_complete,
+        "has_local_config": is_complete,
+        "host_id": publisher_id,
+        "missing_reasons": missing_reasons,
+    }
+
+
+def build_host_config_upgrade_hooks(
+    host_root: Path,
+    backend: DriveBackend,
+    *,
+    state_dir: Path | None = None,
+    host_id: str = "",
+    base_hooks: UpgradeHooks | None = None,
+) -> UpgradeHooks:
+    """Assemble default pubkey-only config extraction, candidate upload+readback, batch commit,
+    and host write-pause callbacks for `admin_upgrade.execute_drive_upgrade` and `fertile_admin`."""
+    _ensure_scripts_on_path()
+    import host_migration as hm
+
+    secrets_dir = host_root / "secrets"
+    eff_state_dir = Path(state_dir) if state_dir is not None else secrets_dir
+    state_path = secrets_dir / "migration-state.json"
+    if not state_path.is_file() and (eff_state_dir / "migration-state.json").is_file():
+        state_path = eff_state_dir / "migration-state.json"
+    pause_marker = eff_state_dir / UPGRADE_PAUSE_MARKER
+
+    h = base_hooks or UpgradeHooks()
+    step_candidates: dict[str, dict[str, Any]] = {}
+
+    def _read_state_doc() -> dict[str, Any]:
+        if not state_path.is_file():
+            return {}
+        try:
+            loaded = json.loads(state_path.read_bytes().decode("utf-8"))
+            return loaded if isinstance(loaded, dict) else {}
+        except (OSError, UnicodeDecodeError, ValueError):
+            return {}
+
+    def _check_local_rev() -> str:
+        return str(_read_state_doc().get("last_committed_revision") or "")
+
+    def _extract_payload(step_rev: str, active_batch_id: str) -> dict[str, Any]:
+        return extract_local_host_payload(
+            host_root,
+            revision=step_rev,
+            batch_id=active_batch_id,
+            state_dir=eff_state_dir,
+        )
+
+    def _sync_candidate(
+        *,
+        batch_id: str,
+        payload: dict[str, Any],
+        from_version: int,
+        step_id: str = "",
+    ) -> dict[str, Any]:
+        st = _read_state_doc()
+        recipient_raw = str(st.get("recipient") or "")
+        if not recipient_raw:
+            raise MigrationError(
+                "missing_age_recipient",
+                "本机缺少已绑定的 age 公钥，无法在无私钥状态下生成候选加密配置",
+            )
+        recipient = hm.validate_age_recipient(recipient_raw)
+        recip_fp = hm.recipient_fingerprint(recipient)
+        pub_id = str(st.get("publisher_id") or host_id or "production-host")
+        if int(payload.get("payload_version", 0)) != from_version:
+            raise MigrationError(
+                "config_payload_version_mismatch",
+                f"候选配置版本不符：期望 v{from_version}，实际 v{payload.get('payload_version')}",
+            )
+        if from_version == hm.PAYLOAD_VERSION:
+            hm.validate_age_payload_v2(payload)
+        rev = str(payload.get("revision") or f"cand-{step_id}-{secrets.token_hex(6)}")
+        payload_copy = deepcopy(payload)
+        payload_copy["revision"] = rev
+        payload_copy["batch_id"] = batch_id
+
+        plain_base = _load_host_plain_config(host_root)
+        next_gen = int(st.get("generation", 0)) + len(step_candidates) + 1
+        plain_doc = {
+            "schema": hm.PLAIN_SCHEMA,
+            "layout_version": hm.LAYOUT_VERSION,
+            "revision": rev,
+            "batch_id": batch_id,
+            "generation": next_gen,
+            "publisher_id": pub_id,
+            "committed_at": _utc_now(),
+            **plain_base,
+        }
+        hm.assert_no_sensitive_leaks(plain_doc)
+        plain_bytes = _encode_json(plain_doc)
+        # Encrypt with confirmed age public key ONLY (upgrade host NEVER holds private key!)
+        ct = hm.age_encrypt(_encode_json(payload_copy), recipient)
+        ct_sha = _sha256_hex(ct)
+        plain_sha = _sha256_hex(plain_bytes)
+        sig = _sign_host_publisher_record(
+            secrets_dir,
+            publisher_id=pub_id,
+            batch_id=batch_id,
+            revision=rev,
+            ciphertext_sha256=ct_sha,
+            recip_fp=recip_fp,
+            generation=next_gen,
+        )
+        meta = {
+            "schema": hm.AGE_ENVELOPE_SCHEMA,
+            "layout_version": hm.LAYOUT_VERSION,
+            "envelope_version": hm.ENVELOPE_VERSION,
+            "payload_version": from_version,
+            "batch_id": batch_id,
+            "revision": rev,
+            "parent_revision": str(st.get("last_committed_revision") or ""),
+            "generation": next_gen,
+            "ciphertext_sha256": ct_sha,
+            "ciphertext_bytes": len(ct),
+            "plain_sha256": plain_sha,
+            "recipient_fingerprint": recip_fp,
+            "verification_state": "ciphertext_verified",
+            "revoked_credentials": list((payload_copy.get("credentials") or {}).get("revoked", [])),
+            "publisher": {"publisher_id": pub_id, "signature": sig},
+            "created_at": _utc_now(),
+        }
+        hm.assert_no_sensitive_leaks(meta)
+        base = f"{hm.REMOTE_CANDIDATES_PREFIX}/{batch_id}/{rev}"
+        backend.write_and_verify(f"{base}/plain.json", plain_bytes)
+        backend.write_and_verify(f"{base}/bundle.age", ct)
+        backend.write_and_verify(f"{base}/bundle.meta.json", _encode_json(meta))
+        # Mandatory remote readback check on candidate metadata payload_version & digest
+        meta_back = json.loads(backend.read_bytes(f"{base}/bundle.meta.json").decode("utf-8"))
+        if (
+            int(meta_back.get("payload_version", 0)) != from_version
+            or meta_back.get("ciphertext_sha256") != ct_sha
+            or meta_back.get("revision") != rev
+        ):
+            raise MigrationError("remote_readback_mismatch", "候选配置回读版本或摘要校验失败")
+        rec = {
+            "synced": True,
+            "state": "uploaded_verified",
+            "batch_id": batch_id,
+            "revision": rev,
+            "generation": next_gen,
+            "remote_base": base,
+            "ciphertext_sha256": ct_sha,
+            "ciphertext_bytes": len(ct),
+            "plain_sha256": plain_sha,
+            "verification_state": "ciphertext_verified",
+            "meta": meta,
+        }
+        step_candidates[rev] = rec
+        return rec
+
+    def _commit_candidate(bid: str, rev: str) -> dict[str, Any]:
+        rec = step_candidates.get(rev)
+        remote_base = (
+            str(rec["remote_base"])
+            if rec is not None
+            else f"{hm.REMOTE_CANDIDATES_PREFIX}/{bid}/{rev}"
+        )
+        plain_read = backend.read_bytes(f"{remote_base}/plain.json")
+        ct_read = backend.read_bytes(f"{remote_base}/bundle.age")
+        meta_read = backend.read_bytes(f"{remote_base}/bundle.meta.json")
+        meta_obj = json.loads(meta_read.decode("utf-8"))
+        if (
+            _sha256_hex(ct_read) != meta_obj.get("ciphertext_sha256")
+            or _sha256_hex(plain_read) != meta_obj.get("plain_sha256")
+            or meta_obj.get("batch_id") != bid
+            or meta_obj.get("revision") != rev
+        ):
+            raise MigrationError("remote_readback_mismatch", "候选配置提交前回读校验失败")
+
+        had_legacy_age = backend.read_bytes_optional(hm.REMOTE_AGE_LATEST) is not None
+        had_legacy_plain = backend.read_bytes_optional(hm.REMOTE_PLAIN_LATEST) is not None
+
+        # Publish immutable #324 batch objects and atomic commit.json LAST!
+        plain_rel = f"{REMOTE_BATCHES_PREFIX}/{bid}/plain.json"
+        age_rel = f"{REMOTE_BATCHES_PREFIX}/{bid}/age.bin"
+        meta_rel = f"{REMOTE_BATCHES_PREFIX}/{bid}/age-meta.json"
+        p_info = backend.write_and_verify(plain_rel, plain_read)
+        a_info = backend.write_and_verify(age_rel, ct_read)
+        m_info = backend.write_and_verify(meta_rel, meta_read)
+
+        pub = meta_obj.get("publisher") or {}
+        pub_id = str(pub.get("publisher_id") or host_id or "production-host")
+        gen = int(meta_obj.get("generation", 1))
+        commit_sig = _sign_host_commit_record(
+            secrets_dir,
+            publisher_id=pub_id,
+            batch_id=bid,
+            revision=rev,
+            plain_sha256=p_info["sha256"],
+            ciphertext_sha256=a_info["sha256"],
+            meta_sha256=m_info["sha256"],
+            recip_fp=str(meta_obj.get("recipient_fingerprint") or ""),
+            generation=gen,
+        )
+        commit_doc = {
+            "schema": hm.COMMIT_SCHEMA,
+            "layout_version": int(meta_obj.get("layout_version", hm.LAYOUT_VERSION)),
+            "envelope_version": int(meta_obj.get("envelope_version", hm.ENVELOPE_VERSION)),
+            "payload_version": int(meta_obj.get("payload_version", hm.PAYLOAD_VERSION)),
+            "batch_id": bid,
+            "revision": rev,
+            "parent_revision": str(meta_obj.get("parent_revision") or ""),
+            "generation": gen,
+            "recipient_fingerprint": str(meta_obj.get("recipient_fingerprint") or ""),
+            "verification_state": str(meta_obj.get("verification_state", "ciphertext_verified")),
+            "committed_at": _utc_now(),
+            "plain": {
+                "path": plain_rel,
+                "sha256": p_info["sha256"],
+                "bytes": p_info["bytes"],
+            },
+            "age": {
+                "path": age_rel,
+                "sha256": a_info["sha256"],
+                "bytes": a_info["bytes"],
+                "meta_path": meta_rel,
+                "meta_sha256": m_info["sha256"],
+                "meta_bytes": m_info["bytes"],
+            },
+            "publisher": {"publisher_id": pub_id, "signature": commit_sig},
+        }
+        hm.assert_no_sensitive_leaks(commit_doc)
+        backend.write_and_verify(REMOTE_COMMIT_LATEST, _encode_json(commit_doc))
+
+        # Keep legacy pointers consistent if remote originally had legacy latest pointers
+        if had_legacy_age:
+            backend.write_and_verify(f"{hm.REMOTE_AGE_REV_PREFIX}/{rev}.age", ct_read)
+            backend.write_and_verify(f"{hm.REMOTE_AGE_REV_PREFIX}/{rev}.meta.json", meta_read)
+            backend.write_and_verify(hm.REMOTE_AGE_LATEST, meta_read)
+        if had_legacy_plain:
+            backend.write_and_verify(f"{hm.REMOTE_PLAIN_REV_PREFIX}/{rev}.json", plain_read)
+            backend.write_and_verify(hm.REMOTE_PLAIN_LATEST, plain_read)
+
+        # Persist committed revision & digests into local migration-state.json
+        st = _read_state_doc()
+        if st:
+            st["generation"] = gen
+            st["last_committed_revision"] = rev
+            st["last_committed_batch_id"] = bid
+            st["last_committed_plain_sha256"] = p_info["sha256"]
+            st["last_committed_ciphertext_sha256"] = a_info["sha256"]
+            st["last_committed_ciphertext_bytes"] = a_info["bytes"]
+            st["last_synced_at"] = commit_doc["committed_at"]
+            st["sync_state"] = "active"
+            st["verification_state"] = meta_obj.get("verification_state", "ciphertext_verified")
+            st["remote_latest_meta"] = meta_obj
+            _atomic_write_json(state_path, st)
+
+        return {"committed": True, "batch_id": bid, "revision": rev, "meta": meta_obj}
+
+    def _default_pause_writers() -> None:
+        _atomic_write_json(
+            pause_marker,
+            {
+                "active": True,
+                "host_id": host_id or "production-host",
+                "paused_at": _utc_now(),
+            },
+        )
+        if h.pause_writers is not None:
+            h.pause_writers()
+
+    def _default_resume_writers() -> None:
+        try:
+            if h.resume_writers is not None:
+                h.resume_writers()
+        finally:
+            pause_marker.unlink(missing_ok=True)
+
+    return UpgradeHooks(
+        pause_writers=_default_pause_writers,
+        resume_writers=_default_resume_writers,
+        verify_host_safety=h.verify_host_safety,
+        on_event=h.on_event,
+        crash_at_journal_phase=h.crash_at_journal_phase,
+        check_local_config_revision=h.check_local_config_revision or _check_local_rev,
+        extract_local_payload=h.extract_local_payload or _extract_payload,
+        sync_candidate_config=h.sync_candidate_config or _sync_candidate,
+        commit_candidate_batch=h.commit_candidate_batch or _commit_candidate,
+        switch_local_app=h.switch_local_app,
+    )
+
+
 def preview_for_host_root(
     host_root: Path,
     previous_manifest: dict[str, Any] | None = None,
@@ -2637,31 +3308,20 @@ def preview_for_host_root(
                 "isolated_recovery_required_on_new_writes": True,
             },
         }
-    # Load non-sensitive local migration state if present (read-only)
-    state_path = host_root / "secrets/migration-state.json"
-    local_state: dict[str, Any] = {}
-    if state_path.is_file():
-        try:
-            loaded = json.loads(state_path.read_bytes().decode("utf-8"))
-            local_state = {
-                "recipient_fingerprint": loaded.get("recipient_fingerprint", ""),
-                "last_committed_revision": loaded.get("last_committed_revision", ""),
-                "local_config_complete": bool(loaded.get("last_committed_revision")),
-                "has_local_config": bool(loaded.get("last_committed_revision")),
-                "host_id": loaded.get("publisher_id", ""),
-            }
-        except (OSError, ValueError):
-            local_state = {}
     try:
         backend = RcloneBackend(rclone_config=rclone_conf, remote_name="setup", readonly=True)
-        plan = dry_run_upgrade(
-            backend,
-            target_versions=target_versions,
-            local_state=local_state,
-            local_staging_free_bytes=shutil.disk_usage(host_root).free,
-            maintenance=maintenance,
-        )
-        return {"configured": True, "status": "planned", **plan}
+        try:
+            local_state = inspect_local_host_config_state(host_root, backend=backend)
+            plan = dry_run_upgrade(
+                backend,
+                target_versions=target_versions,
+                local_state=local_state,
+                local_staging_free_bytes=shutil.disk_usage(host_root).free,
+                maintenance=maintenance,
+            )
+            return {"configured": True, "status": "planned", **plan}
+        finally:
+            backend.close()
     except MigrationError as exc:
         return {
             "configured": True,
@@ -2826,6 +3486,62 @@ class DriveUpgradeOrchestrator:
             "post_switch_writes": [],
         }
 
+    def _snapshot_managed_objects(self) -> dict[str, dict[str, Any]]:
+        """Capture deterministic path -> {bytes, sha256} snapshot across all managed Drive prefixes.
+
+        Uses rclone's native SHA-256 metadata from `walk_files` when present (avoiding full-file
+        downloads across large Parquet trees) and falls back to `read_bytes_optional` otherwise.
+        """
+        ro = ReadOnlyBackendView(self.backend)
+        snapshot: dict[str, dict[str, Any]] = {}
+        for prefix in MANAGED_BASELINE_PREFIXES:
+            for item in ro.walk_files(prefix):
+                rel_path = str(item.get("Path") or "").strip("/")
+                if not rel_path:
+                    continue
+                hashes = item.get("Hashes")
+                item_sha = (
+                    str(hashes.get("sha256") or "").lower() if isinstance(hashes, dict) else ""
+                )
+                item_size = item.get("Size")
+                if (
+                    isinstance(item_size, int)
+                    and item_size >= 0
+                    and bool(DIGEST_RE.fullmatch(item_sha))
+                ):
+                    snapshot[rel_path] = {"bytes": item_size, "sha256": item_sha}
+                    continue
+                raw = ro.read_bytes_optional(rel_path)
+                if raw is None:
+                    continue
+                snapshot[rel_path] = {
+                    "bytes": len(raw),
+                    "sha256": _sha256_hex(raw),
+                }
+        return dict(sorted(snapshot.items()))
+
+    def _restore_previous_config_pointers(
+        self,
+        *,
+        prev_cfg_rev: str,
+        had_previous_commit_json: bool,
+        previous_commit_backup_path: str,
+    ) -> None:
+        """Restore pre-upgrade config/migration/commit.json and config/age/latest.json pointers."""
+        if had_previous_commit_json and previous_commit_backup_path:
+            prev_commit_raw = self.backend.read_bytes_optional(previous_commit_backup_path)
+            if prev_commit_raw is not None:
+                self.backend.write_and_verify(REMOTE_COMMIT_LATEST, prev_commit_raw)
+        elif not had_previous_commit_json:
+            if self.backend.read_bytes_optional(REMOTE_COMMIT_LATEST) is not None:
+                self.backend.delete_file(REMOTE_COMMIT_LATEST)
+        if prev_cfg_rev:
+            prev_meta_raw = self.backend.read_bytes_optional(
+                f"config/age/revisions/{prev_cfg_rev}.meta.json"
+            )
+            if prev_meta_raw is not None:
+                self.backend.write_and_verify("config/age/latest.json", prev_meta_raw)
+
     def run_upgrade(
         self,
         *,
@@ -2834,6 +3550,7 @@ class DriveUpgradeOrchestrator:
         batch_id: str | None = None,
         allow_empty_init: bool = False,
         verify_safety: bool = True,
+        journal_extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Execute full staged hot upgrade: inspect -> stage in batches -> immediate config sync ->
         catch-up & single-writer check -> persistent switch journal cutover.
@@ -2884,6 +3601,7 @@ class DriveUpgradeOrchestrator:
                 config_ciphertext_sha256="",
                 config_verification_state="unverified",
             )
+            manifest["post_switch_baseline_objects"] = self._snapshot_managed_objects()
             self.backend.write_and_verify(ROOT_MANIFEST_PATH, _encode_json(manifest))
             return {
                 "status": "initialized",
@@ -2902,7 +3620,7 @@ class DriveUpgradeOrchestrator:
                 "rewritten_partitions": 0,
             }
 
-        # Check space before staging
+        # Check space & encryption authorization before staging
         preview = dry_run_upgrade(
             self.backend,
             target_versions=self.target_versions,
@@ -2923,6 +3641,37 @@ class DriveUpgradeOrchestrator:
                 "require_holder_unlock",
                 "配置格式升级需要持有人在受信环境解锁原密文快照，已保留旧版运行",
                 details=preview["encryption_plan"],
+            )
+
+        chain = self.registry.plan_chain(inspection["source_versions"], self.target_versions)
+
+        # Fail-closed gate #1: whenever remote has encrypted config (or local config exists) and
+        # payload_version is advancing, config extract/sync/commit callbacks are MANDATORY!
+        has_config_to_migrate = (inspection.get("config_meta") is not None) or bool(
+            (local_state or {}).get("has_local_config")
+        )
+        source_cfg_payload_ver = int(inspection["source_versions"]["config"]["payload_version"])
+        target_cfg_payload_ver = int(self.target_versions["config"]["payload_version"])
+        config_upgrade_required = (
+            has_config_to_migrate
+            and (source_cfg_payload_ver < target_cfg_payload_ver)
+            and any(s.config_payload_transition is not None for s in chain)
+        )
+        if config_upgrade_required and (
+            h.extract_local_payload is None
+            or h.sync_candidate_config is None
+            or h.commit_candidate_batch is None
+        ):
+            raise MigrationError(
+                "missing_config_migration_hooks",
+                "远端存在待转换加密配置但缺少必需的配置提取/候选同步/提交回调，已阻断升级并保留旧版清单",
+                details={
+                    "source_payload_version": source_cfg_payload_ver,
+                    "target_payload_version": target_cfg_payload_ver,
+                    "has_extract_local_payload": h.extract_local_payload is not None,
+                    "has_sync_candidate_config": h.sync_candidate_config is not None,
+                    "has_commit_candidate_batch": h.commit_candidate_batch is not None,
+                },
             )
 
         # Resume existing batch progress if matching source baseline, else start a new batch
@@ -2965,8 +3714,6 @@ class DriveUpgradeOrchestrator:
                 "created_at": _utc_now(),
             }
             self._save_progress(progress)
-
-        chain = self.registry.plan_chain(inspection["source_versions"], self.target_versions)
 
         # Working map of partition path -> {meta + current storage_path}
         current_parts: dict[str, dict[str, Any]] = {}
@@ -3068,31 +3815,36 @@ class DriveUpgradeOrchestrator:
                     {"step_id": step.step_id, "completed": len(step_done_map)},
                 )
 
-            # Immediately generate, validate, and rclone-sync candidate config for this adjacent step!
-            # NEVER wait for other data conversions to finish, cron jobs, or new version's first boot.
+            # Fail-closed gate #2: immediately generate, validate, and rclone-sync candidate config!
+            # NEVER silently skip when config payload_version must advance!
             if (
-                step.config_payload_transition is not None
+                has_config_to_migrate
+                and step.config_payload_transition is not None
                 and int(current_versions["config"]["payload_version"])
                 < step.config_payload_transition[1]
-                and h.sync_candidate_config is not None
             ):
+                if h.extract_local_payload is None or h.sync_candidate_config is None:
+                    raise MigrationError(
+                        "missing_config_migration_hooks",
+                        f"步骤 {step.step_id} 需要转换加密配置但缺少提取或同步回调，拒绝跳过",
+                    )
                 c_from, c_to = step.config_payload_transition
                 cached_sync = step_config_sync.get(step.step_id)
                 if (
                     cached_sync is None
                     or cached_sync.get("source_local_cfg_rev") != initial_local_cfg_rev
                 ):
-                    if h.extract_local_payload is None:
-                        raise MigrationError(
-                            "missing_local_config",
-                            "缺少本机完整配置提取器，无法生成候选加密配置",
-                        )
                     step_rev = f"cand-{step.step_id}-{secrets.token_hex(6)}"
                     base_payload = h.extract_local_payload(step_rev, active_batch_id)
                     if step.config_converter is not None:
                         converted_payload = step.config_converter(base_payload)
                     else:
                         converted_payload = _lazy_migrate_config_step(base_payload, c_from, c_to)
+                    if int(converted_payload.get("payload_version", 0)) != c_to:
+                        raise MigrationError(
+                            "config_payload_version_mismatch",
+                            f"步骤 {step.step_id} 转换后配置版本不符：期望 v{c_to}，实际 v{converted_payload.get('payload_version')}",
+                        )
                     converted_payload["revision"] = step_rev
                     converted_payload["batch_id"] = active_batch_id
                     sync_res = h.sync_candidate_config(
@@ -3101,10 +3853,24 @@ class DriveUpgradeOrchestrator:
                         from_version=c_to,
                         step_id=step.step_id,
                     )
-                    if not sync_res.get("synced"):
+                    if (
+                        not sync_res.get("synced")
+                        or not sync_res.get("revision")
+                        or not sync_res.get("ciphertext_sha256")
+                    ):
                         raise MigrationError(
                             "candidate_config_sync_failed",
                             f"步骤 {step.step_id} 候选配置远端回读未确认：{sync_res.get('error', 'unknown')}",
+                            details=sync_res,
+                        )
+                    sync_meta = sync_res.get("meta")
+                    if (
+                        isinstance(sync_meta, dict)
+                        and int(sync_meta.get("payload_version", 0)) != c_to
+                    ):
+                        raise MigrationError(
+                            "candidate_config_sync_failed",
+                            f"步骤 {step.step_id} 候选配置回读版本不符：期望 v{c_to}，实际 v{sync_meta.get('payload_version')}",
                             details=sync_res,
                         )
                     step_config_sync[step.step_id] = {
@@ -3213,16 +3979,16 @@ class DriveUpgradeOrchestrator:
                 if h.check_local_config_revision is not None
                 else initial_local_cfg_rev
             )
-            if (
-                current_local_cfg_rev != initial_local_cfg_rev
-                and h.sync_candidate_config is not None
-                and h.extract_local_payload is not None
-            ):
+            if current_local_cfg_rev != initial_local_cfg_rev and has_config_to_migrate:
+                if h.sync_candidate_config is None or h.extract_local_payload is None:
+                    raise MigrationError(
+                        "missing_config_migration_hooks",
+                        "切换前本机配置发生变更但缺少重同步回调，禁止切换",
+                    )
                 final_rev = f"cand-final-{secrets.token_hex(6)}"
                 latest_payload = h.extract_local_payload(final_rev, active_batch_id)
-                # Run through any config payload transitions in chain
-                cur_p_ver = int(inspection["source_versions"]["config"]["payload_version"])
-                target_p_ver = int(self.target_versions["config"]["payload_version"])
+                cur_p_ver = source_cfg_payload_ver
+                target_p_ver = target_cfg_payload_ver
                 while cur_p_ver < target_p_ver:
                     latest_payload = _lazy_migrate_config_step(
                         latest_payload, cur_p_ver, cur_p_ver + 1
@@ -3248,19 +4014,28 @@ class DriveUpgradeOrchestrator:
                     {"batch_id": active_batch_id, "revision": final_config_sync.get("revision")},
                 )
 
-            # Hard gate: if config migration was required, remote MUST have confirmed final candidate!
-            config_needed = int(inspection["source_versions"]["config"]["payload_version"]) < int(
-                self.target_versions["config"]["payload_version"]
-            ) and any(s.config_payload_transition is not None for s in chain)
-            if (
-                config_needed
-                and h.sync_candidate_config is not None
-                and not final_config_sync.get("synced")
-            ):
-                raise MigrationError(
-                    "final_config_unconfirmed",
-                    "远端尚未确认本机最终配置候选版本，禁止切换或报告升级成功",
-                )
+            # Fail-closed gate #3: if config migration was required, remote MUST have confirmed final candidate!
+            if config_upgrade_required:
+                if (
+                    not final_config_sync.get("synced")
+                    or not final_config_sync.get("revision")
+                    or not final_config_sync.get("ciphertext_sha256")
+                ):
+                    raise MigrationError(
+                        "final_config_unconfirmed",
+                        "远端尚未确认本机最终配置候选版本，禁止切换或报告升级成功",
+                        details=final_config_sync,
+                    )
+                fmeta = final_config_sync.get("meta")
+                if (
+                    isinstance(fmeta, dict)
+                    and int(fmeta.get("payload_version", 0)) != target_cfg_payload_ver
+                ):
+                    raise MigrationError(
+                        "final_config_unconfirmed",
+                        f"最终配置候选版本不符：期望 v{target_cfg_payload_ver}，实际 v{fmeta.get('payload_version')}",
+                        details=final_config_sync,
+                    )
 
             # ------------------------------------------------------------------
             # Persistent Switch Journal: staged_verified -> config_promoted ->
@@ -3308,6 +4083,11 @@ class DriveUpgradeOrchestrator:
                 self.backend.write_and_verify(
                     prev_manifest_backup_path, _encode_json(source_manifest)
                 )
+            prev_commit_raw = self.backend.read_bytes_optional(REMOTE_COMMIT_LATEST)
+            prev_commit_backup_path = ""
+            if prev_commit_raw is not None:
+                prev_commit_backup_path = f"{STAGING_PREFIX}/{active_batch_id}/commit.previous.json"
+                self.backend.write_and_verify(prev_commit_backup_path, prev_commit_raw)
 
             journal: dict[str, Any] = {
                 "schema": SWITCH_JOURNAL_SCHEMA,
@@ -3318,8 +4098,12 @@ class DriveUpgradeOrchestrator:
                 "staged_manifest_sha256": staged_manifest_receipt["sha256"],
                 "previous_manifest_path": prev_manifest_backup_path,
                 "had_previous_manifest": source_manifest is not None,
+                "previous_commit_backup_path": prev_commit_backup_path,
+                "had_previous_commit_json": prev_commit_raw is not None,
+                "config_upgrade_required": config_upgrade_required,
                 "config_batch_id": active_batch_id if final_config_sync.get("synced") else "",
                 "config_revision": cfg_rev if final_config_sync.get("synced") else "",
+                "config_ciphertext_sha256": cfg_ct_sha if final_config_sync.get("synced") else "",
                 "previous_config_revision": str(
                     (inspection.get("config_meta") or {}).get("revision") or ""
                 ),
@@ -3327,6 +4111,10 @@ class DriveUpgradeOrchestrator:
                 "delta_caught_up": delta_caught_up,
                 "created_at": _utc_now(),
             }
+            if isinstance(journal_extra, dict):
+                for extra_k, extra_v in journal_extra.items():
+                    if extra_k not in journal:
+                        journal[extra_k] = deepcopy(extra_v)
             self._save_journal(journal)
             return self._advance_switch_journal(journal, hooks=h)
         finally:
@@ -3350,10 +4138,68 @@ class DriveUpgradeOrchestrator:
 
         if phase == "staged_verified":
             _maybe_crash("before_config_promote")
-            if journal.get("config_batch_id") and journal.get("config_revision"):
-                if hooks.commit_candidate_batch is not None:
-                    hooks.commit_candidate_batch(
-                        str(journal["config_batch_id"]), str(journal["config_revision"])
+            needs_cfg_commit = bool(journal.get("config_upgrade_required")) or bool(
+                journal.get("config_batch_id") and journal.get("config_revision")
+            )
+            if needs_cfg_commit:
+                if hooks.commit_candidate_batch is None:
+                    raise MigrationError(
+                        "missing_config_migration_hooks",
+                        "缺少候选配置整批提交回调，拒绝发布目标版本根清单",
+                    )
+                if not journal.get("config_batch_id") or not journal.get("config_revision"):
+                    raise MigrationError(
+                        "final_config_unconfirmed",
+                        "切换日志缺少已确认的候选配置批次或修订，拒绝发布目标版本根清单",
+                    )
+                hooks.commit_candidate_batch(
+                    str(journal["config_batch_id"]), str(journal["config_revision"])
+                )
+                # Fail-closed gate #4: MANDATORY remote readback verification of promoted config!
+                live_cfg_meta = _load_remote_config_meta(ReadOnlyBackendView(self.backend))
+                expected_payload_ver = int(
+                    (journal.get("target_versions") or {})
+                    .get("config", {})
+                    .get("payload_version", 0)
+                )
+                expected_cfg_rev = str(journal.get("config_revision") or "")
+                expected_ct_sha = str(journal.get("config_ciphertext_sha256") or "")
+                if live_cfg_meta is None:
+                    raise MigrationError(
+                        "final_config_unconfirmed",
+                        "候选配置提交后远端未读回任何有效配置元数据，拒绝发布根清单",
+                    )
+                if (
+                    live_cfg_meta.get("revision") != expected_cfg_rev
+                    or (
+                        expected_payload_ver > 0
+                        and int(live_cfg_meta.get("payload_version", 0)) != expected_payload_ver
+                    )
+                    or (
+                        expected_ct_sha
+                        and live_cfg_meta.get("ciphertext_sha256") != expected_ct_sha
+                    )
+                ):
+                    raise MigrationError(
+                        "final_config_unconfirmed",
+                        "远端最终配置回读版本或摘要与待提交批次不一致，拒绝发布目标版本根清单",
+                        details={
+                            "expected_revision": expected_cfg_rev,
+                            "live_revision": live_cfg_meta.get("revision"),
+                            "expected_payload_version": expected_payload_ver,
+                            "live_payload_version": live_cfg_meta.get("payload_version"),
+                            "expected_ciphertext_sha256": expected_ct_sha,
+                            "live_ciphertext_sha256": live_cfg_meta.get("ciphertext_sha256"),
+                        },
+                    )
+                age_path = str(live_cfg_meta.get("age_path") or "")
+                ct_readback = self.backend.read_bytes_optional(age_path) if age_path else None
+                if ct_readback is None or _sha256_hex(ct_readback) != live_cfg_meta.get(
+                    "ciphertext_sha256"
+                ):
+                    raise MigrationError(
+                        "final_config_unconfirmed",
+                        f"远端最终加密配置对象回读缺失或校验和不符：{age_path}",
                     )
             journal["phase"] = "config_promoted"
             journal["config_promoted_at"] = _utc_now()
@@ -3362,14 +4208,26 @@ class DriveUpgradeOrchestrator:
 
         if phase == "config_promoted":
             _maybe_crash("before_manifest_publish")
-            # Copy staged manifest bytes to root manifest.json with readback verification
+            # Verify staged manifest bytes integrity BEFORE embedding cutover baseline snapshot
             candidate_bytes = self.backend.read_bytes(journal["staged_manifest_path"])
             if _sha256_hex(candidate_bytes) != journal["staged_manifest_sha256"]:
                 raise MigrationError(
                     "staged_manifest_corrupted",
                     "暂存清单摘要校验失败，拒绝发布根清单",
                 )
-            self.backend.write_and_verify(ROOT_MANIFEST_PATH, candidate_bytes)
+            manifest_obj = json.loads(candidate_bytes.decode("utf-8"))
+            # Capture complete managed remote tree snapshot AFTER config promotion for rollback safety!
+            baseline_objects = self._snapshot_managed_objects()
+            manifest_obj["post_switch_baseline_objects"] = baseline_objects
+            manifest_obj["previous_commit_backup_path"] = str(
+                journal.get("previous_commit_backup_path") or ""
+            )
+            manifest_obj["had_previous_commit_json"] = bool(
+                journal.get("had_previous_commit_json", False)
+            )
+            final_manifest_bytes = _encode_json(manifest_obj)
+            self.backend.write_and_verify(ROOT_MANIFEST_PATH, final_manifest_bytes)
+            journal["post_switch_baseline_objects"] = baseline_objects
             journal["phase"] = "manifest_published"
             journal["manifest_published_at"] = _utc_now()
             self._save_journal(journal)
@@ -3425,14 +4283,14 @@ class DriveUpgradeOrchestrator:
                     journal["phase"] = "manifest_published"
                     self._save_journal(journal)
                     return self._advance_switch_journal(journal, hooks=h)
-            # If config/age/latest.json was promoted before manifest publish, restore previous config pointer!
-            prev_cfg_rev = str(journal.get("previous_config_revision") or "")
-            if phase == "config_promoted" and prev_cfg_rev:
-                prev_meta_raw = self.backend.read_bytes_optional(
-                    f"config/age/revisions/{prev_cfg_rev}.meta.json"
+            if phase == "config_promoted":
+                self._restore_previous_config_pointers(
+                    prev_cfg_rev=str(journal.get("previous_config_revision") or ""),
+                    had_previous_commit_json=bool(journal.get("had_previous_commit_json", False)),
+                    previous_commit_backup_path=str(
+                        journal.get("previous_commit_backup_path") or ""
+                    ),
                 )
-                if prev_meta_raw is not None:
-                    self.backend.write_and_verify("config/age/latest.json", prev_meta_raw)
             # Safely cancel uncommitted switch without touching old root manifest
             journal["phase"] = "aborted_pre_publish"
             journal["aborted_at"] = _utc_now()
@@ -3457,7 +4315,12 @@ class DriveUpgradeOrchestrator:
         *,
         lossless_reverse_proven: bool = False,
     ) -> dict[str, Any]:
-        """Inspect whether direct rollback is safe or blocked by post-switch writes."""
+        """Inspect whether direct rollback is safe or blocked by post-switch writes.
+
+        Performs a full managed remote tree scan (data/, config/, backups/, research/) against
+        the cutover baseline snapshot so ANY added/modified/deleted partition, config revision,
+        or revocation record blocks direct rollback even without explicit write logging.
+        """
         root_raw = self.backend.read_bytes_optional(ROOT_MANIFEST_PATH)
         if root_raw is None:
             raise MigrationError("no_manifest", "远端缺少根清单，无法评估回滚")
@@ -3470,28 +4333,95 @@ class DriveUpgradeOrchestrator:
                 "isolated_recovery_required": True,
             }
         post_writes = list(manifest.get("post_switch_writes") or [])
-        # Also verify whether any partition on remote changed after cutover
+
+        # 1. Verify whether any partition listed in manifest changed or vanished after cutover
+        known_manifest_paths: set[str] = set()
         for ds_name, ds_entry in (manifest.get("datasets") or {}).items():
             for p_meta in ds_entry.get("partitions") or []:
+                known_manifest_paths.add(str(p_meta.get("path") or ""))
+                known_manifest_paths.add(str(p_meta.get("storage_path") or ""))
                 live_bytes = self.backend.read_bytes_optional(p_meta["storage_path"])
                 if live_bytes is None or _sha256_hex(live_bytes) != p_meta["sha256"]:
                     post_writes.append(
                         {"kind": "partition_modified", "dataset": ds_name, "path": p_meta["path"]}
                     )
-        # Check if remote active config revision advanced beyond cutover manifest
-        # (supports both #324 atomic commit.json and legacy config/age/latest.json)
+
+        # 2. Full managed remote directory tree comparison against cutover baseline snapshot!
+        live_objects = self._snapshot_managed_objects()
+        baseline_objects = manifest.get("post_switch_baseline_objects")
+        if isinstance(baseline_objects, dict):
+            for path, live_info in live_objects.items():
+                base_info = baseline_objects.get(path)
+                if not isinstance(base_info, dict):
+                    post_writes.append(
+                        {
+                            "kind": "post_switch_object_added",
+                            "path": path,
+                            "bytes": live_info["bytes"],
+                            "sha256": live_info["sha256"],
+                        }
+                    )
+                elif (
+                    base_info.get("sha256") != live_info["sha256"]
+                    or base_info.get("bytes") != live_info["bytes"]
+                ):
+                    post_writes.append(
+                        {
+                            "kind": "post_switch_object_modified",
+                            "path": path,
+                            "baseline_sha256": base_info.get("sha256"),
+                            "current_sha256": live_info["sha256"],
+                        }
+                    )
+            for path, base_info in baseline_objects.items():
+                if path not in live_objects:
+                    post_writes.append(
+                        {
+                            "kind": "post_switch_object_deleted",
+                            "path": path,
+                            "baseline_sha256": base_info.get("sha256")
+                            if isinstance(base_info, dict)
+                            else "",
+                        }
+                    )
+        else:
+            # Fallback for manifests without baseline snapshot: flag any undeclared data/research file!
+            for path, live_info in live_objects.items():
+                if not (path.startswith("data/") or path.startswith("research/")):
+                    continue
+                if Path(path).name in (".keep", ".gitkeep"):
+                    continue
+                if path not in known_manifest_paths:
+                    post_writes.append(
+                        {
+                            "kind": "post_switch_object_added",
+                            "path": path,
+                            "bytes": live_info["bytes"],
+                            "sha256": live_info["sha256"],
+                        }
+                    )
+
+        # 3. Check if remote active config revision or digest advanced beyond cutover manifest
         live_cfg_meta = _load_remote_config_meta(ReadOnlyBackendView(self.backend))
         if live_cfg_meta is not None:
-            cutover_cfg_rev = (manifest.get("config_snapshot") or {}).get("revision", "")
-            if cutover_cfg_rev and live_cfg_meta.get("revision") != cutover_cfg_rev:
+            cutover_cfg = manifest.get("config_snapshot") or {}
+            cutover_cfg_rev = str(cutover_cfg.get("revision") or "")
+            cutover_cfg_sha = str(cutover_cfg.get("ciphertext_sha256") or "")
+            if (cutover_cfg_rev and live_cfg_meta.get("revision") != cutover_cfg_rev) or (
+                cutover_cfg_sha and live_cfg_meta.get("ciphertext_sha256") != cutover_cfg_sha
+            ):
                 post_writes.append(
                     {
                         "kind": "config_or_revocation_updated",
+                        "path": str(live_cfg_meta.get("meta_path") or REMOTE_COMMIT_LATEST),
                         "cutover_revision": cutover_cfg_rev,
                         "current_revision": live_cfg_meta.get("revision"),
                     }
                 )
 
+        detected_paths = sorted(
+            {str(w["path"]) for w in post_writes if isinstance(w, dict) and w.get("path")}
+        )
         if not post_writes:
             return {
                 "direct_rollback_allowed": True,
@@ -3499,6 +4429,7 @@ class DriveUpgradeOrchestrator:
                 "previous_batch_id": prev.get("batch_id", ""),
                 "previous_revision": prev.get("revision", ""),
                 "post_switch_writes": [],
+                "detected_paths": [],
             }
         if lossless_reverse_proven:
             return {
@@ -3506,6 +4437,7 @@ class DriveUpgradeOrchestrator:
                 "reason": "lossless_reverse_verified",
                 "previous_batch_id": prev.get("batch_id", ""),
                 "post_switch_writes": post_writes,
+                "detected_paths": detected_paths,
             }
         return {
             "direct_rollback_allowed": False,
@@ -3513,6 +4445,7 @@ class DriveUpgradeOrchestrator:
             "preserve_new_data": True,
             "isolated_recovery_required": True,
             "post_switch_writes": post_writes,
+            "detected_paths": detected_paths,
             "guidance": "切换后已有新增写入且无法证明无损反向转换，已保留新数据并阻止直接回滚，请转隔离恢复与对账。",
         }
 
@@ -3541,12 +4474,13 @@ class DriveUpgradeOrchestrator:
             )
         prev_manifest = json.loads(prev_raw.decode("utf-8"))
         prev_cfg_rev = str((prev_manifest.get("config_snapshot") or {}).get("revision") or "")
-        if prev_cfg_rev:
-            prev_meta_raw = self.backend.read_bytes_optional(
-                f"config/age/revisions/{prev_cfg_rev}.meta.json"
-            )
-            if prev_meta_raw is not None:
-                self.backend.write_and_verify("config/age/latest.json", prev_meta_raw)
+        self._restore_previous_config_pointers(
+            prev_cfg_rev=prev_cfg_rev,
+            had_previous_commit_json=bool(current_manifest.get("had_previous_commit_json", False)),
+            previous_commit_backup_path=str(
+                current_manifest.get("previous_commit_backup_path") or ""
+            ),
+        )
         self.backend.write_and_verify(ROOT_MANIFEST_PATH, prev_raw)
         if switch_local_app is not None:
             switch_local_app(str(prev_manifest.get("batch_id", "")), prev_manifest)
@@ -3697,11 +4631,17 @@ class FreshHostDriveMigration:
         )
 
         # Fresh skeleton directories with zero partitions, snapshots, registries, or metadata
-        # (e.g. brand-new Drive pre-created with empty config/data dirs) can initialize directly.
+        # (e.g. brand-new Drive pre-created with empty config/data dirs) can initialize directly
+        # ONLY when no active writer lock is present.
+        foreign_active_writer = active_writer is not None and (
+            not already_active_owner or str(active_writer.get("host_id") or "") != self.host_id
+        )
         if source_manifest is None and not has_encrypted_snapshot and not has_historical_data:
             state = {
                 "schema": FRESH_HOST_STATE_SCHEMA,
-                "state": "ready_to_initialize_empty",
+                "state": "preview_only_old_writer_active"
+                if foreign_active_writer
+                else "ready_to_initialize_empty",
                 "remote_kind": "empty_skeleton",
                 "source_revision": "",
                 "source_config_revision": "",
@@ -3716,7 +4656,7 @@ class FreshHostDriveMigration:
                 "locally_staged_plain_partitions": 0,
                 "config_conversion_executed": False,
                 "remote_writes_performed": 0,
-                "business_writes_allowed": active_writer is None,
+                "business_writes_allowed": not foreign_active_writer and active_writer is None,
                 "checked_at": _utc_now(),
             }
             self._save_state(state)
@@ -3734,7 +4674,12 @@ class FreshHostDriveMigration:
                 dest.write_bytes(raw)
                 staged_plain_count += 1
 
-        if already_active_owner and inspection["format_unchanged"] and active_writer is None:
+        # ALWAYS check active writer BEFORE format_unchanged (both same-format AND cross-version
+        # takeover MUST stay preview-only while another active writer lock exists!).
+        if foreign_active_writer:
+            next_state = "preview_only_old_writer_active"
+            writes_allowed = False
+        elif already_active_owner and inspection["format_unchanged"] and active_writer is None:
             next_state = "completed"
             writes_allowed = True
         elif inspection["format_unchanged"]:
@@ -3743,9 +4688,6 @@ class FreshHostDriveMigration:
                 if has_encrypted_snapshot
                 else "ready_direct_restore"
             )
-            writes_allowed = not has_encrypted_snapshot
-        elif active_writer is not None:
-            next_state = "preview_only_old_writer_active"
             writes_allowed = False
         elif has_encrypted_snapshot:
             next_state = "pending_unlock"
@@ -3789,6 +4731,73 @@ class FreshHostDriveMigration:
         self._save_state(state)
         return state
 
+    def verify_takeover_preconditions(
+        self,
+        *,
+        confirm_takeover_isolated: bool = False,
+        require_matching_plan: bool = True,
+        allow_same_host_writer: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Re-inspect remote LIVE (read-only, zero remote writes) before any same-format or
+        cross-version takeover/unlock apply. Fails closed on active writer, missing isolation
+        confirmation, or remote revision drift since preview."""
+        saved = self.load_state()
+        if saved is None:
+            raise MigrationError("preflight_required", "请先执行只读预检后再解锁接管")
+
+        ro = ReadOnlyBackendView(self.backend)
+        live = inspect_remote(ro, target_versions=self.target_versions, registry=self.registry)
+
+        live_writer = live.get("active_writer")
+        if live_writer is not None:
+            writer_host = str(live_writer.get("host_id") or "")
+            if not (allow_same_host_writer and writer_host and writer_host == self.host_id):
+                saved["state"] = "preview_only_old_writer_active"
+                saved["active_writer"] = live_writer
+                saved["business_writes_allowed"] = False
+                saved["checked_at"] = _utc_now()
+                self._save_state(saved)
+                raise MigrationError(
+                    "old_writer_still_active",
+                    "旧机写者锁仍处于活动状态，确认旧机停写隔离前禁止执行远端接管或切换",
+                    details={"active_writer": live_writer},
+                )
+
+        if confirm_takeover_isolated is not True:
+            if saved.get("state") != "completed":
+                saved["business_writes_allowed"] = False
+                self._save_state(saved)
+            raise MigrationError(
+                "takeover_confirmation_required",
+                "执行新机接管或同格式恢复前必须显式确认旧写入方已停写隔离",
+            )
+
+        if require_matching_plan:
+            live_rev = str((live.get("manifest") or {}).get("revision") or "")
+            live_cfg = live.get("config_meta") or {}
+            live_cfg_rev = str(live_cfg.get("revision") or "")
+            live_cfg_sha = str(live_cfg.get("ciphertext_sha256") or "")
+            planned_cfg_sha = str(saved.get("source_config_ciphertext_sha256") or "")
+            if (
+                live_rev != saved.get("source_revision", "")
+                or live_cfg_rev != saved.get("source_config_revision", "")
+                or (planned_cfg_sha and live_cfg_sha != planned_cfg_sha)
+            ):
+                saved["state"] = "stale_plan_re_preflight_required"
+                saved["business_writes_allowed"] = False
+                self._save_state(saved)
+                raise MigrationError(
+                    "remote_changed_during_unlock",
+                    "等待解锁期间远端版本已变化，已中止过时计划，请重新预检",
+                    details={
+                        "planned_revision": saved.get("source_revision"),
+                        "live_revision": live_rev,
+                        "planned_config_revision": saved.get("source_config_revision"),
+                        "live_config_revision": live_cfg_rev,
+                    },
+                )
+        return saved, live
+
     def unlock_and_migrate(
         self,
         *,
@@ -3802,52 +4811,23 @@ class FreshHostDriveMigration:
         """Phase 2: Holder unlocks in local Backup & Restore -> re-verify remote -> decrypt once ->
         execute adjacent A -> B -> C chain with immediate candidate config sync -> publish final C.
         """
-        saved = self.load_state()
-        if saved is None:
+        saved_pre = self.load_state()
+        if saved_pre is None:
             raise MigrationError("preflight_required", "请先执行只读预检后再解锁迁移")
-        if saved.get("state") == "pending_unlock_no_snapshot":
+        if saved_pre.get("state") == "pending_unlock_no_snapshot":
             raise MigrationError(
                 "missing_encrypted_snapshot",
                 "远端仅有历史数据而无加密配置快照，禁止自动生成默认值或发布半套配置",
             )
 
-        # Re-inspect remote to detect any change during unlock wait or active old writer!
-        ro = ReadOnlyBackendView(self.backend)
-        live = inspect_remote(ro, target_versions=self.target_versions, registry=self.registry)
-        live_rev = str((live.get("manifest") or {}).get("revision") or "")
-        live_cfg_rev = str((live.get("config_meta") or {}).get("revision") or "")
-        if live_rev != saved.get("source_revision", "") or live_cfg_rev != saved.get(
-            "source_config_revision", ""
-        ):
-            saved["state"] = "stale_plan_re_preflight_required"
-            saved["business_writes_allowed"] = False
-            self._save_state(saved)
-            raise MigrationError(
-                "remote_changed_during_unlock",
-                "等待解锁期间远端版本已变化，已中止过时计划，请重新预检",
-                details={
-                    "planned_revision": saved.get("source_revision"),
-                    "live_revision": live_rev,
-                    "planned_config_revision": saved.get("source_config_revision"),
-                    "live_config_revision": live_cfg_rev,
-                },
-            )
-        if live.get("active_writer") is not None:
-            raise MigrationError(
-                "old_writer_still_active",
-                "旧机写者锁仍处于活动状态，确认旧机停写隔离前禁止执行远端转换",
-                details={"active_writer": live["active_writer"]},
-            )
-        if not confirm_takeover_isolated:
-            raise MigrationError(
-                "takeover_confirmation_required",
-                "执行新机接管转换前必须显式确认旧写入方已隔离",
-            )
+        # Re-inspect remote LIVE: active writer, explicit isolation confirmation, and revision match!
+        saved, live = self.verify_takeover_preconditions(
+            confirm_takeover_isolated=confirm_takeover_isolated,
+            require_matching_plan=True,
+        )
 
         # Decrypt old config snapshot ONCE in memory inside trusted local component
-        scripts_dir = str(Path(__file__).resolve().parent)
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
+        _ensure_scripts_on_path()
         import host_migration as hm
 
         cfg_meta = live.get("config_meta")
@@ -3925,6 +4905,16 @@ class FreshHostDriveMigration:
                     plain_doc_bytes = _encode_json(pdoc)
                 except (UnicodeDecodeError, ValueError):
                     plain_doc_bytes = None
+            ct_sha = _sha256_hex(ct)
+            pub_sig = _sign_host_publisher_record(
+                self.state_dir,
+                publisher_id=self.host_id,
+                batch_id=batch_id,
+                revision=rev,
+                ciphertext_sha256=ct_sha,
+                recip_fp=derived_fp,
+                generation=gen,
+            )
             meta = {
                 "schema": hm.AGE_ENVELOPE_SCHEMA,
                 "layout_version": int(self.target_versions["config"]["layout_version"]),
@@ -3934,13 +4924,14 @@ class FreshHostDriveMigration:
                 "revision": rev,
                 "parent_revision": old_cfg_rev,
                 "generation": gen,
-                "ciphertext_sha256": _sha256_hex(ct),
+                "ciphertext_sha256": ct_sha,
                 "ciphertext_bytes": len(ct),
                 "plain_sha256": _sha256_hex(plain_doc_bytes)
                 if plain_doc_bytes is not None
                 else str(cfg_meta.get("plain_sha256", "")),
                 "recipient_fingerprint": derived_fp,
                 "verification_state": "decrypt_restore_verified",
+                "publisher": {"publisher_id": self.host_id, "signature": pub_sig},
                 "created_at": _utc_now(),
             }
             base = f"{hm.REMOTE_CANDIDATES_PREFIX}/{batch_id}/{rev}"
@@ -3996,6 +4987,18 @@ class FreshHostDriveMigration:
                 p_info = self.backend.write_and_verify(plain_rel, p_read)
                 a_info = self.backend.write_and_verify(age_rel, ct_read)
                 m_info = self.backend.write_and_verify(meta_rel, meta_read)
+                gen = int(meta_obj.get("generation", 1))
+                commit_sig = _sign_host_commit_record(
+                    self.state_dir,
+                    publisher_id=self.host_id,
+                    batch_id=bid,
+                    revision=rev,
+                    plain_sha256=p_info["sha256"],
+                    ciphertext_sha256=a_info["sha256"],
+                    meta_sha256=m_info["sha256"],
+                    recip_fp=derived_fp,
+                    generation=gen,
+                )
                 commit_doc = {
                     "schema": hm.COMMIT_SCHEMA,
                     "layout_version": int(meta_obj.get("layout_version", hm.LAYOUT_VERSION)),
@@ -4004,7 +5007,7 @@ class FreshHostDriveMigration:
                     "batch_id": bid,
                     "revision": rev,
                     "parent_revision": old_cfg_rev,
-                    "generation": int(meta_obj.get("generation", 1)),
+                    "generation": gen,
                     "recipient_fingerprint": derived_fp,
                     "verification_state": "decrypt_restore_verified",
                     "committed_at": _utc_now(),
@@ -4021,7 +5024,7 @@ class FreshHostDriveMigration:
                         "meta_sha256": m_info["sha256"],
                         "meta_bytes": m_info["bytes"],
                     },
-                    "publisher": {"publisher_id": self.host_id, "signature": ""},
+                    "publisher": {"publisher_id": self.host_id, "signature": commit_sig},
                 }
                 self.backend.write_and_verify(REMOTE_COMMIT_LATEST, _encode_json(commit_doc))
             else:

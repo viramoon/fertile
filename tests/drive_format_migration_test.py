@@ -2134,6 +2134,7 @@ class DriveFormatMigrationTests(unittest.TestCase):
                 "age-unlock-apply",
                 ticket=preview["ticket"],
                 confirm_overwrite=False,
+                confirm_takeover_isolated=True,
             )
             unlock = apply_res["unlock"]
             self.assertTrue(unlock["restored"])
@@ -2424,6 +2425,820 @@ class DriveFormatMigrationTests(unittest.TestCase):
                 admin_upgrade.rollback_drive_upgrade(backend=be, state_dir=entry_state)
             self.assertEqual(
                 cm_rb.exception.code, "rollback_blocked_post_switch_writes"
+            )
+
+    # ------------------------------------------------------------------
+    # 12. Recheck #1 (P0): Default Upgrade Entry Must NEVER Skip Age Conversion
+    # ------------------------------------------------------------------
+
+    def test_recheck_1_default_upgrade_entry_fail_closed_and_pubkey_auto_sync_and_apply_recover(
+        self,
+    ) -> None:
+        """Reproduce Recheck #1 (`formal.py`):
+        1) Host with only publisher_id/recipient_fingerprint/last_committed_revision (missing local
+           config files) calling DEFAULT `admin_upgrade.execute_drive_upgrade({}, target, backend=be)`
+           MUST refuse (`require_holder_unlock`), keep root manifest v1, and leave remote `config/`
+           byte-for-byte unchanged!
+        2) Direct `DriveUpgradeOrchestrator.run_upgrade()` with config upgrade required but missing
+           config hooks MUST fail closed (`missing_config_migration_hooks`)!
+        3) Complete local host at matching revision & digest (pubkey ONLY, NO private key) calling
+           DEFAULT `admin_upgrade.execute_drive_upgrade({}, target, backend=be)` (zero custom hooks!)
+           MUST convert & readback-verify encrypted config to `payload_version=2`, publish v2 root
+           manifest, and let an independent recovery host decrypt `payload_version == 2` matching
+           the final manifest batch & revision!
+        4) Crash in `admin_upgrade.apply()` between remote manifest publish and local release switch
+           MUST recover cleanly via `admin_upgrade.recover()` into the exact same batch!"""
+        import production_policy as policy
+        from host_config import Config, private_dir
+        from host_config import write as cfg_write
+
+        # --- Subtest A: Incomplete local host (exact formal.py reproduction!) ---
+        inc_remote = self.tmp / "recheck1-incomplete-remote"
+        inc_root = self.tmp / "recheck1-incomplete-host"
+        (inc_root / "secrets").mkdir(parents=True)
+        be_inc = dm.RcloneBackend(local_root=inc_remote)
+        self.addCleanup(be_inc.close)
+
+        identity, recipient = hm.generate_ephemeral_keypair(prefer_cli=False)
+        fp = hm.recipient_fingerprint(recipient)
+        v1_payload = _make_v1_config_payload(
+            revision="rev-recheck1-v1", batch_id="batch-recheck1-v1"
+        )
+        _seed_legacy_fertile_baseline(
+            be_inc,
+            include_manifest=True,
+            format_version=1,
+            recipient=recipient,
+            payload=v1_payload,
+            include_cold_partitions=False,
+        )
+        # Seed ONLY migration-state.json with publisher_id + fingerprint + last_committed_revision
+        # (intentionally missing recipient pubkey, production.json, credentials, plain config!)
+        (inc_root / "secrets/migration-state.json").write_bytes(
+            _encode(
+                {
+                    "schema": "fertile-migration-state.v1",
+                    "publisher_id": "pub-incomplete-host",
+                    "recipient_fingerprint": fp,
+                    "last_committed_revision": "rev-recheck1-v1",
+                }
+            )
+        )
+        config_before = self._snapshot_tree(inc_remote / "config")
+        target_manifest = {
+            "fertile_version": "1.2.0",
+            "drive_format": dm.build_release_drive_format_spec(REPO),
+        }
+
+        with (
+            patch.object(ahost, "ROOT", inc_root),
+            patch.object(ahost, "helper", return_value=None),
+        ):
+            with self.assertRaises(dm.MigrationError) as cm_inc:
+                admin_upgrade.execute_drive_upgrade({}, target_manifest, backend=be_inc)
+            self.assertEqual(cm_inc.exception.code, "require_holder_unlock")
+
+        # Root manifest MUST remain v1 and remote config/ MUST be byte-for-byte unchanged!
+        manifest_after_inc = json.loads(
+            be_inc.read_bytes(dm.ROOT_MANIFEST_PATH).decode("utf-8")
+        )
+        self.assertEqual(manifest_after_inc["format_versions"]["layout_version"], 1)
+        self.assertEqual(
+            manifest_after_inc["format_versions"]["config"]["payload_version"], 1
+        )
+        self.assertEqual(self._snapshot_tree(inc_remote / "config"), config_before)
+
+        # --- Subtest B: Fail-closed orchestrator rejects missing config hooks even with forged local_state ---
+        orch_forged = dm.DriveUpgradeOrchestrator(
+            backend=be_inc,
+            state_dir=self.tmp / "recheck1-forged-state",
+            host_id="pub-forged",
+        )
+        with self.assertRaises(dm.MigrationError) as cm_hooks:
+            orch_forged.run_upgrade(
+                local_state={
+                    "recipient_fingerprint": fp,
+                    "last_committed_revision": "rev-recheck1-v1",
+                    "local_config_complete": True,
+                    "has_local_config": True,
+                    "host_id": "pub-forged",
+                },
+                hooks=dm.UpgradeHooks(),
+            )
+        self.assertEqual(cm_hooks.exception.code, "missing_config_migration_hooks")
+        self.assertEqual(
+            json.loads(be_inc.read_bytes(dm.ROOT_MANIFEST_PATH).decode("utf-8"))[
+                "format_versions"
+            ]["layout_version"],
+            1,
+        )
+
+        # --- Subtest C: Complete local host (pubkey ONLY, NO private key!) calling DEFAULT entry ---
+        ok_remote = self.tmp / "recheck1-complete-remote"
+        ok_root = self.tmp / "recheck1-complete-host"
+        ok_root.mkdir(parents=True, exist_ok=True)
+        private_dir(ok_root / "secrets")
+        be_ok = dm.RcloneBackend(local_root=ok_remote)
+        self.addCleanup(be_ok.close)
+
+        _seed_legacy_fertile_baseline(
+            be_ok,
+            include_manifest=True,
+            format_version=1,
+            recipient=recipient,
+            payload=v1_payload,
+            include_cold_partitions=True,
+        )
+        remote_v1_meta = dm._load_remote_config_meta(dm.ReadOnlyBackendView(be_ok))
+        assert remote_v1_meta is not None
+
+        def _populate_complete_local_host(host_dir: Path, ref_meta: dict) -> None:
+            (host_dir / "cache").mkdir(parents=True, exist_ok=True)
+            sec = private_dir(host_dir / "secrets")
+            cfg_write(
+                sec / "setup-rclone.conf",
+                (
+                    b"[setup]\n"
+                    b"type = drive\n"
+                    b"scope = drive.file\n"
+                    b"root_folder_id = synthetic-recheck1-folder-001\n"
+                    b'token = {"access_token":"syn-r1","token_type":"Bearer","refresh_token":"syn-r1"}\n'
+                ),
+            )
+            cfg_obj = Config(host_dir)
+            cfg_obj.save(
+                {
+                    "databento": "db-recheck1-secret-123456",
+                    "theta": "td-recheck1-secret-123456",
+                }
+            )
+            base_prod = {
+                k: v
+                for k, v in policy.current(cfg_obj).items()
+                if k not in ("key", "password", "legacy")
+            }
+            prod_doc = policy.persisted(
+                {
+                    **base_prod,
+                    "primary": "recheck1-primary-folder-01",
+                    "databento": True,
+                    "eq_mini": True,
+                    "eq_mini_mode": "live_and_history",
+                    "eq_mini_start": "2025-01-02",
+                    "eq_mini_end": "2025-12-31",
+                    "eq_mini_end_mode": "fixed",
+                    "eq_daily": True,
+                    "eq_daily_start": "2024-01-02",
+                    "eq_daily_end": "",
+                    "eq_daily_end_mode": "continuous",
+                    "theta": "pro",
+                    "ib": False,
+                    "budget_gib": 48,
+                    "key": "1" * 64,
+                    "password": "",
+                }
+            )
+            cfg_obj.save({"production": prod_doc})
+            cfg_write(
+                sec / "plain-migration-config.json",
+                _encode(
+                    {
+                        **deepcopy(hm.DEFAULT_PLAIN_CONFIG),
+                        "risk_rules": {"max_drawdown_pct": "11.5"},
+                    }
+                ),
+            )
+            cfg_write(
+                sec / "research-dispatcher.json",
+                _encode(
+                    {
+                        "colab_account_email": "researcher@example.invalid",
+                        "cu_budget_limit": "120",
+                        "low_cu_threshold": "15",
+                        "max_concurrent_sessions": 2,
+                    }
+                ),
+            )
+            cfg_write(
+                sec / "migration-state.json",
+                _encode(
+                    {
+                        "schema": "fertile-migration-state.v1",
+                        "publisher_id": "pub-complete-host",
+                        "recipient": recipient,
+                        "recipient_fingerprint": fp,
+                        "generation": 1,
+                        "last_committed_revision": ref_meta["revision"],
+                        "last_committed_batch_id": ref_meta["batch_id"],
+                        "last_committed_ciphertext_sha256": ref_meta[
+                            "ciphertext_sha256"
+                        ],
+                        "remote_latest_meta": ref_meta,
+                    }
+                ),
+            )
+
+        _populate_complete_local_host(ok_root, remote_v1_meta)
+        # Ensure ZERO age private key exists anywhere under host root!
+        for p in ok_root.rglob("*"):
+            if p.is_file():
+                self.assertNotIn(b"AGE-SECRET-KEY-1", p.read_bytes().upper())
+
+        with (
+            patch.object(ahost, "ROOT", ok_root),
+            patch.object(ahost, "helper", return_value=None),
+        ):
+            # Call DEFAULT entry WITHOUT passing hooks or local_state!
+            res_ok = admin_upgrade.execute_drive_upgrade(
+                {}, target_manifest, backend=be_ok
+            )
+        self.assertEqual(res_ok["status"], "committed")
+        self.assertEqual(res_ok["manifest"]["format_versions"]["layout_version"], 2)
+        self.assertEqual(
+            res_ok["manifest"]["format_versions"]["config"]["payload_version"], 2
+        )
+
+        # Independent recovery end decrypts remote latest snapshot using ephemeral private key!
+        live_meta = dm._load_remote_config_meta(dm.ReadOnlyBackendView(be_ok))
+        assert live_meta is not None
+        self.assertEqual(live_meta["payload_version"], 2)
+        self.assertEqual(live_meta["batch_id"], res_ok["manifest"]["batch_id"])
+        self.assertEqual(
+            live_meta["revision"], res_ok["manifest"]["config_snapshot"]["revision"]
+        )
+        live_ct = be_ok.read_bytes(live_meta["age_path"])
+        self.assertEqual(_sha256(live_ct), live_meta["ciphertext_sha256"])
+        decrypted = json.loads(
+            hm.age_decrypt(live_ct, identity, use_cli=False).decode("utf-8")
+        )
+        self.assertEqual(decrypted["payload_version"], 2)
+        self.assertEqual(decrypted["batch_id"], res_ok["manifest"]["batch_id"])
+        self.assertEqual(
+            decrypted["credentials"]["databento"], "db-recheck1-secret-123456"
+        )
+        self.assertEqual(decrypted["collection"]["eq_mini_end"], "2025-12-31")
+        self.assertEqual(decrypted["collection"]["eq_daily_end_mode"], "continuous")
+        self.assertEqual(decrypted["research_v4"]["cu_budget_limit"], "120")
+
+        # --- Subtest D: Crash between remote commit & local switch in admin_upgrade.apply -> recover() ---
+        rec_remote = self.tmp / "recheck1-apply-remote"
+        rec_root = self.tmp / "recheck1-apply-host"
+        rec_root.mkdir(parents=True, exist_ok=True)
+        private_dir(rec_root / "secrets")
+        be_rec = dm.RcloneBackend(local_root=rec_remote)
+        self.addCleanup(be_rec.close)
+        _seed_legacy_fertile_baseline(
+            be_rec,
+            include_manifest=True,
+            format_version=1,
+            recipient=recipient,
+            payload=v1_payload,
+            include_cold_partitions=False,
+        )
+        rec_v1_meta = dm._load_remote_config_meta(dm.ReadOnlyBackendView(be_rec))
+        assert rec_v1_meta is not None
+        _populate_complete_local_host(rec_root, rec_v1_meta)
+
+        old_sha = "a" * 40
+        new_sha = "b" * 40
+        (rec_root / "releases" / old_sha).mkdir(parents=True)
+        (rec_root / "releases" / new_sha).mkdir(parents=True)
+        (rec_root / "current").symlink_to(rec_root / "releases" / old_sha)
+        (rec_root / "releases" / new_sha / "receipt.json").write_bytes(
+            _encode({"manifest": target_manifest})
+        )
+        switched_releases: list[str] = []
+
+        def _fake_trx_apply(target_rel: str) -> None:
+            switched_releases.append(target_rel)
+            cur_link = rec_root / "current"
+            cur_link.unlink(missing_ok=True)
+            cur_link.symlink_to(rec_root / "releases" / target_rel)
+
+        with (
+            patch.object(ahost, "ROOT", rec_root),
+            patch.object(ahost, "helper", return_value=None),
+            patch.multiple(
+                trx,
+                STATE=rec_root,
+                PENDING=rec_root / "pending.json",
+                apply=_fake_trx_apply,
+            ),
+        ):
+            # Inject crash RIGHT AFTER remote manifest_published and BEFORE local trx.apply(new_sha)
+            with self.assertRaises(dm.MigrationError) as cm_split:
+                admin_upgrade.apply(
+                    new_sha,
+                    maintenance=True,
+                    drive_backend=be_rec,
+                    drive_hooks=dm.UpgradeHooks(
+                        crash_at_journal_phase="after_manifest_publish"
+                    ),
+                )
+            self.assertEqual(cm_split.exception.code, "injected_crash")
+            self.assertEqual(switched_releases, [])
+            self.assertEqual(trx.current(), old_sha)
+            self.assertTrue((rec_root / "secrets/drive-switch-journal.json").is_file())
+
+            # admin_upgrade.recover() finishes the local release switch idempotently to the SAME batch!
+            rec_out = admin_upgrade.recover(None, drive_backend=be_rec)
+            self.assertEqual(rec_out["status"], "committed")
+            self.assertEqual(switched_releases, [new_sha])
+            self.assertEqual(trx.current(), new_sha)
+            self.assertFalse((rec_root / "secrets/drive-switch-journal.json").is_file())
+            final_rec_meta = dm._load_remote_config_meta(dm.ReadOnlyBackendView(be_rec))
+            assert final_rec_meta is not None
+            self.assertEqual(final_rec_meta["payload_version"], 2)
+            self.assertEqual(
+                final_rec_meta["batch_id"], rec_out["manifest"]["batch_id"]
+            )
+
+    # ------------------------------------------------------------------
+    # 13. Recheck #2 (P0): Same-Format Direct Restore MUST Enforce Active Writer & Fail-Closed Confirmation
+    # ------------------------------------------------------------------
+
+    def test_recheck_2_same_format_active_writer_and_fail_closed_takeover_confirmation(
+        self,
+    ) -> None:
+        """Reproduce Recheck #2 (`handoff.py` 3-host A/B/C same-format takeover):
+        - Host A creates encrypted snapshot; Host B upgrades Drive to current v2 format.
+        - Host C binds the SAME v2 Drive while active writer lock exists:
+          1) Preflight MUST return `preview_only_old_writer_active` (NEVER `pending_unlock_direct_restore`),
+             `business_writes_allowed=False`, 0 remote writes!
+          2) `age-unlock-apply` with `confirm_takeover_isolated=False`, omitted, OR even `True` while
+             active writer lock exists MUST refuse with 0 remote writes, and subsequent `theta` save
+             MUST be refused with 0 remote writes!
+          3) When active writer clears, omitting `confirm_takeover_isolated` OR passing `False` MUST
+             refuse (`takeover_isolation_confirmation_required`), keeping `business_writes_allowed=False`
+             and 0 remote writes!
+          4) When active writer re-appears AFTER `age-unlock-preview` and BEFORE `age-unlock-apply`,
+             confirm MUST refuse (`old_writer_active_or_unconfirmed`) with 0 remote writes!
+          5) ONLY when active writer is stopped AND `confirm_takeover_isolated=True` is explicitly
+             passed does same-format takeover succeed!"""
+        from host_config import Refused, admin_token, initialize, private_dir
+        from host_drive import Drive, export_migration_rclone_json
+        from host_setup import Console
+
+        class _TTY:
+            def isatty(self) -> bool:
+                return True
+
+            def write(self, _text: str) -> int:
+                return len(_text)
+
+            def flush(self) -> None:
+                return None
+
+        def _make_console(name: str) -> tuple[Console, str]:
+            root = self.tmp / name
+            release = self.tmp / "releases" / ("d" * 40)
+            release.mkdir(parents=True, exist_ok=True)
+            if not (release / "fertile").exists():
+                (release / "fertile").symlink_to(REPO)
+            for d in ("run", "config", "cache", "data/replay", "data/finance-state"):
+                (root / d).mkdir(parents=True, exist_ok=True)
+            (root / "config/runtime.env").write_text(
+                "FERTILE_MARKET_SOURCE=replay\nFERTILE_ENABLE_STRATEGY_SYNC=0\n",
+                encoding="utf-8",
+            )
+            (root / "run/control.lock").touch(mode=0o600)
+            priv = private_dir(root / "secrets")
+            initialize(priv, "production", _TTY())
+            key = admin_token(priv)
+            app = Console(root, release)
+            self.addCleanup(app.strategy.stop)
+            sess = app.authenticate("login", key)
+            return app, sess
+
+        def _invoke(app: Console, sess: str, action: str, **kwargs: object) -> dict:
+            return app.dispatch(action, kwargs, app.config.revision(), sess)
+
+        remote_root = self.tmp / "recheck2-handoff-remote"
+        (remote_root / "data/history/2025").mkdir(parents=True)
+        (remote_root / "config").mkdir(parents=True)
+        (remote_root / "config/futures-roots.csv").write_text(
+            "root\nES\n", encoding="utf-8"
+        )
+        rclone_be = dm.RcloneBackend(local_root=remote_root)
+        self.addCleanup(rclone_be.close)
+        write_log: list[str] = []
+
+        def _patched_drive_run(
+            drive_self: Drive,
+            *args: str,
+            body: bytes = b"",
+            candidate: bytes | None = None,
+        ) -> bytes:
+            if candidate is not None:
+                from host_config import write as cfg_write
+
+                cfg_write(drive_self.path, candidate)
+            cmd = args[0]
+            rel = args[1].removeprefix("setup:").strip("/") if len(args) > 1 else ""
+            if cmd == "lsf":
+                return b""
+            if cmd == "lsjson":
+                return json.dumps(rclone_be.list_entries(rel)).encode("utf-8")
+            if cmd == "cat":
+                raw = rclone_be.read_bytes_optional(rel)
+                if raw is None:
+                    raise Refused("drive")
+                return raw
+            if cmd == "rcat":
+                write_log.append(rel)
+                rclone_be.write_bytes(rel, body)
+                return b""
+            if cmd == "mkdir":
+                write_log.append(f"mkdir:{rel}")
+                rclone_be.mkdir(rel)
+                return b""
+            raise AssertionError(f"unexpected drive cmd: {cmd}")
+
+        setup_conf = (
+            "[setup]\n"
+            "type = drive\n"
+            "scope = drive.file\n"
+            "root_folder_id = synthetic-recheck2-folder-001\n"
+            'token = {"access_token":"syn-acc-2","token_type":"Bearer","refresh_token":"syn-ref-2"}\n'
+        )
+        raw_identity, recipient = hm.generate_ephemeral_keypair(prefer_cli=False)
+        host_a, sess_a = _make_console("recheck2-host-a")
+        host_b, sess_b = _make_console("recheck2-host-b")
+        host_c, sess_c = _make_console("recheck2-host-c")
+
+        with patch.object(Drive, "run", new=_patched_drive_run):
+            # Host A generates snapshot
+            _invoke(host_a, sess_a, "drive", profile=setup_conf)
+            (host_a.config.directory / "fresh-host-migration.json").unlink(
+                missing_ok=True
+            )
+            _invoke(host_a, sess_a, "databento", value="dbk-recheck2-host-a-123456")
+            _invoke(host_a, sess_a, "theta", value="thk-recheck2-host-a-123456")
+            _invoke(host_a, sess_a, "age-bind", recipient=recipient)
+            exported_json = json.dumps(export_migration_rclone_json(host_a.config))
+
+            # Host B completes upgrade to current v2 format (publishes root manifest.json v2)
+            _invoke(host_b, sess_b, "drive", profile=exported_json)
+            prev_b = _invoke(
+                host_b, sess_b, "age-unlock-preview", identity=raw_identity
+            )["preview"]
+            _invoke(
+                host_b,
+                sess_b,
+                "age-unlock-apply",
+                ticket=prev_b["ticket"],
+                confirm_overwrite=False,
+                confirm_takeover_isolated=True,
+            )
+            self.assertIsNotNone(rclone_be.read_bytes_optional(dm.ROOT_MANIFEST_PATH))
+
+            # ---- Case 1: Active writer exists BEFORE Host C imports same-format v2 Drive ----
+            rclone_be.write_and_verify(
+                dm.WRITER_LOCK_PATH,
+                _encode(
+                    {
+                        "schema": dm.WRITER_LOCK_SCHEMA,
+                        "host_id": "host-b-active",
+                        "active": True,
+                    }
+                ),
+            )
+            writes_before_c = len(write_log)
+            step1_c = _invoke(host_c, sess_c, "drive", profile=exported_json)
+            self.assertEqual(
+                step1_c["driveFormatPreflight"]["state"],
+                "preview_only_old_writer_active",
+            )
+            self.assertFalse(step1_c["driveFormatPreflight"]["business_writes_allowed"])
+            self.assertEqual(len(write_log), writes_before_c)
+
+            # Preview allowed (read-only), apply MUST refuse with confirm=False, omitted, OR True!
+            prev_c1 = _invoke(
+                host_c, sess_c, "age-unlock-preview", identity=raw_identity
+            )["preview"]
+            self.assertEqual(len(write_log), writes_before_c)
+            for bad_args in (
+                {
+                    "ticket": prev_c1["ticket"],
+                    "confirm_overwrite": False,
+                    "confirm_takeover_isolated": False,
+                },
+                {"ticket": prev_c1["ticket"], "confirm_overwrite": False},
+                {
+                    "ticket": prev_c1["ticket"],
+                    "confirm_overwrite": False,
+                    "confirm_takeover_isolated": True,
+                },
+            ):
+                with self.assertRaisesRegex(
+                    Refused, "old_writer_active_or_unconfirmed"
+                ):
+                    _invoke(host_c, sess_c, "age-unlock-apply", **bad_args)
+            self.assertEqual(len(write_log), writes_before_c)
+            # Saving ThetaData MUST be blocked with ZERO remote writes!
+            with self.assertRaisesRegex(Refused, "migration_unlock_required"):
+                _invoke(host_c, sess_c, "theta", value="thk-must-not-write-1")
+            self.assertEqual(len(write_log), writes_before_c)
+
+            # ---- Case 2: Old writer stops; omitted or False confirm_takeover_isolated MUST refuse ----
+            rclone_be.write_and_verify(
+                dm.WRITER_LOCK_PATH,
+                _encode(
+                    {
+                        "schema": dm.WRITER_LOCK_SCHEMA,
+                        "host_id": "host-b-active",
+                        "active": False,
+                    }
+                ),
+            )
+            writes_case2 = len(write_log)
+            prev_c2 = _invoke(
+                host_c, sess_c, "age-unlock-preview", identity=raw_identity
+            )["preview"]
+            st_c2 = _invoke(host_c, sess_c, "drive-migration-status")[
+                "driveFormatState"
+            ]
+            self.assertEqual(st_c2["state"], "pending_unlock_direct_restore")
+            self.assertFalse(st_c2["business_writes_allowed"])
+            self.assertEqual(len(write_log), writes_case2)
+
+            # Omitting confirm_takeover_isolated -> MUST refuse (NEVER defaults to True!)
+            with self.assertRaisesRegex(
+                Refused, "takeover_isolation_confirmation_required"
+            ):
+                _invoke(
+                    host_c,
+                    sess_c,
+                    "age-unlock-apply",
+                    ticket=prev_c2["ticket"],
+                    confirm_overwrite=False,
+                )
+            # Explicit confirm_takeover_isolated=False -> MUST refuse!
+            with self.assertRaisesRegex(
+                Refused, "takeover_isolation_confirmation_required"
+            ):
+                _invoke(
+                    host_c,
+                    sess_c,
+                    "age-unlock-apply",
+                    ticket=prev_c2["ticket"],
+                    confirm_overwrite=False,
+                    confirm_takeover_isolated=False,
+                )
+            self.assertEqual(len(write_log), writes_case2)
+            # Still read-only -> saving ThetaData MUST fail with 0 remote writes!
+            with self.assertRaisesRegex(Refused, "migration_unlock_required"):
+                _invoke(host_c, sess_c, "theta", value="thk-must-not-write-2")
+            self.assertEqual(len(write_log), writes_case2)
+
+            # ---- Case 3: Active writer appears AFTER preview, BEFORE age-unlock-apply ----
+            rclone_be.write_and_verify(
+                dm.WRITER_LOCK_PATH,
+                _encode(
+                    {
+                        "schema": dm.WRITER_LOCK_SCHEMA,
+                        "host_id": "host-b-resumed-after-preview",
+                        "active": True,
+                    }
+                ),
+            )
+            writes_case3 = len(write_log)
+            with self.assertRaisesRegex(Refused, "old_writer_active_or_unconfirmed"):
+                _invoke(
+                    host_c,
+                    sess_c,
+                    "age-unlock-apply",
+                    ticket=prev_c2["ticket"],
+                    confirm_overwrite=False,
+                    confirm_takeover_isolated=True,
+                )
+            self.assertEqual(len(write_log), writes_case3)
+            st_c3 = _invoke(host_c, sess_c, "drive-migration-status")[
+                "driveFormatState"
+            ]
+            self.assertEqual(st_c3["state"], "preview_only_old_writer_active")
+            self.assertFalse(st_c3["business_writes_allowed"])
+            with self.assertRaisesRegex(Refused, "migration_unlock_required"):
+                _invoke(host_c, sess_c, "theta", value="thk-must-not-write-3")
+            self.assertEqual(len(write_log), writes_case3)
+
+            # ---- Case 4: Old writer cleanly isolated + refreshed preview + explicit confirm=True ----
+            rclone_be.write_and_verify(
+                dm.WRITER_LOCK_PATH,
+                _encode(
+                    {
+                        "schema": dm.WRITER_LOCK_SCHEMA,
+                        "host_id": "host-b-resumed-after-preview",
+                        "active": False,
+                    }
+                ),
+            )
+            prev_c4 = _invoke(
+                host_c, sess_c, "age-unlock-preview", identity=raw_identity
+            )["preview"]
+            done_c = _invoke(
+                host_c,
+                sess_c,
+                "age-unlock-apply",
+                ticket=prev_c4["ticket"],
+                confirm_overwrite=False,
+                confirm_takeover_isolated=True,
+            )["unlock"]
+            self.assertTrue(done_c["restored"])
+            self.assertEqual(done_c["format_migration"]["state"], "completed")
+            st_c4 = _invoke(host_c, sess_c, "drive-migration-status")[
+                "driveFormatState"
+            ]
+            self.assertEqual(st_c4["state"], "completed")
+            self.assertTrue(st_c4["business_writes_allowed"])
+            # Only NOW does saving ThetaData succeed and sync!
+            writes_before_ok_save = len(write_log)
+            _invoke(host_c, sess_c, "theta", value="thk-host-c-after-isolation-999")
+            self.assertGreater(len(write_log), writes_before_ok_save)
+
+    # ------------------------------------------------------------------
+    # 14. Recheck #5 (P1): Rollback Evaluation Must Scan Remote Tree for Unlogged Post-Switch Writes
+    # ------------------------------------------------------------------
+
+    def test_recheck_5_rollback_eval_detects_unlogged_new_partitions_config_and_revocations(
+        self,
+    ) -> None:
+        """Reproduce Recheck #5 (`formal.py`):
+        - After cutover, writing `data/history/2025/new-02.json` directly through the storage
+          backend (WITHOUT calling `record_post_switch_write`, old partitions untouched!) MUST
+          cause `rollback_drive_upgrade(evaluate_only=True)` to return
+          `direct_rollback_allowed=False`, `reason="post_switch_writes_detected"`, and report
+          `data/history/2025/new-02.json` in `detected_paths`!
+        - Unlogged post-switch config revision & credential revocation updates under `config/`
+          MUST likewise block direct rollback!"""
+        rb_remote = self.tmp / "recheck5-remote"
+        rb_root = self.tmp / "recheck5-host"
+        rb_state = self.tmp / "recheck5-state"
+        (rb_root / "secrets").mkdir(parents=True)
+        rb_state.mkdir(parents=True)
+        be = dm.RcloneBackend(local_root=rb_remote)
+        self.addCleanup(be.close)
+
+        _, recipient = hm.generate_ephemeral_keypair(prefer_cli=False)
+        fp = hm.recipient_fingerprint(recipient)
+        v1_payload = _make_v1_config_payload(
+            revision="rev-recheck5-v1", batch_id="batch-recheck5-v1"
+        )
+        _seed_legacy_fertile_baseline(
+            be,
+            include_manifest=True,
+            format_version=1,
+            recipient=recipient,
+            payload=v1_payload,
+            include_cold_partitions=False,
+        )
+        # Complete an upgrade v1 -> v2 (with synced candidate config)
+        cands: dict[str, dict[str, object]] = {}
+
+        def _sync_c(
+            *,
+            batch_id: str,
+            payload: dict[str, object],
+            from_version: int,
+            step_id: str = "",
+        ) -> dict[str, object]:
+            ct = hm.age_encrypt(_encode(payload), recipient, use_cli=False)
+            rev = str(payload["revision"])
+            meta = {
+                "schema": hm.AGE_ENVELOPE_SCHEMA,
+                "layout_version": 2,
+                "envelope_version": 1,
+                "payload_version": from_version,
+                "batch_id": batch_id,
+                "revision": rev,
+                "generation": 2,
+                "ciphertext_sha256": _sha256(ct),
+                "ciphertext_bytes": len(ct),
+                "recipient_fingerprint": fp,
+                "verification_state": "ciphertext_verified",
+                "created_at": "2026-01-02T00:00:00Z",
+            }
+            base = f"{hm.REMOTE_CANDIDATES_PREFIX}/{batch_id}/{rev}"
+            be.write_and_verify(f"{base}/bundle.age", ct)
+            be.write_and_verify(f"{base}/bundle.meta.json", _encode(meta))
+            rec = {
+                "synced": True,
+                "batch_id": batch_id,
+                "revision": rev,
+                "remote_base": base,
+                "ciphertext_sha256": meta["ciphertext_sha256"],
+                "verification_state": "ciphertext_verified",
+                "meta": meta,
+            }
+            cands[rev] = rec
+            return rec
+
+        def _commit_c(bid: str, rev: str) -> dict[str, object]:
+            rec = cands[rev]
+            ct_r = be.read_bytes(f"{rec['remote_base']}/bundle.age")
+            m_r = be.read_bytes(f"{rec['remote_base']}/bundle.meta.json")
+            be.write_and_verify(f"{hm.REMOTE_AGE_REV_PREFIX}/{rev}.age", ct_r)
+            be.write_and_verify(f"{hm.REMOTE_AGE_REV_PREFIX}/{rev}.meta.json", m_r)
+            be.write_and_verify(hm.REMOTE_AGE_LATEST, m_r)
+            return {"committed": True, "batch_id": bid, "revision": rev}
+
+        target_manifest = {
+            "fertile_version": "1.2.0",
+            "drive_format": dm.build_release_drive_format_spec(REPO),
+        }
+        with patch.object(ahost, "ROOT", rb_root):
+            up_res = admin_upgrade.execute_drive_upgrade(
+                {},
+                target_manifest,
+                backend=be,
+                state_dir=rb_state,
+                local_state={
+                    "recipient_fingerprint": fp,
+                    "last_committed_revision": "rev-recheck5-v1",
+                    "local_config_complete": True,
+                    "has_local_config": True,
+                    "host_id": "recheck5-host",
+                },
+                hooks=dm.UpgradeHooks(
+                    extract_local_payload=lambda _r, _b: deepcopy(v1_payload),
+                    sync_candidate_config=_sync_c,
+                    commit_candidate_batch=_commit_c,
+                ),
+            )
+            self.assertEqual(up_res["status"], "committed")
+            self.assertIn("post_switch_baseline_objects", up_res["manifest"])
+
+            # Before any write -> direct rollback allowed
+            eval_clean = admin_upgrade.rollback_drive_upgrade(
+                evaluate_only=True, backend=be, state_dir=rb_state
+            )
+            self.assertTrue(eval_clean["direct_rollback_allowed"])
+            self.assertEqual(eval_clean["reason"], "no_post_switch_writes")
+
+            # Case A: Direct write of `data/history/2025/new-02.json` WITHOUT record_post_switch_write!
+            new_part_path = "data/history/2025/new-02.json"
+            be.write_and_verify(
+                new_part_path,
+                _make_partition_bytes(
+                    dataset="history",
+                    partition_id="hist-new-02",
+                    format_version=2,
+                ),
+            )
+            eval_new_part = admin_upgrade.rollback_drive_upgrade(
+                evaluate_only=True, backend=be, state_dir=rb_state
+            )
+            self.assertFalse(eval_new_part["direct_rollback_allowed"])
+            self.assertEqual(eval_new_part["reason"], "post_switch_writes_detected")
+            self.assertTrue(eval_new_part["preserve_new_data"])
+            self.assertTrue(eval_new_part["isolated_recovery_required"])
+            self.assertIn(new_part_path, eval_new_part["detected_paths"])
+            with self.assertRaises(dm.MigrationError) as cm_blk:
+                admin_upgrade.rollback_drive_upgrade(
+                    evaluate_only=False, backend=be, state_dir=rb_state
+                )
+            self.assertEqual(
+                cm_blk.exception.code, "rollback_blocked_post_switch_writes"
+            )
+
+            # Remove new partition so Case B isolates unlogged config/revocation update
+            be.delete_file(new_part_path)
+            eval_clean2 = admin_upgrade.rollback_drive_upgrade(
+                evaluate_only=True, backend=be, state_dir=rb_state
+            )
+            self.assertTrue(eval_clean2["direct_rollback_allowed"])
+
+            # Case B: Unlogged post-switch config revision & credential revocation record!
+            rev_payload = deepcopy(v1_payload)
+            rev_payload["payload_version"] = 2
+            rev_payload["revision"] = "rev-post-switch-revoke-01"
+            rev_payload["credentials"]["revoked"] = ["theta"]  # type: ignore[index]
+            _write_encrypted_age_snapshot(
+                be,
+                payload=rev_payload,
+                recipient=recipient,
+                revision="rev-post-switch-revoke-01",
+                batch_id="batch-post-switch-revoke-01",
+                layout_version=2,
+                payload_version=2,
+                generation=3,
+                update_latest=True,
+            )
+            eval_cfg = admin_upgrade.rollback_drive_upgrade(
+                evaluate_only=True, backend=be, state_dir=rb_state
+            )
+            self.assertFalse(eval_cfg["direct_rollback_allowed"])
+            self.assertEqual(eval_cfg["reason"], "post_switch_writes_detected")
+            self.assertTrue(
+                any(
+                    w.get("kind")
+                    in (
+                        "config_or_revocation_updated",
+                        "post_switch_object_added",
+                        "post_switch_object_modified",
+                    )
+                    for w in eval_cfg["post_switch_writes"]
+                )
             )
 
 

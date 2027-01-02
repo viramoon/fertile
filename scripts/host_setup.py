@@ -125,6 +125,7 @@ MIGRATION_BLOCKING_STATES = frozenset(
     {
         "pending_unlock",
         "pending_unlock_direct_restore",
+        "ready_direct_restore",
         "pending_unlock_no_snapshot",
         "preview_only_old_writer_active",
         "stale_plan_re_preflight_required",
@@ -263,6 +264,8 @@ class Console:
             return {"state": "blocked", "business_writes_allowed": False}
 
     def _drive_migration_write_blocked(self):
+        if (self.config.directory / "drive-upgrade-paused.json").is_file():
+            return True
         state = self._drive_migration_state()
         if state is None:
             return False
@@ -924,10 +927,13 @@ class Console:
                 session_digest=digest(session).hex(),
                 revision=args.get("revision"),
             )
-            # Refresh read-only #311 format preflight (0 remote writes) when pending unlock
+            # Refresh read-only #311 format preflight (0 remote writes) for both cross-version
+            # AND same-format pending takeover states so active-writer & revision stay current!
             cur_mig = self._drive_migration_state()
-            if cur_mig is not None and cur_mig.get("state") in (
+            if cur_mig is None or cur_mig.get("state") in (
                 "pending_unlock",
+                "pending_unlock_direct_restore",
+                "ready_direct_restore",
                 "stale_plan_re_preflight_required",
                 "pending_recovery",
                 "preview_only_old_writer_active",
@@ -955,32 +961,27 @@ class Console:
                 *(["migrate_legacy_history"] if "migrate_legacy_history" in args else []),
             )
             check(self.drive.path.exists(), "drive")
-            confirm_isolated = bool(args.get("confirm_takeover_isolated", True))
-            # 1. Validate ticket, overwrite confirmation, and #324 remote commit.json consistency FIRST
-            bundle = self.migration.validate_age_unlock(
-                ticket=args["ticket"],
-                session_digest=digest(session).hex(),
-                confirm_overwrite=bool(args.get("confirm_overwrite", False)),
-                identity_text=args.get("identity"),
-            )
+            # Fail-closed: omitted, False, or non-bool confirm_takeover_isolated is ALWAYS False!
+            confirm_isolated = args.get("confirm_takeover_isolated", False) is True
 
-            # 2. Check #311 drive format migration state and run adjacent conversion chain if pending_unlock
             import drive_migration
 
-            mig_state = self._drive_migration_state()
             host_id = self.migration.load_state().get("publisher_id") or "fresh-host"
+            ro_adapter = drive_migration.HostDriveAdapter(self.drive, readonly=True)
+            ro_migrator = drive_migration.FreshHostDriveMigration(
+                backend=ro_adapter,
+                state_dir=self.config.directory,
+                host_id=host_id,
+            )
+            mig_state = self._drive_migration_state()
             if mig_state is None:
-                ro_adapter = drive_migration.HostDriveAdapter(self.drive, readonly=True)
-                ro_migrator = drive_migration.FreshHostDriveMigration(
-                    backend=ro_adapter,
-                    state_dir=self.config.directory,
-                    host_id=host_id,
-                )
                 try:
                     mig_state = ro_migrator.prepare_and_preflight()
                 except drive_migration.MigrationError as exc:
                     raise Refused(
-                        "drive_format_migration_blocked",
+                        "old_writer_active_or_unconfirmed"
+                        if exc.code in ("corrupted_writer_lock", "remote_unreachable")
+                        else "drive_format_migration_blocked",
                         details=[
                             {
                                 "field": "drive_migration",
@@ -993,14 +994,59 @@ class Console:
                     ) from None
 
             cur_state_name = str((mig_state or {}).get("state", ""))
-            format_migration_status = "up_to_date"
-            steps_executed: list[str] = list((mig_state or {}).get("steps_executed") or [])
-            manifest_summary = (mig_state or {}).get("manifest_summary")
-            manifest_published = bool((mig_state or {}).get("manifest_published", False))
+
+            # 0a. LIVE read-only remote active-writer check BEFORE any write or unlock apply!
+            try:
+                live_remote = drive_migration.inspect_remote(
+                    ro_adapter,
+                    target_versions=ro_migrator.target_versions,
+                    registry=ro_migrator.registry,
+                )
+            except drive_migration.MigrationError as exc:
+                raise Refused(
+                    "old_writer_active_or_unconfirmed",
+                    details=[
+                        {
+                            "field": "drive_migration",
+                            "label": "无法证明旧机已隔离停写",
+                            "reason": exc.message,
+                            "suggestion": "请确认远端可只读核验且无其他活动写者后重试。",
+                        }
+                    ],
+                    current_state={"migration_state": cur_state_name, "error": exc.to_dict()},
+                ) from None
+
+            live_writer = live_remote.get("active_writer")
+            if live_writer is not None and not (
+                cur_state_name == "completed" and str(live_writer.get("host_id") or "") == host_id
+            ):
+                blocked_state = dict(mig_state or {})
+                blocked_state["state"] = "preview_only_old_writer_active"
+                blocked_state["active_writer"] = live_writer
+                blocked_state["business_writes_allowed"] = False
+                blocked_state["checked_at"] = drive_migration._utc_now()
+                ro_migrator._save_state(blocked_state)
+                raise Refused(
+                    "old_writer_active_or_unconfirmed",
+                    details=[
+                        {
+                            "field": "drive_migration",
+                            "label": "旧机活动写者未停止",
+                            "reason": f"检测到远端活动写者 ({live_writer.get('host_id', 'unknown')})，禁止同格式或跨版本接管。",
+                            "suggestion": "请先停用并隔离旧机写入方，再重新预检并确认隔离。",
+                        }
+                    ],
+                    current_state={
+                        "migration_state": "preview_only_old_writer_active",
+                        "active_writer": live_writer,
+                    },
+                )
 
             if cur_state_name in ("preview_only_old_writer_active", "blocked", "conflict"):
                 raise Refused(
-                    "drive_format_migration_blocked",
+                    "old_writer_active_or_unconfirmed"
+                    if cur_state_name == "preview_only_old_writer_active"
+                    else "drive_format_migration_blocked",
                     details=[
                         {
                             "field": "drive_migration",
@@ -1011,6 +1057,79 @@ class Console:
                     ],
                     current_state={"migration_state": cur_state_name},
                 )
+
+            # 0b. Fail-closed isolation confirmation check (omitted/False MUST refuse with 0 remote writes!)
+            if confirm_isolated is not True:
+                if cur_state_name != "completed":
+                    locked_state = dict(mig_state or {})
+                    locked_state["business_writes_allowed"] = False
+                    ro_migrator._save_state(locked_state)
+                raise Refused(
+                    "takeover_isolation_confirmation_required",
+                    details=[
+                        {
+                            "field": "confirm_takeover_isolated",
+                            "label": "旧机停写隔离确认",
+                            "reason": "必须显式传入 confirm_takeover_isolated=true 确认旧机已停写隔离，缺省或 false 一律拒绝接管。",
+                            "suggestion": "确认旧机已停止写入后勾选隔离确认并重试。",
+                        }
+                    ],
+                    current_state={"migration_state": cur_state_name},
+                )
+
+            # 1. Validate ticket, overwrite confirmation, and #324 remote commit.json consistency
+            bundle = self.migration.validate_age_unlock(
+                ticket=args["ticket"],
+                session_digest=digest(session).hex(),
+                confirm_overwrite=bool(args.get("confirm_overwrite", False)),
+                identity_text=args.get("identity"),
+            )
+
+            # 2. Re-verify live remote revisions & active writer for BOTH cross-version AND same-format paths!
+            format_migration_status = "up_to_date"
+            steps_executed: list[str] = list((mig_state or {}).get("steps_executed") or [])
+            manifest_summary = (mig_state or {}).get("manifest_summary")
+            manifest_published = bool((mig_state or {}).get("manifest_published", False))
+
+            if cur_state_name in (
+                "pending_unlock",
+                "pending_recovery",
+                "stale_plan_re_preflight_required",
+                "pending_unlock_direct_restore",
+                "ready_direct_restore",
+            ):
+                try:
+                    ro_migrator.verify_takeover_preconditions(
+                        confirm_takeover_isolated=confirm_isolated,
+                        require_matching_plan=True,
+                    )
+                except drive_migration.MigrationError as exc:
+                    ref_code = (
+                        "old_writer_active_or_unconfirmed"
+                        if exc.code == "old_writer_still_active"
+                        else "takeover_isolation_confirmation_required"
+                        if exc.code == "takeover_confirmation_required"
+                        else "remote_changed_during_unlock"
+                        if exc.code == "remote_changed_during_unlock"
+                        else "drive_format_migration_blocked"
+                    )
+                    raise Refused(
+                        ref_code,
+                        details=[
+                            {
+                                "field": "drive_migration",
+                                "label": "接管前置复核失败",
+                                "reason": exc.message,
+                                "suggestion": "远端未执行任何写入且保持只读，请先确认旧机隔离并重新预检。",
+                            }
+                        ],
+                        current_state={
+                            "migration_state": (self._drive_migration_state() or {}).get(
+                                "state", cur_state_name
+                            ),
+                            "error": exc.to_dict(),
+                        },
+                    ) from None
 
             if cur_state_name in (
                 "pending_unlock",
@@ -1032,8 +1151,15 @@ class Console:
                         confirm_takeover_isolated=confirm_isolated,
                     )
                 except drive_migration.MigrationError as exc:
+                    ref_code = (
+                        "old_writer_active_or_unconfirmed"
+                        if exc.code == "old_writer_still_active"
+                        else "takeover_isolation_confirmation_required"
+                        if exc.code == "takeover_confirmation_required"
+                        else "drive_format_migration_failed"
+                    )
                     raise Refused(
-                        "drive_format_migration_failed",
+                        ref_code,
                         details=[
                             {
                                 "field": "drive_migration",
@@ -1056,27 +1182,21 @@ class Console:
                 if mig_res.get("config_upgraded"):
                     bundle["payload"] = mig_res["migrated_payload"]
                     bundle["meta"] = mig_res["committed_config_meta"]
-            elif cur_state_name == "pending_unlock_direct_restore":
+            elif cur_state_name in ("pending_unlock_direct_restore", "ready_direct_restore"):
                 format_migration_status = "up_to_date"
 
             # 3. Apply decrypted/migrated bundle into real local business stores (#308 trade auth remains OFF)
             unlock_res = self.migration.apply_unlocked_bundle(bundle)
 
             # 4. Finalize direct-restore state to completed after local business restore succeeds
-            if cur_state_name == "pending_unlock_direct_restore":
-                ro_adapter = drive_migration.HostDriveAdapter(self.drive, readonly=True)
-                migrator = drive_migration.FreshHostDriveMigration(
-                    backend=ro_adapter,
-                    state_dir=self.config.directory,
-                    host_id=host_id,
-                )
+            if cur_state_name in ("pending_unlock_direct_restore", "ready_direct_restore"):
                 done_state = dict(mig_state or {})
                 done_state["state"] = "completed"
                 done_state["business_writes_allowed"] = True
                 done_state["completed_batch_id"] = unlock_res["batch_id"]
                 done_state["completed_revision"] = unlock_res["revision"]
                 done_state["completed_at"] = drive_migration._utc_now()
-                migrator._save_state(done_state)
+                ro_migrator._save_state(done_state)
 
             # 5. Coordinate v1.1.1 legacy crypt history vault (never misclassify as plaintext!)
             legacy_crypt_migration = None

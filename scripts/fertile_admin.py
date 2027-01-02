@@ -811,21 +811,27 @@ def main():
                 raise ValueError(
                     "执行 --execute / --recover / --rollback-check / --rollback 时需提供 --state-dir 或已安装生产机"
                 )
-            local_state = {}
-            mig_state_file = Path(state_dir) / "migration-state.json"
-            if mig_state_file.is_file():
-                try:
-                    loaded_ms = json.loads(mig_state_file.read_bytes().decode("utf-8"))
-                    local_state = {
-                        "recipient_fingerprint": loaded_ms.get("recipient_fingerprint", ""),
-                        "last_committed_revision": loaded_ms.get("last_committed_revision", ""),
-                        "local_config_complete": bool(loaded_ms.get("last_committed_revision")),
-                        "has_local_config": bool(loaded_ms.get("last_committed_revision")),
-                        "host_id": loaded_ms.get("publisher_id", ""),
-                    }
-                except (OSError, ValueError):
-                    local_state = {}
+            local_state = (
+                drive_migration.inspect_local_host_config_state(
+                    rec_root, state_dir=Path(state_dir), backend=backend
+                )
+                if rec_root is not None
+                else {}
+            )
             host_id = args.host_id or str(local_state.get("host_id") or "fertile-admin")
+            hooks = (
+                drive_migration.build_host_config_upgrade_hooks(
+                    rec_root,
+                    backend,
+                    state_dir=Path(state_dir),
+                    host_id=host_id,
+                )
+                if rec_root is not None
+                and mode_selected == "execute"
+                and bool(local_state.get("local_config_complete"))
+                and bool(local_state.get("recipient"))
+                else None
+            )
             orch = drive_migration.DriveUpgradeOrchestrator(
                 backend=backend,
                 state_dir=Path(state_dir),
@@ -834,6 +840,7 @@ def main():
             if mode_selected == "execute":
                 res = orch.run_upgrade(
                     local_state=local_state or None,
+                    hooks=hooks,
                     allow_empty_init=bool(args.allow_empty_init),
                 )
             elif mode_selected == "recover":
