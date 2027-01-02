@@ -48,37 +48,75 @@ try {
   const form=page.locator('#collectForm');
   assert.equal(await form.locator('[name="drive_colab_enabled"]').count(),0);
   const field=name=>form.locator('[name="'+name+'"]');
-  const provider=field('databento'), start=field('eq_start');
-  assert.ok(!await field('eq_mini').isChecked());
-  assert.equal(await start.inputValue(),'');
-  await provider.check();
-  for(const name of ['eq_mini','eq_live']) assert.ok(await field(name).isChecked());
-  assert.equal(await start.inputValue(),'2023-03-28');
-  for(const name of ['eq_daily','eq_mini_live_only','eq_l1','eq_unmetered','eq_archive','eq_cross_device','eq_hosted_colab']) {
-    assert.ok(!await field(name).isChecked());
+  const provider=field('databento'), equity=field('asset_source_equity');
+  const mode=field('eq_mini_mode'), start=field('eq_mini_start');
+  const daily=field('eq_daily'), dailyStart=field('eq_daily_start');
+  const mbp=field('eq_tick_mbp1_mode'), trades=field('eq_tick_trades_mode');
+  const chooseEquity=async source=>{
+    await equity.selectOption(source);
+    assert.equal(await provider.isChecked(),source==='databento');
+    assert.equal(await mode.isVisible(),source==='databento');
+  };
+  for(const name of ['eq_mini','eq_live','eq_start','eq_mini_live_only','eq_l1','eq_unmetered',
+                     'eq_archive','eq_cross_device','eq_hosted_colab']) {
+    assert.equal(await field(name).count(),0);
   }
-  await provider.uncheck();
+  assert.equal(await equity.inputValue(),'');
+  assert.equal(await mode.inputValue(),'off');
   assert.equal(await start.inputValue(),'');
-  assert.ok(!await field('eq_live').isChecked());
-  await provider.check();
-  await field('eq_mini_live_only').check();
+  assert.equal(state.production.mini_default_start,'2023-03-28');
+  await chooseEquity('databento');
+  assert.equal(await mode.inputValue(),'live_and_history');
+  assert.equal(await start.inputValue(),'2023-03-28');
+  assert.ok(!await daily.isChecked());
+  assert.equal(await dailyStart.inputValue(),'');
+  for(const tick of [mbp,trades]) {
+    assert.equal(await tick.inputValue(),'off');
+    assert.deepEqual(await tick.evaluate(select=>
+      Array.from(select.options,option=>[option.value,option.disabled])
+    ),[['off',false],['live',false],['history',true],['live_and_history',true]]);
+  }
+  await chooseEquity('');
   assert.equal(await start.inputValue(),'');
-  await field('eq_daily').check();
+  assert.equal(await mode.inputValue(),'off');
+  await chooseEquity('databento');
+  await mbp.selectOption('live');
+  assert.equal(await trades.inputValue(),'off');
+  await mbp.selectOption('off');
+  await mode.selectOption('live_only');
+  assert.equal(await start.inputValue(),'');
+  await daily.check();
+  await dailyStart.fill('2019-01-02');
+  assert.equal(await start.inputValue(),'');
+  await mode.selectOption('off');
+  assert.equal(await dailyStart.inputValue(),'2019-01-02');
+  await mode.selectOption('history_only');
   assert.equal(await start.inputValue(),'2023-03-28');
-  await field('eq_mini_live_only').uncheck();
-  await field('eq_mini').uncheck();
-  assert.ok(!await field('eq_live').isChecked());
-  assert.equal(await start.inputValue(),'2023-03-28');
-  await field('eq_daily').uncheck();
-  await field('eq_mini').check();
   await start.fill('2025-01-01');
-  await provider.uncheck();
-  await provider.check();
+  await field('eq_mini_end_mode').selectOption('fixed');
+  await field('eq_mini_end').fill('2025-07-03');
+  assert.equal(await field('eq_daily_end_mode').inputValue(),'continuous');
+  const beforeSave=await submit('#refresh','status');
+  await page.locator('#message').filter({hasText:'状态已更新'}).waitFor();
+  assert.ok(!beforeSave.production.databento && !beforeSave.production.eq_live);
   assert.equal(await start.inputValue(),'2025-01-01');
-  assert.ok(!await field('eq_live').isChecked());
-  await provider.uncheck();
-  await field('eq_mini').uncheck();
+  await chooseEquity('');
+  await chooseEquity('databento');
+  assert.equal(await mode.inputValue(),'history_only');
+  assert.equal(await start.inputValue(),'2025-01-01');
+  assert.equal(await field('eq_mini_end').inputValue(),'2025-07-03');
+  assert.equal(await dailyStart.inputValue(),'2019-01-02');
+  await field('eq_mini_end_mode').selectOption('continuous');
+  await daily.uncheck();
+  await dailyStart.fill('');
+  await mode.selectOption('off');
   await start.fill('');
+  await provider.uncheck();
+  assert.equal(await equity.inputValue(),'');
+  await chooseEquity('databento');
+  assert.equal(await mode.inputValue(),'off');
+  assert.equal(await start.inputValue(),'');
+  await chooseEquity('');
   const requests=form.locator('[name="market_requests_enabled"]');
   const reserve=form.locator('[name="market_requests_new_history"]');
   assert.ok(await reserve.isDisabled());
@@ -86,9 +124,13 @@ try {
   await reserve.check();
   assert.ok(await reserve.isChecked());
   await form.locator('[name="market_requests_priority"]').fill("8");
-  await form.locator('select[name="theta"]').selectOption('standard');
+  await field('asset_source_option').selectOption('thetadata');
+  await field('theta').selectOption('standard');
   await form.locator('[name="budget_gib"]').fill('16');
-  await form.locator('[name="ib"]').check();
+  await field('asset_source_indi').selectOption('ibkr');
+  assert.ok(await field('ib').isChecked());
+  assert.equal(await field('asset_source_futures').inputValue(),'');
+  await field('asset_source_futures').selectOption('ibkr');
   await form.locator('[name="vx"]').check();
   await form.locator('[name="indexes"][value="VIX"]').check();
   for(const width of [1250,375]){
@@ -97,14 +139,27 @@ try {
   }
   await requests.uncheck();
   assert.ok(await reserve.isDisabled() && !(await reserve.isChecked()));
-  const updated=await submit('#collectForm button','production');
+  const updated=await submit('#collectForm button.primary.wide','production');
   assert.ok(!updated.production.databento && !updated.production.eq_mini && !updated.production.eq_live);
   assert.equal(updated.production.eq_start,'');
+  assert.equal(updated.production.eq_mini_mode,'off');
+  assert.equal(updated.production.eq_mini_start,'');
+  assert.equal(updated.production.eq_daily_start,'');
+  assert.equal(updated.production.eq_tick_mbp1_mode,'off');
+  assert.equal(updated.production.eq_tick_trades_mode,'off');
+  assert.deepEqual(updated.production.asset_sources,{
+    equity:'',option:'thetadata',indi:'ibkr',futures:'ibkr',
+  });
   assert.equal(updated.production.market_requests_priority,8);
   assert.equal(updated.production.theta,'standard');
   assert.deepEqual(updated.production.indexes,['VIX']);
   assert.ok(updated.production.vx && updated.production.ib && !updated.orders && !updated.signals);
   assert.equal(updated.production.budget_gib,16);
+  const saved=await submit('#refresh','status');
+  assert.deepEqual(saved.production.asset_sources,updated.production.asset_sources);
+  assert.equal(saved.production.eq_mini_mode,'off');
+  assert.equal(saved.production.theta,'standard');
+  assert.equal(saved.production.budget_gib,16);
   await submit('#logout','logout');
   assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0);
   // Emulate the same-site gateway only. The form, private host socket, confirmation,
