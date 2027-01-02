@@ -634,27 +634,31 @@ const flush = () => new Promise((r) => setTimeout(r, 15));
   const rowsC = h.doc.getElementById("historySources").querySelectorAll(".sourceRow");
   assert.deepEqual(rowsC.map((r) => r.dataset.source), ["databento", "ibkr", "thetadata"]);
 
-  // Databento: running, 12 / 16 shards, explicit UTC timezone
+  // Databento: running, 12 / 16 items, explicit UTC timezone, no shard/batch jargon
   const dbCells = rowsC[0].querySelectorAll(".sourceCell");
   assert.equal(dbCells[3].querySelector(".state").textContent, "运行中");
   assert.equal(dbCells[3].querySelector(".state").classList.contains("ok"), true);
-  assert.match(dbCells[4].textContent, /已完成 12 \/ 共 16 个分片（待处理 4）/);
+  assert.match(dbCells[4].textContent, /已完成 12 \/ 共 16（待处理 4）/);
+  assert.doesNotMatch(dbCells[4].textContent, /分片|请求批次/);
   assert.match(dbCells[4].textContent, /2025-07-03 16:05:00 UTC/);
 
-  // IBKR: waiting with explicit wait reason + request batches + UTC timezone
+  // IBKR: waiting with explicit wait reason + preserved progress notice + UTC timezone
   const ibCells = rowsC[1].querySelectorAll(".sourceCell");
   assert.equal(ibCells[3].querySelector(".state").textContent, "等待");
   assert.equal(ibCells[3].querySelector(".state").classList.contains("warn"), true);
   assert.match(ibCells[4].textContent, /等待原因：实时采集优先/);
-  assert.match(ibCells[4].textContent, /已完成 5 \/ 共 8 个请求批次（待处理 3）/);
+  assert.match(ibCells[4].textContent, /已保留进度，条件恢复后自动继续/);
+  assert.match(ibCells[4].textContent, /已完成 5 \/ 共 8（待处理 3）/);
+  assert.doesNotMatch(ibCells[4].textContent, /分片|请求批次/);
   assert.match(ibCells[4].textContent, /2025-07-03 15:30:00 UTC/);
 
-  // ThetaData: error with explicit reason + shards
+  // ThetaData: error with explicit reason + counts
   const thCells = rowsC[2].querySelectorAll(".sourceCell");
   assert.equal(thCells[3].querySelector(".state").textContent, "异常（需检查）");
   assert.equal(thCells[3].querySelector(".state").classList.contains("bad"), true);
   assert.match(thCells[4].textContent, /异常：报价非零，已停止下载/);
-  assert.match(thCells[4].textContent, /已完成 2 \/ 共 10 个分片（待处理 8）/);
+  assert.match(thCells[4].textContent, /已完成 2 \/ 共 10（待处理 8）/);
+  assert.doesNotMatch(thCells[4].textContent, /分片|请求批次/);
 }
 
 // ---------------------------------------------------------------------------

@@ -473,6 +473,10 @@ async function runTests() {
   const syntheticPub = "age" + "1" + "q".repeat(58);
   const syntheticPriv = ("AGE-SECRET-KEY-" + "1" + "q".repeat(58));
 
+  let nextPreviewOverride = null;
+  let nextApplyError = null;
+  let expectedOverwrite = true;
+
   const { doc, requests, downloads } = bootEnv(async (body) => {
     if (body.action === "login") {
       return { json: { session: "sess-1", expiresIn: 3600, status: currentStatus } };
@@ -507,6 +511,11 @@ async function runTests() {
       return { json: { migrationBind: { recipient_fingerprint: "fp-abcdef123456" }, status: currentStatus } };
     }
     if (body.action === "age-unlock-preview") {
+      if (nextPreviewOverride) {
+        const res = nextPreviewOverride;
+        nextPreviewOverride = null;
+        return res;
+      }
       return {
         json: {
           preview: {
@@ -519,7 +528,13 @@ async function runTests() {
       };
     }
     if (body.action === "age-unlock-apply") {
-      assert.equal(body.args.confirm_overwrite, true);
+      assert.equal(body.args.confirm_takeover_isolated, true, "age-unlock-apply MUST only be sent with explicit confirm_takeover_isolated: true");
+      if (nextApplyError) {
+        const errRes = nextApplyError;
+        nextApplyError = null;
+        return errRes;
+      }
+      assert.equal(body.args.confirm_overwrite, expectedOverwrite);
       currentStatus = makeBaseStatus({
         revision: "rev-unlocked",
         migration: {
@@ -568,10 +583,12 @@ async function runTests() {
   assert.match(doc.getElementById("discoveredLibraryBadge").textContent, /自动发现/);
   assert.match(doc.getElementById("discoveredLibraryDetail").textContent, /导入策略不等于授权交易/);
 
-  // Section 3: Research v4 Drive mapping + missing restricted scopes + restored CU echo (120 / 15 / 2)
-  assert.match(doc.getElementById("v4DriveMapping").textContent, /research\/development/);
+  // Section 3: Research Drive mapping + missing restricted scopes (business labels, no raw paths/scopes) + restored CU echo (120 / 15 / 2)
+  assert.match(doc.getElementById("v4DriveMapping").textContent, /已连接研究目录.*开发快照只读/);
+  assert.doesNotMatch(doc.getElementById("v4DriveMapping").textContent, /research\/development/);
   assert.equal(doc.getElementById("v4MissingScopes").hidden, false);
-  assert.match(doc.getElementById("v4MissingScopes").textContent, /drive\.readonly/);
+  assert.match(doc.getElementById("v4MissingScopes").textContent, /研究目录只读权限/);
+  assert.doesNotMatch(doc.getElementById("v4MissingScopes").textContent, /drive\.readonly/);
   const v4Form = doc.getElementById("v4Form");
   assert.equal(v4Form.elements.namedItem("budget").value, "120");
   assert.equal(v4Form.elements.namedItem("threshold").value, "15");
@@ -617,9 +634,29 @@ async function runTests() {
   assert.ok(requests.some((r) => r.body.action === "drive-export"));
   assert.equal(downloads.length, 1);
 
-  // 5. Switch to unlock_restore state (target host with existing local config -> diff preview -> confirm overwrite -> takeover report)
+  // 5a. Active old writer detected on status -> read-only preview banner shown and apply buttons disabled
+  currentStatus = makeBaseStatus({
+    revision: "rev-active-writer",
+    driveFormatMigration: { state: "preview_only_old_writer_active", active_writer: { active: true, host_id: "old-prod" } },
+    migration: {
+      ...currentStatus.migration,
+      pageMode: "unlock_restore",
+      remoteProbed: true,
+      remoteHasSnapshot: true,
+      plainRestored: { revision: "rev-001", risk_rules_count: 2, strategy_bindings_count: 1, storage_budget: { budget_gib: 64 } },
+    },
+  });
+  doc.getElementById("refresh").click();
+  await flush();
+  assert.equal(doc.getElementById("ageActiveWriterNotice").hidden, false);
+  assert.match(doc.getElementById("ageActiveWriterNotice").textContent, /检测到旧生产机仍在写入，当前保持只读预览，请先停止旧机后再刷新预览/);
+  assert.equal(doc.getElementById("ageUnlockSubmit").disabled, true);
+  assert.equal(doc.getElementById("ageConfirmOverwriteBtn").disabled, true);
+
+  // 5b. Switch to clean unlock_restore state (old writer stopped) -> buttons re-enabled, isolation checkbox defaults unchecked!
   currentStatus = makeBaseStatus({
     revision: "rev-target",
+    driveFormatMigration: { state: "ready_direct_restore", active_writer: { active: false } },
     researchV4: { ...currentStatus.researchV4, restrictedDriveReady: true, missingScopes: [] },
     migration: {
       ...currentStatus.migration,
@@ -634,14 +671,83 @@ async function runTests() {
   doc.getElementById("refresh").click();
   await flush();
   assert.equal(doc.getElementById("ageUnlockBox").hidden, false);
+  assert.equal(doc.getElementById("ageActiveWriterNotice").hidden, true);
+  assert.equal(doc.getElementById("ageUnlockSubmit").disabled, false);
+  assert.equal(doc.getElementById("ageConfirmOverwriteBtn").disabled, false);
+  const isolatedCb = doc.getElementById("ageConfirmTakeoverIsolated");
+  assert.ok(isolatedCb, "#ageConfirmTakeoverIsolated checkbox must exist");
+  assert.equal(isolatedCb.checked, false, "#ageConfirmTakeoverIsolated MUST be unchecked by default");
   assert.equal(doc.getElementById("confirmCommonRootBtn").hidden, false);
   assert.match(doc.getElementById("plainRestoredSummary").textContent, /64 GiB/);
   // When restrictedDriveReady=true, v4 drive file upload becomes optional!
   assert.equal(v4Form.elements.namedItem("drive").required, false);
   assert.equal(doc.getElementById("v4MissingScopes").hidden, true);
 
-  // Submit raw secret key -> clears input immediately -> shows diff preview before overwriting!
+  // 5c. Direct restore (existing_config_present: false) while unchecked -> blocked, ZERO age-unlock-apply sent!
   const idInput = doc.getElementById("ageIdentityInput");
+  const applyCountBeforeDirect = requests.filter((r) => r.body.action === "age-unlock-apply").length;
+  nextPreviewOverride = {
+    json: {
+      preview: { ticket: "tkt-direct-1", existing_config_present: false, diff: [] },
+      status: currentStatus,
+    },
+  };
+  idInput.value = syntheticPriv;
+  doc.getElementById("ageUnlockForm").dispatchEvent({ type: "submit", preventDefault() {} });
+  await flush();
+  assert.equal(
+    requests.filter((r) => r.body.action === "age-unlock-apply").length,
+    applyCountBeforeDirect,
+    "Unchecked #ageConfirmTakeoverIsolated MUST NOT send age-unlock-apply"
+  );
+  assert.match(doc.getElementById("message").textContent, /旧生产机已停止写入并完成隔离/);
+
+  // 5c-2. Direct restore (existing_config_present: false) WITH explicit checkbox -> sends confirm_takeover_isolated: true!
+  const unlockRestoreStatus = currentStatus;
+  isolatedCb.checked = true;
+  expectedOverwrite = false;
+  nextPreviewOverride = {
+    json: {
+      preview: { ticket: "tkt-direct-ok", existing_config_present: false, diff: [] },
+      status: currentStatus,
+    },
+  };
+  idInput.value = syntheticPriv;
+  doc.getElementById("ageUnlockForm").dispatchEvent({ type: "submit", preventDefault() {} });
+  await flush();
+  const directApplyReqs = requests.filter((r) => r.body.action === "age-unlock-apply");
+  assert.equal(directApplyReqs.length, applyCountBeforeDirect + 1);
+  assert.equal(directApplyReqs[directApplyReqs.length - 1].body.args.confirm_overwrite, false);
+  assert.equal(directApplyReqs[directApplyReqs.length - 1].body.args.confirm_takeover_isolated, true);
+  assert.equal(isolatedCb.checked, false, "checkbox must reset to unchecked after direct unlock completes");
+  // Restore unlock_restore state for subsequent active-writer and overwrite-preview assertions
+  currentStatus = unlockRestoreStatus;
+  doc.getElementById("refresh").click();
+  await flush();
+  const applyCountAfterDirect = requests.filter((r) => r.body.action === "age-unlock-apply").length;
+
+  // 5d. Preview reports active writer -> shows read-only notice, disables buttons, ZERO age-unlock-apply sent!
+  nextPreviewOverride = {
+    json: {
+      preview: { ticket: "tkt-aw-1", existing_config_present: false, migration_state: "preview_only_old_writer_active" },
+      status: currentStatus,
+    },
+  };
+  isolatedCb.checked = true;
+  idInput.value = syntheticPriv;
+  doc.getElementById("ageUnlockForm").dispatchEvent({ type: "submit", preventDefault() {} });
+  await flush();
+  assert.equal(requests.filter((r) => r.body.action === "age-unlock-apply").length, applyCountAfterDirect);
+  assert.equal(doc.getElementById("ageActiveWriterNotice").hidden, false);
+  assert.equal(doc.getElementById("ageUnlockSubmit").disabled, true);
+  assert.equal(doc.getElementById("ageConfirmOverwriteBtn").disabled, true);
+  // Refresh clears active writer notice and uncheck checkbox for next test
+  isolatedCb.checked = false;
+  doc.getElementById("refresh").click();
+  await flush();
+  assert.equal(doc.getElementById("ageActiveWriterNotice").hidden, true);
+
+  // 5e. Submit raw secret key (existing_config_present: true) -> clears input -> shows diff preview before overwriting!
   idInput.value = syntheticPriv;
   doc.getElementById("ageUnlockForm").dispatchEvent({ type: "submit", preventDefault() {} });
   await flush();
@@ -649,9 +755,45 @@ async function runTests() {
   assert.equal(doc.getElementById("ageDiffPreviewBox").hidden, false);
   assert.match(doc.getElementById("ageDiffPreview").textContent, /2025-12-31/);
 
-  // Confirm overwrite -> applies unlock, displays derived public key & takeover report!
+  // Clicking overwrite WITHOUT checking #ageConfirmTakeoverIsolated MUST block and NOT send age-unlock-apply!
   doc.getElementById("ageConfirmOverwriteBtn").click();
   await flush();
+  assert.equal(
+    requests.filter((r) => r.body.action === "age-unlock-apply").length,
+    applyCountAfterDirect,
+    "Unchecked overwrite confirm MUST NOT send age-unlock-apply"
+  );
+  assert.match(doc.getElementById("message").textContent, /旧生产机已停止写入并完成隔离/);
+
+  // If backend rejects apply with old_writer_active_or_unconfirmed -> UI disables apply buttons & displays read-only alert
+  isolatedCb.checked = true;
+  nextApplyError = {
+    status: 409,
+    json: {
+      error: "old_writer_active_or_unconfirmed",
+      current_state: { migration_state: "preview_only_old_writer_active" },
+    },
+  };
+  doc.getElementById("ageConfirmOverwriteBtn").click();
+  await flush();
+  assert.equal(doc.getElementById("ageActiveWriterNotice").hidden, false);
+  assert.equal(doc.getElementById("ageUnlockSubmit").disabled, true);
+  assert.equal(doc.getElementById("ageConfirmOverwriteBtn").disabled, true);
+  assert.match(doc.getElementById("message").textContent, /旧生产机仍在写入/);
+  assert.doesNotMatch(doc.getElementById("message").textContent, /old_writer_active_or_unconfirmed/);
+
+  // After old host stops, refresh clears active-writer block -> checking #ageConfirmTakeoverIsolated & confirming overwrite succeeds!
+  doc.getElementById("refresh").click();
+  await flush();
+  isolatedCb.checked = true;
+  expectedOverwrite = true;
+  doc.getElementById("ageConfirmOverwriteBtn").click();
+  await flush();
+  const applyReqs = requests.filter((r) => r.body.action === "age-unlock-apply");
+  const lastApply = applyReqs[applyReqs.length - 1];
+  assert.equal(lastApply.body.args.confirm_overwrite, true);
+  assert.equal(lastApply.body.args.confirm_takeover_isolated, true);
+  assert.equal(isolatedCb.checked, false, "checkbox must reset to unchecked after unlock completes");
   assert.equal(doc.getElementById("ageDiffPreviewBox").hidden, true);
   assert.equal(doc.getElementById("derivedPubkeyBox").hidden, false);
   assert.equal(doc.getElementById("derivedPubkeyValue").textContent, syntheticPub);
@@ -660,14 +802,17 @@ async function runTests() {
   assert.match(doc.getElementById("takeoverBlocked").textContent, /实盘与模拟委托默认保持阻断/);
   assert.equal(doc.getElementById("ageVerifyState").textContent, "实际解密恢复已验证");
 
-  // 6. Logout cleans up derivedPubkeyBox, takeoverReportBox, and ageDiffPreviewBox
+  // 6. Logout cleans up derivedPubkeyBox, takeoverReportBox, ageDiffPreviewBox, and isolation checkbox
+  isolatedCb.checked = true;
   doc.getElementById("logout").click();
   await flush();
+  assert.equal(isolatedCb.checked, false);
+  assert.equal(doc.getElementById("ageActiveWriterNotice").hidden, true);
   assert.equal(doc.getElementById("derivedPubkeyBox").hidden, true);
   assert.equal(doc.getElementById("takeoverReportBox").hidden, true);
   assert.equal(doc.getElementById("derivedPubkeyValue").textContent, "");
 
-  console.log("PASS #313 two-step migration UI, local secret-key interception, diff preview, takeover report, and Section 3 Drive settings");
+  console.log("PASS #313/#311 two-step migration UI, explicit takeover isolation confirmation, active-writer gate, diff preview, takeover report, and Section 3 Drive settings");
 }
 
 runTests().catch((err) => {

@@ -790,15 +790,15 @@ async function testIndependentPaperLiveSwitchingBothDirections() {
   assert.equal(h.document.getElementById("setMarketChannel").disabled, true);
   assert.match(h.document.getElementById("marketPaperStatus").textContent, /已配置凭据.*只读网关已就绪.*当前生效/);
   assert.match(h.document.getElementById("marketLiveStatus").textContent, /已配置凭据.*只读网关已就绪/);
-  assert.match(h.document.getElementById("marketChannel").textContent, /当前生效来源：Paper/);
-  assert.match(h.document.getElementById("ibCollectSource").textContent, /当前生效行情来源：Paper/);
+  assert.match(h.document.getElementById("marketChannel").textContent, /行情通道 · Paper（只读）/);
+  assert.match(h.document.getElementById("ibCollectSource").textContent, /行情通道 · Paper（只读）/);
 
   // Pick Live radio directly WITHOUT touching top #channel (which stays Paper!)
   h.pickMarketRadio("live");
   assert.equal(h.document.getElementById("channel").value, "paper", "picking Live market must never alter top channel");
   assert.match(h.document.getElementById("marketChannelPending").textContent, /待保存选择：Live.*从「Paper」切换为「Live」/);
   assert.equal(h.document.getElementById("setMarketChannel").disabled, false);
-  assert.match(h.document.getElementById("setMarketChannel").textContent, /Live/);
+  assert.match(h.document.getElementById("setMarketChannel").textContent, /更换通道.*Live/);
 
   // Submit -> confirmation must state direction Paper -> Live, top #channel remains Paper!
   h.submitMarketForm();
@@ -806,8 +806,8 @@ async function testIndependentPaperLiveSwitchingBothDirections() {
   assert.match(h.confirmCalls.at(-1), /从「Paper」切换为「Live」/);
   assert.equal(serverState.marketChannel, "live");
   assert.equal(h.document.getElementById("channel").value, "paper", "submitting Live market must keep top channel Paper");
-  assert.match(h.document.getElementById("marketChannel").textContent, /当前生效来源：Live/);
-  assert.match(h.document.getElementById("ibCollectSource").textContent, /当前生效行情来源：Live/);
+  assert.match(h.document.getElementById("marketChannel").textContent, /行情通道 · Live（只读）/);
+  assert.match(h.document.getElementById("ibCollectSource").textContent, /行情通道 · Live（只读）/);
   assert.equal(h.document.getElementById("setMarketChannel").disabled, true);
 
   // Reverse: set top #channel to Live, then switch reference market from Live back to Paper
@@ -820,8 +820,8 @@ async function testIndependentPaperLiveSwitchingBothDirections() {
   assert.match(h.confirmCalls.at(-1), /从「Live」切换为「Paper」/);
   assert.equal(serverState.marketChannel, "paper");
   assert.equal(h.document.getElementById("channel").value, "live", "switching market to Paper must keep top channel Live");
-  assert.match(h.document.getElementById("marketChannel").textContent, /当前生效来源：Paper/);
-  assert.match(h.document.getElementById("ibCollectSource").textContent, /当前生效行情来源：Paper/);
+  assert.match(h.document.getElementById("marketChannel").textContent, /行情通道 · Paper（只读）/);
+  assert.match(h.document.getElementById("ibCollectSource").textContent, /行情通道 · Paper（只读）/);
 }
 
 // ============================================================================
@@ -936,7 +936,7 @@ async function testCancelFailureAndReadbackMismatchNeverMisreport() {
   await flushMicrotasks();
   assert.equal(submitCount, 0);
   assert.match(h.document.getElementById("message").textContent, /已取消切换.*Paper/);
-  assert.match(h.document.getElementById("marketChannel").textContent, /当前生效来源：Paper/);
+  assert.match(h.document.getElementById("marketChannel").textContent, /行情通道 · Paper（只读）/);
   assert.equal(h.getMarketRadio("live").checked, true, "pending choice preserved after cancel");
 
   // 3b: Accept directional confirm, then CANCEL #reconfirm secondary verification -> zero requests, not switched
@@ -948,7 +948,7 @@ async function testCancelFailureAndReadbackMismatchNeverMisreport() {
   dialog.close("");
   await flushMicrotasks();
   assert.equal(submitCount, 0);
-  assert.match(h.document.getElementById("marketChannel").textContent, /当前生效来源：Paper/);
+  assert.match(h.document.getElementById("marketChannel").textContent, /行情通道 · Paper（只读）/);
   assert.doesNotMatch(h.document.getElementById("message").textContent, /已从.*切换为/);
 
   // 3c: Server returns 409 busy -> shows error, never falsely reports switched
@@ -960,7 +960,7 @@ async function testCancelFailureAndReadbackMismatchNeverMisreport() {
   await flushMicrotasks();
   assert.equal(submitCount, 1);
   assert.equal(h.document.getElementById("message").classList.contains("bad"), true);
-  assert.match(h.document.getElementById("marketChannel").textContent, /当前生效来源：Paper/);
+  assert.match(h.document.getElementById("marketChannel").textContent, /行情通道 · Paper（只读）/);
 
   // 3d: Server readback mismatch (returns paper when live was requested) -> never misreports switched!
   serverBehavior = "mismatch";
@@ -971,7 +971,7 @@ async function testCancelFailureAndReadbackMismatchNeverMisreport() {
   await flushMicrotasks();
   assert.equal(submitCount, 2);
   assert.equal(h.document.getElementById("message").classList.contains("bad"), true);
-  assert.match(h.document.getElementById("marketChannel").textContent, /当前生效来源：Paper/);
+  assert.match(h.document.getElementById("marketChannel").textContent, /行情通道 · Paper（只读）/);
 }
 
 // ============================================================================
@@ -1049,7 +1049,7 @@ async function testBackgroundRefreshAndConflictCoordination() {
   assert.equal(writes.length, 1);
   assert.equal(writes[0].revision, "rev-2b");
   assert.equal(writes[0].args.channel, "live");
-  assert.match(h.document.getElementById("marketChannel").textContent, /当前生效来源：Live/);
+  assert.match(h.document.getElementById("marketChannel").textContent, /行情通道 · Live（只读）/);
 }
 
 // ============================================================================
@@ -1079,7 +1079,7 @@ async function testCollectionPanelThreeLayerStatus() {
   await flushMicrotasks();
 
   // Layer combo 1: Live ready, collection disabled -> not collecting
-  assert.match(h.document.getElementById("ibCollectSource").textContent, /当前生效行情来源：Live/);
+  assert.match(h.document.getElementById("ibCollectSource").textContent, /行情通道 · Live（只读）/);
   let states = h.document.getElementById("ibCollectStates").textContent;
   assert.match(states, /只读连接：已就绪/);
   assert.match(states, /采集开关：未启用/);

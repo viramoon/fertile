@@ -673,9 +673,10 @@ assert.match(doc.getElementById("activeCatalogView").textContent, /Futures.*ES/)
 assert.match(doc.getElementById("activeCatalogView").textContent, /Indi.*SPX/);
 assert.match(doc.getElementById("activeCatalogView").textContent, /Option.*SPY/);
 assert.equal(doc.getElementById("previewCatalogPanel").hidden, false);
-assert.match(doc.getElementById("previewCatalogView").textContent, /fertile\/config\/equity-symbols\.csv/);
+assert.match(doc.getElementById("previewCatalogView").textContent, /来源：equity-symbols\.csv/);
 assert.match(doc.getElementById("previewCatalogView").textContent, /BAD!EQ.*股票\/ETF 代码格式不合法/);
-assert.match(doc.getElementById("previewCatalogView").textContent, /fertile\/config\/futures-roots\.csv/);
+assert.match(doc.getElementById("previewCatalogView").textContent, /来源：futures-roots\.csv/);
+assert.doesNotMatch(doc.getElementById("previewCatalogView").textContent, /fertile\/config\//);
 assert.match(doc.getElementById("previewCatalogView").textContent, /BADFUT.*不在受支持策略范围内/);
 assert.match(doc.getElementById("previewCatalogView").textContent, /推导出的期权优先系列：SPY, QQQ/);
 assert.match(doc.getElementById("previewCatalogView").textContent, /当前实际订阅定月合约：ES-20270319/);
@@ -685,7 +686,8 @@ assert.equal(doc.getElementById("intentActivate").textContent, "确认应用变�
 assert.ok(doc.getElementById("legacyRouteCompat"), "legacy manual conId import must be folded under #legacyRouteCompat");
 assert.equal(doc.getElementById("legacyRouteCompat").open, false);
 assert.match(doc.getElementById("routeRow").textContent, /策略派生执行路由/);
-assert.match(indexHtml, /自动解析 data\/history/);
+assert.match(indexHtml, /自动解析已连接主盘历史目录/);
+assert.match(indexHtml, /仅使用单主目录/);
 
 // Cancel preview hides candidate preview panel
 doc.getElementById("intentCancelPreview").dispatchEvent({ type: "click" });
@@ -705,7 +707,7 @@ optSel.value = "";
 optSel.dispatchEvent({ type: "change" });
 assert.equal(doc.getElementById("providerOptionTheta").hidden, true);
 assert.equal(doc.getElementById("sourceSwitchPreview").hidden, false);
-assert.match(doc.getElementById("sourceSwitchPreview").textContent, /Option.*将从「thetadata」切换为「不采集」.*保留统一标的清单与交易授权/);
+assert.match(doc.getElementById("sourceSwitchPreview").textContent, /Option.*将从「ThetaData」切换为「不采集」.*保留统一标的清单与交易授权/);
 optSel.value = "thetadata";
 optSel.dispatchEvent({ type: "change" });
 assert.equal(doc.getElementById("providerOptionTheta").hidden, false);
@@ -717,8 +719,9 @@ assert.equal(doc.getElementById("eqMiniEndRow").hidden, true);
 assert.match(doc.getElementById("equityCatalogSummary").textContent, /在采 2.*已退市 1.*待同步 0/);
 assert.match(doc.getElementById("equityPlanPreview").textContent, /MINI 分钟线：仅实时流（绝不请求历史分钟）/);
 assert.match(doc.getElementById("equityPlanPreview").textContent, /SUMMARY 日线：起点 2020-01-01 → 2024-12-31/);
-assert.match(doc.getElementById("equityPlanPreview").textContent, /Trades=live（实时可用）.*MBP-1=live（实时可用）/);
+assert.match(doc.getElementById("equityPlanPreview").textContent, /Trades 仅实时（实时可用）.*MBP-1 仅实时（实时可用）/);
 assert.match(doc.getElementById("equityPlanPreview").textContent, /当前适配器暂不支持历史逐笔\/盘口回补/);
+assert.doesNotMatch(doc.getElementById("equityPlanPreview").textContent, /Trades=live/);
 // Recheck #7: Historical Trades & MBP-1 options MUST be explicitly disabled and labeled unavailable in UI
 for (const selId of ["eqTickTradesMode", "eqTickMbp1Mode"]) {
   const sel = doc.getElementById(selId);
@@ -732,7 +735,7 @@ for (const selId of ["eqTickTradesMode", "eqTickMbp1Mode"]) {
 }
 
 // 5. External Drive sources table with pause toggle + anomaly notice + plaintext storage status
-assert.match(doc.getElementById("externalSourcesBody").textContent, /fed.*macro.*ok.*3\/5/);
+assert.match(doc.getElementById("externalSourcesBody").textContent, /fed.*宏观.*正常.*3\/5/);
 assert.match(doc.getElementById("externalAnomalies").textContent, /unknown_vendor/);
 const pauseBtn = doc.getElementById("externalSourcesBody").querySelector("button");
 assert.equal(pauseBtn.textContent, "暂停");

@@ -24,11 +24,11 @@
 <label>管理员密钥<input name="key" type="password" required autocomplete="off" autofocus></label>
 <button class="primary wide">进入主机配置</button>
 </form>
-<small>请仅在本机或受信任的 SSH 隧道中访问。</small>
+<small>请仅在受信任的本机或受控管理入口中访问。</small>
 </section>
 <div id="console" hidden>
 <aside id="activeOrders" hidden role="alert"><div><strong id="orderAlert"></strong>
-<small>退出页面不会停止委托。停止后仍需在券商端核对挂单与持仓。</small></div>
+<small>退出页面不会停止委托。停止新增委托不会自动撤单或平仓，请单独核对挂单与持仓。</small></div>
 <button class="danger" id="quickStop">停止新增委托</button></aside>
 <aside id="conflictBanner" hidden role="alert"><div><strong id="conflictTitle">检测到其他会话已更新配置</strong>
 <p id="conflictDetail"></p></div>
@@ -43,31 +43,31 @@
 <nav aria-label="配置分区"><button data-tab="connections" aria-pressed="true">连接与凭据</button><button id="collectionTab" data-tab="collection" aria-pressed="false" hidden>采集与存储</button><button id="v4Tab" data-tab="v4" aria-pressed="false" hidden>研究调度</button><button data-tab="history" aria-pressed="false">备份与恢复</button><button data-tab="channels" aria-pressed="false">双通道与停单</button><button id="strategyTab" data-tab="strategy" aria-pressed="false">策略库与旧账</button></nav>
 <section id="connections" class="panel">
 <div id="removeRow" hidden><h2>移除凭据</h2>
-<p>先停用相关采集、委托和网关。仅移除所选连接的本机凭据，历史备份和账本保留。</p>
+<p>先停用相关采集、委托和网关。仅移除所选连接的本机凭据，不删除历史备份与账本。</p>
 <form id="removeCredential" method="post"><label>选择连接<select name="source" required>
 <option value="">请选择</option><option value="drive">配置盘</option><option value="library">策略库</option>
-<option value="databento">Databento</option><option value="theta">ThetaData</option><option value="ibkr">IBKR 旧版独立行情凭据</option>
-<option value="smtp">SMTP 草稿与本页设置的邮件主账号</option>
+<option value="databento">Databento</option><option value="theta">ThetaData</option><option value="ibkr">IBKR 旧版行情凭据</option>
+<option value="smtp">SMTP 邮件通知账号</option>
 <option value="paper">Paper</option><option value="live">Live</option>
 </select></label><button class="danger">移除所选凭据</button></form></div>
-<div class="row"><div><h2>rclone · Google Drive <span id="drive" class="state"></span></h2>
-<p>第一步：导入老机导出的 Fertile rclone 连接 JSON（或原生单段 <code>rclone.conf</code>），自动接入 Google Drive、发现标准目录并恢复普通配置。rclone 文件不进入 age 恢复包，也不作为普通配置同步到 Drive。</p>
-<p id="driveExportNotice" class="smallNote">下载的 rclone JSON 含可访问 Google Drive 的刷新令牌，请单独安全保管，切勿上传到公共位置或聊天。导出前须重新验证管理员身份，响应禁止缓存。</p>
+<div class="row"><div><h2>Google Drive 连接 <span id="drive" class="state"></span></h2>
+<p>第一步：导入导出的 rclone 连接 JSON 或单段 <code>rclone.conf</code>，自动接入 Google Drive 并恢复普通配置。连接文件不包含在加密快照中。</p>
+<p id="driveExportNotice" class="smallNote">导出的 rclone JSON 含 Google Drive 刷新令牌，请单独安全保管，切勿上传到公共位置或聊天。导出前须重新验证管理员身份。</p>
 <p id="driveMigrationNotice" class="smallNote" role="status" hidden></p>
 <div class="actions">
 <button type="button" id="exportDriveBtn" disabled>下载当前 rclone 配置</button>
 <button type="button" id="confirmCommonRootBtn" hidden>确认共同根目录</button>
 </div></div>
-<form id="connect" method="post" autocomplete="off"><label>导入 rclone 配置（Fertile JSON 或单段 rclone.conf）<input type="file" name="profile" accept=".json,.conf" required></label><button class="primary">导入 rclone 配置并探测远端</button></form></div>
-<div class="row"><div><h2>IBKR 行情 <span id="ibkr" class="state"></span></h2>
+<form id="connect" method="post" autocomplete="off"><label>导入 rclone 连接文件（JSON 或单段 rclone.conf）<input type="file" name="profile" accept=".json,.conf" required></label><button class="primary">导入并连接 Google Drive</button></form></div>
+<div class="row"><div><h2>IBKR 参考行情 <span id="ibkr" class="state"></span></h2>
 <p id="marketSource"></p>
-<p>到「双通道与停单」分别保存 Paper、Live 账户。需要 IBKR 行情时，选择一个已保存的通道，再到「采集与存储」配置订阅。</p>
+<p>在「双通道与停单」保存 Paper 或 Live 账户并选择只读行情通道，再到「采集与存储」开启订阅。</p>
 <button id="openChannels">接入 IBKR Paper / Live</button></div>
 <div id="marketGateway"><h2>行情网关 <span id="gatewayState" class="state"></span></h2>
 <p id="gatewayHelp"></p>
 <div class="actions" id="gatewayControl"><button id="gatewayLogin">登录只读网关</button><button id="gatewayStop">停止网关</button></div></div></div>
-<div class="row" id="legacyBroker" hidden><div><h2>旧计划维护 · 仅限本机</h2>
-<p>更换旧计划所用的单账户会解除原有绑定。请先停止策略、完成对账并关闭网关。新账户请在「双通道与停单」接入。</p></div>
+<div class="row" id="legacyBroker" hidden><div><h2>旧计划账户维护</h2>
+<p>更换旧计划所用的单账户会解除原有绑定；请先停止策略、完成对账并关闭网关。</p></div>
 <form id="broker" method="post" autocomplete="off">
 <fieldset><legend>账户类型</legend><div class="switch"><label><input type="radio" name="mode" value="paper" required>Paper · 模拟</label><label><input type="radio" name="mode" value="live" required>Live · 实盘</label></div></fieldset>
 <label>允许的唯一账号<input name="account" type="password" placeholder="Paper 用 DU 加英文字母或数字，Live 用 U 加数字" required autocomplete="off"></label>
@@ -76,18 +76,18 @@
 <button class="primary">更新旧计划的账户凭据</button>
 </form></div>
 <div class="row" id="eqConnection" hidden><div><h2>Databento <span id="eqKey" class="state"></span></h2>
-<p>只保存 API Key。产品、名录与独立启停在「采集与存储」设置。</p></div>
+<p>用于美股与 ETF 行情。保存密钥后请到「采集与存储」开启采集。</p></div>
 <form id="eqForm" method="post" autocomplete="off"><label>API Key<input type="password" name="key" minlength="8" required autocomplete="new-password"></label><button class="primary">保存或更换密钥</button></form></div>
 <div class="row"><div><h2>ThetaData <span id="theta" class="state"></span></h2>
-<p>供本机 Theta Terminal 使用。已启用采集时，更新后自动重启受管 Terminal。页面不会显示已保存的密钥。</p></div>
+<p>用于美股及指数期权行情。已启用采集时，更新密钥后将自动重启采集服务。已保存的密钥不会回显。</p></div>
 <form id="thetaForm" method="post" autocomplete="off"><label>API Key<input type="password" name="key" autocomplete="new-password" required></label><button class="primary">保存 API Key</button></form></div>
 <div class="row" id="smtpRow" hidden>
 <div><h2>SMTP 邮件 <span id="smtpState" class="state"></span></h2>
-<p>先保存账号，再向这里填写的收件邮箱发送一封测试邮件。更换账号时请重新填写全部字段。已保存的内容不会回显。</p>
+<p>先保存草稿并发送测试邮件，测试通过后才可设为通知主账号。更换账号需重新填写全部字段，已保存的内容不会回显。</p>
 <p role="status" id="smtpResult"></p>
 <div class="actions"><button type="button" id="smtpTest" disabled>发送测试邮件</button>
 <button type="button" id="smtpApply" disabled>设为通知主账号</button></div>
-<p>保存和测试不会开启业务通知。设为主账号后，邮件进程下次启动时读取配置。已启用的集成版本仍使用原快照。</p></div>
+<p>保存和测试不会开启业务通知。</p></div>
 <form id="smtpForm" method="post" autocomplete="off">
 <label>SMTP 服务器<input name="host" placeholder="smtp.example.com" maxlength="253" required spellcheck="false"></label>
 <label>加密方式与端口<select name="tls">
@@ -102,15 +102,15 @@
 <section id="collection" class="panel" hidden>
 <div id="historyStatus" class="collectionBlock">
 <div class="blockHead"><div><h2>历史回补进度（自动）</h2>
-<p class="blockSub">仅展示三源状态与后台自动历史回补进度，不在此开通或开启采集；开启采集请到下方四类资产配置区。实时采集优先，等待时保留进度，进度按已完成分片或成功请求批次计。</p></div></div>
+<p class="blockSub">展示各数据源的连接、采集状态与自动历史回补进度；实时采集优先。</p></div></div>
 <div class="sourceGrid" id="historySourceGrid" role="table" aria-label="三源状态与历史回补进度">
 <div class="sourceRow sourceHeader" role="row">
 <div role="columnheader">数据源</div>
 <div role="columnheader">凭证状态</div>
 <div role="columnheader">采集开关</div>
-<div role="columnheader">进程状态</div>
+<div role="columnheader">运行状态</div>
 <div role="columnheader">历史回补进度</div>
-<div role="columnheader">下一步引导</div>
+<div role="columnheader">下一步</div>
 </div>
 <div id="historySources" class="sourceBody" role="rowgroup"></div>
 </div>
@@ -120,7 +120,7 @@
 </div>
 <div id="gapQueryBlock" class="collectionBlock">
 <div class="blockHead"><div><h2>查询本机数据缺口（只读）</h2>
-<p class="blockSub">仅查本机账本，不会开启采集、不会换源、不连远端、不修改订阅配置。日期按纽约时间（America/New_York），单次最长 367 天；连接、本机记录与远端核验分开呈现。</p>
+<p class="blockSub">只读查询本机记录，不开启采集、不换源、不修改订阅配置。日期按纽约时间，单次最长 367 天。</p>
 <p id="marketDefaultDayNote" class="smallNote" role="status"></p></div></div>
 <form id="marketQuery" class="gapQueryForm" method="post" autocomplete="off">
 <div class="gapFieldGroup">
@@ -129,8 +129,8 @@
 <label>用途<select name="use"><option value="history">历史</option><option value="live">实时</option><option value="snapshot">研究快照</option><option value="replay">回放</option></select></label>
 </div>
 <div class="gapDateRow">
-<label>开始日期（America/New_York）<input type="date" name="start" required></label>
-<label>结束日期（America/New_York）<input type="date" name="end" required></label>
+<label>开始日期（纽约时间）<input type="date" name="start" required></label>
+<label>结束日期（纽约时间）<input type="date" name="end" required></label>
 </div>
 <div class="gapActions actions">
 <button type="submit" class="primary" id="marketQuerySubmit">查询缺口</button>
@@ -142,7 +142,7 @@
 </div>
 <div class="row" id="intentPanel">
 <div><h2>统一标的清单（Equity · Option · Indi · Futures）</h2>
-<p>复用指向 <code>fertile/</code> 的统一 Drive 连接，自动解析 <code>config/</code>（兼容旧 <code>config/</code> 单目录绑定）、<code>data/history/</code>、<code>data/macro/</code>、<code>data/fundamentals/</code>、<code>data/universe/</code>、<code>backups/</code> 与 <code>research/</code>，无需逐类上传清单或手填许可 JSON。</p>
+<p>从已连接的 Google Drive 自动读取股票、期权、指数与期货清单（兼容旧版配置目录绑定），核对预览后生效。</p>
 <small>停用清单后仍监控已有持仓和未结委托。这里不会下单、移仓或自动购买行情。</small>
 <p id="driveLayoutNotice" role="status"></p>
 <div class="trackGrid" id="catalogTracks" aria-live="polite">
@@ -153,7 +153,7 @@
 </div>
 <p id="workerVersion"></p><pre id="contractStatus"></pre></div>
 <div>
-<div class="catalogBox"><strong>当前生效清单（四类资产始终可见）</strong><pre id="activeCatalogView"></pre></div>
+<div class="catalogBox"><strong>当前生效清单</strong><pre id="activeCatalogView"></pre></div>
 <p id="intentStatus" role="status"></p>
 <div class="actions">
 <button type="button" id="intentPreview" class="primary">从 Drive 读取并预览</button>
@@ -162,7 +162,7 @@
 <button type="button" id="intentDisable">停用清单</button>
 </div>
 <div id="previewCatalogPanel" class="previewBox" hidden>
-<strong>候选清单完整预览（未应用前可核对）</strong>
+<strong>候选清单预览（应用前请核对）</strong>
 <p id="intentUnchangedNotice" hidden>与当前清单一致，无需操作。</p>
 <p id="intentExpiryNotice" class="warnText" hidden></p>
 <pre id="previewCatalogView"></pre>
@@ -176,12 +176,12 @@
 <details><summary>订阅回执与历史窗口</summary><pre id="intentReceipts"></pre></details>
 </div></div>
 <form id="collectForm" method="post" autocomplete="off">
-<div class="notice" id="collectHelp">按「资产类别 → 数据源 → 产品与参数」逐级配置。未选来源不展开表单且不预启用产品；切换来源保留清单与各来源历史参数，不改变交易授权。</div>
+<div class="notice" id="collectHelp">按资产类别选择数据源与产品参数。切换来源会保留标的清单与原有参数，不改变交易授权。</div>
 <aside id="sourceSwitchPreview" class="pausedHint" hidden role="status"></aside>
 
 <div class="row assetRow" id="assetPanelOption">
 <div><h2>1. Option（期权）<span id="assetOptionSourceBadge" class="state">未选来源</span></h2>
-<p>期权链、每日 OI、分钟 OHLCV、历史成交与配对报价、日终/分钟 Greeks 与实时逐笔按项独立配置；已购档位控制可选项，关闭 Pro 实时逐笔后仍可使用已获准历史功能。</p>
+<p>按项独立选择期权采集内容；已购档位决定可选项，关闭实时逐笔不影响历史回补。</p>
 <p id="assetOptionCatalogSummary" class="catalogSummary"></p>
 </div>
 <div>
@@ -219,7 +219,7 @@
 
 <div class="row assetRow" id="assetPanelIndi">
 <div><h2>2. Indi（指数）<span id="assetIndiSourceBadge" class="state">未选来源</span></h2>
-<p>独立管理指数实时行情与 1 分钟历史回补；逐指数区分缺权限、未开市、未收到与已入库，不包含期货换月或成交量选项。停用指数不影响期货。</p>
+<p>管理指数实时行情与 1 分钟历史回补；停用指数不影响期货。</p>
 <p id="assetIndiCatalogSummary" class="catalogSummary"></p>
 </div>
 <div>
@@ -240,7 +240,7 @@
 
 <div class="row assetRow" id="assetPanelEquity">
 <div><h2>3. Equity（股票及 ETF）<span id="assetEquitySourceBadge" class="state">未选来源</span></h2>
-<p>EQUS.MINI 分钟线与 EQUS.SUMMARY 日线完全独立配置；Tick 明确区分逐笔成交（Trades）与事件级一档盘口（MBP-1）。估价非零或无法核实时仅阻止对应历史回补，不影响已有实时流。</p>
+<p>EQUS.MINI 分钟线与 EQUS.SUMMARY 日线独立配置；Tick 区分逐笔成交（Trades）与事件级一档盘口（MBP-1）。估价非零或无法核实时仅阻止对应历史回补，不影响实时流。</p>
 <div id="equityCatalogBox" class="catalogBox">
 <strong>统一股票/ETF 清单摘要（只读）</strong>
 <p id="equityCatalogSummary">尚未同步股票/ETF 统一名录。</p>
@@ -287,7 +287,7 @@
 </div>
 <label id="eqDailyEndRow" hidden>SUMMARY 历史截止日（含当天）<input type="date" name="eq_daily_end" min="2018-01-01"></label>
 </fieldset>
-<fieldset class="subPanel"><legend>Tick 选项（Trades 与 MBP-1 严格分离，互不替代；实时可用，历史暂不支持）</legend>
+<fieldset class="subPanel"><legend>Tick 选项（Trades 与 MBP-1 独立配置；实时可用，历史暂不支持）</legend>
 <label>逐笔成交（Trades，实时可用）<select name="eq_tick_trades_mode" id="eqTickTradesMode">
 <option value="off">关闭</option>
 <option value="live">仅实时 Trades（可用）</option>
@@ -308,7 +308,7 @@
 
 <div class="row assetRow" id="assetPanelFutures">
 <div><h2>4. Futures（期货）<span id="assetFuturesSourceBadge" class="state">未选来源</span></h2>
-<p>独立管理期货根的实时行情与 1 分钟历史回补；按既定规则自动解析定月合约并追踪最后交易日与下一换月。换月只切换行情订阅，绝不自动移动持仓。</p>
+<p>管理期货实时行情与 1 分钟历史回补，按规则自动解析定月合约。换月只切行情，不移动持仓。</p>
 <p id="assetFuturesCatalogSummary" class="catalogSummary"></p>
 </div>
 <div>
@@ -328,15 +328,15 @@
 </div></div>
 
 <div class="row" id="ibSharedBudgetPanel"><div><h2>IBKR 共享只读通道与行情线预算</h2>
-<p>Indi（指数）与 Futures（期货）共享同一条 IBKR 只读 Paper/Live 通道与单份总行情线额度（默认 100 条，系统最低预留 5 条，合并最多常驻 95 条，汇总计入换月重叠，绝不分别各算 95 条）。</p>
+<p>指数与期货共享同一只读通道与总行情线额度（默认 100 条，系统最低预留 5 条，合并最多常驻 95 条，含换月重叠）。</p>
 <div id="ibCollectSummary" class="ibSummary" role="status"><p id="ibCollectSource"></p><p id="ibCollectStates"></p></div></div>
 <div><label class="check"><input type="checkbox" name="ib">启用 IBKR 只读行情采集（总开关）</label>
-<small>请确认所选产品的显示、记录、名录和非展示计算许可。历史范围与可用行情以券商返回为准。</small>
+<small>请确认所选产品的显示、记录与非展示计算许可。历史范围与可用行情以券商返回为准。</small>
 <div id="initialReferences" hidden>
-<p>迁移前的指数和 VX 来源。首次应用 Drive 清单后由清单接管，旧定月记录保留。</p>
+<p>旧版静态指数与 VX 配置。首次应用 Drive 清单后将由统一清单接管。</p>
 <div id="initialIndexes" class="indices"></div>
 <label class="check"><input type="checkbox" name="vx">CFE Enhanced · VX 标准月</label></div>
-<details><summary>迁移前的静态范围（只读）</summary><pre id="oldScope"></pre></details>
+<details id="oldScopeDetails" hidden><summary>迁移前的静态范围（只读）</summary><pre id="oldScope"></pre></details>
 <div class="pair">
 <label>总行情线（默认 100）<input name="ib_lines" type="number" min="1" max="100" required></label>
 <label>其他客户端预留（系统最低 5）<input name="ib_reserve" type="number" min="0" max="99" required></label>
@@ -346,8 +346,8 @@
 <details><summary>IBKR 参考合约 · 最近七日周报</summary><pre id="ibReport"></pre></details>
 </div></div>
 
-<div class="row" id="externalSourcesPanel"><div><h2>宏观、日历、财报与新闻（Drive 自动发现）</h2>
-<p>复用同一 Drive 连接自动扫描 <code>data/fundamentals/</code> 与 <code>data/macro/</code> 下的已知外部来源，支持逐项暂停与恢复；未知目录或异常文件自动隔离，不影响行情采集。</p>
+<div class="row" id="externalSourcesPanel"><div><h2>宏观、日历、财报与新闻</h2>
+<p>自动发现已连接 Google Drive 中的宏观、日历、财报与新闻来源，支持逐项暂停与恢复；异常文件自动隔离，不影响行情采集。</p>
 <div id="externalAnomalies" class="smallNote"></div></div>
 <div>
 <div id="externalSourcesWrap">
@@ -365,10 +365,8 @@
 </div></div>
 
 <div class="row" id="storagePanel"><div><h2>存储与主盘同步</h2>
-<p>独立管理可回收磁盘缓存、Drive 明文主盘（<code>data/history</code>）与副本同步及研究快照，与上方「历史回补进度（自动）」及「查询本机数据缺口（只读）」分开展示。</p>
-<p>历史行情主目录 <code>data/history</code> 与纯行情副本采用 Drive 明文存储（取消 rclone crypt 与应用层加密），研究端与 Colab 凭自身 Drive 权限即可直接读取、校验并重建快照，无需生产机在线或归档密钥。</p>
-<p>所有来源已取消 Fertile 额外的「跨机研究」「托管计算」复选框门限，保留实际供应商约束与 Drive 身份权限。</p>
-<div class="catalogBox" id="storageCacheBudgetSummary" role="status">当前可回收磁盘缓存预算：32 GiB（可按需调整，仅约束可回收的本地磁盘缓存；采集中的账本、数据库和未确认原始数据需另留磁盘空间）。</div>
+<p>管理本机可回收磁盘缓存、Google Drive 历史归档与研究快照。历史行情以明文保存在您的个人 Drive，研究环境凭各自权限直接校验读取。</p>
+<div class="catalogBox" id="storageCacheBudgetSummary" role="status">当前可回收磁盘缓存预算：32 GiB（可按需调整，仅约束可回收本地磁盘缓存；采集中的账本与数据库需另留磁盘空间）。</div>
 <p id="storageEncryptionStatus" role="status"></p>
 <div class="catalogBox" id="storageSourceSyncBox">
 <strong>各源主盘同步与备份状态（Databento · IBKR · ThetaData）</strong>
@@ -380,24 +378,24 @@
 <div>
 <label>可回收磁盘缓存预算（GiB）<input name="budget_gib" type="number" min="1" max="1048576" step="1" value="32" required></label>
 <label>存储位置<select name="location"><option value="">安装盘 · 默认</option><option value="keep" hidden>保留当前独立挂载盘</option><option value="mount">独立挂载盘</option></select></label>
-<label id="mountRow" hidden>挂载点<input name="cache" placeholder="/mnt/history"></label>
-<small>32 GiB（及上方可调值）为可回收磁盘缓存预算，仅限制按需缓存与可回收文件占用；采集中的账本、数据库和未确认原始数据需另留磁盘空间。</small>
+<label id="mountRow" hidden>挂载点<input name="cache" placeholder="输入独立挂载盘路径"></label>
+<small>上方预算仅限制可回收本地磁盘缓存；采集中的账本、数据库和未确认原始数据需另留磁盘空间。</small>
 <fieldset class="permissions"><legend>允许明文归档到个人 Drive</legend>
 <label class="check"><input name="archive_ib" type="checkbox">IBKR 行情和名录</label>
 <label class="check"><input name="archive_theta" type="checkbox">ThetaData 逐笔、期权链和研究明细</label>
 </fieldset>
-<div id="historyFolders"><label>历史主目录（默认从 fertile/ 共同根目录自动解析 data/history，可留空）<input name="primary" placeholder="留空自动使用 fertile/data/history，或填写独立 Drive 文件夹链接/ID"></label>
+<div id="historyFolders"><label>历史主目录（留空则自动解析已连接主盘历史目录）<input name="primary" placeholder="留空自动解析主盘历史目录，或填写独立 Drive 文件夹链接/ID"></label>
 <label>独立历史副本目录（可选，不填则仅使用单主目录）<input name="backup" placeholder="可选：如需独立备份再填另一个 Drive 文件夹链接/ID"></label>
-<details><summary>从旧版 v1.1.1 加密历史配置恢复 / 迁移</summary>
-<p>保留旧版 rclone crypt 密文只读恢复能力，支持逐分区校验迁移至明文存储并可随时回退，绝不向研究端传递归档密钥。</p>
+<details><summary>旧版加密历史配置迁移</summary>
+<p>仅在需要从旧版加密历史配置恢复时使用；支持逐分区校验迁移至明文存储并保留回退，绝不向研究端传递归档密钥。</p>
 <label>原历史配置<input type="file" id="legacyHistory" accept=".json"></label>
 <label>原历史归档连接<input type="file" id="legacyRemotes" accept=".conf"></label></details></div>
 <p id="historySaved" hidden>已绑定历史归档目录（单主目录或主+可选副本）。关闭归档会保留远端数据。</p>
 <div class="second">
-<label class="check"><input type="checkbox" name="research_snapshot">启用增量 Drive 研究数据快照（物理隔离 dev 与 holdout）</label>
-<div id="researchFolders"><label>研究开发目录（dev）<input name="research_dev" placeholder="独立 Google Drive 文件夹链接或 ID"></label>
-<label>独立留出目录（holdout）<input name="research_holdout" placeholder="另一个物理隔离文件夹链接或 ID"></label></div>
-<p id="researchSaved" hidden>已绑定物理隔离的 dev 与 holdout 研究目录。关闭快照会保留已发布分区。</p>
+<label class="check"><input type="checkbox" name="research_snapshot">启用增量 Drive 研究数据快照（开发集与留出集独立隔离）</label>
+<div id="researchFolders"><label>研究开发目录<input name="research_dev" placeholder="独立 Google Drive 文件夹链接或 ID"></label>
+<label>独立留出目录<input name="research_holdout" placeholder="另一个物理隔离文件夹链接或 ID"></label></div>
+<p id="researchSaved" hidden>已绑定独立隔离的研究开发与留出目录。关闭快照会保留已发布分区。</p>
 <fieldset class="permissions"><legend>数据需求与补采</legend>
 <p id="marketCapabilities"></p>
 <label class="check"><input type="checkbox" name="market_requests_enabled">接收请求，优先补采缺少的交易日</label>
@@ -405,8 +403,8 @@
 <label>默认有效期（天）<input type="number" name="market_requests_ttl_days" min="1" max="7" required></label></div>
 <label class="check"><input type="checkbox" name="market_requests_new_history">允许将事先登记且从未收录的历史缺口划入开发区</label>
 <label class="check"><input type="checkbox" name="market_requests_feedback">将研究反馈与补采进度导入已配置的私有策略实验室</label>
-<div id="marketRequestsFolders"><label>请求目录（market-in）<input name="market_requests_in" placeholder="专用 Drive 文件夹链接或 ID"></label>
-<label>回执目录（market-out）<input name="market_requests_out" placeholder="另一独立文件夹链接或 ID"></label></div>
+<div id="marketRequestsFolders"><label>数据请求目录<input name="market_requests_in" placeholder="专用 Drive 文件夹链接或 ID"></label>
+<label>补采回执目录<input name="market_requests_out" placeholder="另一独立文件夹链接或 ID"></label></div>
 <p id="marketRequestsSaved" hidden>两个独立目录已绑定。关闭后保留已发布的回执和记录。</p>
 <p id="marketRequestsStatus" role="status"></p>
 <div id="marketTasks"></div>
@@ -414,8 +412,8 @@
 </div>
 </div></div>
 
-<div class="row"><div><h2>保存与启动</h2><p>不会启动交易或变更账户权限。后台可查看采集、缺口和归档进度。</p></div>
-<div><details><summary>已有账本的许可标识</summary><p>新安装可保留默认值。迁移时应与原始许可一致，勿填密钥或账号。</p>
+<div class="row"><div><h2>保存与启动</h2><p>不会开启交易或变更账户权限。</p></div>
+<div><details><summary>已有账本的许可标识</summary><p>新安装保持默认值；迁移时须与原许可一致，勿填密钥或账号。</p>
 <div class="pair"><label>IBKR<input name="ib_license" value="private-underlying" required></label>
 <label>ThetaData<input name="theta_license" value="private-options" required></label></div></details>
 <div class="pausedHint" id="collectPausedHint" hidden role="status"></div>
@@ -431,32 +429,31 @@
 </div>
 </section>
 <section id="v4" class="panel" hidden>
-<div class="row"><div><h2>正式研究调度 · v4</h2>
-<p>只接收 Agent 通过 Drive 投递的计划。开发快照在采集页单独发布。这里不提交单次计算，也不开启旧任务或常驻研究机。仅采集或查看数据无需启用调度。</p>
-<p>连接 Drive 后自动恢复目录映射，解锁 age 后还原 CU 预算上限、低余额阈值与最大并发（实际 CU 余额、已消耗与在途费用从服务端与账本重新核对）。复用可用受限授权：<code>research-dev</code> 与 <code>research-in</code> 仅只读，<code>research-out</code> 使用 <code>drive.file</code>，绝不将生产机整盘读写授权交给研究任务。</p>
+<div class="row"><div><h2>研究调度</h2>
+<p>接收通过 Google Drive 提交的研究计划，按预算与并发上限调度托管计算。仅采集或查看数据无需启用。研究目录与生产配置隔离，不会把整盘读写权限交给研究任务。</p>
 <p id="v4DriveMapping" class="smallNote" role="status"></p>
 <p id="v4MissingScopes" class="warnText" role="alert" hidden></p></div>
 <form id="v4Form" autocomplete="off" method="post">
-<label>调度专用三目录配置（已绑定受限授权时可留空复用）<input name="drive" type="file"></label>
+<label>研究目录授权配置（已绑定受限授权时可留空）<input name="drive" type="file"></label>
 <label>获准的 Colab 账号<input type="email" name="email" maxlength="254" required></label>
-<label>已签发的 v4 策略许可（留空保留原授权）<input type="file" name="policy"></label>
+<label>研究策略许可（留空保留原授权）<input type="file" name="policy"></label>
 <div class="pair"><label>预算上限 · CU<input name="budget" inputmode="decimal" required></label>
 <label>低余额阈值 · CU<input name="threshold" inputmode="decimal" required></label></div>
 <label>并发上限<input name="sessions" type="number" min="1" max="8" value="1" required></label>
-<label class="check"><input name="authorization" type="checkbox" required>已核对目录隔离、账号和许可。保存会暂停派单，不授予付费权限。</label>
+<label class="check"><input name="authorization" type="checkbox" required>已核对目录隔离、账号和许可。保存后保持停派，不会授予付费权限。</label>
 <label>再次验证管理 Token<input name="key" type="password" autocomplete="off" required></label>
 <button class="primary">保存并保持停派</button></form></div>
-<div class="row"><div><h2>状态与回收</h2><p id="v4State" aria-live="polite"></p><p id="v4Reason"></p></div>
-<div><p>预检只核对本地配置，不申请资源。停派后保留结果回读、计量和释放核对。</p>
+<div class="row"><div><h2>调度状态与回收</h2><p id="v4State" aria-live="polite"></p><p id="v4Reason"></p></div>
+<div><p>离线预检只核对本地配置，不申请算力。停派后仍保留结果回读与资源释放核对。</p>
 <div class="actions"><button id="v4Probe">离线预检</button><button id="v4Pause" class="danger">停派并继续回收</button></div>
 <form id="v4Enable" autocomplete="off" method="post"><label>重新验证管理 Token<input name="key" type="password" autocomplete="off" required></label>
-<button class="primary">启用隔离调度</button></form></div></div>
+<button class="primary">启用研究调度</button></form></div></div>
 </section>
 <section id="history" class="panel" hidden>
 <div id="ageMigrationPanel">
 <div class="row" id="ageFirstBindBox">
-<div><h2>两步迁移与 age 自动备份 <span id="ageBindBadge" class="state">未绑定公钥</span></h2>
-<p>生产机仅保存 <strong>age 公钥</strong>（以 <code>age1</code> 开头），不存私钥。任意凭据、逐产品采集参数或 Colab CU 设置变更后立即加密同步并强制远端回读校验。请离线安全保管私钥；个人电脑可用 <code>age-keygen -y</code> 从私钥离线导出公钥。</p>
+<div><h2>两步迁移与自动备份 <span id="ageBindBadge" class="state">未绑定公钥</span></h2>
+<p>生产机仅保存 <strong>age 公钥</strong>（以 <code>age1</code> 开头），不保存私钥。凭据、采集参数或研究预算变更后自动加密同步并校验。请离线安全保管私钥。</p>
 <p id="ageSecretKeyAlert" class="warnText" role="alert" hidden></p></div>
 <form id="ageBindForm" method="post" autocomplete="off">
 <label>age 公钥（以 age1 开头）<input id="ageRecipientInput" name="recipient" placeholder="age1..." autocomplete="off" spellcheck="false" required></label>
@@ -484,15 +481,17 @@
 </div></div>
 
 <div class="row" id="ageUnlockBox" hidden>
-<div><h2>第二步：解锁并恢复 age 备份 <span id="ageUnlockBadge" class="state">待解锁</span></h2>
-<p>第一步导入 rclone JSON 后已自动恢复普通配置；输入一次 age 私钥即可解锁敏感凭据、逐产品采集参数与 Colab CU 设置，无需第二个恢复口令。私钥仅在受信本机内存中解锁，不持久化、不上传 Drive、不写入日志；支持不含公钥注释行的原始私钥，解锁后自动沿用对应公钥继续备份。</p>
+<div><h2>第二步：解锁并恢复备份 <span id="ageUnlockBadge" class="state">待解锁</span></h2>
+<p>输入一次 age 私钥即可解锁凭据、采集参数与研究预算设置。私钥仅在内存中用于本次解锁，不落盘、不上传、不记录日志；解锁后自动沿用对应公钥继续备份。</p>
 <div class="catalogBox"><strong>第一步已恢复（普通配置，零凭据）</strong><p id="plainRestoredSummary">—</p></div>
 <div class="catalogBox"><strong>待 age 私钥解锁项</strong><ul id="pendingUnlockSummary"></ul></div>
-<div class="catalogBox" id="derivedPubkeyBox" hidden><strong>已从私钥核对并沿用的 age 公钥</strong><code id="derivedPubkeyValue"></code><button type="button" id="copyDerivedPubkeyBtn">复制公钥</button></div>
+<div class="catalogBox" id="derivedPubkeyBox" hidden><strong>已核对并沿用的 age 公钥</strong><code id="derivedPubkeyValue"></code><button type="button" id="copyDerivedPubkeyBtn">复制公钥</button></div>
 </div>
 <div>
+<aside id="ageActiveWriterNotice" class="pausedHint" hidden role="alert"></aside>
 <form id="ageUnlockForm" method="post" autocomplete="off">
-<label>age 私钥（仅本机内存解锁，支持原始单行私钥）<input id="ageIdentityInput" name="identity" type="password" autocomplete="off" spellcheck="false" required></label>
+<label>age 私钥（仅内存解锁，支持单行私钥）<input id="ageIdentityInput" name="identity" type="password" autocomplete="off" spellcheck="false" required></label>
+<label class="check"><input type="checkbox" id="ageConfirmTakeoverIsolated" name="confirm_takeover_isolated">我已确认旧生产机已停止写入并完成隔离，接管后本机将写入同一云盘目录</label>
 <button id="ageUnlockSubmit" class="primary">解锁并恢复</button>
 </form>
 <div id="ageDiffPreviewBox" class="previewBox" hidden>
@@ -505,14 +504,14 @@
 </div></div>
 
 <div class="row" id="missingSnapshotBox" hidden>
-<div><h2>远端未发现 age 快照</h2>
+<div><h2>远端未发现加密快照</h2>
 <p id="missingSnapshotNote"></p></div>
 <div><strong>未恢复项（绝不用默认值冒充）</strong><ul id="missingSnapshotList"></ul></div>
 </div>
 
 <div class="row" id="takeoverReportBox" hidden>
 <div><h2>接管核验报告</h2>
-<p class="smallNote">恢复不自动开启实盘交易，也不重置 Colab 消耗或重复派单。</p></div>
+<p class="smallNote">恢复不自动开启实盘交易，也不重置研究消耗或重复派单。</p></div>
 <div>
 <strong>已恢复</strong><ul id="takeoverRestored"></ul>
 <strong>待验证</strong><ul id="takeoverPending"></ul>
@@ -520,15 +519,15 @@
 </div></div>
 </div>
 
-<div class="row"><div><h2>旧版口令快照（fertile-v1-*.bin）· 原恢复口令</h2>
-<p>兼容读取 v1.1.1 旧版口令快照，使用原恢复口令预览并确认覆盖对应凭据与采集设置。读取迁移后建议在上方绑定 age 公钥启用自动备份。恢复不会启动策略或授权委托。</p>
+<div class="row"><div><h2>旧版口令快照恢复（兼容）</h2>
+<p>兼容读取旧版口令快照，预览并确认后覆盖对应凭据与采集设置。恢复不会启动策略或授权委托。</p>
 <button id="reload">重新查找快照</button></div>
 <form id="restore" method="post" autocomplete="off">
-<label>旧版主机配置快照 · UTC<select name="name" id="snapshots" required><option value="">请先连接配置盘</option></select></label>
+<label>旧版配置快照 · UTC<select name="name" id="snapshots" required><option value="">请先连接配置盘</option></select></label>
 <label>原恢复口令<input name="password" type="password" autocomplete="off" minlength="16" required></label>
 <button class="primary">预览并确认恢复</button></form></div>
-<div class="row"><div><h2>创建旧版口令快照（兼容）</h2>
-<p>兼容创建 v1.1.1 口令加密快照（scrypt + AES-GCM）。日常迁移推荐上方 age 公钥自动备份。请单独保管恢复口令，遗失后无法解密。</p></div>
+<div class="row"><div><h2>创建口令快照（兼容）</h2>
+<p>使用独立恢复口令创建加密快照；日常迁移推荐使用上方自动备份。请单独保管恢复口令，遗失后无法解密。</p></div>
 <form id="backup" method="post" autocomplete="off">
 <label>新恢复口令<input type="password" name="password" placeholder="至少 16 位，请勿复用管理员密钥" minlength="16" autocomplete="new-password" required></label>
 <label>重复恢复口令<input type="password" name="repeat" minlength="16" autocomplete="new-password" required></label>
@@ -538,7 +537,7 @@
 <section id="channels" class="panel" hidden>
 <div class="notice" id="channelNotice"></div>
 <div class="row"><div><h2>IBKR 账户接入与双通道状态</h2>
-<p>可只接入一个通道。Paper 和 Live 须用不同的 IBKR 用户名，凭据仅保存在本机，不随旧单账户快照恢复。两边交易授权彼此独立。</p>
+<p>可只接入一个通道。Paper 和 Live 须使用不同的 IBKR 用户名，两边交易授权彼此独立。</p>
 <div class="channelStatus"><strong id="paperProgress" role="status"></strong><p id="paperChannel"></p>
 <div class="authTriplet" id="paperTriplet">
 <div><span>授权状态</span><strong id="paperAuthState">—</strong></div>
@@ -564,7 +563,7 @@
 <div class="row" id="marketChannelRow"><div><h2>IBKR 参考行情</h2>
 <p id="marketChannel" role="status"></p>
 <p id="marketChannelPending" aria-live="polite"></p>
-<p>独立选择只读参考行情通道，不依赖上方「当前操作通道」，也不会改变账户绑定、委托许可、风控或采集开关。</p></div>
+<p>独立选择只读参考行情通道，不改变账户绑定、交易授权、风控或采集开关。</p></div>
 <div><form id="marketChannelForm" method="post" autocomplete="off">
 <fieldset><legend>参考行情通道（仅只读）</legend>
 <div class="marketChoices">
@@ -572,17 +571,17 @@
 <label class="marketChoice" id="marketChoiceLive"><input type="radio" name="marketChannel" value="live"><span><strong>Live · 实盘</strong><small id="marketLiveStatus"></small></span></label>
 </div></fieldset>
 <p id="marketChannelReason"></p>
-<button id="setMarketChannel" class="primary">保存参考行情来源</button>
+<button id="setMarketChannel" class="primary">更换通道</button>
 </form>
-<p>仅复用所选通道的只读连接。行情品种、许可与采集开关仍在「采集与存储」单独设置。</p></div></div>
-<div class="row"><div><h2>账户绑定与策略派生可交易标的</h2>
-<p>可交易标的由账户当前绑定的策略版本与参数自动确定，无需手工维护交易白名单或导入 IBKR conId 对照表。单独新增行情标的不会扩大交易范围；合约无法唯一确认时仅阻断该标的新增委托。</p>
+<p>仅复用所选通道的只读连接；行情品种与采集开关在「采集与存储」单独设置。</p></div></div>
+<div class="row"><div><h2>账户绑定与可交易标的</h2>
+<p>可交易标的由当前绑定策略自动确定；新增行情标的不扩大交易范围，合约无法唯一确认时仅阻断该标的新增委托。</p>
 </div><div><label>绑定该通道的实体别名<select id="channelTarget" name="target" form="channelGrant"></select></label>
 <p id="channelBindings" aria-live="polite"></p>
 <div class="catalogBox" id="tradableTargetsBox"><strong>策略派生交易范围（只读核对）</strong><pre id="tradableTargetsView">暂无绑定策略派生的交易标的。</pre></div></div></div>
 <div class="row" id="routeRow" hidden><div><h2>策略派生执行路由</h2>
 <p id="routeInfo" aria-live="polite"></p>
-<p>工作进程路由（<code>account-routes.v1</code>）由上方已绑定策略的版本与参数自动推导并同步，无需手工导入 IBKR conId 对照表。执行仍须具备本机 EQUS.MINI 一档非展示用途许可与锁定版执行 SDK。</p>
+<p>执行路由由上方已绑定策略的版本与参数自动推导并同步，无需手工导入合约对照表；执行仍须具备本机 EQUS.MINI 一档非展示用途许可与锁定版执行 SDK。</p>
 <button id="routeSdk">安装锁定版执行 SDK</button></div>
 <details id="legacyRouteCompat"><summary>旧版兼容：仅无策略规格时手工管理合约路由</summary>
 <form id="routeForm" method="post" autocomplete="off">
@@ -592,8 +591,7 @@
 <div class="actions"><button id="routeSave">保存兼容合约</button><button id="routeRemove" type="button">撤销合约并停用对应许可</button></div>
 </form></details></div>
 <div class="row"><div><h2 id="channelTitle">持久交易授权</h2>
-<p>Paper 与 Live 按绑定账户独立维护持久交易授权开关，取消固定到期时间和强制续期；管理会话过期不会改变交易授权。首次默认关闭，旧版临时许可不会静默升级。</p>
-<p>重启、升级或网关重连后会保留开启选择，但恢复执行前会重新核验账户身份、持仓、未决订单、资金、策略绑定与风控；任一项失败或结果不明时保持阻断新增委托。</p>
+<p>Paper 与 Live 按绑定账户独立维护交易授权开关，无固定到期时间，管理会话过期不会改变授权。首次默认关闭；重启或网关重连后，须重新核验账户、持仓、未决订单、资金、策略绑定与风控通过才恢复执行。</p>
 <p id="permissionHelp">交易授权不会更改实体及子账户的执行开关。</p>
 <p id="channelBoundaryNotice" class="boundaryNotice">关闭交易授权会立即阻止新增委托，不会自动撤单或平仓，请单独核对已有挂单与持仓。</p>
 <div class="authTriplet" id="selectedTriplet" aria-live="polite">
@@ -610,7 +608,7 @@
 <div class="actions"><button id="channelArm" class="danger">开启交易授权</button><button id="channelStop" type="button">关闭交易授权</button></div>
 </form></div>
 <div class="row"><div><h2>停止新增委托</h2>
-<p>按别名定位账户，全局停单同时覆盖两个通道。停单会持续到另行解除；关闭交易授权或紧急停单会立即阻止新增委托，不会自动撤单或平仓，请单独核对已有挂单与持仓。</p>
+<p>按全局、实体账户或虚拟子账户立即阻止新增委托，持续到另行解除。停止新增委托不会自动撤单或平仓，请单独核对已有挂单与持仓。</p>
 <p id="fenceReport" role="status"></p></div>
 <form id="stopFence" method="post" autocomplete="off">
 <label>停单范围<select id="scope" name="scope"><option value="global">全局</option><option value="entity">实体账户</option><option value="sub_account">虚拟子账户</option></select></label>
@@ -621,14 +619,14 @@
 <section id="strategy" class="panel" hidden>
 <div class="notice" id="strategyInfo"></div>
 <div class="row" id="discoveredLibraryBox"><div><h2>策略库（自动发现）<span id="discoveredLibraryBadge" class="state">未连接</span></h2>
-<p id="discoveredLibraryStatus">默认从已有 <code>fertile/</code> Drive 连接自动发现策略库，无需重复上传连接文件。<strong>导入策略不等于授权交易</strong>，请到「双通道与停单」独立核验并管理账户授权。</p></div>
+<p id="discoveredLibraryStatus">默认从已连接的 Google Drive 自动发现策略库。<strong>导入策略不等于授权交易</strong>，请到「双通道与停单」独立管理账户授权。</p></div>
 <div><p id="discoveredLibraryDetail" class="smallNote"></p></div></div>
 <div class="row" id="sourceRow" hidden><div><h2>旧策略行情</h2>
 <p>请先停止策略和网关，核对未结委托与持仓。本机账本将保留。</p></div>
 <div class="actions"><button id="strategySource">停用策略专用 IB 行情</button></div></div>
 <div class="row" id="legacyPlan"><div><h2>策略库与旧计划 <span id="selected" class="state"></span></h2>
 <p id="syncMode" hidden></p>
-<div id="planInfo" hidden><strong id="target"></strong><p>计划 SHA-256</p><code id="planDigest"></code><p id="risk"></p></div></div>
+<div id="planInfo" hidden><strong id="target"></strong><p>计划摘要</p><code id="planDigest"></code><p id="risk"></p></div></div>
 <div><form id="libraryForm" method="post"><label>策略库 rclone 文件<input type="file" name="profile" required></label><div class="actions"><button>保存策略库连接</button><button type="button" id="pull">只读拉取策略</button></div></form>
 </div></div>
 <div class="row" id="legacySignals"><div><h2>旧策略信号</h2><p>停止信号会先停委托，不会撤销已发送订单或自动平仓。</p></div>
