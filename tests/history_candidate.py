@@ -49,7 +49,7 @@ class Candidate(unittest.TestCase):
         self.addCleanup(owner.stop, "options")
         self.assertTrue(owner.unified)
         self.invoke("theta", value="synthetic-only")
-        self.policy(theta="value")
+        self.policy(theta="value", theta_items={"minute_ohlcv": {"enabled": False}})
         cfg = policy.current(self.cfg)
         self.assertFalse(cfg["drive_colab_enabled"] or cfg["archive_theta"])
         private = policy.materialize(self.cfg, cfg)
@@ -58,6 +58,10 @@ class Candidate(unittest.TestCase):
         # Terminal port and bound the synthetic universe to one root and OI.
         path = private / "options.json"
         options = json.loads(read(path))
+        self.assertEqual(options["ohlc"], "off")
+        self.assertFalse(options["minute_ohlcv"])
+        self.assertFalse(options["items"]["minute_ohlcv"]["enabled"])
+        self.assertTrue(options["items"]["daily_oi"]["enabled"])
         options.update(
             http_port=server.server_port,
             focus=["SYN"],

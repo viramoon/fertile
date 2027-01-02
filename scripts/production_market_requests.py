@@ -1,15 +1,17 @@
 """Owner-only market preparation. The existing writer remains the sole collector."""
 
 from collections import defaultdict
+from dataclasses import replace
+from datetime import date
 from importlib import import_module
 import os
 import re
 from pathlib import Path
 import time
 
-from host_config import Config, check, decode, fields, private_dir, read, write
+from host_config import Config, Refused, check, decode, fields, private_dir, read, write
 from production_listings import published
-from production_market import definitions, history_starts, visible_definitions
+from production_market import definitions, history_ranges, history_starts, visible_definitions
 from production_policy import current, encode, market_permissions, option_history_scope
 from runtime_root import isolated_lab, market_data, read_settings
 
@@ -127,11 +129,10 @@ def _host_policy(private):
     return None
 
 
-def _active_definitions(private, settings, policy, reserve):
+def _active_definitions(private, settings, policy, reserve, cfg):
     """Only the host may select a roster. The collector path must agree with that choice."""
     manual = private / "definitions.csv"
     target = settings.get("definitions", str(manual))
-    cfg = _host_policy(private)
     if cfg is not None:
         permitted = history_starts(cfg)
         check(
@@ -157,6 +158,28 @@ def _active_definitions(private, settings, policy, reserve):
     return rows
 
 
+def _backfill_ends(settings, cfg):
+    """Intersect the active host and collector limits for each equity product."""
+    limits = history_ranges(cfg) if cfg is not None else {}
+    modes = settings.get("history_end_mode", {})
+    ends = settings.get("history_end", {})
+    check(isinstance(modes, dict) and isinstance(ends, dict), "market_grant")
+    result = {}
+    for alias, start in settings["history_start"].items():
+        end = ends.get(alias)
+        mode = modes.get(alias)
+        check(mode in (None, "fixed", "continuous"), "market_grant")
+        if end in (None, "", "continuous") or mode == "continuous":
+            check(mode != "fixed", "market_grant")
+            end = None
+        else:
+            check(date.fromisoformat(end).isoformat() == end and start <= end, "market_grant")
+        host_end = limits.get(alias, {}).get("effective_end")
+        if host_end or end:
+            result[alias] = min(value for value in (host_end, end) if value)
+    return result
+
+
 def preparer(private, work, sources, publisher, cutoff, licenses, reserve):
     source = import_module("fertile_finance.data_layer.source_plan")
     Catalog = import_module("fertile_finance.data_layer.market_requirements").Catalog
@@ -171,6 +194,7 @@ def preparer(private, work, sources, publisher, cutoff, licenses, reserve):
         )
     access = []
     starts = {}
+    ends = {}
     scope = defaultdict(list)
     failures = []
 
@@ -188,7 +212,9 @@ def preparer(private, work, sources, publisher, cutoff, licenses, reserve):
             settings = decode(read(private / "equities.json", 1024 * 1024))
             check(settings["unmetered_only"] is True, "market_grant")
             policy = licenses["databento"]
-            for row in _active_definitions(private, settings, policy, reserve):
+            rows = _active_definitions(private, settings, policy, reserve, cfg)
+            ends = _backfill_ends(settings, cfg)
+            for row in rows:
                 scope[row[0]].append(row)
             starts = settings["history_start"]
             for alias, feed in (
@@ -204,25 +230,28 @@ def preparer(private, work, sources, publisher, cutoff, licenses, reserve):
         grant(source.TRADES, licenses["ibkr"])
     # The current host policy and the collector file can be at different
     # revisions during a subscription change. Never expand either one.
-    tier = None
+    option_limits = {}
     if (
         "thetadata" in licenses
         and sources.options is not None
         and (cfg is None or market_permissions(cfg)["thetadata"])
     ):
         options = sources.options
-        if cfg is not None:
-            tier = option_history_scope(cfg["theta"])
-        streams = ["chain", "open_interest"]
-        if options.ohlc != "off":
-            streams.append("ohlc")
-        if options.daily_greeks and (tier is None or tier["daily_greeks"]):
-            streams.append("greeks_eod")
-        if options.minutes and (tier is None or tier["minutes"]):
-            streams.append("greeks_second_order")
-        if options.trade_quotes and (tier is None or tier["trade_quotes"]):
-            streams.append("trade_quote")
-        for stream in streams:
+        items = option_history_scope(cfg["theta"], cfg)["items"] if cfg is not None else {}
+        if not isinstance(items, dict):
+            raise Refused("market_grant")
+        for stream, item in (
+            ("chain", "chain"),
+            ("open_interest", "daily_oi"),
+            ("ohlc", "minute_ohlcv"),
+            ("greeks_eod", "eod_greeks"),
+            ("greeks_second_order", "minute_greeks"),
+            ("trade_quote", "historical_trades_quotes"),
+        ):
+            if not options.item_enabled(item) or (cfg is not None and not items[item]["enabled"]):
+                continue
+            if cfg is not None:
+                option_limits[stream] = items[item]
             grant(source.Feed("thetadata", "options", stream), licenses["thetadata"])
     if failures and not access:
         raise failures[0]
@@ -231,13 +260,15 @@ def preparer(private, work, sources, publisher, cutoff, licenses, reserve):
         def resolve(self, part, rule, *, as_of_ns, now_ns, data_only=False):
             resolve = super().resolve
             args = dict(as_of_ns=as_of_ns, now_ns=now_ns, data_only=data_only)
-            tier_start = tier["history_start"] if tier is not None else None
-            if (
-                part.asset.kind == "option"
-                and isinstance(tier_start, str)
-                and str(part.day) < tier_start
-            ):
-                raise Blocked("outside_lifecycle")
+            if part.asset.kind == "option":
+                binding = resolve(part, rule, **args)
+                limit = option_limits.get(binding.access.feed.stream)
+                if limit and (
+                    str(part.day) < limit["history_start"]
+                    or (limit["history_end"] and str(part.day) > limit["history_end"])
+                ):
+                    raise Blocked("outside_lifecycle")
+                return binding
             if part.asset.kind not in ("stock", "etf"):
                 return resolve(part, rule, **args)
             day = str(part.day)
@@ -257,6 +288,9 @@ def preparer(private, work, sources, publisher, cutoff, licenses, reserve):
                 or binding.definition not in allowed
             ):
                 raise Blocked("permission")
+            if binding.alias in ends and day > ends[binding.alias]:
+                # The cutoff limits new requests only. Keep verified data readable.
+                return replace(binding, access=replace(binding.access, operations=("history",)))
             return binding
 
     return MarketPreparer(
