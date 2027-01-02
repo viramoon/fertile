@@ -36,6 +36,7 @@ python3 -ISB tests/candidate_audit.py verify /audit
 cat /audit/{upstream,security}.md
 python3 -I -B scripts/approved_wheels.py verify --directory /native
 python3 -B tests/release_delivery_test.py -v
+python3 -I -B scripts/release-manifest.py check-drive-format .
 bash scripts/check-submodules.sh
 bash tests/build-legacy.sh --check-inputs
 bash scripts/contract-diff.sh --check-pins

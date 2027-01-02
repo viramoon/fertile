@@ -101,7 +101,7 @@ scripts/release.sh --dry-run
 
 `scripts/check-submodules.sh` 核实各 gitlink 位于对应远端 main 的历史中，并检查嵌套 Nautilus 及各工作树。无需追到分支最新提交。公开仓库可直接用 HTTPS 取回。正式发布时，Web 的 Finance 来源和前端的 Web 来源都必须与总仓指针精确匹配。通过各消费仓的生成脚本更新来源，见[契约检查](../contracts/README.md)。
 
-研究工具的静态清单见 [release_identity.py](../scripts/release_identity.py) 的 `LEGACY_RESEARCH_MODULES` 与 `RESEARCH_MODULES`。核对整包身份后，逐项比对同一检出的源码，包括日线和事件计算包、隔离入口、搜索代码、事件净收益模块 `domain/event_returns.py` 以及 v4 研究快照、策略授权、Colab 调度器与统一 Agent SDK 模块。检查器不执行候选中的 Python。在干净递归检出中运行 `python3 -I -B tests/research_launcher_test.py`，按 Finance 实际生成的日线及七个事件模板工作包复核清单和源码。另运行 `python3 -I -B tests/release_gate_test.py` 逐项验证缺失和异版均会阻断。若有不符，停用相关角色，按锁定来源重建同版整包，保留[历史、控制与账本](../deploy/research-service.md#专用冷备恢复和回退)，禁止从其他版本单独补文件。
+研究工具的静态清单见 [release_identity.py](../scripts/release_identity.py) 的 `LEGACY_RESEARCH_MODULES` 与 `RESEARCH_MODULES`。核对整包身份后，逐项比对同一检出的源码，包括日线和事件计算包、隔离入口、搜索代码、事件净收益模块 `domain/event_returns.py` 以及 v4 研究快照、策略授权、Colab 调度器与统一 Agent SDK 模块。检查器不执行候选中的 Python。在干净递归检出中运行 `python3 -I -B tests/research_launcher_test.py`，按 Finance 实际生成的日线及七个事件模板工作包复核清单和源码。另运行 `python3 -I -B tests/release_gate_test.py`、`python3 -I -B tests/drive_format_migration_test.py -v` 与 `python3 -I -B scripts/release-manifest.py check-drive-format .`，核验发布清单已显式锁定直接前驱版本及制品摘要、离线相邻转换器摘要和完整迁移/加密恢复/回滚验证，缺少任一项即拒绝放行。若有不符，停用相关角色，按锁定来源重建同版整包，保留[历史、控制与账本](../deploy/research-service.md#专用冷备恢复和回退)，禁止从其他版本单独补文件。
 
 ## 告警与回测组件升级
 

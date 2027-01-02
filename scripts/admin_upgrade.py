@@ -69,6 +69,17 @@ def differences(previous, target):
         old = previous.get(key, {}).get(field)
         if not old or old != target.get(key, {}).get(field):
             reasons.append(f"{key}.{field} 变化")
+    if isinstance(previous.get("drive_format"), dict) and isinstance(
+        target.get("drive_format"), dict
+    ):
+        import drive_migration
+
+        try:
+            prev_fmt = previous["drive_format"].get("format_versions") or {}
+            tgt_fmt = target["drive_format"].get("format_versions") or {}
+            drive_migration.default_step_registry().plan_chain(prev_fmt, tgt_fmt)
+        except drive_migration.MigrationError as err:
+            reasons.append(f"Drive 远端格式转换链不满足 ({err.code})")
     return {"changed": changed, "services": services, "maintenance_reasons": reasons}
 
 
@@ -77,17 +88,24 @@ def preview(identity, *, maintenance=False, hot=False):
     old = trx.current()
     require(old, "没有可升级的实例")
     base = trx.read(old)
+    import drive_migration
+
+    drive_plan = drive_migration.preview_for_host_root(
+        host.ROOT, base["manifest"], identity, maintenance=maintenance
+    )
     plan = {
         "previous": old,
         "installed": base["version"],
         "mode": "maintenance" if maintenance else "hot",
         "free_bytes": shutil.disk_usage(host.ROOT).free,
+        "drive_migration": drive_plan,
         "requires_before_switch": [
             "现场完整性与控制器",
             "交易开关与运行配置",
             "SQLx 台账与队列",
             "systemd 单元与逐服务指针",
             "进程身份与持久水位",
+            "Drive 远端格式基线、候选配置回读与单写证明",
         ],
         "rollback": "保留两版。新增写入或迁移不兼容时先隔离恢复并对账。",
     }

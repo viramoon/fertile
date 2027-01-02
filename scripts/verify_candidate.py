@@ -175,6 +175,10 @@ def payload(directory, metadata):
     for name in ("bin", "static", "finance", "web", "fertile"):
         require(tree_digest(root / name) == identity["sha256"][name], f"incorrect tree {name}")
     require(handoff_digests(root) == identity["handoff"], "inconsistent service handoff evidence")
+    if "drive_format" in identity or (root / "fertile/scripts/drive_migration.py").is_file():
+        import drive_migration
+
+        drive_migration.validate_release_gate(identity.get("drive_format"), repo_root=REPO)
     verify_research_tools(root, checkout=REPO)
     runtime = {row["name"] for row in metadata["wheelhouse"] if row["group"] == "venv"}
     require(RESEARCH_WHEELS <= runtime, "missing packaged research dependencies")

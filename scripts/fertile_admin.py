@@ -106,6 +106,15 @@ def parser():
         choices=(*trx.CORE, "host-setup", "finance-research-dispatcher", "research"),
     )
     commands.add_parser("status").add_argument("--json", action="store_true")
+    dm = commands.add_parser(
+        "drive-migrate",
+        help="独立执行 Drive 远端格式只读预演或新机首次绑定预检（不依赖旧实例）",
+    )
+    dm.add_argument("--dry-run", action="store_true", help="只读预演，零远端写入、不请求私钥")
+    dm.add_argument("--rclone-config", type=Path, help="受保护的 rclone 配置文件路径")
+    dm.add_argument("--local-remote", type=Path, help="本地模拟远端目录（rclone local 后端）")
+    dm.add_argument("--remote-name", default="setup", help="rclone 远端段名，默认 setup")
+    dm.add_argument("--maintenance", action="store_true", help="按维护窗口条件评估预演")
     return cli
 
 
@@ -729,6 +738,31 @@ def check_role(record, role, root):
 def main():
     os.umask(0o022)
     args = parser().parse_args()
+    if args.action == "drive-migrate":
+        import drive_migration
+
+        if not args.dry_run:
+            raise ValueError(
+                "CLI 仅提供 --dry-run 只读预演；正式转换与解锁请通过升级流程或本机「备份与恢复」执行"
+            )
+        rclone_cfg = args.rclone_config
+        if rclone_cfg is None and args.local_remote is None and ROOT_RECORD.exists():
+            rec_root = Path(json.loads(ROOT_RECORD.read_bytes())["root"])
+            candidate = rec_root / "secrets/setup-rclone.conf"
+            if candidate.is_file():
+                rclone_cfg = candidate
+        backend = drive_migration.RcloneBackend(
+            rclone_config=rclone_cfg,
+            remote_name=args.remote_name,
+            local_root=args.local_remote,
+            readonly=True,
+        )
+        try:
+            plan = drive_migration.dry_run_upgrade(backend, maintenance=args.maintenance)
+            print(json.dumps(plan, ensure_ascii=False, sort_keys=True))
+        finally:
+            backend.close()
+        return
     if args.action == "install":
         if args.migrate_controller:
             require(

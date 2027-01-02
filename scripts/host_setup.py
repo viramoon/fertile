@@ -85,6 +85,8 @@ AUDITED = frozenset(
         "drive-export",
         "drive-confirm-root",
         "migration-probe",
+        "drive-migration-preflight",
+        "drive-migration-status",
         "age-bind",
         "age-rotate",
         "age-unlock-preview",
@@ -758,6 +760,38 @@ class Console:
                 except Exception:
                     pass
             return {"migrationProbe": self.migration.probe_and_restore_plain(layout)}
+        elif action == "drive-migration-preflight":
+            fields(args)
+            check(self.drive.path.exists(), "drive")
+            import drive_migration
+
+            adapter = drive_migration.HostDriveAdapter(self.drive, readonly=True)
+            migrator = drive_migration.FreshHostDriveMigration(
+                backend=adapter,
+                state_dir=self.config.directory,
+                host_id=self.migration.load_state().get("publisher_id") or "fresh-host",
+            )
+            try:
+                preflight_state = migrator.prepare_and_preflight()
+            except drive_migration.MigrationError as exc:
+                preflight_state = {
+                    "state": "blocked",
+                    "error": exc.to_dict(),
+                    "remote_writes_performed": 0,
+                    "business_writes_allowed": False,
+                }
+            return {"driveFormatPreflight": preflight_state}
+        elif action == "drive-migration-status":
+            fields(args)
+            import drive_migration
+
+            adapter = drive_migration.HostDriveAdapter(self.drive, readonly=True)
+            migrator = drive_migration.FreshHostDriveMigration(
+                backend=adapter,
+                state_dir=self.config.directory,
+                host_id=self.migration.load_state().get("publisher_id") or "fresh-host",
+            )
+            return {"driveFormatState": migrator.load_state()}
         elif action == "age-bind":
             fields(args, "recipient")
             return {"migrationBind": self.migration.bind_recipient(args["recipient"])}
@@ -999,12 +1033,36 @@ class Console:
                             "ledger_schema_incompatible",
                         ):
                             raise
+                    drive_format_preflight = None
+                    try:
+                        import drive_migration
+
+                        adapter = drive_migration.HostDriveAdapter(self.drive, readonly=True)
+                        migrator = drive_migration.FreshHostDriveMigration(
+                            backend=adapter,
+                            state_dir=self.config.directory,
+                            host_id=self.migration.load_state().get("publisher_id") or "fresh-host",
+                        )
+                        drive_format_preflight = migrator.prepare_and_preflight()
+                    except Exception as exc:
+                        err_info = (
+                            exc.to_dict()
+                            if isinstance(exc, drive_migration.MigrationError)
+                            else {"code": "preflight_error", "message": str(exc)}
+                        )
+                        drive_format_preflight = {
+                            "state": "blocked",
+                            "error": err_info,
+                            "remote_writes_performed": 0,
+                            "business_writes_allowed": False,
+                        }
                     return {
                         "snapshots": snapshots,
                         "format": imported["format"],
                         "purposes": imported["purposes"],
                         "migrationProbe": migration_probe,
                         **({"catalogRestore": restore_res} if restore_res is not None else {}),
+                        "driveFormatPreflight": drive_format_preflight,
                     }
                 raw = profile(args["profile"], "strategies")
                 if os.path.lexists(self.drive.path):

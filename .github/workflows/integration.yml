@@ -365,6 +365,7 @@ jobs:
           )
           python3 -B tests/backup_wal.py
           python3 -B tests/backup_remote_test.py EncryptedRecovery.test_encrypted_wal_full_and_hourly_restore_gap_and_new_epoch
+          PATH="$RUNNER_TEMP/rclone-v1.76.0-linux-amd64:$PATH" python3 -I -B tests/drive_format_migration_test.py -v
       - name: Verify F12 at the locked finance gitlink
         run: |
           source "$FERTILE_ROOT/env.sh"
