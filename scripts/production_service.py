@@ -407,6 +407,63 @@ class Production:
             else:
                 store_state = "uploaded"
             enc_mode = policy.effective_history_encryption(self.config, policy.current(self.config))
+            cov_by_product = {
+                row.get("product"): row
+                for row in (self.detail.get("coverage") or [])
+                if isinstance(row, dict)
+            }
+            history_map = result.get("history") if isinstance(result.get("history"), dict) else {}
+            remote_bound = bool(drive_ok or result.get("remote"))
+
+            def _source_storage(
+                source_id: str,
+                label: str,
+                enabled: bool,
+                archive_enabled: bool,
+                cov_key: str,
+                hist_key: str,
+            ) -> dict:
+                cov = cov_by_product.get(cov_key) or {}
+                hist = (
+                    history_map.get(hist_key) if isinstance(history_map.get(hist_key), dict) else {}
+                )
+                archived_count = int(cov.get("archived") or 0)
+                completed_count = int(hist.get("completed") or 0)
+                if not enabled:
+                    sync_state = "collection_disabled"
+                    backup_state = "collection_disabled"
+                    detail = "未启用该来源采集，主盘同步与备份未运行（已有远端数据保留）"
+                elif not archive_enabled:
+                    sync_state = "archive_disabled"
+                    backup_state = "archive_disabled"
+                    detail = "已启用采集，但未开启 Drive 明文归档至主盘与副本"
+                elif not drive_ok:
+                    sync_state = "remote_unbound"
+                    backup_state = "remote_unbound"
+                    detail = "已开启归档，但尚未连接 Drive 主盘"
+                elif store_state == "recoverable" and (archived_count > 0 or completed_count > 0):
+                    sync_state = "verified"
+                    backup_state = "recoverable"
+                    detail = f"已同步至 Drive 主盘（已归档 {archived_count} 个分区，可离线校验恢复）"
+                elif archive_state in ("running", "ok", "ready"):
+                    sync_state = "syncing"
+                    backup_state = "ready"
+                    detail = "已绑定主盘目录，等待新分区完成归档与回读校验"
+                else:
+                    sync_state = "uploaded" if archived_count > 0 else "pending"
+                    backup_state = "pending"
+                    detail = "已绑定主盘，等待后台归档任务同步并回读校验"
+                return {
+                    "source": source_id,
+                    "label": label,
+                    "collection_enabled": enabled,
+                    "archive_enabled": archive_enabled,
+                    "sync_state": sync_state,
+                    "backup_state": backup_state,
+                    "archived": archived_count,
+                    "detail": detail,
+                }
+
             result["storage_status"] = {
                 "encryption": "legacy_encrypted" if enc_mode == "legacy_crypt" else "plaintext",
                 "legacy_encrypted": enc_mode == "legacy_crypt",
@@ -416,7 +473,38 @@ class Production:
                 "cross_device_gate_removed": True,
                 "hosted_colab_gate_removed": True,
                 "migration": mig_state,
+                "cache_budget_gib": result.get("budget_gib", 32),
+                "cache_budget_scope": "reclaimable_disk_cache",
+                "remote_bound": remote_bound,
+                "backup_bound": remote_bound,
+                "sources": [
+                    _source_storage(
+                        "databento",
+                        "Databento",
+                        bool(result.get("databento")),
+                        bool(result.get("databento")),
+                        "databento",
+                        "databento",
+                    ),
+                    _source_storage(
+                        "ibkr",
+                        "IBKR",
+                        bool(result.get("ib")),
+                        policy.effective_archive_ib(result),
+                        "ibkr",
+                        "ibkr",
+                    ),
+                    _source_storage(
+                        "thetadata",
+                        "ThetaData",
+                        result.get("theta", "off") != "off",
+                        policy.effective_archive_theta(result),
+                        "theta",
+                        "thetadata",
+                    ),
+                ],
             }
+            result["default_query_window"] = market.last_completed_trading_day()
             indi_count = 0
             futures_count = 0
             roll_overlap = 0

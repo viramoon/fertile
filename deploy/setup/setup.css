@@ -10,8 +10,11 @@ header{background:white;border-bottom:1px solid var(--line)}
 .brand i:after{content:"";position:absolute;bottom:3px;left:0;width:17px;height:2px;background:white;transform:rotate(-45deg);transform-origin:left}
 .separator{color:#bccbc6}
 .spacer{flex:1}
-.badge,.state{font-weight:550;font-size:12px;border-radius:5px;padding:4px 9px;background:#edf1ef;color:#61716c;vertical-align:middle}
+.badge,.state{font-weight:550;font-size:12px;border-radius:5px;padding:4px 9px;background:#edf1ef;color:#566863;vertical-align:middle;display:inline-block;line-height:1.35}
 .badge,.state.ok{background:#def3e9;color:#0b6956}
+.state.warn{background:#fff3d6;color:#8a5600}
+.state.bad{background:#fdeceb;color:#9f2d22}
+.state.info{background:#e9f2f9;color:#1b567e}
 main{padding-bottom:96px}
 #login,.panel,.summary{background:white;border:1px solid var(--line);border-radius:14px;box-shadow:0 3px 9px #0c312804}
 #login{max-width:455px;padding:38px;margin:clamp(50px,13vh,150px) auto}
@@ -137,4 +140,33 @@ label.fieldInvalid{color:#8f3026;background:#fff5f2;border-radius:6px;padding:4p
 .authTriplet strong.stateExecuting{color:var(--green)}
 .authTriplet strong.stateBlocked{color:#a93427}
 .boundaryNotice{padding:10px 12px;border-radius:8px;border:1px solid #e6cb8e;background:#fff8e6;color:#79541c;font-size:13px;line-height:1.6}
-@media(max-width:720px){.marketChoices,.authTriplet,.trackGrid{grid-template-columns:1fr}.itemTable{font-size:12px}}
+.collectionBlock{padding:30px 34px;border-bottom:1px solid var(--line);min-width:0}
+.blockHead{margin-bottom:16px}
+.blockSub{margin:8px 0 0;font-size:14px;color:#506860;line-height:1.75}
+.sourceGrid{border:1px solid var(--line);border-radius:10px;background:#fafcfb;overflow:hidden;min-width:0}
+.sourceRow{display:grid;grid-template-columns:1.05fr .85fr .75fr .95fr 1.65fr 1.35fr;gap:12px;align-items:start;padding:12px 14px;border-top:1px solid var(--line);min-width:0}
+.sourceRow.sourceHeader{border-top:0;background:#f3f7f5;font-size:12px;font-weight:600;color:#526961;padding:10px 14px}
+.sourceRow>*{min-width:0;overflow-wrap:anywhere}
+.sourceCell{display:flex;flex-direction:column;align-items:flex-start;gap:4px;min-width:0}
+.cellLabel{display:none;font-size:11px;font-weight:600;color:#60736e}
+.sourceName{font-size:14px;font-weight:650;color:#132e26}
+.sourceHint,.sourceMeta{font-size:12px;color:#5a6e68;line-height:1.5}
+.sourceProgress{font-size:13px;color:#172e2a;line-height:1.55}
+.sourceGuide{display:flex;flex-direction:column;align-items:flex-start;gap:6px;font-size:12px;color:#466159;line-height:1.5}
+.inlineLinkBtn{padding:5px 10px;font-size:12px;border-radius:6px;background:white;border:1px solid #b4ccc3;color:#0b6956;font-weight:600;max-width:100%}
+.extraSourceList{margin:10px 0 0;padding-left:18px;font-size:13px;color:#506860}
+.gapQueryForm{display:flex;flex-direction:column;gap:4px;min-width:0}
+.gapFieldGroup{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.35fr) minmax(0,1fr);gap:16px;min-width:0}
+.gapDateRow{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;min-width:0}
+.gapFieldGroup>*,.gapDateRow>*{min-width:0}
+.gapActions{display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin-top:6px}
+.gapResultList{display:flex;flex-direction:column;gap:10px;margin-top:16px;min-width:0}
+.gapResultRow{border:1px solid var(--line);border-radius:9px;padding:12px 14px;background:#fafcfb;min-width:0}
+.gapResultHead{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
+.gapResultTitle{font-size:14px;font-weight:650;color:#132e26;overflow-wrap:anywhere}
+.gapResultDetail{margin:6px 0 0;font-size:13px;color:#466159;line-height:1.6;overflow-wrap:anywhere}
+.gapResultRow.isConfirmedGap{border-color:#e6b3ab;background:#fff8f7}
+.gapResultRow.isRemoteUnverified{border-color:#e6cb8e;background:#fffdf5}
+.gapResultRow.isNoLocalRecord{border-color:#c6dced;background:#f7fbfe}
+.storageSyncTable td{vertical-align:top}
+@media(max-width:720px){html,body,main,.panel,.collectionBlock,.sourceGrid,.gapQueryForm{max-width:100%;overflow-x:clip}.collectionBlock{padding:22px}.sourceGrid{border:0;background:transparent;overflow:visible}.sourceRow.sourceHeader{display:none}.sourceBody{display:grid;grid-template-columns:1fr;gap:12px}.sourceRow:not(.sourceHeader){grid-template-columns:1fr;gap:8px;padding:14px;border:1px solid var(--line);border-radius:10px;background:#fafcfb}.cellLabel{display:block}.gapFieldGroup,.gapDateRow{grid-template-columns:1fr;gap:0}.gapActions{gap:10px}.storageSyncTable,.storageSyncTable thead,.storageSyncTable tbody,.storageSyncTable tr,.storageSyncTable th,.storageSyncTable td{display:block;width:100%}.storageSyncTable thead{display:none}.storageSyncTable tr{border:1px solid var(--line);border-radius:8px;padding:10px;margin-bottom:8px;background:white}.storageSyncTable td{border:0;padding:3px 0}.marketChoices,.authTriplet,.trackGrid{grid-template-columns:1fr}.itemTable{font-size:12px}}

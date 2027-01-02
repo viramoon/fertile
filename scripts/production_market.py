@@ -1,7 +1,7 @@
 """Private market configuration and evidence queries. No provider I/O on a lookup."""
 
 from contextlib import closing
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 import json
@@ -650,6 +650,134 @@ def market_day():
     return datetime.now(NY).date()
 
 
+def _observed_nyse_holiday(target: date) -> date:
+    if target.weekday() == 5:
+        return target - timedelta(days=1)
+    if target.weekday() == 6:
+        return target + timedelta(days=1)
+    return target
+
+
+def _nth_weekday(year: int, month: int, weekday: int, nth: int) -> date:
+    first = date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + timedelta(days=offset + (nth - 1) * 7)
+
+
+def _last_weekday(year: int, month: int, weekday: int) -> date:
+    next_month = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+    last = next_month - timedelta(days=1)
+    offset = (last.weekday() - weekday) % 7
+    return last - timedelta(days=offset)
+
+
+def _good_friday(year: int) -> date:
+    """Compute Good Friday using the anonymous Gregorian Easter algorithm."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    el = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * el) // 451
+    month = (h + el - 7 * m + 114) // 31
+    day_num = ((h + el - 7 * m + 114) % 31) + 1
+    return date(year, month, day_num) - timedelta(days=2)
+
+
+def _nyse_holidays(year: int) -> set[date]:
+    holidays = {
+        _observed_nyse_holiday(date(year, 1, 1)),
+        _nth_weekday(year, 1, 0, 3),  # MLK Day
+        _nth_weekday(year, 2, 0, 3),  # Presidents' Day
+        _good_friday(year),
+        _last_weekday(year, 5, 0),  # Memorial Day
+        _observed_nyse_holiday(date(year, 7, 4)),  # Independence Day
+        _nth_weekday(year, 9, 0, 1),  # Labor Day
+        _nth_weekday(year, 11, 3, 4),  # Thanksgiving
+        _observed_nyse_holiday(date(year, 12, 25)),  # Christmas
+    }
+    if year >= 2022:
+        holidays.add(_observed_nyse_holiday(date(year, 6, 19)))  # Juneteenth
+    # If next year's Jan 1 falls on Saturday, NYSE observes it on Dec 31 of this year.
+    next_new_year = _observed_nyse_holiday(date(year + 1, 1, 1))
+    if next_new_year.year == year:
+        holidays.add(next_new_year)
+    return holidays
+
+
+def is_us_trading_day(target: date) -> bool:
+    return target.weekday() < 5 and target not in _nyse_holidays(target.year)
+
+
+def previous_us_trading_day(target: date) -> date:
+    cur = target - timedelta(days=1)
+    while not is_us_trading_day(cur):
+        cur -= timedelta(days=1)
+    return cur
+
+
+def last_completed_trading_day(now: datetime | None = None) -> dict:
+    """Return the most recent completed US equity trading day in America/New_York with explanation."""
+    current = datetime.now(NY) if now is None else now.astimezone(NY)
+    ny_date = current.date()
+    ny_time = current.strftime("%H:%M")
+    if ny_date.weekday() >= 5:
+        day_val = previous_us_trading_day(ny_date)
+        reason_code = "weekend"
+        market_closed = True
+        reason = (
+            f"当前为美股周末休市（美东 {ny_date.isoformat()} {ny_time}），"
+            f"默认起止日期已自动选择上一个已结束交易日 {day_val.isoformat()}（America/New_York）。"
+        )
+    elif ny_date in _nyse_holidays(ny_date.year):
+        day_val = previous_us_trading_day(ny_date)
+        reason_code = "holiday"
+        market_closed = True
+        reason = (
+            f"今日为美股休市日（美东 {ny_date.isoformat()}），"
+            f"默认起止日期已自动选择上一个已结束交易日 {day_val.isoformat()}（America/New_York）。"
+        )
+    elif (current.hour, current.minute) < (9, 30):
+        day_val = previous_us_trading_day(ny_date)
+        reason_code = "pre_market"
+        market_closed = True
+        reason = (
+            f"美股当日盘前尚未开盘（美东 {ny_time}，16:00 收盘），"
+            f"默认起止日期已自动回退至上一个已结束交易日 {day_val.isoformat()}（America/New_York）。"
+        )
+    elif (current.hour, current.minute) < (16, 0):
+        day_val = previous_us_trading_day(ny_date)
+        reason_code = "intraday"
+        market_closed = True
+        reason = (
+            f"美股当日盘中尚未收盘（美东 {ny_time}，16:00 收盘），"
+            f"默认起止日期已自动回退至上一个已结束交易日 {day_val.isoformat()}（America/New_York）。"
+        )
+    else:
+        day_val = ny_date
+        reason_code = "completed_today"
+        market_closed = False
+        reason = (
+            f"今日美股常规时段已收盘（美东 {ny_time}），"
+            f"默认选择最近已结束交易日 {day_val.isoformat()}（America/New_York）。"
+        )
+    return {
+        "day": day_val.isoformat(),
+        "ny_date": ny_date.isoformat(),
+        "ny_time": ny_time,
+        "timezone": "America/New_York",
+        "market_closed": market_closed,
+        "reason_code": reason_code,
+        "reason": reason,
+    }
+
+
 def visible_definitions(rows, as_of_ns=None):
     """Resolve each listing's revision before testing the requested date or venue."""
     cutoff = time.time_ns() if as_of_ns is None else as_of_ns
@@ -972,7 +1100,34 @@ def _equity_rows(db, feed, symbol, days, listing, allow_counts):
     return rows
 
 
-def evidence(
+GAP_STATE_LABELS = {
+    "no_local_record": "本机无记录",
+    "remote_unverified": "远端尚未核验",
+    "confirmed_gap": "确认缺口",
+}
+
+
+def classify_gap_state(reason: str, *, has_rows: bool = False) -> tuple[str, str]:
+    """Classify local lookup into three explicit states without ever falsely reporting no-gap."""
+    if reason in (
+        "confirmed_live",
+        "observed",
+        "observed_only",
+        "archived",
+        "published",
+        "no_trade",
+        "settled_sparse",
+        "quiet_days",
+    ):
+        code = "remote_unverified"
+    elif reason == "delayed" or (reason in ("missing", "offline") and has_rows):
+        code = "confirmed_gap"
+    else:
+        code = "no_local_record"
+    return code, GAP_STATE_LABELS[code]
+
+
+def _evidence_detail(
     ledger,
     cfg,
     kind,
@@ -997,7 +1152,7 @@ def evidence(
     else:
         path = ledger / "minutes-v1.sqlite"
     if not path.exists():
-        return "no_ledger", None
+        return "no_ledger", None, False
     try:
         with closing(_connect_readonly(path)) as db:
             db.execute("BEGIN")
@@ -1019,12 +1174,13 @@ def evidence(
                     check(type(contract_id) is int and 0 < contract_id < 2**31)
                     check(all(type(r[4]) is int and r[4] == contract_id for r in rows))
     except (OSError, sqlite3.Error, ValueError):
-        return "unknown", None
+        return "unknown", None, False
+    has_rows = bool(rows)
     latest = next((row[0] for row in rows if row[1]), None)
     if kind not in PRODUCTS and any(
         r[3] in ("not_entitled", "NotEntitled", "denied", "permission") for r in rows
     ):
-        return "not_entitled", latest
+        return "not_entitled", latest, has_rows
     if kind == "reference":
         partial = False
         remaining = []
@@ -1034,26 +1190,57 @@ def evidence(
                 partial = True
             elif status != "no_trade":
                 if row[3] == "no_trade_confirmed" and row[1] != 0:
-                    return "unknown", latest
+                    return "unknown", latest, has_rows
                 remaining.append(row)
         if remaining and any(row[1] != row[2] for row in remaining):
-            return "missing", latest
+            return "missing", latest, True
         if partial:
-            return "settled_sparse", latest
+            return "settled_sparse", latest, has_rows
         if rows and not remaining:
-            return ("no_trade" if start == end else "quiet_days"), None
+            return ("no_trade" if start == end else "quiet_days"), None, has_rows
         rows = remaining
     if kind == "chain":
         complete = all(r[1] and r[2] for r in rows)
     else:
         complete = all(r[1] == r[2] for r in rows)
     if not rows or not complete or not latest:
-        return "missing", latest
+        return "missing", latest, bool(rows)
     if snapshot is not None and kind in PRODUCTS and listing is not None:
-        return snapshot_evidence(
-            snapshot, cfg, feed_id(cfg, kind), symbol, listing[0], rows
-        ), latest
-    return "observed", latest
+        return (
+            snapshot_evidence(snapshot, cfg, feed_id(cfg, kind), symbol, listing[0], rows),
+            latest,
+            True,
+        )
+    return "observed", latest, True
+
+
+def evidence(
+    ledger,
+    cfg,
+    kind,
+    symbol,
+    start,
+    end,
+    *,
+    contract_id=None,
+    listing=None,
+    allow_counts=False,
+    snapshot=None,
+):
+    """A day containing rows is evidence of receipt, never proof of full range coverage."""
+    reason, latest, _ = _evidence_detail(
+        ledger,
+        cfg,
+        kind,
+        symbol,
+        start,
+        end,
+        contract_id=contract_id,
+        listing=listing,
+        allow_counts=allow_counts,
+        snapshot=snapshot,
+    )
+    return reason, latest
 
 
 def availability(owner, symbol, start, end, asset, use):
@@ -1081,6 +1268,7 @@ def availability(owner, symbol, start, end, asset, use):
     def assess(key, kind, label, source, credential, permitted, in_scope, usable=True):
         state = states.get(key, "unknown")
         last = None
+        has_rows = False
         if not usable:
             reason = "unsupported"
         elif not getattr(owner.config, key).exists():
@@ -1101,10 +1289,11 @@ def availability(owner, symbol, start, end, asset, use):
             from production_contracts import receipt
 
             reason, last = receipt(owner, cfg, kind, symbol, start, end)
+            has_rows = last is not None
         elif kind == "reference" and isinstance(reference, str):
             reason = reference
         else:
-            reason, last = evidence(
+            reason, last, has_rows = _evidence_detail(
                 owner.ledger,
                 cfg,
                 kind,
@@ -1120,12 +1309,16 @@ def availability(owner, symbol, start, end, asset, use):
                 reason = "offline"
             elif use == "live" and reason == "observed":
                 reason = "observed_only"
+        gap_state, gap_label = classify_gap_state(reason, has_rows=has_rows)
         items.append(
             dict(
                 kind=label,
                 source=source,
+                source_key=key,
                 credential=credential,
                 reason=reason,
+                gap_state=gap_state,
+                gap_label=gap_label,
                 state=state,
                 latest=last,
             )
