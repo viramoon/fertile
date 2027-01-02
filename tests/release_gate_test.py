@@ -1679,6 +1679,54 @@ class Workflow(unittest.TestCase):
             with self.assertRaises(drive_migration.MigrationError):
                 drive_migration.validate_release_gate(broken, repo_root=ROOT)
 
+    def test_drive_drill_is_identical_in_source_and_deployed_tree(self):
+        import drive_migration as dm
+
+        source = dm.build_release_drive_format_spec(ROOT)
+        with TemporaryDirectory() as directory:
+            release = Path(directory)
+            app = release / "fertile"
+            # The deployment archive contains no tests/ or source checkout.
+            for rel in (
+                "VERSION",
+                "scripts/drive_migration.py",
+                "scripts/host_migration.py",
+                "deploy/drive_format_migration_drill.py",
+            ):
+                target = app / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((ROOT / rel).read_bytes())
+            packaged = identity.drive_format_spec(release)
+            self.assertEqual(packaged, source)
+            self.assertTrue(dm.validate_release_gate(packaged, repo_root=app)["passed"])
+            self.assertTrue(dm.validate_release_gate(packaged, repo_root=ROOT)["passed"])
+
+            for field, value in (
+                ("ci_suite", "VERSION"),
+                ("ci_suite_sha256", "0" * 64),
+                ("ci_suite_present", False),
+            ):
+                broken = copy.deepcopy(packaged)
+                broken["verification"][field] = value
+                with self.subTest(field=field), self.assertRaises(dm.MigrationError):
+                    dm.validate_release_gate(broken, repo_root=app)
+
+            drill = app / "deploy/drive_format_migration_drill.py"
+            drill.write_bytes(drill.read_bytes() + b"\n")
+            with self.assertRaises(dm.MigrationError):
+                dm.validate_release_gate(packaged, repo_root=app)
+            with self.assertRaises(dm.MigrationError):
+                dm.validate_release_gate(identity.drive_format_spec(release), repo_root=ROOT)
+            drill.write_bytes(b"")
+            with self.assertRaises(dm.MigrationError):
+                dm.validate_release_gate(identity.drive_format_spec(release), repo_root=app)
+            drill.unlink()
+            with self.assertRaises(dm.MigrationError):
+                dm.validate_release_gate(identity.drive_format_spec(release), repo_root=app)
+            drill.symlink_to(ROOT / "deploy/drive_format_migration_drill.py")
+            with self.assertRaises(dm.MigrationError):
+                dm.validate_release_gate(packaged, repo_root=app)
+
 
 if __name__ == "__main__":
     unittest.main()
