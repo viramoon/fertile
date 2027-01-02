@@ -173,6 +173,16 @@ def admin_token(directory):
     return rows[0].partition("=")[2]
 
 
+def plain_output(environ=None):
+    env = os.environ if environ is None else environ
+    if env.get("FERTILE_PLAIN_TERMINAL") == "1" or env.get("TERM") in ("dumb", "linux"):
+        return True
+    for key in ("LC_ALL", "LC_CTYPE", "LANG"):
+        if env.get(key):
+            return not re.search(r"utf-?8", env[key], re.IGNORECASE)
+    return False
+
+
 def initialize(directory, action, terminal):
     """Called by the local service user only. Never print a stored token."""
     marker = directory / "host-setup.enabled"
@@ -193,7 +203,35 @@ def initialize(directory, action, terminal):
         token = secrets.token_urlsafe(36)
         write(path, f"WEB_ADMIN_TOKEN={token}\n".encode())
         if terminal.isatty():
-            print(f"请保存管理员密钥（仅本次显示）  {token}", file=terminal, flush=True)
+            plain = plain_output()
+            print(
+                "Security tip: cloud web consoles may block text selection and garble non-ASCII "
+                "output. Connect over SSH from macOS Terminal or Windows Terminal to copy and "
+                "save this key safely; avoid screenshots, online OCR and terminal logs."
+                if plain
+                else "安全提示：云主机网页控制台可能无法选中复制密钥，中文提示也可能乱码；请使用 "
+                "macOS 终端或 Windows Terminal 通过 SSH 安全复制并保存密钥，避免截图、在线 OCR 和日志泄露。",
+                file=terminal,
+                flush=True,
+            )
+            if action == "rotate":
+                print(
+                    "Rotation impact: rotating the admin key stops current host-setup sessions "
+                    "and child processes, restarts Web, invalidates previous login sessions, "
+                    "and clears the signal auto-start selection."
+                    if plain
+                    else "轮换影响：轮换管理密钥会停用当前配置会话及其子进程、重启 Web 服务、"
+                    "使旧会话失效并清除信号自启选择。",
+                    file=terminal,
+                    flush=True,
+                )
+            print(
+                f"Save this admin key now (shown once)  {token}"
+                if plain
+                else f"请保存管理员密钥（仅本次显示）  {token}",
+                file=terminal,
+                flush=True,
+            )
     admin_token(directory)
     if action == "production":
         private_dir(directory.parent / "run/production")

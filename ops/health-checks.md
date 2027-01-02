@@ -14,7 +14,7 @@ supervisord 重载时，控制器会在替换配置前把 `run/services.json` �
 
 正常采样比基础查询多一次配置列表和一次 PID 查询，另需读取本地启动文件。重载会多做一次配置重读以确认实际应用结果。每次 RPC 各有期限，整条命令的耗时包含各次调用及业务探针。可在隔离的监管 Python 环境运行 `python -B tests/supervisor_reload_test.py`，使用本机临时目录验证重载失败、控制进程中断与重试。
 
-systemd 模式的 PostgreSQL unit 启动时等待 Unix socket 通过 `pg_isready`。状态命令读取 systemd 的服务 PID，并请求与 supervisord 相同的 HTTP live 和 ready 端点。核心五项的 systemd 安装未配置 healthwatch unit，连续采样由需要该功能的环境另行安排。
+systemd 模式的 PostgreSQL unit 启动时等待 Unix socket 通过 `pg_isready`。状态命令读取 systemd 的服务 PID，并请求与 supervisord 相同的 HTTP live 和 ready 端点。受管生产机通过 `sudo fertile doctor` 与 `sudo fertile status`（含 `--json` 中的 `local_access` 与 `public_access`）分别报告本机回环健康（`127.0.0.1:8090` 与 `127.0.0.1:8091` 仅回环监听）和公网 HTTPS 入口状态（`local_only`、`ready`、`rolled_back` 含最近一次脱敏失败原因与重试命令、或 `degraded`），详见[选择生产机访问方式](../deploy/installation.md#选择生产机访问方式)。核心五项的 systemd 安装未配置 healthwatch unit，连续采样由需要该功能的环境另行安排。
 
 | 服务 | 存活检查 | 就绪或业务检查 |
 | --- | --- | --- |
@@ -24,7 +24,7 @@ systemd 模式的 PostgreSQL unit 启动时等待 Unix socket 通过 `pg_isready
 | finance-backtest-worker | 受管 worker PID | 经 web 提交带幂等键的回测，轮询同一 ID 到 succeeded |
 | web | 8090 /healthz/live | /healthz/ready 检查数据库、静态首页和 finance；默认 finance 中断返回 degraded，/api/v1/system/status 提供分项结果 |
 | frontend | web 的首页及带摘要的 assets | 浏览器深链刷新成功，读取状态与示例回测 |
-| 外部 HTTPS（仅未来生产服务器显式启用） | 运维配置 HTTPS origin | `https://<your-origin>/healthz/ready`，与本机结果分别记录 |
+| 公网 HTTPS（受管生产机显式启用或外部网关） | `fertile-https.service` 状态或外部 HTTPS origin | `sudo fertile status --json`（`public_access`）与 `sudo fertile doctor` 核验首页、游客能力与管理页未登录状态，或巡检探测 `https://<your-origin>/healthz/ready`，与本机回环结果分别记录 |
 | ib-gateway | 选定模式的本机回环监听检查，paper 4002 或 live 4001 | `finance-ib probe` 完成握手、取时间并验证账户模式和白名单。账户信息脱敏 |
 
 ```sh

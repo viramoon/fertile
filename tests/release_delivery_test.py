@@ -2444,5 +2444,660 @@ class AptLockWait(Workspace):
         self.assertEqual(probe.stdout.strip(), "True")
 
 
+FAKE_UFW = """#!{python}
+import json
+from pathlib import Path
+import sys
+
+here = Path(__file__).resolve().parent
+with (here / "ufw-calls").open("a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+code = int((here / "ufw-code").read_text().strip()) if (here / "ufw-code").exists() else 0
+err = (here / "ufw-stderr").read_text() if (here / "ufw-stderr").exists() else ""
+out = (here / "ufw-stdout").read_text() if (here / "ufw-stdout").exists() else ""
+if err:
+    sys.stderr.write(err)
+if out:
+    sys.stdout.write(out)
+sys.exit(code)
+"""
+
+FAKE_JOURNALCTL = """#!{python}
+from pathlib import Path
+import sys
+
+here = Path(__file__).resolve().parent
+path = here / "journal-stdout"
+if path.exists():
+    sys.stdout.write(path.read_text())
+sys.exit(0)
+"""
+
+
+class HttpsUfwAndProxyDiagnostics(Workspace):
+    """Isolated verification of UFW preflight, 502/TLS/timeout classification, rollback and doctor/status."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = self.path / "bin"
+        self.bin.mkdir()
+        for name, template in (("ufw", FAKE_UFW), ("journalctl", FAKE_JOURNALCTL)):
+            exe = self.bin / name
+            exe.write_text(template.format(python=sys.executable))
+            exe.chmod(0o755)
+        self.caddy = self.bin / "caddy"
+        self.caddy.write_text("#!/bin/sh\nexit 0\n")
+        self.caddy.chmod(0o755)
+        self.stack.enter_context(patch.dict(host.SAFE, PATH=f"{self.bin}:/usr/bin:/bin"))
+        self.stack.enter_context(patch.object(host, "plain_terminal", return_value=False))
+
+        self.local_server = self.stack.enter_context(
+            ThreadingHTTPServer(("127.0.0.1", 0), self._local_handler())
+        )
+        threading.Thread(target=self.local_server.serve_forever, daemon=True).start()
+        self.stack.callback(self.local_server.shutdown)
+        self.web_port = self.local_server.server_port
+
+        self.setup_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.setup_listener.bind(("127.0.0.1", 0))
+        self.setup_listener.listen(1)
+        self.addCleanup(self.setup_listener.close)
+
+        self.replace(host, ROOT=self.path)
+        self.replace(
+            access,
+            SITE=self.path / "Caddyfile",
+            UNIT=self.path / "fertile-https.service",
+            BINARY=self.caddy,
+            POLL_INTERVAL=0.05,
+            PROGRESS_INTERVAL=0.1,
+        )
+        self.config = self.path / "config/runtime.env"
+        self.config.parent.mkdir(mode=0o750)
+        self.config.write_text(
+            f"FERTILE_PROFILE=stable\nFERTILE_MARKET_SOURCE=replay\nWEB_PORT={self.web_port}\n"
+        )
+        self.config.chmod(0o600)
+        self.replace(runtime, CONFIG=self.config)
+        secrets = self.path / "secrets"
+        secrets.mkdir(mode=0o700)
+        (secrets / "production.enabled").write_bytes(b"production-v1\n")
+        (secrets / "host-setup.enabled").write_bytes(b"primary-v1\n")
+
+        self.proxy_mode = "healthy"
+        self.cert, self.key = self.path / "proxy.crt", self.path / "proxy.key"
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "ed25519",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=dash.example.invalid",
+                "-addext",
+                "subjectAltName=DNS:dash.example.invalid,DNS:prior.example.invalid,IP:127.0.0.1",
+                "-keyout",
+                self.key,
+                "-out",
+                self.cert,
+            ],
+            check=True,
+            capture_output=True,
+        )
+        self.proxy = self.stack.enter_context(
+            ThreadingHTTPServer(("127.0.0.1", 0), self._proxy_handler())
+        )
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(self.cert, self.key)
+        self.proxy.socket = ctx.wrap_socket(self.proxy.socket, server_side=True)
+        threading.Thread(target=self.proxy.serve_forever, daemon=True).start()
+        self.stack.callback(self.proxy.shutdown)
+        self.proxy_port = self.proxy.server_port
+        self.stack.enter_context(patch.dict(os.environ, SSL_CERT_FILE=str(self.cert)))
+
+    @staticmethod
+    def _local_handler():
+        class LocalWeb(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(401 if self.path == "/manage/production/" else 200)
+                self.end_headers()
+                self.wfile.write(b'{"subject":"anonymous","products":[]}')
+
+        return LocalWeb
+
+    def _proxy_handler(self):
+        owner = self
+
+        class PublicProxy(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if owner.proxy_mode == "502":
+                    self.send_response(502)
+                    self.end_headers()
+                    self.wfile.write(b"<html>502 Bad Gateway from edge proxy</html>")
+                    return
+                if owner.proxy_mode == "503":
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                if owner.proxy_mode == "wrong_app":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"unrelated":"parking-page"}')
+                    return
+                self.send_response(401 if self.path == "/manage/production/" else 200)
+                self.end_headers()
+                self.wfile.write(b'{"subject":"anonymous","products":[]}')
+
+        return PublicProxy
+
+    def set_ufw(self, stdout="", *, code=0, stderr=""):
+        (self.bin / "ufw-stdout").write_text(stdout)
+        (self.bin / "ufw-code").write_text(str(code))
+        (self.bin / "ufw-stderr").write_text(stderr)
+
+    def ufw_calls(self):
+        path = self.bin / "ufw-calls"
+        if not path.exists():
+            return []
+        return [json.loads(row) for row in path.read_text().splitlines() if row.strip()]
+
+    def patch_managed_stack(self, *, https_state="active", dns_ip="192.0.0.9"):
+        orig_connect = access.HTTPSConnection.connect
+        proxy_port = self.proxy_port
+
+        def connect_to_local_proxy(conn):
+            conn.host = "127.0.0.1"
+            conn.port = proxy_port
+            return orig_connect(conn)
+
+        def fake_getaddrinfo(name, port, *args, **kwargs):
+            if name in ("dash.example.invalid", "prior.example.invalid"):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (dns_ip, port))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+        def atomic(path, data, mode=0o644):
+            path.write_bytes(data)
+            path.chmod(mode)
+
+        def helper(action, value=""):
+            self.assertEqual(action, "origin")
+            runtime.set_origin(value)
+
+        return (
+            patch.object(host, "atomic", side_effect=atomic),
+            patch.object(host, "helper", side_effect=helper),
+            patch.object(trx, "systemctl"),
+            patch.object(shutil, "which", side_effect=lambda cmd, path=None: str(self.bin / "ufw") if cmd == "ufw" else None),
+            patch.object(socket, "getaddrinfo", side_effect=fake_getaddrinfo),
+            patch.object(access, "_https_unit_state", return_value=https_state),
+            patch.object(access.HTTPSConnection, "connect", connect_to_local_proxy),
+            patch.object(
+                access,
+                "precheck",
+                wraps=lambda name, active: (
+                    access.require(
+                        all(
+                            access.ipaddress.ip_address(row[4][0]).is_global
+                            for row in fake_getaddrinfo(name, 443)
+                        ),
+                        "请检查域名的公网 A/AAAA 解析",
+                    ),
+                    access.check_ufw(fake_getaddrinfo(name, 443)),
+                ),
+            ),
+        )
+
+    def run_cli_diagnostics(self, *argv, web_ready=200):
+        args = cli.parser().parse_args(list(argv))
+        systemd_json = json.dumps(
+            {
+                "manager": "systemd",
+                "systemd": "active",
+                "supervisor": "RUNNING",
+                "supervisor_pid": 0,
+                "services": {
+                    "web": {
+                        "enabled": True,
+                        "state": "RUNNING",
+                        "pid": 4242,
+                        "live": 200,
+                        "ready": web_ready,
+                        "live_url": f"http://127.0.0.1:{self.web_port}/healthz/live",
+                        "ready_url": f"http://127.0.0.1:{self.web_port}/healthz/ready",
+                        "release": str(self.path / "releases" / REV),
+                    }
+                },
+                "deployment": {"profile": "stable", "market_source": "replay", "release": REV},
+            }
+        )
+        systemd_text = (
+            "systemd fertile.target active\n"
+            f"web                      RUNNING                  pid=4242 live=200 ready={web_ready}"
+        )
+        out = StringIO()
+        with (
+            patch.object(trx, "current", return_value=REV),
+            patch.object(trx, "PENDING", self.path / "no-pending.json"),
+            patch.object(cli.handoff, "journal", return_value=self.path / "no-handoff.json"),
+            patch.object(trx, "verify"),
+            patch.object(trx, "owned"),
+            patch.object(trx, "check_running"),
+            patch.object(trx, "validate_schema"),
+            patch.object(trx, "ledger", return_value=[("20261228000000", "a" * 96)]),
+            patch.object(trx, "read", return_value={"version": "v1.1.1", "manifest": {"build_mode": "release"}}),
+            patch.object(
+                host,
+                "user",
+                side_effect=lambda *cmd, **kw: systemd_json if "--json" in cmd else systemd_text,
+            ),
+            redirect_stdout(out),
+        ):
+            cli.diagnostics(args)
+        return out.getvalue()
+
+    def test_ufw_only_ssh_blocks_early_and_never_modifies_firewall_then_allow_retries_in_place(self):
+        ssh_only = (
+            "Status: active\n"
+            "Logging: on (low)\n"
+            "Default: deny (incoming), allow (outgoing), disabled (routed)\n"
+            "New profiles: skip\n\n"
+            "To                         Action      From\n"
+            "--                         ------      ----\n"
+            "22/tcp                     ALLOW IN    Anywhere\n"
+            "22/tcp (v6)                ALLOW IN    Anywhere (v6)\n"
+        )
+        self.set_ufw(ssh_only)
+
+        # Preflight during initial `install production --domain` warns immediately without aborting local setup.
+        install_args = cli.parser().parse_args(
+            ["install", "production", "--domain", "dash.example.invalid", "--version", "v1.1.1"]
+        )
+        install_args.setup = install_args.with_gateway = True
+        install_args.entry = access.select(install_args, False)
+        preflight_out = StringIO()
+        # Isolate the simulated host from the test runner's init system.
+        marker = self.path / "run/systemd/system"
+
+        def host_path(*parts):
+            path = Path(*parts)
+            return marker if path == Path("/run/systemd/system") else path
+
+        with (
+            patch.object(cli, "Path", side_effect=host_path),
+            patch.object(host, "check_os", return_value=("ubuntu", "24.04")),
+            patch.object(host, "resources"),
+            patch.object(trx, "current", return_value=REV),
+            patch.object(host, "packages", return_value=[]),
+            patch.object(host, "setup_packages", return_value=[]),
+            patch.object(cli, "check_remote"),
+            redirect_stdout(preflight_out),
+        ):
+            with self.assertRaisesRegex(ValueError, "systemd"):
+                cli.preflight(install_args, "v1.1.1")
+            marker.mkdir(parents=True)
+            cli.preflight(install_args, "v1.1.1")
+        self.assertIn("防火墙预检提醒", preflight_out.getvalue())
+        self.assertIn("sudo ufw allow 80/tcp && sudo ufw allow 443/tcp", preflight_out.getvalue())
+
+        with ExitStack() as stack:
+            for ctx in self.patch_managed_stack(https_state="inactive"):
+                stack.enter_context(ctx)
+
+            # `--dry-run` / preview detects UFW blocking 80/443 upfront.
+            with self.assertRaises(access.UfwBlockedError) as dry_err:
+                access.preview(("https://dash.example.invalid", True))
+            self.assertEqual(dry_err.exception.blocked_ports, (80, 443))
+            self.assertIn("sudo ufw allow 80/tcp && sudo ufw allow 443/tcp", str(dry_err.exception))
+
+            # Actual apply fails fast without waiting 180s, keeps local-only config & loopback listeners.
+            started = time.monotonic()
+            out = StringIO()
+            with redirect_stdout(out), self.assertRaises(access.AccessPending) as pending:
+                access.apply(("https://dash.example.invalid", True))
+            self.assertLess(time.monotonic() - started, 2.0)
+            msg = str(pending.exception)
+            self.assertIn(f"本机服务：已就绪，http://127.0.0.1:{self.web_port} 通过检查", msg)
+            self.assertIn("sudo ufw allow 80/tcp && sudo ufw allow 443/tcp", msg)
+            self.assertIn("云厂商安全组", msg)
+            self.assertIn("公网 DNS", msg)
+            self.assertIn("未变更原有入口配置，当前生效访问方式：仅本机", msg)
+            self.assertIn("sudo fertile access --domain dash.example.invalid", msg)
+            self.assertFalse(access.SITE.exists())
+            self.assertNotIn("WEB_PUBLIC_ORIGIN", runtime.read_settings(self.config))
+            self.assertEqual(
+                access.loopback_violations((self.web_port, self.setup_listener.getsockname()[1])),
+                [],
+            )
+
+            # `doctor` and `status --json` clearly separate healthy local services from rolled-back public HTTPS.
+            doctor_out = self.run_cli_diagnostics("doctor")
+            self.assertIn("本机服务：健康", doctor_out)
+            self.assertIn("仅回环监听", doctor_out)
+            self.assertIn("公网 HTTPS：未启用（上次尝试 https://dash.example.invalid 失败已回滚 [ufw_blocked]", doctor_out)
+            self.assertIn("sudo fertile access --domain dash.example.invalid", doctor_out)
+
+            status_json = json.loads(self.run_cli_diagnostics("status", "--json"))
+            self.assertTrue(status_json["local_access"]["healthy"])
+            self.assertTrue(status_json["local_access"]["loopback_only"])
+            self.assertEqual(status_json["public_access"]["state"], "rolled_back")
+            self.assertEqual(
+                status_json["public_access"]["last_failure"]["category"], "ufw_blocked"
+            )
+
+            # Partial allow (only 80/tcp allowed) pinpoints missing 443/tcp.
+            self.set_ufw(ssh_only + "80/tcp                     ALLOW IN    Anywhere\n")
+            partial = access.inspect_ufw()
+            self.assertEqual(partial.state, "blocked")
+            self.assertEqual(partial.blocked_ports, (443,))
+            self.assertIn("sudo ufw allow 443/tcp", partial.zh)
+
+            # Allowing 80/tcp & 443/tcp (including comment / app profile) and retrying in place succeeds!
+            allowed_ufw = (
+                ssh_only
+                + "80/tcp                     ALLOW IN    Anywhere                   # acme\n"
+                + "443/tcp                    ALLOW IN    Anywhere                   # https\n"
+                + "80,443/tcp (Nginx Full (v6)) ALLOW IN  Anywhere (v6)\n"
+            )
+            self.set_ufw(allowed_ufw)
+
+        with ExitStack() as stack:
+            for ctx in self.patch_managed_stack(https_state="active"):
+                stack.enter_context(ctx)
+            retry_out = StringIO()
+            with redirect_stdout(retry_out):
+                access.apply(("https://dash.example.invalid", True))
+            done_text = retry_out.getvalue()
+            self.assertIn("UFW 预检通过", done_text)
+            self.assertIn("访问入口已验证 https://dash.example.invalid", done_text)
+            self.assertIn("首页 → 管理 → 生产机管理密钥", done_text)
+            self.assertIn("数据链路与运维 → 接口设置 → 管理生产机 → 连接与凭据", done_text)
+            self.assertEqual(
+                runtime.read_settings(self.config)["WEB_PUBLIC_ORIGIN"],
+                "https://dash.example.invalid",
+            )
+            caddy_cfg = access.SITE.read_text()
+            self.assertIn("level WARN", caddy_cfg)
+            self.assertNotIn("output discard", caddy_cfg)
+
+            status_after = json.loads(self.run_cli_diagnostics("status", "--json"))
+            self.assertEqual(status_after["public_access"]["state"], "ready")
+            self.assertIsNone(status_after["public_access"]["last_failure"])
+            self.assertTrue(status_after["public_access"]["probe"]["ok"])
+            doctor_after = self.run_cli_diagnostics("doctor")
+            self.assertIn("公网 HTTPS：已启用且正常（https://dash.example.invalid", doctor_after)
+
+        # Firewall was NEVER modified: every single ufw invocation was read-only `status verbose`.
+        calls = self.ufw_calls()
+        self.assertTrue(calls)
+        self.assertTrue(all(call == ["status", "verbose"] for call in calls), calls)
+
+    def test_ufw_inactive_local_only_indeterminate_ipv6_and_cdn_dns(self):
+        # 1) UFW inactive -> allowed without false alarm.
+        self.set_ufw("Status: inactive\n")
+        inactive = access.inspect_ufw()
+        self.assertEqual(inactive.state, "inactive")
+        self.assertIn("未启用", inactive.zh)
+
+        # 2) Explicit `--local-only` works even if UFW blocks 80/443 and reports `local_only`.
+        self.set_ufw(
+            "Status: active\nDefault: reject (incoming), allow (outgoing)\n\n"
+            "To                         Action      From\n"
+            "--                         ------      ----\n"
+            "OpenSSH                    ALLOW       Anywhere\n"
+        )
+        with ExitStack() as stack:
+            for ctx in self.patch_managed_stack(https_state="not_installed"):
+                stack.enter_context(ctx)
+            local_out = StringIO()
+            with redirect_stdout(local_out):
+                access.apply(("", False))
+            self.assertIn("访问入口已验证 仅本机", local_out.getvalue())
+            status_local = json.loads(self.run_cli_diagnostics("status", "--json"))
+            self.assertEqual(status_local["public_access"]["state"], "local_only")
+            self.assertEqual(status_local["public_access"]["mode"], "local_only")
+            text_status = self.run_cli_diagnostics("status")
+            self.assertIn("本机服务：健康", text_status)
+            self.assertIn("公网 HTTPS：未启用（仅本机模式", text_status)
+
+        # 3) Permission denied, command failure, missing binary, or scoped/custom rules -> indeterminate (no false block).
+        self.set_ufw("", code=1, stderr="ERROR: You need to be root to run this script\n")
+        perm = access.inspect_ufw()
+        self.assertEqual(perm.state, "indeterminate")
+        self.assertEqual(perm.reason, "permission_denied")
+
+        for rule_line in (
+            "80,443/tcp                 ALLOW IN    203.0.113.0/24\n",
+            "80,443/tcp on eth0         ALLOW IN    Anywhere\n",
+            "CustomEdgeProfile          ALLOW IN    Anywhere\n",
+        ):
+            self.set_ufw(
+                "Status: active\nDefault: deny (incoming), allow (outgoing)\n\n"
+                "To                         Action      From\n"
+                "--                         ------      ----\n" + rule_line
+            )
+            scoped = access.inspect_ufw()
+            self.assertEqual(scoped.state, "indeterminate", rule_line)
+
+        with patch.dict(host.SAFE, PATH=str(self.path / "empty-bin")):
+            missing = access.inspect_ufw()
+            self.assertEqual(missing.state, "indeterminate")
+            self.assertEqual(missing.reason, "missing_command")
+
+        # 4) IPv6 AAAA resolution when UFW manages v6 (has 22/tcp (v6)) but omits 80/443 (v6).
+        self.set_ufw(
+            "Status: active\nDefault: deny (incoming), allow (outgoing)\n\n"
+            "To                         Action      From\n"
+            "--                         ------      ----\n"
+            "80,443/tcp                 ALLOW IN    Anywhere\n"
+            "22/tcp (v6)                ALLOW IN    Anywhere (v6)\n"
+        )
+        aaaa = [
+            (socket.AF_INET, 1, 6, "", ("192.0.0.9", 443)),
+            (socket.AF_INET6, 1, 6, "", ("2606:4700:4700::1111", 443, 0, 0)),
+        ]
+        v6_missing = access.inspect_ufw(aaaa)
+        self.assertEqual(v6_missing.state, "blocked")
+        self.assertIn("IPv6", v6_missing.zh)
+
+        # 5) Legitimate CDN / external proxy public IP (different from local interfaces) passes precheck.
+        self.set_ufw(
+            "Status: active\nDefault: deny (incoming), allow (outgoing)\n\n"
+            "To                         Action      From\n"
+            "--                         ------      ----\n"
+            "WWW Full                   ALLOW IN    Anywhere\n"
+            "WWW Full (v6)              ALLOW IN    Anywhere (v6)\n"
+        )
+        cdn_addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))]
+        with (
+            patch.object(socket, "getaddrinfo", return_value=cdn_addr),
+            patch.object(socket, "socket"),
+            redirect_stdout(StringIO()),
+        ):
+            access.precheck("cdn.example.invalid", False)
+
+    def test_http_502_timeout_tls_classification_rollback_and_in_place_retry(self):
+        self.set_ufw("Status: inactive\n")
+
+        # Verify loopback guard catches any non-loopback listener on watched internal ports.
+        wildcard = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        wildcard.bind(("0.0.0.0", 0))
+        wildcard.listen(1)
+        try:
+            exposed_port = wildcard.getsockname()[1]
+            self.assertTrue(access.loopback_violations((exposed_port,)))
+            with self.assertRaisesRegex(ValueError, "回环地址"):
+                access.verify_loopback_only((exposed_port,))
+        finally:
+            wildcard.close()
+
+        # Seed a previously working managed origin using the legacy v1.1.1 Caddyfile format
+        # to prove failed switches preserve existing configuration & accept legacy Caddyfiles.
+        runtime.set_origin("https://prior.example.invalid")
+        access.SITE.write_bytes(access.legacy_site("prior.example.invalid", self.web_port))
+        access.UNIT.write_bytes(access.SERVICE)
+
+        # Inject synthetic Caddy ACME/TLS error lines containing sensitive tokens to verify redaction.
+        synthetic_secret = "SynthetiC_Admin_Key_Material_0123456789abcdef"
+        env_key = "WEB_" + "ADMIN_TOKEN"
+        (self.bin / "journal-stdout").write_text(
+            'level=error msg="solving challenge: dial tcp 192.0.0.9:443: i/o timeout" '
+            f"Authorization=Bearer {synthetic_secret} {env_key}={synthetic_secret} "
+            "Cookie=session=topsecret https://user:pass@dash.example.invalid/hook?secret=abc "
+            "ops@example.invalid\n"
+        )
+
+        # Case A: HTTP 502 from public proxy while local 127.0.0.1 Web is 200 and ports are open.
+        self.proxy_mode = "502"
+
+        with ExitStack() as stack:
+            for ctx in self.patch_managed_stack(https_state="active", dns_ip="192.0.0.10"):
+                stack.enter_context(ctx)
+            # Bound the 180s wait in test via monotonic clock stepping after 2 real probes.
+            real_sleep = time.sleep
+            ticks = [0.0]
+
+            def fast_monotonic():
+                return 1000.0 + ticks[0]
+
+            def fast_sleep(seconds):
+                ticks[0] += max(seconds, 65.0)
+                real_sleep(0.01)
+
+            stack.enter_context(patch.object(access.time, "monotonic", side_effect=fast_monotonic))
+            stack.enter_context(patch.object(access.time, "sleep", side_effect=fast_sleep))
+
+            progress_out = StringIO()
+            with redirect_stdout(progress_out), self.assertRaises(access.AccessPending) as err_502:
+                access.apply(("https://dash.example.invalid", True))
+
+            waited = progress_out.getvalue()
+            self.assertIn("超时上限 180 秒", waited)
+            self.assertIn("公网 HTTPS 验证等待中", waited)
+            self.assertIn("HTTP 502", waited)
+
+            diag_502 = str(err_502.exception)
+            self.assertIn("http_502", diag_502)
+            self.assertIn("https://dash.example.invalid/", diag_502)
+            self.assertIn("HTTP 502", diag_502)
+            self.assertIn("已回滚本次公网入口变更", diag_502)
+            self.assertIn("保留原有公网入口 https://prior.example.invalid", diag_502)
+            self.assertIn("192.0.0.10", diag_502)
+            self.assertIn("对比本机与外部公共/权威 DNS", diag_502)
+            self.assertIn("NS 切换缓存", diag_502)
+            self.assertIn("Cloudflare Tunnel", diag_502)
+            self.assertIn("合法 CDN", diag_502)
+            self.assertIn("sudo fertile access --domain dash.example.invalid", diag_502)
+
+            # Secrets in Caddy journal were completely redacted everywhere!
+            saved_raw = access.status_file().read_text()
+            for leaked in (synthetic_secret, "topsecret", "user:pass", "secret=abc", "ops@example.invalid"):
+                self.assertNotIn(leaked, diag_502)
+                self.assertNotIn(leaked, saved_raw)
+
+            # Previous working origin and legacy Caddyfile were preserved by rollback!
+            self.assertEqual(
+                runtime.read_settings(self.config)["WEB_PUBLIC_ORIGIN"],
+                "https://prior.example.invalid",
+            )
+            self.assertEqual(
+                access.SITE.read_bytes(),
+                access.legacy_site("prior.example.invalid", self.web_port),
+            )
+            self.assertEqual(access.loopback_violations((self.web_port,)), [])
+
+            # If the currently active origin itself returns 502, `status --json` & `doctor` report degraded public HTTPS while local stays healthy!
+            degraded = json.loads(self.run_cli_diagnostics("status", "--json"))
+            self.assertTrue(degraded["local_access"]["healthy"])
+            self.assertEqual(degraded["public_access"]["state"], "degraded")
+            self.assertEqual(degraded["public_access"]["probe"]["category"], "http_502")
+            self.assertEqual(degraded["public_access"]["probe"]["http_status"], 502)
+            doctor_deg = self.run_cli_diagnostics("doctor")
+            self.assertIn("本机服务：健康", doctor_deg)
+            self.assertIn("公网 HTTPS：异常", doctor_deg)
+            self.assertIn("http_502 / HTTP 502", doctor_deg)
+
+            # Also verify plain-terminal ASCII rendering for doctor and status.
+            with patch.object(host, "plain_terminal", return_value=True):
+                ascii_doc = self.run_cli_diagnostics("doctor")
+                self.assertTrue(ascii_doc.isascii())
+                self.assertIn("Local services: healthy", ascii_doc)
+                self.assertIn("Public HTTPS: degraded", ascii_doc)
+
+            # Case B: Compare connection_timeout, connection_refused, tls_handshake, http_status (503) and capability_mismatch.
+            self.proxy_mode = "503"
+            with self.assertRaises(access.ProbeFailure) as err_503:
+                access.check_browser("https://dash.example.invalid", self.web_port)
+            self.assertEqual(err_503.exception.category, "http_status")
+            self.assertEqual(err_503.exception.http_status, 503)
+
+            self.proxy_mode = "wrong_app"
+            with self.assertRaises(access.ProbeFailure) as err_cap:
+                access.check_browser("https://dash.example.invalid", self.web_port)
+            self.assertEqual(err_cap.exception.category, "capability_mismatch")
+            self.assertEqual(err_cap.exception.path, "/api/v1/me/capabilities")
+
+        # Connection refused against an unused loopback TCP port.
+        unused = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        unused.bind(("127.0.0.1", 0))
+        closed_port = unused.getsockname()[1]
+        unused.close()
+        with self.assertRaises(access.ProbeFailure) as err_refused:
+            access.check_browser(f"https://127.0.0.1:{closed_port}", self.web_port)
+        self.assertEqual(err_refused.exception.category, "connection_refused")
+
+        # Connection timeout and TLS handshake EOF classification.
+        with (
+            patch.object(access.HTTPSConnection, "request", side_effect=TimeoutError("connect timed out")),
+            self.assertRaises(access.ProbeFailure) as err_timeout,
+        ):
+            access.check_browser("https://dash.example.invalid", self.web_port)
+        self.assertEqual(err_timeout.exception.category, "connection_timeout")
+
+        with (
+            patch.object(
+                access.HTTPSConnection,
+                "request",
+                side_effect=ssl.SSLEOFError("EOF occurred in violation of protocol"),
+            ),
+            self.assertRaises(access.ProbeFailure) as err_tls,
+        ):
+            access.check_browser("https://dash.example.invalid", self.web_port)
+        self.assertEqual(err_tls.exception.category, "tls_handshake")
+
+        # Case C: Fix DNS / proxy upstream back to healthy 200/401 and retry in place -> succeeds!
+        self.proxy_mode = "healthy"
+        with ExitStack() as stack:
+            for ctx in self.patch_managed_stack(https_state="active", dns_ip="192.0.0.9"):
+                stack.enter_context(ctx)
+            recovered_out = StringIO()
+            with redirect_stdout(recovered_out):
+                access.apply(("https://dash.example.invalid", True))
+            self.assertEqual(
+                runtime.read_settings(self.config)["WEB_PUBLIC_ORIGIN"],
+                "https://dash.example.invalid",
+            )
+            self.assertEqual(
+                access.SITE.read_bytes(), access.site("dash.example.invalid", self.web_port)
+            )
+            self.assertIn("首页 → 管理 → 生产机管理密钥", recovered_out.getvalue())
+            self.assertIn(
+                "数据链路与运维 → 接口设置 → 管理生产机 → 连接与凭据", recovered_out.getvalue()
+            )
+            healthy = json.loads(self.run_cli_diagnostics("status", "--json"))
+            self.assertTrue(healthy["local_access"]["healthy"])
+            self.assertEqual(healthy["public_access"]["state"], "ready")
+            self.assertIsNone(healthy["public_access"]["last_failure"])
+
+
 if __name__ == "__main__":
     unittest.main()

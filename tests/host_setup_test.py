@@ -910,6 +910,99 @@ time.sleep(120)
         self.invoke("ibkr", value=PAPER)
         self.assertEqual(load_ibkr(self.root).mode, "paper")
 
+    def test_admin_key_ssh_copy_guidance_rotation_effects_and_plain_terminal(self):
+        first_tty = Terminal()
+        initialize(self.private, "initialize", first_tty)
+        first_out = first_tty.getvalue()
+        first_key = admin_token(self.private)
+        self.assertEqual(first_out.count(first_key), 1)
+        for expected in (
+            "云主机网页控制台",
+            "macOS 终端",
+            "Windows Terminal",
+            "SSH",
+            "截图",
+            "在线 OCR",
+            "日志",
+        ):
+            self.assertIn(expected, first_out)
+        self.assertNotIn("轮换影响", first_out)
+
+        app = Console(self.root, self.release)
+        old_session = app.authenticate("login", first_key)
+        self.addCleanup(app.strategy.stop)
+        session_dir = private_dir(self.root / "strategy-session")
+        signals_flag = session_dir / "signals.enabled"
+        ib_flag = session_dir / "ib.enabled"
+        write(signals_flag, b"enabled\n")
+        write(ib_flag, b"enabled\n")
+
+        rot_tty = Terminal()
+        initialize(self.private, "rotate", rot_tty)
+        rot_out = rot_tty.getvalue()
+        rotated_key = admin_token(self.private)
+        self.assertNotEqual(rotated_key, first_key)
+        self.assertEqual(rot_out.count(rotated_key), 1)
+        self.assertNotIn(first_key, rot_out)
+        self.assertFalse(signals_flag.exists())
+        self.assertTrue(ib_flag.exists())
+        with self.assertRaises(Refused):
+            app.authenticate("status", old_session)
+        for expected in (
+            "macOS 终端",
+            "Windows Terminal",
+            "SSH",
+            "重启 Web",
+            "使旧会话失效",
+            "清除信号自启选择",
+        ):
+            self.assertIn(expected, rot_out)
+
+        plain_tty = Terminal()
+        with patch.dict(os.environ, {"FERTILE_PLAIN_TERMINAL": "1"}):
+            initialize(self.private, "rotate", plain_tty)
+        plain_out = plain_tty.getvalue()
+        self.assertTrue(plain_out.isascii())
+        for expected in (
+            "macOS Terminal",
+            "Windows Terminal",
+            "SSH",
+            "screenshots",
+            "online OCR",
+            "restarts Web",
+            "invalidates previous login sessions",
+            "clears the signal auto-start selection",
+        ):
+            self.assertIn(expected, plain_out)
+
+        cli = fertile_admin
+        args = cli.parser().parse_args(["install", "production"])
+        args.setup = args.with_gateway = True
+        out_buf = io.StringIO()
+        with (
+            patch.object(cli.host, "ROOT", self.root),
+            patch.object(cli.trx, "current", return_value=self.release.name),
+            patch.object(cli.trx, "owned"),
+            patch.object(cli.trx, "verify"),
+            patch.object(cli.trx, "systemctl") as systemctl,
+            patch.object(cli.host, "free_ports"),
+            patch.object(cli.host, "setup_packages", return_value=[]),
+            patch.object(cli.host, "install_dependencies"),
+            patch.object(cli.host, "user", return_value="321"),
+            patch.object(cli, "setup_pid", side_effect=["0", "321"]),
+            patch.object(cli.host, "plain_terminal", return_value=False),
+            patch.object(sys, "stdout", out_buf),
+        ):
+            cli.setup_console(args)
+        text = out_buf.getvalue()
+        self.assertIn("macOS 终端", text)
+        self.assertIn("Windows Terminal", text)
+        self.assertIn("sudo fertile setup --rotate", text)
+        self.assertIn("重启 Web", text)
+        self.assertIn("首页 → 管理 → 生产机管理密钥", text)
+        self.assertIn("数据链路与运维 → 接口设置 → 管理生产机 → 连接与凭据", text)
+        self.assertIn(("restart", "fertile-web.service"), [c.args for c in systemctl.call_args_list])
+
 
     def test_migrated_shared_root_lists_and_restores_legacy_subdirectory_snapshots_and_auto_macro(
         self,
