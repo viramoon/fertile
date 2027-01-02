@@ -38,9 +38,52 @@ from production_references import (
 )
 
 AUTH_STORE_SCHEMA = "channel-trade-authorizations.v1"
+PENDING_BINDINGS_SCHEMA = "fertile-pending-restored-bindings.v1"
 MAX_AUDIT_HISTORY = 64
 LEGACY_MAX_LIVE_TTL_SECONDS = 8 * 3600
 TERMINAL_ORDER_STATUSES = ("filled", "cancelled", "rejected", "not_sent", "expired", "closed")
+FINANCE_ENTITY_REQUIRED_COLUMNS = frozenset(
+    {
+        "account_id",
+        "environment",
+        "currency",
+        "verified_capital",
+        "unallocated_cash",
+        "execution_enabled",
+        "equity_peak",
+        "day_key",
+        "day_start_equity",
+        "reconciliation_clean",
+        "updated_ns",
+    }
+)
+FINANCE_SUBACCOUNT_REQUIRED_COLUMNS = frozenset(
+    {
+        "account_id",
+        "sub_account_id",
+        "allocated_capital",
+        "available_cash",
+        "reserved_cash",
+        "execution_enabled",
+        "equity_peak",
+        "day_key",
+        "day_start_equity",
+        "updated_ns",
+    }
+)
+FINANCE_BINDING_REQUIRED_COLUMNS = frozenset(
+    {
+        "account_id",
+        "sub_account_id",
+        "binding_revision",
+        "strategy_id",
+        "strategy_version",
+        "strategy_digest",
+        "execution_mode",
+        "switch_state",
+        "updated_ns",
+    }
+)
 
 
 def _encode_json(value: Any) -> bytes:
@@ -123,6 +166,8 @@ class DualChannelSubAccountSupervisor:
         self.channel_access = self.managed or self.simulated or (requested and not production)
         self.path = self.data / "private-subaccounts/subaccounts.sqlite3"
         self.auth_state_path = self.path.parent / "channel-authorizations.json"
+        self.risk_store_path = self.path.parent / "risk-policies.json"
+        self.pending_bindings_path = self.path.parent / "pending-restored-bindings.json"
         self.workers = AccountWorkers(
             strategy, self.path, enabled=mode != "off", requested=requested
         )
@@ -1532,33 +1577,41 @@ class DualChannelSubAccountSupervisor:
                     self.coordinator.risk_engine._live_grants.pop(account_id, None)
                 else:
                     self.coordinator.risk_engine._live_grants.clear()
-        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5)) as db, db:
-            for table in ("entity_accounts", "virtual_sub_accounts"):
-                db.execute(
-                    f"UPDATE {table} SET execution_enabled=0, updated_ns=? "
-                    f"WHERE execution_enabled!=0 AND account_id IN ({targets})",
-                    (now, *args),
-                )
-            db.execute(
-                "UPDATE subaccount_strategy_bindings SET execution_mode=CASE "
-                "WHEN switch_state!='steady' THEN 'pausing_old_binding' "
-                "WHEN strategy_id IS NULL THEN 'disabled' ELSE 'signal_only' END, updated_ns=? "
-                f"WHERE execution_mode='execution_enabled' AND account_id IN ({targets})",
-                (now, *args),
-            )
-            if channel == "live":
-                if revoke_persistent or not _has_column(db, "entity_live_grants", "persistent"):
+        try:
+            with (
+                closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5)) as db,
+                db,
+            ):
+                for table in ("entity_accounts", "virtual_sub_accounts"):
+                    if _has_table(db, table):
+                        db.execute(
+                            f"UPDATE {table} SET execution_enabled=0, updated_ns=? "
+                            f"WHERE execution_enabled!=0 AND account_id IN ({targets})",
+                            (now, *args),
+                        )
+                if _has_table(db, "subaccount_strategy_bindings"):
                     db.execute(
-                        "UPDATE entity_live_grants SET revoked=1, updated_ns=? "
-                        f"WHERE revoked=0 AND account_id IN ({targets})",
+                        "UPDATE subaccount_strategy_bindings SET execution_mode=CASE "
+                        "WHEN switch_state!='steady' THEN 'pausing_old_binding' "
+                        "WHEN strategy_id IS NULL THEN 'disabled' ELSE 'signal_only' END, updated_ns=? "
+                        f"WHERE execution_mode='execution_enabled' AND account_id IN ({targets})",
                         (now, *args),
                     )
-                else:
-                    db.execute(
-                        "UPDATE entity_live_grants SET revoked=1, updated_ns=? "
-                        f"WHERE revoked=0 AND persistent=0 AND account_id IN ({targets})",
-                        (now, *args),
-                    )
+                if channel == "live" and _has_table(db, "entity_live_grants"):
+                    if revoke_persistent or not _has_column(db, "entity_live_grants", "persistent"):
+                        db.execute(
+                            "UPDATE entity_live_grants SET revoked=1, updated_ns=? "
+                            f"WHERE revoked=0 AND account_id IN ({targets})",
+                            (now, *args),
+                        )
+                    else:
+                        db.execute(
+                            "UPDATE entity_live_grants SET revoked=1, updated_ns=? "
+                            f"WHERE revoked=0 AND persistent=0 AND account_id IN ({targets})",
+                            (now, *args),
+                        )
+        except sqlite3.Error:
+            pass
 
     def stop_new_orders(self, scope: str, **targets) -> dict[str, Any]:
         snapshot = self._coordinator().trigger_stop_new_orders(
@@ -1575,13 +1628,16 @@ class DualChannelSubAccountSupervisor:
         if not self.path.exists():
             return False
         path = self.ledger_path("paper")
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-            return (
-                db.execute(
-                    "SELECT 1 FROM stop_new_orders_fences WHERE scope='global' AND active=1"
-                ).fetchone()
-                is not None
-            )
+        try:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+                return (
+                    db.execute(
+                        "SELECT 1 FROM stop_new_orders_fences WHERE scope='global' AND active=1"
+                    ).fetchone()
+                    is not None
+                )
+        except sqlite3.Error:
+            return True
 
     def poll(self) -> None:
         if (
@@ -1920,40 +1976,45 @@ class DualChannelSubAccountSupervisor:
         bindings: list[dict[str, Any]] = []
         if self.path.exists():
             path = self.ledger_path(channel)
-            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-                if alias is not None:
-                    rows = db.execute(
-                        """SELECT s.sub_account_id, b.strategy_id, b.strategy_version,
-                                  b.strategy_digest, b.binding_revision, b.switch_state
-                           FROM virtual_sub_accounts s
-                           JOIN entity_accounts e USING(account_id)
-                           LEFT JOIN subaccount_strategy_bindings b USING(account_id, sub_account_id)
-                           WHERE e.environment=? AND s.account_id=?
-                           ORDER BY s.sub_account_id""",
-                        (channel, alias),
-                    ).fetchall()
-                else:
-                    rows = db.execute(
-                        """SELECT s.sub_account_id, b.strategy_id, b.strategy_version,
-                                  b.strategy_digest, b.binding_revision, b.switch_state
-                           FROM virtual_sub_accounts s
-                           JOIN entity_accounts e USING(account_id)
-                           LEFT JOIN subaccount_strategy_bindings b USING(account_id, sub_account_id)
-                           WHERE e.environment=?
-                           ORDER BY s.account_id, s.sub_account_id""",
-                        (channel,),
-                    ).fetchall()
-                for sub_id, strat_id, strat_ver, strat_dig, rev, switch_state in rows:
-                    bindings.append(
-                        {
-                            "sub_account_id": sub_id,
-                            "strategy_id": strat_id,
-                            "strategy_version": strat_ver,
-                            "strategy_digest": strat_dig,
-                            "binding_revision": rev,
-                            "switch_state": switch_state,
-                        }
-                    )
+            try:
+                with closing(
+                    sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
+                ) as db:
+                    if alias is not None:
+                        rows = db.execute(
+                            """SELECT s.sub_account_id, b.strategy_id, b.strategy_version,
+                                      b.strategy_digest, b.binding_revision, b.switch_state
+                               FROM virtual_sub_accounts s
+                               JOIN entity_accounts e USING(account_id)
+                               LEFT JOIN subaccount_strategy_bindings b USING(account_id, sub_account_id)
+                               WHERE e.environment=? AND s.account_id=?
+                               ORDER BY s.sub_account_id""",
+                            (channel, alias),
+                        ).fetchall()
+                    else:
+                        rows = db.execute(
+                            """SELECT s.sub_account_id, b.strategy_id, b.strategy_version,
+                                      b.strategy_digest, b.binding_revision, b.switch_state
+                               FROM virtual_sub_accounts s
+                               JOIN entity_accounts e USING(account_id)
+                               LEFT JOIN subaccount_strategy_bindings b USING(account_id, sub_account_id)
+                               WHERE e.environment=?
+                               ORDER BY s.account_id, s.sub_account_id""",
+                            (channel,),
+                        ).fetchall()
+                    for sub_id, strat_id, strat_ver, strat_dig, rev, switch_state in rows:
+                        bindings.append(
+                            {
+                                "sub_account_id": sub_id,
+                                "strategy_id": strat_id,
+                                "strategy_version": strat_ver,
+                                "strategy_digest": strat_dig,
+                                "binding_revision": rev,
+                                "switch_state": switch_state,
+                            }
+                        )
+            except sqlite3.Error:
+                return []
         return bindings
 
     def resolve_tradable_targets(
@@ -2115,68 +2176,76 @@ class DualChannelSubAccountSupervisor:
             contract_resolver, canonical_symbols = self._load_contract_resolution(
                 ch, target_symbols=target_syms
             )
+            ledger_read_failed = False
             if self.path.exists():
                 path = self.ledger_path(ch)
-                with closing(
-                    sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
-                ) as db:
-                    counts = db.execute(
-                        "WITH targets AS (SELECT account_id FROM entity_accounts WHERE environment=?) "
-                        "SELECT (SELECT count(*) FROM virtual_sub_accounts JOIN targets USING(account_id)),"
-                        "(SELECT count(*) FROM symbol_quarantine_fences JOIN targets USING(account_id) WHERE active=1),"
-                        "(SELECT count(*) FROM stop_new_orders_fences WHERE active=1 AND "
-                        "(scope='global' OR account_id IN (SELECT account_id FROM targets)))",
-                        (ch,),
-                    ).fetchone()
-                    for alias, enabled in db.execute(
-                        "SELECT account_id,execution_enabled FROM entity_accounts WHERE environment=? ORDER BY account_id",
-                        (ch,),
-                    ):
-                        children = [
-                            dict(
-                                id=sub,
-                                plan=plan,
-                                version=version,
-                                digest=digest,
-                                bindingRevision=revision,
-                                capital=capital,
-                                risk=risk,
-                                mode=mode,
-                                enabled=bool(active),
-                                switch=switch,
-                            )
-                            for sub, plan, version, digest, revision, capital, risk, mode, active, switch in db.execute(
-                                """SELECT s.sub_account_id,b.strategy_id,b.strategy_version,b.strategy_digest,
-                                   b.binding_revision,s.allocated_capital,
-                                   s.risk_profile_id,b.execution_mode,s.execution_enabled,b.switch_state
-                                   FROM virtual_sub_accounts s LEFT JOIN subaccount_strategy_bindings b
-                                   USING(account_id,sub_account_id) WHERE s.account_id=? ORDER BY s.sub_account_id""",
-                                (alias,),
-                            )
-                        ]
-                        channel_bindings.extend(children)
-                        entity_targets_map[alias] = resolve_strategy_trade_targets(
-                            children,
-                            strategy_specs,
-                            contract_resolver,
-                            canonical_symbols=canonical_symbols,
-                        )
-                        if strategy_specs:
-                            try:
-                                self.sync_derived_routes(
-                                    ch,
-                                    alias,
-                                    strategy_specs=strategy_specs,
+                try:
+                    with closing(
+                        sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
+                    ) as db:
+                        counts = db.execute(
+                            "WITH targets AS (SELECT account_id FROM entity_accounts WHERE environment=?) "
+                            "SELECT (SELECT count(*) FROM virtual_sub_accounts JOIN targets USING(account_id)),"
+                            "(SELECT count(*) FROM symbol_quarantine_fences JOIN targets USING(account_id) WHERE active=1),"
+                            "(SELECT count(*) FROM stop_new_orders_fences WHERE active=1 AND "
+                            "(scope='global' OR account_id IN (SELECT account_id FROM targets)))",
+                            (ch,),
+                        ).fetchone()
+                        for alias, enabled in db.execute(
+                            "SELECT account_id,execution_enabled FROM entity_accounts WHERE environment=? ORDER BY account_id",
+                            (ch,),
+                        ):
+                            children = [
+                                dict(
+                                    id=sub,
+                                    plan=plan,
+                                    version=version,
+                                    digest=digest,
+                                    bindingRevision=revision,
+                                    capital=capital,
+                                    risk=risk,
+                                    mode=mode,
+                                    enabled=bool(active),
+                                    switch=switch,
                                 )
-                            except (Refused, OSError, ValueError, sqlite3.Error):
-                                pass
-                        entities.append(
-                            dict(
-                                id=alias,
-                                enabled=bool(enabled),
-                                children=children,
+                                for sub, plan, version, digest, revision, capital, risk, mode, active, switch in db.execute(
+                                    """SELECT s.sub_account_id,b.strategy_id,b.strategy_version,b.strategy_digest,
+                                       b.binding_revision,s.allocated_capital,
+                                       s.risk_profile_id,b.execution_mode,s.execution_enabled,b.switch_state
+                                       FROM virtual_sub_accounts s LEFT JOIN subaccount_strategy_bindings b
+                                       USING(account_id,sub_account_id) WHERE s.account_id=? ORDER BY s.sub_account_id""",
+                                    (alias,),
+                                )
+                            ]
+                            channel_bindings.extend(children)
+                            entity_targets_map[alias] = resolve_strategy_trade_targets(
+                                children,
+                                strategy_specs,
+                                contract_resolver,
+                                canonical_symbols=canonical_symbols,
                             )
-                        )
+                            if strategy_specs:
+                                try:
+                                    self.sync_derived_routes(
+                                        ch,
+                                        alias,
+                                        strategy_specs=strategy_specs,
+                                    )
+                                except (Refused, OSError, ValueError, sqlite3.Error):
+                                    pass
+                            entities.append(
+                                dict(
+                                    id=alias,
+                                    enabled=bool(enabled),
+                                    children=children,
+                                )
+                            )
+                except sqlite3.Error:
+                    ledger_read_failed = True
+                    counts = (0, 0, 0)
+                    entities = []
+                    entity_targets_map = {}
+                    channel_bindings = []
             channel_targets = resolve_strategy_trade_targets(
                 channel_bindings,
                 strategy_specs,
@@ -2187,6 +2256,8 @@ class DualChannelSubAccountSupervisor:
             worker_status = self.workers.status(ch)
             auth_enabled = bool(not self._auth_store_error and rec["enabled"])
             block_reasons = self._channel_block_reasons(ch, rec, worker_status)
+            if ledger_read_failed and "ledger_unreadable" not in block_reasons:
+                block_reasons = [*block_reasons, "ledger_unreadable"]
             executing = bool(
                 self.armed_channels[ch]
                 and (not self.workers.requested or worker_status.get("mode") == "execute")
@@ -2237,3 +2308,484 @@ class DualChannelSubAccountSupervisor:
                 "blockReasons": block_reasons,
             }
         return result
+
+    @staticmethod
+    def _normalize_pending_binding(entry: Any) -> dict[str, Any] | None:
+        if not isinstance(entry, dict):
+            return None
+        acct_ref = str(entry.get("account_ref") or entry.get("account_id") or "").strip()
+        strat_id = str(entry.get("strategy_id") or entry.get("strategy") or "").strip()
+        if not acct_ref or not strat_id:
+            return None
+        env = str(entry.get("environment") or "paper").strip().lower()
+        if env not in ("paper", "live"):
+            env = "paper"
+        sub_id = str(entry.get("sub_account_id") or "sub_default").strip() or "sub_default"
+        strat_ver = str(entry.get("strategy_version") or entry.get("version") or "v1")
+        item: dict[str, Any] = {
+            "status": "pending_broker_association",
+            "account_id": acct_ref,
+            "account_ref": acct_ref,
+            "environment": env,
+            "currency": str(entry.get("currency") or "USD").strip().upper() or "USD",
+            "sub_account_id": sub_id,
+            "strategy": strat_id,
+            "version": strat_ver,
+            "strategy_id": strat_id,
+            "strategy_version": strat_ver,
+            "strategy_digest": str(entry.get("strategy_digest") or ""),
+            "binding_revision": int(entry.get("binding_revision") or 1),
+            "switch_state": str(entry.get("switch_state") or "steady"),
+            "allocated_capital": str(entry.get("allocated_capital") or "0"),
+            "execution_mode": "signal_only",
+            "execution_enabled": False,
+            "capital_verification": "pending_broker_verification",
+        }
+        if entry.get("risk_profile_id"):
+            item["risk_profile_id"] = str(entry["risk_profile_id"])
+        if entry.get("risk_profile_version") is not None:
+            item["risk_profile_version"] = int(entry["risk_profile_version"])
+        if entry.get("risk_profile_digest"):
+            item["risk_profile_digest"] = str(entry["risk_profile_digest"])
+        return item
+
+    def _load_risk_store(self) -> dict[str, Any]:
+        if not os.path.lexists(self.risk_store_path):
+            return {"risk_rules": {}, "risk_limits": {}}
+        loaded = decode(read(self.risk_store_path, 256 * 1024))
+        rules = loaded.get("risk_rules")
+        limits = loaded.get("risk_limits")
+        return {
+            "risk_rules": dict(rules) if isinstance(rules, dict) else {},
+            "risk_limits": dict(limits) if isinstance(limits, dict) else {},
+        }
+
+    def _load_pending_bindings_store(self) -> list[dict[str, Any]]:
+        if not os.path.lexists(self.pending_bindings_path):
+            return []
+        loaded = decode(read(self.pending_bindings_path, 256 * 1024))
+        raw_bindings = loaded.get("bindings")
+        if not isinstance(raw_bindings, list):
+            return []
+        items: list[dict[str, Any]] = []
+        for entry in raw_bindings:
+            norm = self._normalize_pending_binding(entry)
+            if norm is not None:
+                items.append(norm)
+        return items
+
+    def _save_pending_bindings_store(self, bindings: list[dict[str, Any]]) -> None:
+        private_dir(self.pending_bindings_path.parent)
+        write(
+            self.pending_bindings_path,
+            _encode_json(
+                {
+                    "schema": PENDING_BINDINGS_SCHEMA,
+                    "bindings": bindings,
+                    "updated_ns": time.time_ns(),
+                }
+            ),
+        )
+
+    def inspect_business_ledger(self) -> dict[str, Any]:
+        """Read-only inspection of the Finance-owned subaccounts.sqlite3 ledger.
+
+        The host NEVER creates simplified tables or fabricates verified capital rows.
+        Corrupt, unreadable, or schema-incompatible ledgers are explicitly surfaced.
+        """
+        if not os.path.lexists(self.path):
+            return {
+                "present": False,
+                "healthy": True,
+                "status": "not_initialized",
+                "error": None,
+                "missing_tables": [],
+                "missing_columns": {},
+                "entity_count": 0,
+                "subaccount_count": 0,
+                "binding_count": 0,
+                "bindings": [],
+                "entities": {},
+                "subaccount_keys": [],
+                "unsafe_execution_rows": [],
+            }
+        try:
+            with closing(
+                sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=1)
+            ) as db:
+                qc_row = db.execute("PRAGMA quick_check(1)").fetchone()
+                if qc_row is None or str(qc_row[0]).lower() != "ok":
+                    return {
+                        "present": True,
+                        "healthy": False,
+                        "status": "business_ledger_unavailable",
+                        "error": f"integrity_check_failed:{qc_row[0] if qc_row else 'empty'}",
+                        "missing_tables": [],
+                        "missing_columns": {},
+                        "entity_count": 0,
+                        "subaccount_count": 0,
+                        "binding_count": 0,
+                        "bindings": [],
+                        "entities": {},
+                        "subaccount_keys": [],
+                        "unsafe_execution_rows": [],
+                    }
+                required_tables = (
+                    ("entity_accounts", FINANCE_ENTITY_REQUIRED_COLUMNS),
+                    ("virtual_sub_accounts", FINANCE_SUBACCOUNT_REQUIRED_COLUMNS),
+                    ("subaccount_strategy_bindings", FINANCE_BINDING_REQUIRED_COLUMNS),
+                )
+                missing_tables = [name for name, _ in required_tables if not _has_table(db, name)]
+                if missing_tables:
+                    return {
+                        "present": True,
+                        "healthy": False,
+                        "status": "ledger_schema_incompatible",
+                        "error": f"missing_tables:{','.join(missing_tables)}",
+                        "missing_tables": missing_tables,
+                        "missing_columns": {},
+                        "entity_count": 0,
+                        "subaccount_count": 0,
+                        "binding_count": 0,
+                        "bindings": [],
+                        "entities": {},
+                        "subaccount_keys": [],
+                        "unsafe_execution_rows": [],
+                    }
+                missing_columns: dict[str, list[str]] = {}
+                for table_name, required_cols in required_tables:
+                    actual_cols = {
+                        str(row[1]) for row in db.execute(f"PRAGMA table_info({table_name})")
+                    }
+                    missing = sorted(required_cols - actual_cols)
+                    if missing:
+                        missing_columns[table_name] = missing
+                if missing_columns:
+                    summary = ";".join(
+                        f"{tbl}:{'/'.join(cols)}" for tbl, cols in sorted(missing_columns.items())
+                    )
+                    return {
+                        "present": True,
+                        "healthy": False,
+                        "status": "ledger_schema_incompatible",
+                        "error": f"missing_columns:{summary}",
+                        "missing_tables": [],
+                        "missing_columns": missing_columns,
+                        "entity_count": 0,
+                        "subaccount_count": 0,
+                        "binding_count": 0,
+                        "bindings": [],
+                        "entities": {},
+                        "subaccount_keys": [],
+                        "unsafe_execution_rows": [],
+                    }
+
+                has_broker_snap = _has_table(db, "entity_broker_snapshots")
+                funding_map: dict[str, bool] = {}
+                if has_broker_snap and _has_column(
+                    db, "entity_broker_snapshots", "funding_verified"
+                ):
+                    for aid, verified in db.execute(
+                        "SELECT account_id, funding_verified FROM entity_broker_snapshots"
+                    ).fetchall():
+                        funding_map[str(aid)] = bool(verified)
+
+                entities: dict[str, dict[str, Any]] = {}
+                unsafe_rows: list[str] = []
+                for (
+                    acct_id,
+                    env,
+                    currency,
+                    verified_cap,
+                    ent_exec,
+                    reconciled,
+                ) in db.execute(
+                    """SELECT account_id, environment, currency, verified_capital,
+                              execution_enabled, reconciliation_clean
+                       FROM entity_accounts
+                       ORDER BY environment, account_id"""
+                ).fetchall():
+                    aid_s = str(acct_id)
+                    entities[aid_s] = {
+                        "account_id": aid_s,
+                        "environment": str(env),
+                        "currency": str(currency or "USD"),
+                        "verified_capital": str(verified_cap),
+                        "execution_enabled": bool(ent_exec),
+                        "reconciliation_clean": bool(reconciled),
+                        "funding_verified": funding_map.get(aid_s, False),
+                    }
+                    if int(ent_exec or 0) != 0:
+                        unsafe_rows.append(f"entity:{aid_s}:execution_enabled")
+
+                subaccount_keys: list[tuple[str, str]] = []
+                for acct_id, sub_id, sub_exec in db.execute(
+                    """SELECT account_id, sub_account_id, execution_enabled
+                       FROM virtual_sub_accounts
+                       ORDER BY account_id, sub_account_id"""
+                ).fetchall():
+                    subaccount_keys.append((str(acct_id), str(sub_id)))
+                    if int(sub_exec or 0) != 0:
+                        unsafe_rows.append(f"subaccount:{acct_id}/{sub_id}:execution_enabled")
+
+                bindings: list[dict[str, Any]] = []
+                rows = db.execute(
+                    """SELECT e.account_id, e.environment, e.currency,
+                              s.sub_account_id, s.allocated_capital,
+                              s.risk_profile_id, s.risk_profile_version, s.risk_profile_digest,
+                              b.strategy_id, b.strategy_version, b.strategy_digest,
+                              b.binding_revision, b.switch_state, b.execution_mode
+                       FROM virtual_sub_accounts s
+                       JOIN entity_accounts e USING(account_id)
+                       LEFT JOIN subaccount_strategy_bindings b
+                         USING(account_id, sub_account_id)
+                       ORDER BY e.environment, e.account_id, s.sub_account_id"""
+                ).fetchall()
+                for (
+                    acct_id,
+                    env,
+                    currency,
+                    sub_id,
+                    alloc,
+                    rp_id,
+                    rp_ver,
+                    rp_dig,
+                    strat_id,
+                    strat_ver,
+                    strat_dig,
+                    bind_rev,
+                    switch_state,
+                    exec_mode,
+                ) in rows:
+                    if str(exec_mode or "") == "execution_enabled":
+                        unsafe_rows.append(f"binding:{acct_id}/{sub_id}:execution_enabled")
+                    if not strat_id:
+                        continue
+                    item: dict[str, Any] = {
+                        "status": "associated_in_ledger",
+                        "account_id": str(acct_id),
+                        "account_ref": str(acct_id),
+                        "environment": str(env),
+                        "currency": str(currency or "USD"),
+                        "sub_account_id": str(sub_id),
+                        "strategy": str(strat_id),
+                        "version": str(strat_ver or ""),
+                        "strategy_id": str(strat_id),
+                        "strategy_version": str(strat_ver or ""),
+                        "strategy_digest": str(strat_dig or ""),
+                        "binding_revision": int(bind_rev or 1),
+                        "switch_state": str(switch_state or "steady"),
+                        "allocated_capital": str(alloc or "0"),
+                        "execution_mode": "signal_only",
+                        "execution_enabled": False,
+                    }
+                    if rp_id:
+                        item["risk_profile_id"] = str(rp_id)
+                    if rp_ver is not None:
+                        item["risk_profile_version"] = int(rp_ver)
+                    if rp_dig:
+                        item["risk_profile_digest"] = str(rp_dig)
+                    bindings.append(item)
+
+                return {
+                    "present": True,
+                    "healthy": True,
+                    "status": "ready",
+                    "error": None,
+                    "missing_tables": [],
+                    "missing_columns": {},
+                    "entity_count": len(entities),
+                    "subaccount_count": len(subaccount_keys),
+                    "binding_count": len(bindings),
+                    "bindings": bindings,
+                    "entities": entities,
+                    "subaccount_keys": subaccount_keys,
+                    "unsafe_execution_rows": unsafe_rows,
+                }
+        except (sqlite3.Error, OSError) as exc:
+            return {
+                "present": True,
+                "healthy": False,
+                "status": "business_ledger_unavailable",
+                "error": f"{type(exc).__name__}:{exc}",
+                "missing_tables": [],
+                "missing_columns": {},
+                "entity_count": 0,
+                "subaccount_count": 0,
+                "binding_count": 0,
+                "bindings": [],
+                "entities": {},
+                "subaccount_keys": [],
+                "unsafe_execution_rows": [],
+            }
+
+    def export_business_risk_and_bindings(self) -> dict[str, Any]:
+        """Read authoritative risk rules/limits and neutral-ref strategy bindings from Finance ledger and pending host store."""
+        risk_data = self._load_risk_store()
+        risk_rules: dict[str, Any] = dict(risk_data["risk_rules"])
+        risk_limits: dict[str, Any] = dict(risk_data["risk_limits"])
+        ledger = self.inspect_business_ledger()
+        pending_bindings = self._load_pending_bindings_store()
+
+        ledger_bindings: list[dict[str, Any]] = (
+            list(ledger["bindings"]) if (ledger["present"] and ledger["healthy"]) else []
+        )
+        seen_keys: set[tuple[str, str]] = {
+            (str(b["account_ref"]), str(b["sub_account_id"])) for b in ledger_bindings
+        }
+        bindings: list[dict[str, Any]] = list(ledger_bindings)
+        pending_unassociated: list[dict[str, Any]] = []
+        for entry in pending_bindings:
+            key = (str(entry["account_ref"]), str(entry["sub_account_id"]))
+            if key not in seen_keys:
+                bindings.append(dict(entry))
+                pending_unassociated.append(dict(entry))
+                seen_keys.add(key)
+
+        return {
+            "risk_rules": risk_rules,
+            "risk_limits": risk_limits,
+            "strategy_bindings": bindings,
+            "ledger_bindings": ledger_bindings,
+            "pending_bindings": pending_unassociated,
+            "pending_association_count": len(pending_unassociated),
+            "risk_store_present": os.path.lexists(self.risk_store_path),
+            "pending_bindings_store_present": os.path.lexists(self.pending_bindings_path),
+            "subaccounts_db_present": bool(ledger["present"]),
+            "ledger_healthy": bool(ledger["healthy"]),
+            "ledger_status": str(ledger["status"]),
+            "ledger_error": ledger["error"],
+            "ledger_entity_count": int(ledger["entity_count"]),
+            "ledger_subaccount_count": int(ledger["subaccount_count"]),
+            "ledger_unsafe_execution_rows": list(ledger["unsafe_execution_rows"]),
+        }
+
+    def apply_business_risk_and_bindings(
+        self,
+        *,
+        risk_rules: dict[str, Any] | None = None,
+        risk_limits: dict[str, Any] | None = None,
+        strategy_bindings: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Persist risk policies and pending restored bindings without creating or raw-mutating subaccounts.sqlite3.
+
+        Finance SubAccountCoordinator is the SOLE owner of subaccounts.sqlite3 DDL and entity capital rows.
+        Restored strategy bindings remain in protected pending-restored-bindings.json (status=pending_broker_association,
+        execution_mode=signal_only, execution_enabled=False) until Finance completes broker onboarding and capital verification.
+        """
+        ledger = self.inspect_business_ledger()
+        if ledger["present"] and not ledger["healthy"]:
+            raise Refused(
+                str(ledger["status"]),
+                details=[
+                    {
+                        "field": "subaccounts.sqlite3",
+                        "label": "业务账户账本",
+                        "reason": (
+                            f"本机业务账本不可用或结构不兼容（{ledger['status']}: "
+                            f"{ledger['error']}），已拒绝导入业务风控与策略绑定。"
+                        ),
+                        "suggestion": "请核对或修复由 Finance 建立的 subaccounts.sqlite3 后重试。",
+                    }
+                ],
+                current_state={
+                    "ledger_status": ledger["status"],
+                    "ledger_error": ledger["error"],
+                },
+            )
+
+        private_dir(self.path.parent)
+        current_risk = self._load_risk_store()
+        new_rules = dict(current_risk["risk_rules"]) if risk_rules is None else dict(risk_rules)
+        new_limits = dict(current_risk["risk_limits"]) if risk_limits is None else dict(risk_limits)
+        write(
+            self.risk_store_path,
+            _encode_json(
+                {
+                    "schema": "fertile-risk-policies.v1",
+                    "risk_rules": new_rules,
+                    "risk_limits": new_limits,
+                    "updated_ns": time.time_ns(),
+                }
+            ),
+        )
+        written_bindings = 0
+        if strategy_bindings is not None:
+            normalized: list[dict[str, Any]] = []
+            seen: set[tuple[str, str]] = set()
+            for entry in strategy_bindings:
+                item = self._normalize_pending_binding(entry)
+                if item is None:
+                    continue
+                key = (str(item["account_ref"]), str(item["sub_account_id"]))
+                if key in seen:
+                    normalized = [
+                        existing
+                        for existing in normalized
+                        if (str(existing["account_ref"]), str(existing["sub_account_id"])) != key
+                    ]
+                seen.add(key)
+                normalized.append(item)
+            self._save_pending_bindings_store(normalized)
+            written_bindings = len(normalized)
+        return {
+            "risk_rules": new_rules,
+            "risk_limits": new_limits,
+            "strategy_bindings_written": written_bindings,
+            "pending_association_count": written_bindings,
+            "ledger_status": str(ledger["status"]),
+            "subaccounts_db_created_by_host": False,
+        }
+
+    def update_risk_policies(
+        self,
+        *,
+        risk_rules: dict[str, Any] | None = None,
+        risk_limits: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Authoritative business entry point for updating host risk rules & limits."""
+        return self.apply_business_risk_and_bindings(risk_rules=risk_rules, risk_limits=risk_limits)
+
+    def upsert_strategy_binding(
+        self,
+        *,
+        account_ref: str,
+        environment: str,
+        sub_account_id: str,
+        strategy_id: str,
+        strategy_version: str,
+        strategy_digest: str = "",
+        binding_revision: int = 1,
+        allocated_capital: str = "0",
+        currency: str = "USD",
+        risk_profile_id: str | None = None,
+        risk_profile_version: int | None = None,
+        risk_profile_digest: str | None = None,
+        switch_state: str = "steady",
+    ) -> dict[str, Any]:
+        """Authoritative business entry point for staging a neutral-ref strategy binding awaiting broker association."""
+        existing = self._load_pending_bindings_store()
+        updated = [
+            item
+            for item in existing
+            if (str(item["account_ref"]), str(item["sub_account_id"]))
+            != (account_ref.strip(), sub_account_id.strip() or "sub_default")
+        ]
+        updated.append(
+            {
+                "account_ref": account_ref,
+                "environment": environment,
+                "currency": currency,
+                "sub_account_id": sub_account_id,
+                "strategy_id": strategy_id,
+                "strategy_version": strategy_version,
+                "strategy_digest": strategy_digest,
+                "binding_revision": binding_revision,
+                "allocated_capital": allocated_capital,
+                "risk_profile_id": risk_profile_id,
+                "risk_profile_version": risk_profile_version,
+                "risk_profile_digest": risk_profile_digest,
+                "switch_state": switch_state,
+            }
+        )
+        return self.apply_business_risk_and_bindings(strategy_bindings=updated)

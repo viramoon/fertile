@@ -9,6 +9,7 @@ import re
 import secrets
 import subprocess
 import tempfile
+from typing import Any
 
 from host_config import Refused, check, decode, fields, read, write
 
@@ -20,29 +21,77 @@ LIMIT = 128 * 1024
 LIST_LIMIT = 1024 * 1024
 HEADER = b"fertile-setup-v1\0"
 
+MIGRATION_RCLONE_SCHEMA = "fertile-rclone-migration.v1"
+MIGRATION_RCLONE_VERSION = 1
+ALLOWED_PURPOSES = ("setup", "strategies", "research-dev", "research-in", "research-out")
+PURPOSE_SCOPES: dict[str, frozenset[str]] = {
+    "setup": frozenset({"drive", "drive.file", "drive.readonly"}),
+    "strategies": frozenset({"drive", "drive.file", "drive.readonly"}),
+    "research-dev": frozenset({"drive.readonly"}),
+    "research-in": frozenset({"drive.readonly"}),
+    "research-out": frozenset({"drive.file"}),
+}
+RCLONE_WHITELIST_KEYS = frozenset(
+    {
+        "type",
+        "root_folder_id",
+        "scope",
+        "token",
+        "client_id",
+        "client_secret",
+        "team_drive",
+    }
+)
+MIGRATION_JSON_TOP_KEYS = frozenset({"schema", "version", "exported_at", "warning", "remotes"})
+MIGRATION_REMOTE_KEYS = frozenset(
+    {"purpose", "type", "root_folder_id", "scope", "token", "client_id", "client_secret"}
+)
+TOKEN_KEYS = frozenset({"access_token", "refresh_token", "expiry", "expires_in", "token_type"})
+TOKEN_VALUE_RE = re.compile(r"[A-Za-z0-9._~+/=-]{1,8192}")
+FOLDER_ID_RE = re.compile(r"[\w-]{10,160}")
 
-def profile(raw, name):
-    """Reconstruct a minimal file. Never hand an uploaded rclone config to rclone."""
-    check(name in ("setup", "strategies") and 0 < len(raw) <= 32768, "drive_config")
+
+def _validate_token_obj(token: Any) -> dict[str, Any]:
+    check(type(token) is dict, "drive_config")
+    tok: dict[str, Any] = token
+    check(
+        tok.keys() <= TOKEN_KEYS and tok.get("token_type", "Bearer") == "Bearer",
+        "drive_config",
+    )
+    for k in ("access_token", "refresh_token"):
+        val = tok.get(k)
+        check(isinstance(val, str) and bool(TOKEN_VALUE_RE.fullmatch(val)), "drive_config")
+    if "expiry" in tok:
+        expiry = tok["expiry"]
+        check(
+            isinstance(expiry, str)
+            and 0 < len(expiry) <= 64
+            and expiry.isascii()
+            and expiry.isprintable(),
+            "drive_config",
+        )
+    if "expires_in" in tok:
+        expires_in = tok["expires_in"]
+        check(type(expires_in) is int and expires_in >= 0, "drive_config")
+    return dict(tok)
+
+
+def _format_rclone_section(section: str, values: dict[str, str]) -> bytes:
+    return (f"[{section}]\n" + "".join(f"{k} = {v}\n" for k, v in values.items())).encode()
+
+
+def _parse_single_section(raw: str, name: str) -> dict[str, str]:
+    check(name in ALLOWED_PURPOSES and 0 < len(raw) <= 32768, "drive_config")
     lines = [line for line in raw.splitlines() if line.strip() and not line.startswith(("#", ";"))]
     check(lines and re.fullmatch(r"\[[A-Za-z0-9_-]{1,64}\]", lines.pop(0)), "drive_config")
-    values = {}
+    values: dict[str, str] = {}
     for line in lines:
         key, eq, value = line.partition("=")
         key = key.rstrip()
         value = value.strip()
         check(
             eq
-            and key
-            in {
-                "type",
-                "root_folder_id",
-                "scope",
-                "token",
-                "client_id",
-                "client_secret",
-                "team_drive",
-            }
+            and key in RCLONE_WHITELIST_KEYS
             and key not in values
             and (value == "" if key == "team_drive" else bool(value))
             and value.isascii()
@@ -52,25 +101,216 @@ def profile(raw, name):
         values[key] = value
     # rclone config can record an empty Shared Drive choice for a private Drive.
     values.pop("team_drive", None)
+    scope = values.get("scope", "drive")
     check(
         values.get("type") == "drive"
-        and re.fullmatch(r"[\w-]{10,160}", values.get("root_folder_id", ""))
-        and values.get("scope", "drive") in ("drive", "drive.file", "drive.readonly"),
+        and FOLDER_ID_RE.fullmatch(values.get("root_folder_id", ""))
+        and scope in PURPOSE_SCOPES[name],
         "drive_config",
     )
     check(("client_id" in values) == ("client_secret" in values), "drive_config")
-    token = decode(values.get("token", "{}"))
+    token = _validate_token_obj(decode(values.get("token", "{}")))
+    values["token"] = json.dumps(token, separators=(",", ":"))
+    return values
+
+
+def profile(raw, name):
+    """Reconstruct a minimal file. Never hand an uploaded rclone config to rclone."""
+    check(name in ("setup", "strategies") and 0 < len(raw) <= 32768, "drive_config")
+    values = _parse_single_section(raw, name)
+    return _format_rclone_section(name, values)
+
+
+def is_google_oauth_client_json(raw: str) -> bool:
+    """Detect a Google Cloud OAuth client JSON (installed/web) lacking user OAuth token & root folder."""
+    try:
+        obj = json.loads(raw)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(obj, dict):
+        return False
+    for key in ("installed", "web"):
+        nested = obj.get(key)
+        if isinstance(nested, dict) and (
+            "client_id" in nested and ("auth_uri" in nested or "token_uri" in nested)
+        ):
+            return True
+    return False
+
+
+def parse_rclone_section_dict(raw: str, purpose: str) -> dict[str, Any]:
+    """Parse a validated single rclone section into a clean JSON-serializable remote record."""
+    values = _parse_single_section(raw, purpose)
+    record: dict[str, Any] = {
+        "purpose": purpose,
+        "type": "drive",
+        "root_folder_id": values["root_folder_id"],
+        "scope": values.get("scope", "drive"),
+        "token": _validate_token_obj(decode(values["token"])),
+    }
+    if "client_id" in values:
+        record["client_id"] = values["client_id"]
+        record["client_secret"] = values["client_secret"]
+    return record
+
+
+def parse_rclone_multi_sections(raw: str, allowed: tuple[str, ...]) -> dict[str, dict[str, Any]]:
+    """Parse an existing multi-section private rclone config (e.g. research-dispatcher-rclone.conf)."""
+    check(isinstance(raw, str) and 0 < len(raw) <= 65536, "drive_config")
+    sections = re.split(r"(?m)^\[([A-Za-z0-9_-]{1,64})\]\s*$", raw)
+    check(not sections[0].strip() and len(sections) >= 3, "drive_config")
+    parsed: dict[str, dict[str, Any]] = {}
+    for name, body in zip(sections[1::2], sections[2::2], strict=True):
+        if name not in allowed or name in parsed:
+            raise Refused("drive_config")
+        parsed[name] = parse_rclone_section_dict(f"[{name}]\n{body}", name)
+    return parsed
+
+
+def _remote_record_to_ini(purpose: str, record: Any) -> bytes:
+    check(purpose in ALLOWED_PURPOSES and type(record) is dict, "drive_config")
+    rec: dict[str, Any] = record
+    check(rec.keys() <= MIGRATION_REMOTE_KEYS, "drive_config")
+    if "purpose" in rec:
+        check(rec["purpose"] == purpose, "drive_config")
+    check(rec.get("type") == "drive", "drive_config")
+    root_id = rec.get("root_folder_id")
+    check(isinstance(root_id, str) and bool(FOLDER_ID_RE.fullmatch(root_id)), "drive_config")
+    assert isinstance(root_id, str)
+    scope = rec.get("scope", "drive")
+    check(isinstance(scope, str) and scope in PURPOSE_SCOPES[purpose], "drive_config")
+    assert isinstance(scope, str)
+    has_cid = "client_id" in rec and rec["client_id"] is not None
+    has_csec = "client_secret" in rec and rec["client_secret"] is not None
+    check(has_cid == has_csec, "drive_config")
+    token = _validate_token_obj(rec.get("token"))
+    values: dict[str, str] = {
+        "type": "drive",
+        "root_folder_id": root_id,
+        "scope": scope,
+        "token": json.dumps(token, separators=(",", ":")),
+    }
+    if has_cid:
+        cid = rec["client_id"]
+        csec = rec["client_secret"]
+        check(
+            isinstance(cid, str)
+            and isinstance(csec, str)
+            and 0 < len(cid) <= 512
+            and 0 < len(csec) <= 512
+            and cid.isascii()
+            and cid.isprintable()
+            and csec.isascii()
+            and csec.isprintable(),
+            "drive_config",
+        )
+        assert isinstance(cid, str) and isinstance(csec, str)
+        values["client_id"] = cid
+        values["client_secret"] = csec
+    return _format_rclone_section(purpose, values)
+
+
+def parse_migration_rclone_json(raw: str) -> dict[str, bytes]:
+    """Strictly validate a fertile-rclone-migration.v1 JSON document and return normalized INI bytes per purpose."""
+    check(isinstance(raw, str) and 0 < len(raw) <= 65536, "drive_config")
+    try:
+        doc = decode(raw)
+    except (ValueError, TypeError, Refused):
+        raise Refused("drive_config") from None
+    check(doc.keys() <= MIGRATION_JSON_TOP_KEYS, "drive_config")
     check(
-        token.keys() <= {"access_token", "refresh_token", "expiry", "expires_in", "token_type"}
-        and token.get("token_type", "Bearer") == "Bearer"
-        and all(
-            isinstance(token.get(k), str) and re.fullmatch(r"[A-Za-z0-9._~+/=-]{1,8192}", token[k])
-            for k in ("access_token", "refresh_token")
-        ),
+        doc.get("schema") == MIGRATION_RCLONE_SCHEMA
+        and type(doc.get("version")) is int
+        and doc.get("version") == MIGRATION_RCLONE_VERSION,
         "drive_config",
     )
-    values["token"] = json.dumps(token, separators=(",", ":"))
-    return (f"[{name}]\n" + "".join(f"{k} = {v}\n" for k, v in values.items())).encode()
+    remotes_raw = doc.get("remotes")
+    check(
+        type(remotes_raw) is dict and bool(remotes_raw) and "setup" in remotes_raw, "drive_config"
+    )
+    assert isinstance(remotes_raw, dict)
+    remotes: dict[str, Any] = remotes_raw
+    check(set(remotes).issubset(set(ALLOWED_PURPOSES)), "drive_config")
+    normalized: dict[str, bytes] = {}
+    seen_folders: dict[str, str] = {}
+    for purpose, record in remotes.items():
+        check(isinstance(purpose, str) and isinstance(record, dict), "drive_config")
+        ini = _remote_record_to_ini(purpose, record)
+        fid = str(record["root_folder_id"])
+        check(fid not in seen_folders, "drive_folder")
+        seen_folders[fid] = purpose
+        normalized[purpose] = ini
+    # Research dispatcher requires either all 3 restricted roles or none.
+    research_roles = {"research-dev", "research-in", "research-out"}
+    present_research = set(normalized) & research_roles
+    check(not present_research or present_research == research_roles, "drive_config")
+    return normalized
+
+
+def import_rclone_payload(raw: str) -> dict[str, Any]:
+    """Accept either versioned fertile-rclone-migration.v1 JSON or native single-section rclone.conf."""
+    check(isinstance(raw, str) and 0 < len(raw) <= 65536, "drive_config")
+    stripped = raw.lstrip()
+    if stripped.startswith("{"):
+        if is_google_oauth_client_json(raw):
+            raise Refused(
+                "google_oauth_client_json",
+                details=[
+                    {
+                        "field": "profile",
+                        "label": "Google Drive 连接文件",
+                        "reason": "检测到 Google Cloud OAuth 客户端凭据（installed/web JSON），它缺少用户 OAuth 授权令牌（refresh_token）与根目录 ID（root_folder_id）。",
+                        "suggestion": "请从老机「下载当前 rclone 配置」导出 Fertile 连接 JSON，或上传已通过 rclone authorize 完成授权的单段 rclone.conf。",
+                    }
+                ],
+            )
+        remotes = parse_migration_rclone_json(raw)
+        return {
+            "format": "fertile_json_v1",
+            "remotes": remotes,
+            "purposes": sorted(remotes),
+        }
+    setup_ini = profile(raw, "setup")
+    return {
+        "format": "rclone_conf",
+        "remotes": {"setup": setup_ini},
+        "purposes": ["setup"],
+    }
+
+
+def export_migration_rclone_json(config: Any) -> dict[str, Any]:
+    """Export active whitelisted Drive connections only. Never includes business keys, IBKR/SMTP secrets, or age keys."""
+    setup_path = config.directory / "setup-rclone.conf"
+    check(os.path.lexists(setup_path), "drive")
+    remotes: dict[str, dict[str, Any]] = {
+        "setup": parse_rclone_section_dict(read(setup_path, 32768).decode(), "setup")
+    }
+    strategies_path = config.directory / "paper-strategies.conf"
+    if os.path.lexists(strategies_path):
+        try:
+            remotes["strategies"] = parse_rclone_section_dict(
+                read(strategies_path, 32768).decode(), "strategies"
+            )
+        except (OSError, ValueError, Refused):
+            pass
+    research_path = config.directory / "research-dispatcher-rclone.conf"
+    if os.path.lexists(research_path):
+        try:
+            research_remotes = parse_rclone_multi_sections(
+                read(research_path, 49152).decode(),
+                ("research-dev", "research-in", "research-out"),
+            )
+            if set(research_remotes) == {"research-dev", "research-in", "research-out"}:
+                remotes.update(research_remotes)
+        except (OSError, ValueError, Refused):
+            pass
+    return {
+        "schema": MIGRATION_RCLONE_SCHEMA,
+        "version": MIGRATION_RCLONE_VERSION,
+        "exported_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "warning": "此文件包含可访问 Google Drive 的 OAuth 刷新令牌，请单独安全保管，勿放入 age 备份、普通配置或公共位置。",
+        "remotes": remotes,
+    }
 
 
 def folder_id(raw):
@@ -152,11 +392,37 @@ class Drive:
                     ],
                     input=body,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
                     env={"PATH": "/usr/bin:/bin", "HOME": temp, "LANG": "C.UTF-8"},
                     timeout=35,
                     check=True,
                 )
+            except subprocess.CalledProcessError as exc:
+                err_text = (exc.stderr or b"")[:4096].decode("utf-8", errors="ignore").lower()
+                if any(
+                    tok in err_text
+                    for tok in (
+                        "invalid_grant",
+                        "token has been expired or revoked",
+                        "oauth2: cannot fetch token",
+                        "unauthorized",
+                        "401",
+                    )
+                ):
+                    raise Refused("oauth_revoked") from None
+                if any(
+                    tok in err_text
+                    for tok in (
+                        "insufficient permissions",
+                        "insufficientpermissions",
+                        "permission_denied",
+                        "permission denied",
+                        "forbidden",
+                        "403",
+                    )
+                ):
+                    raise Refused("drive_permission_denied") from None
+                raise Refused("drive") from None
             except (OSError, subprocess.SubprocessError):
                 raise Refused("drive") from None
             refreshed = profile(read(path).decode(), "setup")

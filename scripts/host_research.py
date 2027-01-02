@@ -157,11 +157,53 @@ class Manager:
         self.pause = self.state / "paused"
         self.enabled = self.state / "console-enabled"
         self.grants = self.directory / "research-dispatcher-grants"
+        self.directories_path = self.directory / "research-directories.json"
 
     def profile(self):
         if not os.path.lexists(self.path):
             return {}
         return decode(read(self.path))
+
+    def load_directories(self) -> dict[str, str]:
+        plain_map = {
+            "development": "research/development",
+            "inbox": "research/inbox",
+            "results": "research/results",
+            "holdout": "research/holdout",
+        }
+        for candidate in (self.directory / "plain-migration-config.json", self.directories_path):
+            if not os.path.lexists(candidate):
+                continue
+            try:
+                loaded = decode(read(candidate, 256 * 1024))
+                mapping = (
+                    loaded.get("research_directories")
+                    if candidate.name == "plain-migration-config.json"
+                    else loaded.get("directories", loaded)
+                )
+                if isinstance(mapping, dict):
+                    for k, v in mapping.items():
+                        if k in plain_map and isinstance(v, str) and v.strip():
+                            plain_map[k] = v.strip()
+            except (OSError, ValueError, Refused):
+                pass
+        return plain_map
+
+    def save_directories(self, mapping: dict[str, str]) -> dict[str, str]:
+        current = self.load_directories()
+        if isinstance(mapping, dict):
+            for k, v in mapping.items():
+                if k in current and isinstance(v, str) and v.strip():
+                    current[k] = v.strip()
+        write(
+            self.directories_path,
+            json.dumps(
+                {"schema": "fertile-research-directories.v1", "directories": current},
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8"),
+        )
+        return current
 
     def status(self) -> dict:
         try:
@@ -229,6 +271,15 @@ class Manager:
                         reasons.append(key)
             if saved and (not remote or None in pending.values()):
                 reasons.append("release_unknown")
+            restricted_drive_ready = self.drive.is_file()
+            missing_scopes: list[str] = []
+            if not restricted_drive_ready:
+                missing_scopes = [
+                    "research-dev (drive.readonly)",
+                    "research-in (drive.readonly)",
+                    "research-out (drive.file)",
+                ]
+            plain_map = self.load_directories()
             return dict(
                 saved=saved,
                 enabled=desired,
@@ -241,6 +292,16 @@ class Manager:
                 active=remote["active_colab_sessions"] if remote else None,
                 **pending,
                 reasons=reasons,
+                cuBudgetLimit=cfg.get("cu_budget_limit", ""),
+                lowCuThreshold=cfg.get("low_cu_threshold", ""),
+                maxConcurrentSessions=cfg.get("max_concurrent_sessions"),
+                desiredDispatchChoice=cfg.get("desired_dispatch_choice", "paused"),
+                colabEmailConfigured=bool(cfg.get("colab_account_email")),
+                restrictedDriveReady=restricted_drive_ready,
+                driveMapping=plain_map
+                if (self.directory / "setup-rclone.conf").exists() or restricted_drive_ready
+                else None,
+                missingScopes=missing_scopes,
             )
         except (ValueError, TypeError, KeyError, OSError, sqlite3.Error, AttributeError):
             return dict(reasons=["unreadable"], status="unknown")
@@ -264,7 +325,13 @@ class Manager:
             check(cu(args["budget"]) > cu(args["threshold"]), "research_budget")
         except ValueError:
             raise Refused("research_budget") from None
-        raw = remotes(args["drive"])
+        # Reuse existing restricted 3-role Drive config when updating CU/budget without re-uploading,
+        # never reusing setup-rclone.conf's full-drive read/write authorization!
+        drive_text = args["drive"]
+        if drive_text == "" and self.drive.is_file():
+            raw = remotes(read(self.drive, 49152).decode())
+        else:
+            raw = remotes(drive_text)
         previous = self.profile()
         if previous:
             prior = self.status()

@@ -5,8 +5,8 @@
 ## 安装与准备
 
 1. 在支持 systemd 私有挂载的生产机安装隔离单元和锁定的 Colab、rclone 工具。按[调度器配置](configuration.md#研究快照和生产机调度器)绑定专用 Colab CLI 身份。部署方只授予管理服务对 `fertile-finance-research-dispatcher.service` 所需的重启权限。管理页不提升权限，不启动其他单元。未授权时保持停派。显式的 `FERTILE_ENABLE_RESEARCH_DISPATCHER=0` 会阻止页面启用。
-2. 准备专用的三段 rclone 文件。research-dev 与 research-in 只允许 drive.readonly，research-out 只允许 drive.file。每段包含独立根 ID、Drive 类型和 OAuth 凭据。核对目录与实际共享范围，尤其要避免上层继承或快捷方式暴露留出集。开发目录须匹配已配置的开发快照。策略、备份、历史任务、留出目录和交易凭据均须隔离。
-3. 在页面填入已授权的 Colab 邮箱、预算、低余额阈值和并发数。可导入先前签发的 study-policy-grant.v1，也可沿用原有授权。许可按收发目录、有效期、v4 范围、并发数和 CU 额度核验。再次输入管理 Token 保存。外部登录、付费许可、每个计划和程序的授权仍单独核对。
+2. 连接生产机 Google Drive 后，页面自动发现并恢复研究目录映射（开发快照、计划收件箱、结果目录与物理隔离留出集），解锁 age 备份后自动还原 Colab 的 CU 预算上限、低余额阈值与最大并发（实际 CU 余额、已消耗与在途费用从服务端与账本重新核对，绝不重置消耗或重复派单）。研究调度只复用独立受限的专用三段 rclone 授权：`research-dev` 与 `research-in` 只允许 `drive.readonly`，`research-out` 只允许 `drive.file`，**绝不将生产机的整盘读写授权交给研究任务**；若受限授权已绑定，后续仅调整 CU 预算或并发上限时可留空复用，权限不足时页面仅提示补齐缺项。仅采集或查看数据无需启用调度。
+3. 在页面填入或核对已授权的 Colab 邮箱、预算、低余额阈值和并发数。可导入先前签发的 `study-policy-grant.v1`，也可沿用原有授权。许可按收发目录、有效期、v4 范围、并发数和 CU 额度核验。再次输入管理 Token 保存，并自动同步至 age 加密恢复快照。外部登录、付费许可、每个计划和程序的授权仍单独核对。
 
 ## 预检、启停与恢复
 

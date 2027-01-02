@@ -30,7 +30,14 @@ from host_config import (
     read,
     write,
 )
-from host_drive import Drive, profile, folder_id
+from host_drive import (
+    Drive,
+    export_migration_rclone_json,
+    folder_id,
+    import_rclone_payload,
+    profile,
+)
+from host_migration import MigrationManager
 from host_strategy import Strategy
 from host_gateway import ManagedGateway
 from host_onboarding import Onboarding
@@ -75,6 +82,16 @@ AUDITED = frozenset(
         "market-intent",
         "market-permission",
         "drive-discover",
+        "drive-export",
+        "drive-confirm-root",
+        "migration-probe",
+        "age-bind",
+        "age-rotate",
+        "age-unlock-preview",
+        "age-unlock-apply",
+        "age-retry-sync",
+        "plain-config-save",
+        "takeover-verify",
         "catalog-restore",
         "catalog-sync",
         "external-source-toggle",
@@ -175,6 +192,34 @@ class Console:
             from production_service import Production
 
             self.production = Production(self)
+        self.migration = MigrationManager(self)
+        self.migration.auto_retry_pending_sync()
+
+    def _auto_sync_migration(self, reason, *, revoked=None):
+        """Trigger immediate incremental age + plain sync after any eligible mutation."""
+        if revoked or (self.drive.path.exists() and self.migration.load_state().get("recipient")):
+            return self.migration.sync_after_mutation(reason, revoked=revoked)
+        return None
+
+    def _migrate_history_and_sync(self, **kwargs):
+        if self.production is None or self.production.manual:
+            raise Refused("production")
+        result = self.production.migrate_legacy_history(**kwargs)
+        if not result.get("switched"):
+            return result
+        # Once the verified folder is active, capture exactly that configuration.
+        # Never copy history again on a network retry. The pending batch is durable.
+        try:
+            sync = self._auto_sync_migration("history-plaintext-switch") or {
+                "synced": False,
+                "state": "recipient_unbound",
+            }
+        except Refused as exc:
+            sync = {
+                "synced": False,
+                "state": "conflict" if exc.code == "remote_conflict" else "failed",
+            }
+        return {**result, "config_sync": {"synced": sync["synced"], "state": sync["state"]}}
 
     def _now(self):
         return self._clock() if self._clock is not None else time.monotonic()
@@ -256,6 +301,7 @@ class Console:
             "mail": self.mail.status() if self.production else None,
             "researchV4": self.research_manager.status() if self.production else None,
             "production": self.production.summary() if self.production else None,
+            "migration": self.migration.status_summary(),
             "mode": mode,
             "drive": self.drive.path.exists(),
             "library": (self.config.directory / "paper-strategies.conf").exists(),
@@ -301,6 +347,7 @@ class Console:
             self.config.save(values)
         if self.production and values.keys() & self.config.market_paths.keys():
             self.production.changed()
+        self._auto_sync_migration("save:" + ",".join(sorted(values)))
 
     def dispatch(self, action, args, revision, session, *, holder=False, renew=None):
         check(type(args) is dict)
@@ -419,15 +466,11 @@ class Console:
                 *(["target_primary"] if "target_primary" in args else []),
                 *(["limit"] if "limit" in args else []),
             )
-            if self.production is None or self.production.manual:
-                raise Refused("production")
             target_primary = args.get("target_primary", "")
             limit = args.get("limit")
             check(isinstance(target_primary, str), "invalid")
             check(limit is None or (type(limit) is int and limit > 0), "invalid")
-            result = self.production.migrate_legacy_history(
-                target_primary=target_primary, limit=limit
-            )
+            result = self._migrate_history_and_sync(target_primary=target_primary, limit=limit)
             return {"migration": result}
         if action == "external-source-toggle":
             from production_policy import current, encode, prepare
@@ -496,9 +539,14 @@ class Console:
             fields(args, "smtp")
             check(type(args["smtp"]) is dict)
             self.mail.apply(args["smtp"])
+            if args["smtp"].get("operation") == "save":
+                self._auto_sync_migration("smtp")
         elif action == "remove-credential":
             check(session.startswith("web:"), "auth")
+            target = args.get("source")
             remove_credential(self, args)
+            if isinstance(target, str) and target not in ("drive", "library"):
+                self._auto_sync_migration("remove_credential", revoked=[target])
         elif action in ("stop", "stop-orders"):
             fields(args)
             s.stop(orders_only=action == "stop-orders")
@@ -638,6 +686,7 @@ class Console:
             fields(args, "channel", "routes")
             s.subaccounts.configure_routes(args["channel"], args["routes"])
             self.channel_probes.pop(args["channel"], None)
+            self._auto_sync_migration("ibkr-routes:" + args["channel"])
         elif action == "ibkr-channel" and "market" in args:
             fields(args, "channel", "market")
             ch = args["channel"]
@@ -652,6 +701,7 @@ class Console:
             self.onboarding.request(ch)
             self.production.allow_gateway()
             self.production.changed()
+            self._auto_sync_migration("ibkr-market-channel")
         elif action == "ibkr-channel":
             fields(args, "channel", "value")
             ch = args["channel"]
@@ -663,6 +713,7 @@ class Console:
             self.onboarding.request(ch)
             if self.production and self.config.market_channel == ch:
                 self.production.changed()
+            self._auto_sync_migration("ibkr-channel:" + ch)
         elif action in RESEARCH_ACTIONS:
             check(self.production is not None, "production")
             if action in ("research-save", "research-enable"):
@@ -670,7 +721,97 @@ class Console:
                 check(isinstance(key, str), "auth")
                 with self.auth_lock:
                     self.verify_key(digest(key), self._now())
-            return self.research_manager.apply(action, args)
+            res = self.research_manager.apply(action, args)
+            if action in ("research-save", "research-enable", "research-disable"):
+                self._auto_sync_migration(action)
+            return res
+        elif action == "drive-export":
+            if not session.startswith("web:"):
+                key = args.pop("key", None)
+                check(isinstance(key, str), "auth")
+                with self.auth_lock:
+                    self.verify_key(digest(key), self._now())
+            fields(args)
+            return {"export": export_migration_rclone_json(self.config)}
+        elif action == "drive-confirm-root":
+            fields(args, "confirmed")
+            check(args["confirmed"] is True, "invalid")
+            st = self.migration.load_state()
+            st["root_confirmation_required"] = False
+            self.migration.save_state(st)
+            return {"confirmed": True}
+        elif action == "migration-probe":
+            fields(args)
+            check(self.drive.path.exists(), "drive")
+            layout = None
+            if self.production and not self.production.manual:
+                try:
+                    from production_catalog import discover_drive_layout
+                    from production_policy import current, encode
+
+                    cfg = current(self.config)
+                    layout = discover_drive_layout(
+                        self.drive,
+                        paused_sources=cfg.get("external_source_paused", []),
+                    )
+                    write(self.production.run / "drive-layout.json", encode(layout))
+                except Exception:
+                    pass
+            return {"migrationProbe": self.migration.probe_and_restore_plain(layout)}
+        elif action == "age-bind":
+            fields(args, "recipient")
+            return {"migrationBind": self.migration.bind_recipient(args["recipient"])}
+        elif action == "age-rotate":
+            if not session.startswith("web:"):
+                key = args.pop("key", None)
+                check(isinstance(key, str), "auth")
+                with self.auth_lock:
+                    self.verify_key(digest(key), self._now())
+            fields(args, "recipient", "confirm")
+            check(args["confirm"] is True, "recipient_rotate_confirm")
+            return {
+                "migrationBind": self.migration.bind_recipient(
+                    args["recipient"], rotate=True, confirm_rotate=True
+                )
+            }
+        elif action == "age-unlock-preview":
+            fields(args, "identity", *(["revision"] if "revision" in args else []))
+            check(self.drive.path.exists(), "drive")
+            return {
+                "preview": self.migration.preview_age_unlock(
+                    args["identity"],
+                    session_digest=digest(session).hex(),
+                    revision=args.get("revision"),
+                )
+            }
+        elif action == "age-unlock-apply":
+            fields(
+                args,
+                "ticket",
+                *(["confirm_overwrite"] if "confirm_overwrite" in args else []),
+                *(["identity"] if "identity" in args else []),
+            )
+            check(self.drive.path.exists(), "drive")
+            return {
+                "unlock": self.migration.apply_age_unlock(
+                    ticket=args["ticket"],
+                    session_digest=digest(session).hex(),
+                    confirm_overwrite=bool(args.get("confirm_overwrite", False)),
+                    identity_text=args.get("identity"),
+                )
+            }
+        elif action == "age-retry-sync":
+            fields(args)
+            check(self.drive.path.exists(), "drive")
+            return {"sync": self.migration.retry_pending_sync()}
+        elif action == "plain-config-save":
+            fields(args, "value")
+            saved = self.migration.save_plain_config(args["value"])
+            sync_res = self._auto_sync_migration("plain_config")
+            return {"plainConfig": saved, "sync": sync_res}
+        elif action == "takeover-verify":
+            fields(args)
+            return {"takeover": self.migration.verify_takeover()}
         elif action == "stop-gateway":
             fields(args)
             if self.production:
@@ -757,17 +898,33 @@ class Console:
                     raise
             elif action in ("drive", "library"):
                 fields(args, "profile")
-                name = "setup" if action == "drive" else "strategies"
-                raw = profile(args["profile"], name)
                 library = self.config.directory / "paper-strategies.conf"
-                other = library if action == "drive" else self.drive.path
-                if os.path.lexists(other):
-                    check(folder_id(read(other)) != folder_id(raw), "drive_folder")
-                if self.production:
-                    self.production.check_drive(raw)
                 if action == "drive":
+                    imported = import_rclone_payload(args["profile"])
+                    remotes_map = imported["remotes"]
+                    raw = remotes_map["setup"]
+                    if "strategies" not in remotes_map and os.path.lexists(library):
+                        check(folder_id(read(library)) != folder_id(raw), "drive_folder")
+                    if self.production:
+                        self.production.check_drive(raw)
                     snapshots = self.drive.listing(raw)
                     restore_res: dict | None = None
+                    # Optionally restore dedicated restricted remotes bundled in Fertile JSON
+                    if "strategies" in remotes_map and self.strategy.manual_sync_allowed():
+                        write(library, remotes_map["strategies"])
+                    if {"research-dev", "research-in", "research-out"} <= set(remotes_map):
+                        import tempfile
+                        from host_research import directories as check_research_dirs
+
+                        research_ini = b"".join(
+                            remotes_map[r] for r in ("research-dev", "research-in", "research-out")
+                        )
+                        with tempfile.TemporaryDirectory(dir=self.config.directory) as tmp:
+                            tmp_path = Path(tmp) / "remotes"
+                            write(tmp_path, research_ini)
+                            check_research_dirs(self.config, tmp_path)
+                        write(self.research_manager.drive, research_ini)
+                    layout = None
                     if self.production:
                         from production_catalog import (
                             UnifiedEquityCatalog,
@@ -829,10 +986,31 @@ class Console:
                             layout["auto_restore"] = restore_res
                         write(self.production.run / "drive-layout.json", encode(layout))
                         self.production.changed()
+                    migration_probe = None
+                    try:
+                        migration_probe = self.migration.probe_and_restore_plain(layout)
+                    except Refused as exc:
+                        if str(exc) in (
+                            "oauth_revoked",
+                            "drive_permission_denied",
+                            "cross_batch_inconsistent",
+                            "batch_inconsistent",
+                            "business_ledger_unavailable",
+                            "ledger_schema_incompatible",
+                        ):
+                            raise
                     return {
                         "snapshots": snapshots,
+                        "format": imported["format"],
+                        "purposes": imported["purposes"],
+                        "migrationProbe": migration_probe,
                         **({"catalogRestore": restore_res} if restore_res is not None else {}),
                     }
+                raw = profile(args["profile"], "strategies")
+                if os.path.lexists(self.drive.path):
+                    check(folder_id(read(self.drive.path)) != folder_id(raw), "drive_folder")
+                if self.production:
+                    self.production.check_drive(raw)
                 check(self.strategy.manual_sync_allowed(), "sync_mode")
                 write(library, raw)
             elif action == "list":
@@ -979,6 +1157,8 @@ class Console:
                 self.strategy.poll()
                 if not self.closing and not (self.root / "run/restore-journal.json").exists():
                     self.onboarding.monitor()
+                if not self.closing:
+                    self.migration.auto_retry_pending_sync()
                 if self.production:
                     self.production.monitor()
             finally:
