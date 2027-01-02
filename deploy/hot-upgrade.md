@@ -154,6 +154,8 @@ T3a 的五个核心服务入口继续沿用，其中回测 launcher 加载 F13 w
 
 ## 隔离验证
 
+在总仓运行 `python3 -B tests/supervision_plan.py FinanceReleaseArtifacts -v`，逐项核对部署包的依赖。使用 Drive 迁移的主机入口需要 `host_migration.py` 和 `drive_migration.py`，缺少任一文件都会被部署清单校验拒绝。未引用这些组件的旧入口仍按原有依赖校验。
+
 `python3 -B tests/admin_upgrade_test.py -v` 覆盖计划、故障、执行锁与连续性。离线一次性系统演练由 [upgrade-drill.py](../tests/upgrade-drill.py) 调用 [managed_hot_guest.py](../tests/managed_hot_guest.py)。同一候选的独立物理副本充当未登记基准，指定四个服务执行真实交接，核对 PostgreSQL 不重启、逐服务 PID、回放数据、HTTP 会话失效、WebSocket 握手与控制帧。该演练验证接管机制，两版不同正式签名包之间的兼容性仍须按实际发布重验。
 
 演练只使用临时根、合成输入和本机环回。守护 CI 及集成 CI 要求实际入口演练通过。依赖准备与演练分开执行。[守护 CI](../.github/workflows/supervisor.yml) · [集成 CI](../.github/workflows/integration.yml)
