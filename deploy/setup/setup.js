@@ -2835,7 +2835,7 @@ if ($("migrateHistory")) click("migrateHistory",async()=>{
   if (switched) {
     $("historyMigrationTarget").value="";
     const sync=res.migration.config_sync;
-    if (sync?.synced) message+="新配置已同步，可以换机。";
+    if (sync?.synced) message+="新配置已同步。换机前请先停止旧机写入。";
     else if (sync?.state==="pending_sync") message+="配置待同步，联网后会重试。请先不要换机。";
     else if (sync?.state==="recipient_unbound") message+="换机前请先绑定备份公钥并同步配置。";
     else message+="配置尚未同步，请在「备份与恢复」中检查后再换机。";
