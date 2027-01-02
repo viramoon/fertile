@@ -47,6 +47,8 @@ ALLOWED = SENSITIVE | {
     "age-unlock-preview",
     "age-retry-sync",
     "takeover-verify",
+    "drive-migration-preflight",
+    "drive-migration-status",
     "list",
     "backup",
     "preview",

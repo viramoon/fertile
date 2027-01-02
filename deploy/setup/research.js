@@ -1,28 +1,54 @@
 "use strict";
 (() => {
   const legacy = $("researchSettings")?.closest(".row")?.querySelector("h2");
-  if (legacy) legacy.textContent = "旧版 Drive 任务 · v1 历史兼容";
+  if (legacy) legacy.textContent = "旧版研究任务（仅兼容）";
   const descriptions = {
-    unconfigured: "请先配置授权与预算",
-    paused: "已请求停派",
-    awaiting_restart: "等待隔离服务应用配置",
-    missing_or_stale: "未收到有效的调度心跳，检查系统服务与 Colab 身份",
-    health_or_budget: "请核对生产健康度、剩余预算和回收记录",
-    program_required: "当前构建或计划尚未绑定获准程序，不能实算",
+    unconfigured: "请先完成研究调度配置",
+    drive_missing: "请连接研究目录",
+    directory_missing: "请连接研究目录",
+    drive_unconfigured: "请连接研究目录",
+    colab_missing: "请核对 Colab 账号",
+    colab_identity: "请核对 Colab 账号",
+    colab_account_missing: "请核对 Colab 账号",
+    paused: "已暂停派单",
+    awaiting_restart: "配置已保存，等待服务应用",
+    missing_or_stale: "未收到调度状态，请核对 Colab 账号与服务状态",
+    health_or_budget: "请核对主机状态、剩余 CU 预算与资源回收记录",
+    program_required: "当前计划尚未绑定获准计算程序，暂不能执行",
     grant_required: "缺少有效的独立计算许可",
-    license_required: "请核对输入和云端计算授权",
-    verification_failed: "核验未通过，请核对计划、计算证明和回收结果",
-    reconcile: "请核对在途任务、结果读回和计量",
+    license_required: "请核对输入数据与云端计算授权",
+    verification_failed: "核验未通过，请核对计划、计算证明与回收结果",
+    reconcile: "请核对在途任务、结果读回与计量",
     meter_pending: "已有释放凭据，仍需核实独立计量",
     release_unknown: "远端资源释放或计量尚未核实",
-    unreadable: "配置或账本不可读"
+    unreadable: "配置或账本无法读取"
   };
+  const scopeLabels = {
+    "drive.readonly": "研究目录只读权限",
+    "https://www.googleapis.com/auth/drive.readonly": "研究目录只读权限",
+    "drive.file": "结果目录受限写入权限",
+    "https://www.googleapis.com/auth/drive.file": "结果目录受限写入权限",
+    "research-dev": "开发快照只读权限",
+    "research-in": "计划收件只读权限",
+    "research-out": "结果目录受限写入权限"
+  };
+  function formatMissingScope(raw) {
+    const key = String(raw || "").trim();
+    if (!key) return "";
+    if (scopeLabels[key]) return scopeLabels[key];
+    const lower = key.toLowerCase();
+    if (lower.includes("readonly")) return "研究目录只读权限";
+    if (lower.includes("drive.file") || lower.includes("write") || lower.includes("out")) return "结果目录受限写入权限";
+    if (lower.includes("dev")) return "开发快照只读权限";
+    if (lower.includes("in")) return "计划收件只读权限";
+    return "研究目录受限权限";
+  }
   Object.assign(errors, {
-    research_preflight: "预检未通过，请核对目录、账号、程序环境和有效策略额度。",
-    research_budget: "预算须大于低余额阈值，最多保留六位小数。并发数须在 1 至 8 之间。",
-    reconcile_research: "请先停派，核对在途任务、结果回读、资源释放和独立计量。",
-    research_service: "隔离服务未能启动，已保持停派。请检查系统单元和主机启动权限。",
-    colab_identity: "请填写已获授权的专用 Colab 账号邮箱。"
+    research_preflight: "预检未通过，请核对研究目录、Colab 账号与策略额度。",
+    research_budget: "预算上限须大于低余额阈值（最多 6 位小数），并发上限须在 1 至 8 之间。",
+    reconcile_research: "请先停派，核对在途任务、结果回读、资源释放与独立计量。",
+    research_service: "研究调度服务未能启动，已保持停派。请联系运维检查服务状态。",
+    colab_identity: "请核对 Colab 账号，填写已获授权的专用邮箱。"
   });
   globalThis.renderResearch = value => {
     $("v4Tab").hidden = !value;
@@ -30,36 +56,59 @@
       text("v4State", "");
       text("v4Reason", "");
       if ($("v4DriveMapping")) text("v4DriveMapping", "");
-      if ($("v4MissingScopes")) $("v4MissingScopes").hidden = true;
+      if ($("v4MissingScopes")) {
+        $("v4MissingScopes").hidden = true;
+        text("v4MissingScopes", "");
+      }
       $("v4").hidden = true;
       return;
     }
     const stages = [value.saved ? "已保存" : "未保存", value.enabled ? "请求启用" : "未启用",
-      value.effective ? "已应用" : "待确认", value.accepting ? "接收计划" : "未确认接单"];
-    text("v4State", stages.join(" · ") + "。活动会话 " + (value.active ?? "未知")
-      + "，待结算 " + (value.unsettled ?? "未知")
-      + "。本轮核验通过 " + (value.verified ?? "未知") + "，阻断 " + (value.blocked ?? "未知")
-      + "。最近对账 " + (value.at ?? "未知"));
-    text("v4Reason", value.reasons.map(key => descriptions[key]).filter(Boolean).join("。"));
+      value.effective ? "已应用" : "待确认", value.accepting ? "接收计划" : "未接单"];
+    text("v4State", stages.join(" · ") + "。活动会话 " + (value.active ?? "待核实")
+      + "，待结算 " + (value.unsettled ?? "待核实")
+      + "。本轮核验通过 " + (value.verified ?? "待核实") + "，阻断 " + (value.blocked ?? "待核实")
+      + "。最近对账 " + (value.at ?? "待核实"));
+    const rawReasons = Array.isArray(value.reasons) ? value.reasons : [];
+    const reasonItems = [];
+    const addReason = msg => {
+      if (msg && !reasonItems.includes(msg)) reasonItems.push(msg);
+    };
+    const missingDirectory = !value.driveMapping && !value.restrictedDriveReady;
+    const missingColab = !!(value.colabAccountMissing || value.missingColabAccount ||
+      rawReasons.some(k => ["colab_missing", "colab_identity", "colab_account_missing"].includes(k)));
+    for (const key of rawReasons) {
+      if (key === "unconfigured") {
+        if (missingDirectory) addReason("请连接研究目录");
+        else if (missingColab || (!value.email && !value.saved)) addReason("请核对 Colab 账号");
+        else addReason(descriptions.unconfigured);
+      } else if (descriptions[key]) {
+        addReason(descriptions[key]);
+      } else {
+        addReason("当前暂不可派单，请核对研究目录、Colab 账号与预算配置");
+      }
+    }
+    if (!reasonItems.length && !value.saved) {
+      if (missingDirectory) addReason("请连接研究目录");
+      else if (missingColab || !value.email) addReason("请核对 Colab 账号");
+    }
+    text("v4Reason", reasonItems.join("。"));
     const mappingEl = $("v4DriveMapping");
     if (mappingEl) {
       if (value.driveMapping) {
-        const m = value.driveMapping;
-        mappingEl.textContent = "已自动发现研究目录映射：开发快照 " + (m.development || "research/development")
-          + "（只读） · 计划收件箱 " + (m.inbox || "research/inbox")
-          + "（只读） · 结果目录 " + (m.results || "research/results")
-          + "（受限写） · 留出集 " + (m.holdout || "research/holdout") + "（物理隔离）。"
-          + (value.restrictedDriveReady ? "已绑定独立受限授权，更新 CU 参数时可留空复用。" : "");
+        mappingEl.textContent = "已连接研究目录（开发快照只读 · 计划收件只读 · 结果目录受限写 · 留出集独立隔离）。"
+          + (value.restrictedDriveReady ? "已绑定受限授权，调整预算时可留空复用。" : "");
       } else {
-        mappingEl.textContent = "尚未连接 Google Drive。仅采集或查看数据无需启用研究调度。";
+        mappingEl.textContent = "请连接研究目录。仅采集或查看数据无需启用研究调度。";
       }
     }
     const missingEl = $("v4MissingScopes");
     if (missingEl) {
       const missing = Array.isArray(value.missingScopes) ? value.missingScopes : [];
-      missingEl.hidden = missing.length === 0;
-      missingEl.textContent = missing.length
-        ? "缺少研究专用受限权限（绝不将整盘读写权限交给研究任务），请仅补齐缺项：" + missing.join("、")
+      const labels = Array.from(new Set(missing.map(formatMissingScope).filter(Boolean)));
+      missingEl.hidden = labels.length === 0;
+      missingEl.textContent = labels.length
+        ? "缺少研究目录受限权限（不会将整盘读写权限交给研究任务），请补齐：" + labels.join("、")
         : "";
     }
     const form = $("v4Form");
@@ -90,14 +139,14 @@
   });
   click("v4Probe", async () => {
     await request("research-preflight");
-    return "本地预检通过，实际授权和运行情况请看调度回读。";
+    return "本地预检通过，实际授权和运行情况请查看上方状态。";
   });
   submit("v4Enable", async data => {
     await request("research-enable", {key:data.get("key")});
-    return "已请求启用，请等待服务回读。";
+    return "已请求启用，请等待状态更新。";
   });
   click("v4Pause", async () => {
     await request("research-disable");
-    return "停派指令已保存，请继续核对在途、结果和回收记录。";
+    return "已保存停派指令，请继续核对在途任务、结果与回收记录。";
   });
 })();

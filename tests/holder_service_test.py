@@ -86,6 +86,19 @@ class Holder(unittest.TestCase):
                 self.assertNotIn(self.setup.key, json.dumps(body))
         self.assertFalse(path.exists())
 
+    def test_drive_migration_readonly_actions_allowed(self):
+        from host_holder import ALLOWED, SENSITIVE
+
+        for action in ("drive-migration-preflight", "drive-migration-status"):
+            self.assertIn(action, ALLOWED)
+            self.assertNotIn(action, SENSITIVE)
+        status_reply = invoke(
+            self.app, {**self.request, "action": "drive-migration-status", "args": {}}
+        )
+        self.assertIn("status", status_reply)
+        with self.assertRaisesRegex(Refused, "^drive$"):
+            invoke(self.app, {**self.request, "action": "drive-migration-preflight", "args": {}})
+
 
 class Mail(unittest.TestCase):
     def setUp(self):

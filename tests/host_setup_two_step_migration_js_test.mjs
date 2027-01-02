@@ -568,10 +568,12 @@ async function runTests() {
   assert.match(doc.getElementById("discoveredLibraryBadge").textContent, /自动发现/);
   assert.match(doc.getElementById("discoveredLibraryDetail").textContent, /导入策略不等于授权交易/);
 
-  // Section 3: Research v4 Drive mapping + missing restricted scopes + restored CU echo (120 / 15 / 2)
-  assert.match(doc.getElementById("v4DriveMapping").textContent, /research\/development/);
+  // Section 3: Research Drive mapping + missing restricted scopes (business labels, no raw paths/scopes) + restored CU echo (120 / 15 / 2)
+  assert.match(doc.getElementById("v4DriveMapping").textContent, /已连接研究目录.*开发快照只读/);
+  assert.doesNotMatch(doc.getElementById("v4DriveMapping").textContent, /research\/development/);
   assert.equal(doc.getElementById("v4MissingScopes").hidden, false);
-  assert.match(doc.getElementById("v4MissingScopes").textContent, /drive\.readonly/);
+  assert.match(doc.getElementById("v4MissingScopes").textContent, /研究目录只读权限/);
+  assert.doesNotMatch(doc.getElementById("v4MissingScopes").textContent, /drive\.readonly/);
   const v4Form = doc.getElementById("v4Form");
   assert.equal(v4Form.elements.namedItem("budget").value, "120");
   assert.equal(v4Form.elements.namedItem("threshold").value, "15");

@@ -47,6 +47,7 @@ jobs:
       - name: 验证主机配置、离线恢复与委托隔离
         run: |
           node --check deploy/setup/setup.js
+          node --check deploy/setup/research.js
           node --check tests/host-setup-browser.mjs
           node --check tests/host_setup_session_form_js_test.mjs
           node --check tests/host_setup_ibkr_market_channel_js_test.mjs
@@ -55,6 +56,7 @@ jobs:
           node --check tests/host_setup_unified_catalog_js_test.mjs
           node --check tests/host_setup_backfill_gap_layout_js_test.mjs
           node --check tests/host_setup_two_step_migration_js_test.mjs
+          node --check tests/host_setup_simplified_copy_js_test.mjs
           node --check tests/ibkr-onboarding-browser.mjs
           node --check tests/production-role-browser.mjs
           cd "$RUNNER_TEMP"
@@ -74,6 +76,7 @@ jobs:
           python -I -B tests/host_setup_two_step_migration_test.py -v
           python -I -B tests/drive_format_migration_test.py -v
           python -I -B scripts/release-manifest.py check-drive-format .
+          python -I -B tests/host_setup_simplified_copy_test.py -v
           python -I -B tests/holder_service_test.py -v
           python -I -B tests/macro_schedule_test.py -v
           python -I -B tests/market_sources_test.py -v

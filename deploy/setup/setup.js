@@ -37,42 +37,43 @@ const conflictedForms = new Map();
 let collectBaseline = new Map();
 let marketChannelBaseline = "";
 let pendingUnlockTicket = null;
+const UNKNOWN_ERROR_FALLBACK = "操作未能完成，请刷新状态后重试";
 const errors = {
-  invalid: "请核对文件格式、字段和本机环境。未确认结果时请先刷新状态。",
+  invalid: "请核对输入格式与必填项，未确认结果时请先刷新状态。",
   auth: "管理员密钥无效或会话已过期，请重新验证。",
   rate: "尝试次数过多，请稍后重试。",
   changed: "本机配置、快照或策略已变化，请核对差异后再提交。",
-  background_poll_cannot_renew: "后台轮询不会续期管理会话。",
-  gateway: "请先停止原网关，核对端口、账户采集和未结订单。",
-  drive_config: "需专用 Drive 配置，含 root_folder_id、token 和刷新令牌。",
-  drive_folder: "配置盘、历史主目录、副本、策略库、研究 dev/holdout、研究交换目录及 Drive 任务的三个目录须分别使用不同的专用 Drive 文件夹。",
+  background_poll_cannot_renew: "后台刷新不会续期管理会话。",
+  gateway: "请先停止原网关，核对账户采集与未结订单。",
+  drive_config: "请导入包含专用目录与有效授权令牌的 Google Drive 连接配置。",
+  drive_folder: "配置盘、历史主目录、副本、策略库、研究开发/留出目录及数据交换目录须分别使用不同的专用 Google Drive 文件夹。",
   market_requests_grant: "补采和反馈需要先启用研究快照并绑定独立目录。划入新历史还需开启数据需求接收。",
-  market_requests_market: "至少一个来源须启用历史归档和跨机许可。Databento 还需历史起始日和免计量授权。",
+  market_requests_market: "至少一个来源须启用历史归档。Databento 还需设置历史起始日与有效授权。",
   market_request: "请求不存在或已完成，请刷新进度。",
   market_defaults: "优先级应为 0 至 9，有效期应为 1 至 7 天。",
-  colab: "请填写专用研究账号的 64 位小写 SHA-256 摘要，以及隔离 CLI 环境的目录名。",
+  colab: "请核对获准的 Colab 账号与研究运行环境配置。",
   production: "请检查生产机组件及采集设置。",
   archive_exists: "历史目录已有内容。请恢复原加密快照或导入旧版历史配置，勿为已有数据创建新密钥。",
-  storage: "请核对缓存预算及挂载点。挂载点须位于 /mnt、/media 或 /srv，且服务用户可写。",
-  manual_collection: "已有独立的雷达或期权采集任务。请先核对现有账本并按升级说明停用旧写入端。",
-  ib_contract: "请检查期货根、实际到期日和 ROOT-YYYYMMDD 格式。",
+  storage: "请核对缓存预算与挂载点路径，并确认服务有写入权限。",
+  manual_collection: "检测到独立采集任务仍在运行。请先核对现有账本并停用旧写入端。",
+  ib_contract: "请检查期货根与实际到期日格式。",
   ib_capacity: "实时清单超出行情线总额减预留，或总额与预留不合法。请减少合约或核对额度。",
   ib_history: "历史参考清单超过 100 条，请核对自动 VX 与手工合约。",
-  ib_version: "此发布缺少配套的参考行情组件，动态清单不可用。",
-  ib_migrate: "先保存三源采集设置，确认 IBKR 仅用于参考合约。",
-  market_permission: "文件不符合许可范围。请核对来源、版本、有效期和独立目标。",
+  ib_version: "当前发布缺少配套的参考行情组件，动态清单暂不可用。",
+  ib_migrate: "请先保存采集设置，确认 IBKR 仅用于参考合约。",
+  market_permission: "文件不符合许可范围。请核对来源、有效期和独立目标。",
   intent_pending: "等待后台读取配置盘。",
-  intent_format: "清单必须为 UTF-8、首行 root，之后每行一个代码。",
+  intent_format: "清单格式无效，请确认文件为 UTF-8 编码、首行为标题且每行一个标的代码。",
   intent_revision: "无法核对修订信息。",
-  intent_empty: "清单意外为空或缺行，保留上次有效版本。",
-  intent_duplicate: "存在同名文件、重复文件 ID 或重复代码。",
-  intent_missing: "请检查配置盘 config/ 内三份 CSV 的文件名。",
-  setup_root_config_only: "当前配置盘仅绑定在 config/ 子目录。清单仍可读取，但无法读取同级 data/；请一次性改绑共同根目录 fertile/。",
-  setup_root_data_only: "当前配置盘仅绑定在 data/ 子目录。数据导入仍可读取，但无法读取同级 config/ 清单；请一次性改绑共同根目录 fertile/。",
-  setup_root_ambiguous: "配置盘根目录同时混放了根级清单与子目录，请核对共同根目录 fertile/ 的 config/ 与 data/ 分层。",
-  intent_changed: "编辑期间清单已变化，请重新检查。",
+  intent_empty: "清单为空或缺行，已保留上次有效版本。",
+  intent_duplicate: "存在同名文件、重复目录项或重复代码。",
+  intent_missing: "未找到所需清单文件，请检查配置盘内的清单文件名。",
+  setup_root_config_only: "当前仅绑定在旧版配置目录，清单仍可读取但无法读取数据目录；请一次性改绑共同根目录。",
+  setup_root_data_only: "当前仅绑定在旧版数据目录，数据仍可导入但无法读取清单目录；请一次性改绑共同根目录。",
+  setup_root_ambiguous: "配置盘根目录同时混放了清单与子目录，请核对共同根目录的分层结构。",
+  intent_changed: "编辑期间清单已变化，请重新预览。",
   intent_type: "清单必须是单列 CSV 文件。",
-  intent_binding: "配置目录或文件已被替换，保留原绑定。",
+  intent_binding: "配置目录或文件已被替换，已保留原绑定。",
   intent_digest: "清单摘要不匹配。",
   intent_size: "文件或目录清单超出大小限制。",
   intent_category: "未发现受支持的品种，请核对类别。",
@@ -82,83 +83,153 @@ const errors = {
   intent_paused: "已回退并暂停自动切换。",
   intent_disabled: "品种清单已停用。",
   intent_evidence: "等待当期许可、合约或运行回执。",
-  intent_rollback: "没有同策略版本的历史清单可回退。",
-  ib_pending: "等待确认自动 VX 清单，完成额度复核后才启动。",
+  intent_rollback: "没有可回退的历史清单版本。",
+  ib_pending: "等待确认自动 VX 清单，完成额度复核后启动。",
   license: "请核对已启用的来源、档位及许可标识。已有账本必须使用原许可。",
   password: "请使用至少 16 位的独立恢复口令。",
-  drive: "云盘读写或回读校验失败，请核对 rclone 授权、目录和网络。",
-  snapshot_size: "保存后的配置超过加密快照容量。请缩减手工名录或使用官方名录。",
+  drive: "云盘读写或回读校验失败，请核对 Google Drive 授权、目录和网络。",
+  snapshot_size: "保存后的配置超过加密快照容量。请缩减手工名录或使用统一清单。",
   snapshot: "恢复口令不匹配、快照损坏或缺少可备份的配置。",
-  unsafe: "私有文件权限或路径不安全，请核对所有者和权限。",
-  target:"请核对通道、实体别名、预检、风险限额、停单状态与已分配的计划版本，重新执行只读检查。",
-  route: "请先选定实体，核对并导入对应交易标的和唯一的整数 conId。",
-  accounts_disabled: "未启用账户服务。请核对生产机账户配置。",
-  worker_version: "发布版本缺少账户策略执行模块。当前不能启用委托。",
-  worker_start: "账户进程未就绪。请检查执行 SDK、合约许可及未决账本。",
-  worker_exit: "执行进程退出，已撤回许可。请核对委托和持仓后重新检查。",
-  lab: "请检查私有实验室路径、访问权限和受信解释器。",
-  quote_grant: "本机交易前报价许可缺失、已变化或未获准。请核对后重新导入合约。",
-  account: "请核对唯一账号和账户类型。Paper 以 DU 开头，后接英文字母或数字。Live 以 U 开头，后接数字。",
+  unsafe: "私有文件权限或路径异常，请联系运维核对。",
+  target: "请核对通道、实体别名、预检、风险限额、停单状态与已分配计划，重新执行只读检查。",
+  route: "请先选定实体，核对并导入对应的交易合约对照表。",
+  accounts_disabled: "未启用账户服务，请核对生产机账户配置。",
+  worker_version: "当前发布缺少账户策略执行模块，暂不能启用委托。",
+  worker_start: "账户执行服务未就绪，请检查执行依赖、合约许可及未决账本。",
+  worker_exit: "执行服务已退出并撤回许可，请核对委托和持仓后重新检查。",
+  lab: "请检查私有策略实验室配置与访问权限。",
+  quote_grant: "本机交易前报价许可缺失、已变化或未获准，请核对后重新导入合约。",
+  account: "请核对唯一账号和账户类型。Paper 以 DU 开头，后接英文字母或数字；Live 以 U 开头，后接数字。",
   duplicate_channel_login: "Paper 与 Live 必须使用不同的 IBKR 用户名。",
-  stop_new_orders: "全局停单中。请先核查待处理委托、持仓及停单记录。",
-  databento:"请核对 Databento API Key 格式。",
-  smtp:"请核对 SMTP 域名、加密方式、邮箱和账号。用户名和授权码只支持可打印的 ASCII 字符。",
-  smtp_wait:"每分钟最多发送一封测试邮件，请稍后再试。",
-  smtp_test:"请先测试当前草稿，确认邮件中继已接受。",
-  smtp_manual:"主账号文件格式异常，本页不会覆盖。请先由运维核对。",
-  smtp_stop:"请先停用邮件进程，再移除主账号。",
-  market_grant:"请核对产品、个人双副本许可和两个历史目录。启用历史还需起始日和免计量许可。",
-  mini_live_only:"只积累实时分钟时，请勾选 MINI 分钟线和实时订阅。若不回补 SUMMARY 日线，请留空历史起点。",
-  market_range:"请核对名录代码、有效日期、可用时间和标的范围。实时订阅须有当前有效的标的。",
+  stop_new_orders: "全局停单中，请先核查待处理委托、持仓及停单记录。",
+  databento: "请核对 Databento API Key 格式。",
+  smtp: "请核对 SMTP 域名、加密方式、邮箱和账号。用户名和授权码仅支持可打印 ASCII 字符。",
+  smtp_wait: "每分钟最多发送一封测试邮件，请稍后再试。",
+  smtp_test: "请先发送测试邮件并确认邮件中继已接受。",
+  smtp_manual: "主账号配置格式异常，本页不会覆盖，请联系运维核对。",
+  smtp_stop: "请先停用邮件服务，再移除主账号。",
+  market_grant: "请核对产品、个人双副本许可与历史目录。启用历史回补还需填写历史起点。",
+  mini_live_only: "只积累实时分钟时，请勾选 MINI 分钟线和实时订阅；不回补 SUMMARY 日线时请留空历史起点。",
+  market_range: "请核对名录代码、有效日期与标的范围。实时订阅须有当前有效的标的。",
   theta: "请核对 ThetaData API Key 格式。",
-  busy: "有其他操作进行中，或策略尚未停止。请先检查当前状态。",
-  plan: "无法核验计划，请先同步策略并检查 v2 绑定及历史回测记录。",
+  busy: "有其他操作进行中，或策略尚未停止，请先检查当前状态。",
+  plan: "无法核验计划，请先同步策略并核对策略绑定及回测记录。",
   window: "当前窗口已固定其他计划，请先完成对账和窗口切换。",
-  policy: "请检查已批准的限额、绑定摘要、SDK 和未决订单。",
-  rebind: "账户文件已更换，请核对旧账本。新计划请到「双通道与停单」和账户管理中配置。",
-  sync: "拉取失败，请核对独立策略目录和授权。管理页要求关闭后台同步。",
-  sync_mode: "策略库配置和手工拉取已停用。恢复期间请保持停用。确认使用正常数据库、后台同步和发布已停止，且 runtime.env 设置 FERTILE_ENABLE_STRATEGY_SYNC=0 和 FERTILE_ENABLE_STRATEGY_PUBLISH=0。连接文件变更后，请重启配置服务并重新登录。",
-  sdk: "请核对执行 SDK、网络和所选发布中的 uv。",
-  ib_retired: "本版已停用 IBKR 股票采集和依赖它的分钟跟随。旧计划仅供核对。请在双通道与停单中按账户绑定管理执行。美股和 ETF 请在采集与存储中配置 Databento，交易前报价须另行授权。",
-  ib_source: "行情路径或配置发生变化，请检查只读 IB 行情和订阅。",
-  subscriptions: "策略专用采集支持美股和 ETF。需指数等参考行情时请配置完整 IB 采集和市场雷达。",
-  grant: "请核对授权文件是否允许本地记录、实时显示和策略派生。",
-  collector: "策略采集未启动，请检查网关登录、账户、行情授权和本机 8083 端口。",
-  feed: "行情转换进程退出，请检查采集、授权、计划和分钟完整性。",
-  signals: "策略信号未就绪，请确认决策心跳、预热和行情状态。",
-  probe: "需通过本次会话的只读检查。请核对网关、交易时段、账户与实时行情。",
+  policy: "请检查已批准的限额、绑定摘要、执行依赖与未决订单。",
+  rebind: "账户已更换，请核对旧账本。新计划请到「双通道与停单」和账户管理中配置。",
+  sync: "拉取失败，请核对独立策略目录和授权，并确认已关闭后台同步。",
+  sync_mode: "当前由后台管理策略同步或处于恢复模式，已禁用手工更改与拉取。如需切换为手工只读拉取，请联系运维调整同步设置并重启服务。",
+  sdk: "执行依赖安装失败，请检查网络连接与当前发布版本后重试。",
+  ib_retired: "美股与 ETF 采集请到「采集与存储」配置 Databento；旧计划仅保留供对账，请在「双通道与停单」按账户管理交易授权。",
+  ib_source: "行情配置已变化，请检查只读 IBKR 行情与订阅。",
+  subscriptions: "旧策略行情仅支持美股与 ETF；如需指数与期货参考行情，请在「采集与存储」配置 IBKR 只读采集。",
+  grant: "请核对授权是否允许本地记录、实时显示与策略派生。",
+  collector: "策略采集未启动，请检查网关登录、账户与行情授权。",
+  feed: "行情转换服务已退出，请检查采集、授权、计划与分钟完整性。",
+  signals: "策略信号未就绪，请确认决策心跳、预热与行情状态。",
+  probe: "需先通过本次会话的只读检查，请核对网关、交易时段、账户与实时行情。",
   reconcile: "对账未确认或未找到对应账本，请人工核查券商记录。",
-  pending: "原账户仍有未决订单或账本无法检查。请先用原账户完成对账，再切换账户或停用行情。",
-  orders: "执行器已停止，请核对账本及券商端委托和持仓，勿直接重发。",
-  expired: "实盘委托授权已到期。请先在券商端核对订单和持仓。",
+  pending: "原账户仍有未决订单或账本无法检查，请先用原账户完成对账，再切换账户或停用行情。",
+  orders: "执行服务已停止，请核对账本及券商端委托和持仓，勿直接重发。",
+  expired: "实盘委托授权已到期，请先在券商端核对订单和持仓。",
   confirm: "确认文字与当前账户类型不一致。",
   resume: "恢复信号失败，已保持停止。请核对本机配置后手动启动。",
-  network: "未收到明确结果，请先刷新并对账。请勿重复提交。",
-  google_oauth_client_json: "检测到 Google Cloud OAuth 客户端凭据 JSON（缺少用户 OAuth 授权令牌和根目录 ID）。请从老机「下载当前 rclone 配置」导出 Fertile JSON，或上传已完成授权的单段 rclone.conf。",
-  oauth_revoked: "Google Drive OAuth 授权已过期或被撤销。请重新导入有效 rclone 配置修复连接，无需重填业务配置。",
-  drive_permission_denied: "Google Drive 目录或子目录访问权限不足，请检查共享与授权范围。",
-  drive_readback_mismatch: "远端回读校验未通过（修订、长度或摘要不匹配），已保留上一可用版本，请重试同步。",
-  age_recipient: "请填写以 age1 开头的有效原生 age X25519 公钥。",
+  network: "未收到明确结果，请先刷新并对账，请勿重复提交。",
+  google_oauth_client_json: "检测到的是应用客户端凭据文件，缺少用户授权令牌与目录信息。请从老机「下载当前 rclone 配置」导出连接文件，或上传已完成授权的单段 rclone.conf。",
+  oauth_revoked: "Google Drive 授权已过期或被撤销，请重新导入有效 rclone 配置修复连接，无需重填业务配置。",
+  drive_permission_denied: "Google Drive 目录访问权限不足，请检查共享与授权范围。",
+  drive_readback_mismatch: "远端回读校验未通过，已保留上一可用版本，请重试同步。",
+  age_recipient: "请填写以 age1 开头的有效 age 公钥。",
   age_secret_key_rejected: "检测到 age 私钥！已在本机拦截并清空，未发送任何请求。此处只需填写以 age1 开头的公钥，私钥请离线保管。",
-  age_identity: "请填写有效的原生 age 私钥（支持不含公钥注释行的单行私钥）。",
+  age_identity: "请填写有效的 age 私钥（支持不含注释行的单行私钥）。",
   age_decrypt_failed: "age 私钥无法解密此快照或密文已损坏，未改动第一步已恢复内容。",
   recipient_mismatch: "私钥对应的公钥指纹与该快照的可信收件人指纹不符，已阻止恢复且不会自动换钥或覆盖。",
   recipient_rotate_confirm: "更换 age 公钥须勾选单独确认并重新验证管理员身份。",
   ciphertext_corrupted: "远端加密快照损坏或摘要不符，已保留第一步已恢复内容。",
   version_incompatible: "快照版本不兼容或不受支持，已保留现有配置。",
   publisher_untrusted: "快照发布者记录未通过可信核验，已阻止替换或回退。",
-  remote_conflict: "检测到双机并发写入冲突，已阻止覆盖远端较新版本，请核对可信版本后再处理。",
+  remote_conflict: "检测到并发写入冲突，已阻止覆盖远端较新版本，请核对后再处理。",
   blank_host_write_blocked: "空白机器在完成远端探测与解锁前禁止向 Drive 写入默认配置。",
-  remote_snapshot_pending_unlock: "远端已存在 age 备份，请先解锁并恢复，勿用新公钥覆盖旧快照。",
+  remote_snapshot_pending_unlock: "远端已存在加密备份，请先解锁并恢复，勿用新公钥覆盖旧快照。",
   overwrite_confirmation_required: "本机已有配置，请先查看差异预览并明确确认后再覆盖。",
-  require_holder_unlock: "本机字段缺失或与远端修订冲突，已保留原件与旧服务，请由持有人受信解锁。",
-  sensitive_leak_blocked: "检测到敏感凭据或明文账号，已阻止写入明文配置或元数据。",
+  require_holder_unlock: "本机配置缺失或与远端修订冲突，已保留原件，请由持有人解锁核对。",
+  sensitive_leak_blocked: "检测到敏感凭据或明文账号，已阻止写入明文配置。",
   remote_changed_refresh_preview: "预览后远端备份批次已更新，已拒绝应用旧预览。请刷新并重新预览最新批次后再确认恢复。",
   cross_batch_inconsistent: "远端普通配置与加密快照属于不同批次，已拒绝跨批次拼装恢复。请在旧机完成待同步发布后再重试。",
-  business_ledger_unavailable: "本机业务账本 subaccounts.sqlite3 损坏或不可读，已拒绝导入，请核对或修复 Finance 账本后重试。",
-  ledger_schema_incompatible: "本机业务账本 subaccounts.sqlite3 结构与 Finance 正式表不兼容，已拒绝导入，请勿使用手工简表。",
-  batch_inconsistent: "远端提交批次的对象摘要或批次号不一致，已阻止恢复以防拼装不同版本。"
+  business_ledger_unavailable: "本机业务账本损坏或不可读，已拒绝导入，请核对或修复业务账本后重试。",
+  ledger_schema_incompatible: "本机业务账本结构与当前正式表不兼容，已拒绝导入，请先修复业务账本后重试。",
+  ledger_unreadable: "本机业务账本不可读，已拒绝导入，请检查账本完整性后重试。",
+  batch_inconsistent: "远端提交批次的对象摘要或批次号不一致，已阻止恢复以防拼装不同版本。",
+  legacy_migration_required: "检测到旧版加密存储格式，请先完成版本升级迁移并通过校验后再执行后续同步。",
+  migration_unlock_required: "远端已存在待接管的加密备份，请先完成解锁并恢复后再执行写入或同步，防止覆盖旧机配置。",
+  drive_format_migration_blocked: "当前存在阻断条件，远端存储格式迁移已暂停；请先处理阻断项后重试。",
+  drive_format_migration_failed: "远端存储格式迁移未通过回读校验，已保留原件与回退状态，请刷新状态后重试。",
+  age_encrypt_failed: "加密快照生成失败，未修改远端现有备份，请刷新状态后重试。",
+  research_budget: "研究算力预算上限必须大于低余额告警阈值，且并发会话数须在允许范围内。",
+  missing_parent_risk_profile: "尚未设置账户风控",
+  reconciliation_or_quarantine_block: "存在对账未清洁或外部持仓隔离，已阻断新增委托",
+  entity_reconciliation_conflict: "实体对账存在冲突，请先核对持仓与未结委托",
+  initial_funding_unverified: "初始资金尚未核验，暂不可分配或交易",
+  reconcile_open_orders_required: "存在待核对的未结委托，请先完成对账",
+  parent_child_dominance_violation: "子账户风控额度超出主账户风控上限，请先调整风控",
+  contract_ambiguous: "合约存在多个候选无法唯一确认，已阻断该标的新增委托",
+  contract_unverified: "合约尚未核验，暂不可委托",
+  quote_changed: "送单前报价已变化，已取消本次委托",
+  quote_changed_before_send: "送单前报价已变化，已取消本次委托",
+  commission_over_reserve: "实际手续费超出预留额度，请先核对成交与资金后再重新授权",
+  switch_state_changed_read_first: "策略换绑状态已变化，请刷新后重新核对",
+  confirmation_mismatch: "确认信息与当前绑定不一致，请刷新后重新核对"
 };
+const TRACE_ID_PATTERN = /^[A-Za-z0-9._-]{4,64}$/;
+function extractSafeTraceId(body, headers) {
+  const candidates = [
+    body?.trace_id,
+    body?.traceId,
+    body?.request_id,
+    body?.requestId,
+    headers?.get?.("X-Trace-Id"),
+    headers?.get?.("X-Request-Id")
+  ];
+  for (const raw of candidates) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (TRACE_ID_PATTERN.test(trimmed) && !trimmed.includes("..")) return trimmed;
+  }
+  return "";
+}
+function isRawTechnicalCode(raw) {
+  const textVal = String(raw || "").trim();
+  if (!textVal) return false;
+  if (/^[a-z][a-z0-9_]{2,}$/.test(textVal)) return true;
+  if (/(Traceback|Error:|Exception:|\/home\/|\/var\/|\/etc\/|runtime\.env|\.service\b|\.sqlite\b|127\.0\.0\.1:\d+)/i.test(textVal)) return true;
+  return false;
+}
+function appendTraceId(msg, traceId) {
+  if (!traceId || !msg || msg.includes(traceId)) return msg;
+  return msg + "（追踪编号：" + traceId + "）";
+}
+function formatUserError(errOrCode, fallback = UNKNOWN_ERROR_FALLBACK) {
+  if (errOrCode && typeof errOrCode === "object" && errOrCode.displayMessage) {
+    return appendTraceId(errOrCode.displayMessage, errOrCode.traceId || "");
+  }
+  const code = typeof errOrCode === "string" ? errOrCode : String(errOrCode?.message || "");
+  const traceId = typeof errOrCode === "object" ? (errOrCode?.traceId || "") : "";
+  if (errOrCode && typeof errOrCode === "object" && errOrCode.name === "TypeError") {
+    return appendTraceId(errors.network, traceId);
+  }
+  const mapped = errors[code] || (typeof BLOCK_REASON_LABELS === "object" && BLOCK_REASON_LABELS[code]) || "";
+  if (mapped) return appendTraceId(mapped, traceId);
+  return appendTraceId(fallback, traceId);
+}
+function sanitizeDisplayReason(raw, fallback = "待核实") {
+  if (raw === null || raw === undefined || raw === "") return fallback;
+  const s = String(raw).trim();
+  if (!s) return fallback;
+  if (errors[s]) return errors[s];
+  if (typeof BLOCK_REASON_LABELS === "object" && BLOCK_REASON_LABELS[s]) return BLOCK_REASON_LABELS[s];
+  if (isRawTechnicalCode(s)) return fallback;
+  return s;
+}
 function message(value, bad=false) {
   clearTimeout(timer);
   text("message",value);
@@ -516,19 +587,50 @@ const COLLECT_FIELD_LABELS = {
   macro_until: "宏观许可有效至（UTC）",
   news_text: "许可允许同时保留新闻正文",
   research_snapshot: "启用增量 Drive 研究数据快照",
-  research_dev: "研究开发目录（dev）",
-  research_holdout: "独立留出目录（holdout）",
+  research_dev: "研究开发目录",
+  research_holdout: "独立留出目录",
   market_requests_enabled: "接收请求，优先补采缺少的交易日",
   market_requests_priority: "默认优先级",
   market_requests_ttl_days: "默认有效期（天）",
   market_requests_new_history: "允许将历史缺口划入开发区",
   market_requests_feedback: "将研究反馈与补采进度导入策略实验室",
-  market_requests_in: "请求目录（market-in）",
-  market_requests_out: "回执目录（market-out）",
+  market_requests_in: "数据请求目录",
+  market_requests_out: "补采回执目录",
   ib_license: "IBKR 许可标识",
   theta_license: "ThetaData 许可标识",
-  drive_colab_enabled: "旧版 Drive Colab 研究调度"
+  drive_colab_enabled: "旧版研究调度"
 };
+const MIGRATION_FIELD_LABELS = {
+  cu_budget_limit: "研究 CU 预算上限",
+  low_cu_threshold: "研究低余额阈值",
+  max_concurrent_sessions: "研究并发上限",
+  colab_email: "获准的 Colab 账号",
+  market_channel: "IBKR 参考行情通道",
+  databento_api_key: "Databento API Key",
+  theta_api_key: "ThetaData API Key",
+  smtp_draft: "SMTP 邮件草稿",
+  ibkr_paper: "IBKR Paper 通道凭据",
+  ibkr_live: "IBKR Live 通道凭据",
+  "production.eq_mini_end": "MINI 历史截止日",
+  "production.eq_mini_start": "MINI 历史起点",
+  "production.eq_daily_end": "SUMMARY 历史截止日",
+  "production.eq_daily_start": "SUMMARY 历史起点",
+  "production.budget_gib": "可回收磁盘缓存预算（GiB）",
+  "production.theta": "ThetaData Options 档位",
+  "research.cu_budget_limit": "研究 CU 预算上限",
+  "research.low_cu_threshold": "研究低余额阈值",
+  "research.max_concurrent_sessions": "研究并发上限"
+};
+function formatFieldLabel(field, fallback = "配置项") {
+  const key = String(field || "").trim();
+  if (!key) return fallback;
+  if (MIGRATION_FIELD_LABELS[key]) return MIGRATION_FIELD_LABELS[key];
+  if (COLLECT_FIELD_LABELS[key]) return COLLECT_FIELD_LABELS[key];
+  const tail = key.includes(".") ? key.split(".").pop() : key;
+  if (MIGRATION_FIELD_LABELS[tail]) return MIGRATION_FIELD_LABELS[tail];
+  if (COLLECT_FIELD_LABELS[tail]) return COLLECT_FIELD_LABELS[tail];
+  return isRawTechnicalCode(key) || /^[a-z0-9_.-]+$/i.test(key) ? fallback : key;
+}
 function makeFormError(code, details = [], currentState = null) {
   const err = new Error(code);
   err.details = details;
@@ -584,7 +686,7 @@ function renderCollectPausedHint(form, cfg) {
 }
 function formatRunningStateSummary(currentState, fallbackCfg) {
   const stateLabels = {
-    running: "进程运行", starting: "启动中", waiting: "等待", retrying: "重试中",
+    running: "运行中", starting: "启动中", waiting: "等待", retrying: "重试中",
     recovering: "恢复中", unconfigured: "未启动", offline: "离线", attention: "需检查",
     version: "版本未支持", scope_changed: "名录超出范围", configured: "已启用", unknown: "已启用"
   };
@@ -608,18 +710,21 @@ function renderCollectError(form, err) {
   const box = $("collectError");
   const list = $("collectErrorFields");
   if (!box || !list) return;
+  const fallbackReason = errors[err?.message] || UNKNOWN_ERROR_FALLBACK;
   const rawDetails = Array.isArray(err?.details) && err.details.length
     ? err.details
     : Array.isArray(err?.fields) && err.fields.length
-      ? err.fields.map(field => ({ field, label: COLLECT_FIELD_LABELS[field] || field, reason: errors[err.message] || errors.invalid }))
-      : [{ field: "", label: "配置校验", reason: errors[err?.message] || errors.network }];
+      ? err.fields.map(field => ({ field, label: formatFieldLabel(field), reason: fallbackReason }))
+      : [{ field: "", label: "配置校验", reason: fallbackReason }];
   let firstControl = null;
   const fieldLabels = [];
   for (const item of rawDetails) {
-    const label = item.label || COLLECT_FIELD_LABELS[item.field] || item.field || "配置项";
+    const label = (item.label && !isRawTechnicalCode(item.label) ? item.label : "") || formatFieldLabel(item.field);
     if (item.field) fieldLabels.push(label);
+    const reasonText = sanitizeDisplayReason(item.reason, fallbackReason);
+    const sugText = item.suggestion ? sanitizeDisplayReason(item.suggestion, "") : "";
     const li = document.createElement("li");
-    li.textContent = label + "：" + [item.reason, item.suggestion].filter(Boolean).join(" ");
+    li.textContent = label + "：" + [reasonText, sugText].filter(Boolean).join(" ");
     list.append(li);
     if (item.field && form) {
       for (const el of form.elements) {
@@ -645,10 +750,12 @@ function renderCollectError(form, err) {
   }
   if (err && typeof err === "object") {
     const first = rawDetails[0];
+    const firstLabel = (first?.label && !isRawTechnicalCode(first.label) ? first.label : "") || formatFieldLabel(first?.field);
+    const firstReason = sanitizeDisplayReason(first?.reason, fallbackReason);
     const lead = first?.field
-      ? "保存失败（" + (first.label || COLLECT_FIELD_LABELS[first.field] || first.field) + "）：" + (first.reason || errors[err.message] || errors.invalid)
-      : (errors[err.message] || errors.network);
-    err.displayMessage = lead + " 原配置仍在运行，已保留未提交编辑。";
+      ? "保存失败（" + firstLabel + "）：" + firstReason
+      : fallbackReason;
+    err.displayMessage = appendTraceId(lead + " 原配置仍在运行，已保留未提交编辑。", err.traceId || "");
   }
 }
 function clearConsole() {
@@ -980,7 +1087,6 @@ const THREE_SOURCES = [
     stateKey: "databento",
     historyKey: "databento",
     credentialLabel: "Databento API Key",
-    unit: "分片",
     collectContainerId: "assetPanelEquity",
     collectControlId: "assetSourceEquity",
     collectBtnLabel: "前往 Equity 采集设置"
@@ -992,7 +1098,6 @@ const THREE_SOURCES = [
     stateKey: "ib",
     historyKey: "ibkr",
     credentialLabel: "IBKR 只读参考行情通道",
-    unit: "请求批次",
     collectContainerId: "assetPanelIndi",
     collectControlId: "assetSourceIndi",
     collectBtnLabel: "前往 Indi / Futures 采集设置"
@@ -1004,7 +1109,6 @@ const THREE_SOURCES = [
     stateKey: "theta",
     historyKey: "thetadata",
     credentialLabel: "ThetaData API Key",
-    unit: "分片",
     collectContainerId: "assetPanelOption",
     collectControlId: "assetSourceOption",
     collectBtnLabel: "前往 Option 采集设置"
@@ -1018,14 +1122,14 @@ function renderHistory(s, cfg) {
   const history = cfg?.history || {};
   const sourceStates = cfg?.source_states || {};
   const waitReasons = {
-    stale: "健康信号过期，等待重新采样",
-    missing: "等待有效健康信号",
-    overloaded: "主机繁忙或时钟异常，暂停历史回补",
-    realtime: "实时采集优先，历史批次排队等待",
-    rate_limited: "来源限流，等待冷却后自动重试",
-    busy: "等待其他历史批次完成",
-    unreported: "当日数据尚未发布或暂无记录",
-    split_required: "等待拆分区间后继续回补"
+    stale: "状态信号过期，已保留进度，条件恢复后自动继续",
+    missing: "等待状态就绪，已保留进度，条件恢复后自动继续",
+    overloaded: "主机繁忙或时钟待同步，已保留进度，条件恢复后自动继续",
+    realtime: "实时采集优先，已保留进度，条件恢复后自动继续",
+    rate_limited: "来源限流，冷却后自动继续（已保留进度）",
+    busy: "等待前序回补完成，已保留进度，条件恢复后自动继续",
+    unreported: "当日数据尚未发布，发布后自动继续",
+    split_required: "正在细分时间区间，已保留进度，条件恢复后自动继续"
   };
   const errReasons = {
     unavailable: "来源暂不可用",
@@ -1096,30 +1200,33 @@ function renderHistory(s, cfg) {
     if (!saved) {
       progressMain = "未采集（未核验，不代表无缺口）";
       progressMeta = ibHasChannelCred
-        ? "缺少对象：IBKR 参考行情通道选择"
-        : "缺少对象：" + src.credentialLabel;
+        ? "缺少：IBKR 参考行情通道选择"
+        : "缺少：" + src.credentialLabel;
     } else if (!enabled) {
       progressMain = completed > 0
-        ? "采集已关闭（历史已完成 " + completed + " 个" + src.unit + "，未核验，不代表无缺口）"
+        ? "采集已关闭（历史已完成 " + completed + " 项，未核验，不代表无缺口）"
         : "采集已关闭，未执行回补（未核验，不代表无缺口）";
       if (lastText) progressMeta = "最近成功：" + lastText;
     } else {
       const countText = hasPending && total > 0
-        ? "已完成 " + completed + " / 共 " + total + " 个" + src.unit + "（待处理 " + pending + "）"
+        ? "已完成 " + completed + " / 共 " + total + "（待处理 " + pending + "）"
         : completed > 0
-          ? "已完成 " + completed + " 个" + src.unit
-          : "已完成 0 个" + src.unit + "（尚未核验，不代表无缺口）";
+          ? "已完成 " + completed + " 项"
+          : "已完成 0（尚未核验，不代表无缺口）";
       if (errReasons[histReason] || procTone === "bad") {
         progressTone = "bad";
         progressMain = "异常：" + (errReasons[histReason] || procLabel) + " · " + countText;
-      } else if (waitReasons[histReason] || procTone === "warn") {
+      } else if (waitReasons[histReason]) {
         progressTone = "warn";
-        progressMain = "等待原因：" + (waitReasons[histReason] || procLabel) + " · " + countText;
+        progressMain = "等待原因：" + waitReasons[histReason] + " · " + countText;
+      } else if (procTone === "warn") {
+        progressTone = "warn";
+        progressMain = "已保留进度，条件恢复后自动继续 · " + countText;
       } else {
         progressTone = completed > 0 ? "ok" : "info";
         progressMain = countText;
       }
-      progressMeta = lastText ? ("最近成功：" + lastText) : "最近成功：尚无成功批次";
+      progressMeta = lastText ? ("最近成功：" + lastText) : "最近成功：暂无记录";
     }
 
     let guideText = "";
@@ -1127,7 +1234,7 @@ function renderHistory(s, cfg) {
     let actionHandler = null;
     if (!saved) {
       if (ibHasChannelCred) {
-        guideText = "通道凭据已保存，但尚未选定 IBKR 只读参考行情通道。";
+        guideText = "通道凭据已保存，请选择只读参考行情通道。";
         actionLabel = "选择参考行情通道";
         actionHandler = () => focusSectionTarget("channels", "marketChannelRow", "setMarketChannel");
       } else if (src.id === "ibkr") {
@@ -1144,19 +1251,19 @@ function renderHistory(s, cfg) {
         );
       }
     } else if (!enabled) {
-      guideText = "凭据已保存，当前采集关闭；请直接开启对应资产采集。";
+      guideText = "凭据已保存，当前采集关闭；请开启对应资产采集。";
       actionLabel = src.collectBtnLabel;
       actionHandler = () => focusSectionTarget(null, src.collectContainerId, src.collectControlId);
     } else if (progressTone === "bad") {
       guideText = histReason === "not_entitled" || histReason === "payment_required"
-        ? "请核对当前产品档位、许可与历史起点范围。"
-        : "请检查组件运行状态、网关/Terminal 连接或日志详情。";
+        ? "请核对当前产品档位、许可与历史起点。"
+        : "请核对数据源连接与采集设置。";
       actionLabel = src.collectBtnLabel;
       actionHandler = () => focusSectionTarget(null, src.collectContainerId, src.collectControlId);
     } else if (progressTone === "warn") {
-      guideText = "后台自动等待中，条件恢复后将继续，无需重复配置。";
+      guideText = "已保留进度，条件恢复后自动继续";
     } else {
-      guideText = "自动回补运行中，实时采集优先。";
+      guideText = "正常运行";
     }
 
     summaryParts.push(src.label + " · " + credLabel + " · " + enabledLabel + " · " + procLabel);
@@ -1218,9 +1325,9 @@ function renderHistory(s, cfg) {
       makeCell("数据源", nameEl, hintEl),
       makeCell("凭证状态", makeStateSpan(credLabel, credTone)),
       makeCell("采集开关", makeStateSpan(enabledLabel, enabledTone)),
-      makeCell("进程状态", makeStateSpan(procLabel, procTone)),
+      makeCell("运行状态", makeStateSpan(procLabel, procTone)),
       makeCell("历史回补进度", ...progNodes),
-      makeCell("下一步引导", guideWrap)
+      makeCell("下一步", guideWrap)
     );
     return row;
   });
@@ -1235,13 +1342,13 @@ function renderHistory(s, cfg) {
     extraBox.hidden = !extras.length;
     extraBox.replaceChildren(...extras.map(([srcKey, item]) => {
       const li = document.createElement("li");
-      const last = item?.last_success ? formatTimestampWithZone(item.last_success) : "暂无成功批次";
+      const last = item?.last_success ? formatTimestampWithZone(item.last_success) : "暂无记录";
       const completed = item?.completed ?? 0;
       const pending = item?.pending;
       li.textContent = [
         srcKey.toUpperCase(),
-        waitReasons[item?.reason] || errReasons[item?.reason] || (item?.reason === "ready" ? "可调度" : "待核对"),
-        pending != null ? ("已完成 " + completed + " / 共 " + (completed + pending) + " 批次") : ("已完成 " + completed + " 批次"),
+        waitReasons[item?.reason] || errReasons[item?.reason] || (item?.reason === "ready" ? "正常运行" : "待核实"),
+        pending != null ? ("已完成 " + completed + " / 共 " + (completed + pending)) : ("已完成 " + completed + " 项"),
         "最近成功：" + last
       ].join(" · ");
       return li;
@@ -1255,17 +1362,21 @@ function renderStorageSync(s, cfg, form) {
   if ($("storageCacheBudgetSummary")) {
     text(
       "storageCacheBudgetSummary",
-      "当前可回收磁盘缓存预算：" + budgetText + " GiB（可按需调整，仅约束可回收的本地磁盘缓存；采集中的账本、数据库和未确认原始数据需另留磁盘空间）。"
+      "当前可回收磁盘缓存预算：" + budgetText + " GiB（可按需调整，仅约束可回收本地磁盘缓存；采集中的账本与数据库需另留磁盘空间）。"
     );
   }
   const st = cfg?.storage_status;
   if ($("storageEncryptionStatus") && st) {
     const isLegacy = st.encryption === "legacy_encrypted" || st.encryption === "legacy_crypt" || !!st.legacy_encrypted;
     const encLabel = isLegacy
-      ? "旧版加密主盘（支持逐分区校验迁移至明文并保留回退）"
-      : "明文存储（data/history 无 rclone crypt，研究与 Colab 可直接校验读取）";
-    const stateLabel = { not_uploaded: "未上传", uploaded: "已上传", verified: "已校验", recoverable: "可恢复" }[st.state] || st.state;
-    text("storageEncryptionStatus", "存储格式：" + encLabel + " ｜ 状态：" + stateLabel + (st.migration?.state && st.migration.state !== "idle" ? " ｜ 迁移状态：" + st.migration.state : ""));
+      ? "旧版加密主盘（可逐分区校验迁移至明文并保留回退）"
+      : "明文存储（研究环境凭各自权限直接校验读取）";
+    const stateLabel = { not_uploaded: "未上传", uploaded: "已上传", verified: "已校验", recoverable: "可恢复" }[st.state] || "待核实";
+    const migLabels = { running: "迁移中", paused: "已暂停", completed: "已完成", failed: "迁移失败", rollback: "已回退", blocked: "已阻断", pending: "待迁移", verifying: "校验中", verified: "已校验" };
+    const migText = st.migration?.state && st.migration.state !== "idle"
+      ? " ｜ 迁移状态：" + (migLabels[st.migration.state] || "待核实")
+      : "";
+    text("storageEncryptionStatus", "存储格式：" + encLabel + " ｜ 状态：" + stateLabel + migText);
   }
   const tbody = $("storageSourceSyncBody");
   if (!tbody) return;
@@ -1320,13 +1431,13 @@ function renderStorageSync(s, cfg, form) {
     const tdName = document.createElement("td");
     tdName.textContent = row.label || row.source;
     const tdSync = document.createElement("td");
-    const [sText, sTone] = syncMap[row.sync_state] || [row.sync_state || "待核对", "neutral"];
+    const [sText, sTone] = syncMap[row.sync_state] || ["待核实", "neutral"];
     tdSync.append(makeStateSpan(sText, sTone));
     const tdBak = document.createElement("td");
-    const [bText, bTone] = backupMap[row.backup_state] || [row.backup_state || "待核对", "neutral"];
+    const [bText, bTone] = backupMap[row.backup_state] || ["待核实", "neutral"];
     tdBak.append(makeStateSpan(bText, bTone));
     const tdDetail = document.createElement("td");
-    tdDetail.textContent = row.detail || "";
+    tdDetail.textContent = sanitizeDisplayReason(row.detail, "");
     tr.append(tdName, tdSync, tdBak, tdDetail);
     return tr;
   }));
@@ -1337,7 +1448,9 @@ function renderCatalogTracks(cfg) {
   const setTrack = (id, t) => {
     const el = $(id);
     if (!el || !t) return;
-    el.textContent = [t.detail || t.state || "—", t.next_step].filter(Boolean).join(" · ");
+    const detail = sanitizeDisplayReason(t.detail || t.state, "—");
+    const nextStep = t.next_step ? sanitizeDisplayReason(t.next_step, "") : "";
+    el.textContent = [detail, nextStep].filter(Boolean).join(" · ");
   };
   setTrack("trackDriveSync", tracks.drive_sync);
   setTrack("trackCatalogEffective", tracks.catalog_effective);
@@ -1347,23 +1460,58 @@ function renderCatalogTracks(cfg) {
 function renderDriveLayout(cfg) {
   const notice = $("driveLayoutNotice");
   const layout = cfg.drive_layout;
+  const dirLabels = {
+    config: "配置目录",
+    "data/history": "历史行情",
+    "data/macro": "宏观数据",
+    "data/fundamentals": "财报与基本面",
+    "data/universe": "股票名录",
+    backups: "备份目录",
+    research: "研究目录",
+    strategies: "策略库"
+  };
+  const dirStatusLabels = {
+    present: "已发现",
+    missing: "未创建",
+    denied: "无权限",
+    error: "读取失败"
+  };
+  const categoryLabels = {
+    macro: "宏观",
+    fundamentals: "财报与基本面",
+    calendar: "日历",
+    news: "新闻",
+    earnings: "财报"
+  };
+  const extStatusLabels = {
+    ok: "正常",
+    ready: "已就绪",
+    pending: "待导入",
+    paused: "已暂停",
+    error: "异常",
+    quarantined: "已隔离"
+  };
   if (notice) {
     if (!layout) {
-      notice.textContent = "连接指向 fertile/ 的 Drive 配置后，将自动识别 config/ 与 data/ 标准目录。";
+      notice.textContent = "连接 Google Drive 后将自动识别配置与数据目录。";
     } else {
       const modeLabels = {
-        standard: "标准 fertile/ 目录结构已识别",
-        legacy_config: "兼容模式：仅识别到根目录 CSV（建议迁移至 fertile/config/）",
-        legacy_data: "兼容模式：仅识别到根目录数据目录",
-        ambiguous: "根目录结构不明确，请确认指向 fertile/ 共同根目录",
-        empty: "Drive 根目录为空",
-        permission_denied: "Drive 目录权限不足，请检查 rclone 授权范围",
-        read_failed: "Drive 目录读取失败，请检查网络后重试"
+        standard: "标准目录结构已识别",
+        legacy_config: "兼容模式：仅识别到旧版配置目录（建议迁移至统一根目录）",
+        legacy_data: "兼容模式：仅识别到旧版数据目录",
+        ambiguous: "根目录结构不明确，请确认共同根目录",
+        empty: "Google Drive 根目录为空",
+        permission_denied: "Google Drive 目录权限不足，请检查授权范围",
+        read_failed: "Google Drive 目录读取失败，请检查网络后重试"
       };
       const dirs = Object.entries(layout.directories || {})
-        .map(([k, v]) => k + ":" + (v.status === "present" ? "已发现(" + v.entries + ")" : v.status))
+        .map(([k, v]) => {
+          const name = dirLabels[k] || "数据目录";
+          const stText = v.status === "present" ? "已发现(" + v.entries + ")" : (dirStatusLabels[v.status] || "待核实");
+          return name + "：" + stText;
+        })
         .join(" · ");
-      notice.textContent = (modeLabels[layout.layout_mode] || layout.layout_mode) + (dirs ? " ｜ " + dirs : "");
+      notice.textContent = (modeLabels[layout.layout_mode] || "目录状态待核实") + (dirs ? " ｜ " + dirs : "");
     }
   }
   const tbody = $("externalSourcesBody");
@@ -1373,7 +1521,7 @@ function renderDriveLayout(cfg) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
       td.colSpan = 5;
-      td.textContent = layout ? "当前 Drive 目录未发现外部宏/财报/日历/新闻来源。" : "尚未扫描 Drive 外部来源，请点击上方「重新识别目录」。";
+      td.textContent = layout ? "当前 Drive 目录未发现外部宏观、财报、日历或新闻来源。" : "尚未扫描 Drive 外部来源，请点击上方「重新识别目录」。";
       tr.append(td);
       tbody.replaceChildren(tr);
     } else {
@@ -1381,8 +1529,8 @@ function renderDriveLayout(cfg) {
         const tr = document.createElement("tr");
         const cells = [
           src.source,
-          src.category,
-          src.paused ? "已暂停" : src.status,
+          categoryLabels[src.category] || "外部数据",
+          src.paused ? "已暂停" : (extStatusLabels[src.status] || "待核实"),
           (src.imported_count ?? 0) + "/" + (src.package_count ?? 0)
         ];
         for (const c of cells) {
@@ -1407,7 +1555,7 @@ function renderDriveLayout(cfg) {
   if ($("externalAnomalies")) {
     const anomalies = layout?.anomalies || [];
     text("externalAnomalies", anomalies.length
-      ? "隔离异常项（不影响正常行情采集）：" + anomalies.map(a => (a.source || a.bucket) + "：" + a.detail).join("；")
+      ? "隔离异常项（不影响正常行情采集）：" + anomalies.map(a => (a.source || a.bucket) + "：" + sanitizeDisplayReason(a.detail, "格式异常已隔离")).join("；")
       : "");
   }
 }
@@ -1417,7 +1565,11 @@ function renderIntent(s,cfg) {
   const label={equities:"Equity（股票及 ETF）",futures:"期货",indexes:"指数",focus:"期权底层"};
   const format=ns=>ns?new Date(ns/1e6).toLocaleString("zh-CN"):"暂无";
   $("intentPanel").hidden=!info || !!cfg.manual || !!cfg.invalid;
-  text("oldScope",[...(cfg.indexes||[]),...(cfg.ib_futures||[]),...(cfg.vx?["VX 自动目录"]:[])].join(" · ")||"未设置");
+  const oldItems=[...(cfg.indexes||[]),...(cfg.ib_futures||[]),...(cfg.vx?["VX 自动目录"]:[])];
+  text("oldScope",oldItems.join(" · ")||"未设置");
+  if ($("oldScopeDetails")) {
+    $("oldScopeDetails").hidden = !(oldItems.length && (cfg.initial_indexes?.length || !info?.active));
+  }
   renderCatalogTracks(cfg);
   renderDriveLayout(cfg);
   if(!info) return;
@@ -1440,12 +1592,12 @@ function renderIntent(s,cfg) {
     }));
   }
   const active=info.mode==="active";
-  text("workerVersion",errors[cfg.worker_version]||"账户执行模块存在，委托仍需独立核验。");
+  text("workerVersion",cfg.worker_version ? formatUserError(cfg.worker_version, "当前版本暂不支持账户执行") : "");
   const proof=cfg.contract_status;
   text("contractStatus",proof && !proof.reason?
     ["合约快照本轮回读 "+format(proof.at),...Object.entries(proof.datasets).map(([key,row])=>
-      key+" · 已核验 "+row.committed+" · 受阻 "+row.blocked+(row.blocked?" · "+row.reason:""))].join("\n")
-    :"合约快照暂无有效回读。");
+      (label[key] || key)+" · 已核验 "+row.committed+" · 受阻 "+row.blocked+(row.blocked?" · "+sanitizeDisplayReason(row.reason,"待核实"):""))].join("\n")
+    :"");
   const intentNotice=info.root_notice && info.root_notice!==info.reason ? errors[info.root_notice] : "";
   text("intentStatus",[(info.reason==="ok"?"自动同步中":errors[info.reason]||"等待核验"),
     ...(intentNotice?[intentNotice]:[]),"上次应用 "+format(info.applied),"最近检查 "+format(info.checked)].join(" · "));
@@ -1484,13 +1636,16 @@ function renderIntent(s,cfg) {
       }
       const groups = info.preview_groups || {};
       if (!groups.equities) {
-        pLines.push("Equity（股票及 ETF · data/universe）：在采 " + (eqCat.active_count || 0) + " · 已退市 " + (eqCat.delisted_count || 0) + " · 待同步 " + (eqCat.pending_sync_count || 0) + (eqCat.active_symbols?.length ? " ｜ 代码：" + eqCat.active_symbols.join(", ") : ""));
+        pLines.push("Equity（股票及 ETF）：在采 " + (eqCat.active_count || 0) + " · 已退市 " + (eqCat.delisted_count || 0) + " · 待同步 " + (eqCat.pending_sync_count || 0) + (eqCat.active_symbols?.length ? " ｜ 代码：" + eqCat.active_symbols.join(", ") : ""));
       }
       for (const key of ["equities", "futures", "indexes", "focus"]) {
         const g = groups[key];
         if (!g) continue;
+        const sourceName = typeof g.source_file === "string" && g.source_file
+          ? g.source_file.split("/").pop()
+          : (label[key] + "清单");
         pLines.push(
-          label[key] + "（来源：" + g.source_file + " · 共 " + g.candidate_count + " 项）：" + (g.candidate?.join(", ") || "无")
+          label[key] + "（来源：" + sourceName + " · 共 " + g.candidate_count + " 项）：" + (g.candidate?.join(", ") || "无")
         );
         pLines.push(
           "  变更：新增 " + (g.added?.length ? g.added.join(", ") : "无") +
@@ -1498,7 +1653,7 @@ function renderIntent(s,cfg) {
           " ｜ 未变化 " + (g.unchanged?.length || 0) + " 项"
         );
         if (g.quarantined?.length) {
-          pLines.push("  隔离项：" + g.quarantined.map(q => q.symbol + "（" + q.reason + "）").join("；"));
+          pLines.push("  隔离项：" + g.quarantined.map(q => q.symbol + "（" + sanitizeDisplayReason(q.reason, "待核验") + "）").join("；"));
         }
       }
       if (info.focus?.length) {
@@ -1563,9 +1718,9 @@ for(const operation of ["preview","activate","rollback","disable"]){
     if(operation==="preview") {
       const next=state.production.market_intent;
       if(next?.unchanged) return "已从 Drive 读取：与当前清单一致，无需操作。";
-      if(next?.preview) return "已从 Drive 读取完整候选预览，请核对后决定是否应用。";
+      if(next?.preview) return "已从 Drive 读取候选预览，请核对后决定是否应用。";
     }
-    return "操作已记录，请核对后台同步和回执。";
+    return "操作已记录，请查看同步状态与回执。";
   });
 }
 if ($("intentCancelPreview")) {
@@ -1587,7 +1742,7 @@ if ($("catalogRestoreBtn")) {
     if(st==="restored") return "已从 Drive 恢复统一股票/ETF 清单（共 "+res.restore.restored+" 条，含已退市记录）。";
     if(st==="already_populated") return "本机名录已有记录，未覆盖。";
     if(st==="remote_empty") return "Drive 远端名录目录为空。";
-    return "恢复未完成（"+(st||"unknown")+"），请核对权限或网络。";
+    return "恢复未完成，请核对 Google Drive 权限或网络后重试。";
   });
 }
 if ($("catalogSyncBtn")) {
@@ -1596,17 +1751,17 @@ if ($("catalogSyncBtn")) {
     const st=res?.sync?.status;
     if(st==="synced") return "名录已增量写回 Drive 并回读校验通过。";
     if(st==="retry_pending") return "Drive 暂不可写，变更保持待同步状态，恢复后可重试。";
-    return "名录同步状态："+(st||"ok");
+    return "名录同步状态已更新。";
   });
 }
 function renderIbCollectSummary(s, cfg) {
   const active = s.marketChannel;
   const activeLabel = channelNames[active];
   const sourceText = activeLabel
-    ? "当前生效行情来源：" + activeLabel + "（仅只读通道）"
+    ? "行情通道 · " + activeLabel + "（只读）"
     : s.ibkr
-      ? "当前生效行情来源：旧版独立行情凭据" + (s.mode ? "（" + (channelNames[s.mode] || s.mode) + "）" : "")
-      : "当前生效行情来源：未选择（请先在「双通道与停单」配置并选择 Paper 或 Live 只读通道）";
+      ? "旧版独立行情配置" + (s.mode ? "（" + (channelNames[s.mode] || "待核实") + "）" : "") + "，切换后将停用旧行情网关"
+      : "行情通道 · 未选择（请先在「双通道与停单」配置 Paper 或 Live）";
   text("ibCollectSource", sourceText);
   const gw = active ? s.channelGateways?.[active] : (s.ibkr ? s.gateway : null);
   const gwText = active && s.channels?.[active]?.simulated
@@ -1630,7 +1785,7 @@ function renderIbCollectSummary(s, cfg) {
   } else if (ref && !ref.stale) {
     receptionText = "实际收数：暂无实时回执（已申请 " + (ref.counts?.requested ?? 0) + "，确认 " + (ref.counts?.confirmed ?? 0) + "，缺口 " + (ref.gaps ?? 0) + "）";
   } else if (cfg.history?.ibkr?.completed > 0) {
-    receptionText = "实际收数：暂无实时回执，历史已完成 " + cfg.history.ibkr.completed + " 批";
+    receptionText = "实际收数：暂无实时回执，历史已完成 " + cfg.history.ibkr.completed + " 项";
   } else if (cfg.ib_report && Object.values(cfg.ib_report.days || {}).some(days => Object.values(days).some(k => k === "complete" || k === "settled_sparse"))) {
     receptionText = "实际收数：仅有历史分钟证据，实时收数未确认";
   } else {
@@ -1656,6 +1811,7 @@ function renderEquityPlanPreview(form, cfg) {
   const dailyEnd = dailyEndMode === "fixed" ? (form.elements.namedItem("eq_daily_end")?.value || "") : "持续更新至最新可用日";
   const trades = form.elements.namedItem("eq_tick_trades_mode")?.value || "off";
   const mbp1 = form.elements.namedItem("eq_tick_mbp1_mode")?.value || "off";
+  const tickLabels = { off: "关闭", live: "仅实时", history: "仅历史", live_and_history: "实时及历史" };
   const plan = cfg?.equity_plan || {};
   const lines = [];
   if (miniMode === "live_only") {
@@ -1678,8 +1834,8 @@ function renderEquityPlanPreview(form, cfg) {
     tickWarnings.push("⚠ 实时 MBP-1 依赖 MINI 实时流");
   }
   lines.push(
-    "Tick：Trades=" + trades + (trades === "live" ? "（实时可用）" : "") +
-    " ｜ MBP-1=" + mbp1 + (mbp1 === "live" ? "（实时可用）" : "") +
+    "Tick：Trades " + (tickLabels[trades] || "关闭") + (trades === "live" ? "（实时可用）" : "") +
+    " ｜ MBP-1 " + (tickLabels[mbp1] || "关闭") + (mbp1 === "live" ? "（实时可用）" : "") +
     "；历史 Trades/MBP-1 当前适配器暂不支持历史逐笔/盘口回补" +
     (tickWarnings.length ? "（" + tickWarnings.join("；") + "）" : "")
   );
@@ -1698,7 +1854,7 @@ function renderAssetPanels(s, cfg, form) {
   const setBadge = (id, src) => {
     const el = $(id);
     if (!el) return;
-    el.textContent = srcName[src] || src;
+    el.textContent = srcName[src] || "已选择";
     el.classList.toggle("ok", !!src);
   };
   const optSrc = form.elements.namedItem("asset_source_option")?.value ?? sources.option;
@@ -1763,7 +1919,7 @@ function renderAssetPanels(s, cfg, form) {
       text("ibIndiStatusList", idxList.map(sym => {
         const days = report[sym];
         const latest = days ? Object.entries(days).slice(-1)[0] : null;
-        return sym + " · " + (latest ? latest[0] + " " + (idxMap[latest[1]] || latest[1]) : "未收到/待核验");
+        return sym + " · " + (latest ? latest[0] + " " + (idxMap[latest[1]] || "待核验") : "未收到/待核验");
       }).join("\n"));
     }
   }
@@ -1771,12 +1927,13 @@ function renderAssetPanels(s, cfg, form) {
   if ($("ibFuturesContracts")) {
     const ref = cfg.reference_status;
     const futTargets = (ref?.targets || []).filter(t => (t.asset || t.kind) === "future");
+    const futStateMap = { realtime: "实时已收数", confirmed: "已确认", pending: "待核验", delayed: "延迟", denied: "无权限", silent: "暂无回执" };
     if (futTargets.length) {
       text("ibFuturesContracts", futTargets.map(t =>
-        [t.name || t.symbol, t.last_trade_date ? "最后交易日 " + t.last_trade_date : "", t.next_roll_date ? "下一换月 " + t.next_roll_date : "", t.state || "待核验"].filter(Boolean).join(" · ")
-      ).join("\n") + "\n说明：换月仅切换行情订阅，绝不自动移动持仓。");
+        [t.name || t.symbol, t.last_trade_date ? "最后交易日 " + t.last_trade_date : "", t.next_roll_date ? "下一换月 " + t.next_roll_date : "", futStateMap[t.state] || sanitizeDisplayReason(t.state, "待核验")].filter(Boolean).join(" · ")
+      ).join("\n") + "\n说明：换月只切行情，绝不自动移动持仓。");
     } else {
-      text("ibFuturesContracts", "暂无已解析的期货定月合约回执（待应用统一清单并连接 IBKR 只读通道后显示实际合约、最后交易日与下一换月；换月只切行情不移仓）。");
+      text("ibFuturesContracts", "暂无已解析的期货定月合约回执（应用统一清单并连接 IBKR 只读通道后显示实际合约、最后交易日与下一换月；换月只切行情，不移动持仓）。");
     }
   }
   // Equity read-only catalog summary
@@ -1786,8 +1943,10 @@ function renderAssetPanels(s, cfg, form) {
   }
   if ($("equityCatalogDetail")) {
     const syms = eqCat.symbols || [];
+    const symStatusMap = { active: "在采", delisted: "已退市", pending: "待核验" };
+    const symSyncMap = { synced: "已同步", pending: "待同步", retry_pending: "待重试", failed: "同步失败" };
     text("equityCatalogDetail", syms.length
-      ? syms.map(r => r.symbol + " (" + r.venue + "/" + r.asset + ") · " + r.status + " · 生效 " + r.effective_date + (r.delist_date ? " · 退市 " + r.delist_date : "") + " · " + r.sync_state).join("\n")
+      ? syms.map(r => r.symbol + " (" + r.venue + ") · " + (symStatusMap[r.status] || "待核验") + " · 生效 " + r.effective_date + (r.delist_date ? " · 退市 " + r.delist_date : "") + " · " + (symSyncMap[r.sync_state] || "待核实")).join("\n")
       : "当前本机统一名录为空。");
   }
   if ($("catalogRestoreBtn")) $("catalogRestoreBtn").disabled = !s.drive;
@@ -1820,11 +1979,12 @@ function updateSourceSwitchPreview(form, cfg) {
     futures: form.elements.namedItem("asset_source_futures")?.value ?? saved.futures
   };
   const labels = { option: "Option（期权）", indi: "Indi（指数）", equity: "Equity（股票及 ETF）", futures: "Futures（期货）" };
+  const providerNames = { "": "未选择", thetadata: "ThetaData", ibkr: "IBKR", databento: "Databento" };
   const notes = [];
   for (const cls of ["option", "indi", "equity", "futures"]) {
     if (current[cls] !== saved[cls]) {
-      const from = saved[cls] || "未选择";
-      const to = current[cls] || "不采集";
+      const from = providerNames[saved[cls]] || "未选择";
+      const to = current[cls] ? (providerNames[current[cls]] || "已选择") : "不采集";
       const hasSaved = !!(current[cls] && cfg.source_profiles?.[cls]?.[current[cls]]);
       notes.push(labels[cls] + "：将从「" + from + "」切换为「" + to + "」（保留统一标的清单与交易授权" + (hasSaved ? "，将自动恢复此前保存的该来源参数" : "") + "）。");
     }
@@ -1844,7 +2004,7 @@ function renderCollection(s) {
   text("directoryStatus",directory?directory.day+" · 待核验 "+directory.unresolved+" · 冲突 "+directory.conflicts+
     " · 缺行观察 "+directory.missing+" · 公开证据待复核 "+directory.pending+
     (directory.cloud==="verified"?" · 名录已回读":" · 云端未获授权或未回读"):
-    "统一股票/ETF 名录由 Drive data/universe 自动同步与维护。");
+    "统一股票/ETF 名录由 Google Drive 自动同步维护。");
   syncMarketQueryDefaults(cfg);
   setStateBadge($("eqKey"), s.databento ? "凭据已保存" : "未配置", s.databento ? "ok" : "neutral");
   const observed=cfg.databento_status, history=observed?.coverage;
@@ -1856,11 +2016,11 @@ function renderCollection(s) {
     return (product==="mini"?"MINI 分钟":"SUMMARY 日线")+" · "+(reasons[reason.join("_")]||"待核对")+" "+n;
   });
   const progress=history&&(history.completed||history.pending||history.blocked)
-    ?"已登记历史分区完成 "+history.completed+"，待处理 "+history.pending+"，缺口 "+history.gaps+
+    ?"已完成 "+history.completed+"，待处理 "+history.pending+"，缺口 "+history.gaps+
       "，受限 "+history.blocked+"，已归档 "+history.archived
-    :"暂无历史分区回执，覆盖未知";
+    :"暂无历史回执，覆盖待核实";
   if(history?.next_retry_at) outstanding.push("最早可重试 "+formatTimestampWithZone(history.next_retry_at));
-  text("databentoStatus",cfg.databento?["Databento · 名录 "+(observed?.symbols??"未知"),progress,...outstanding].join(" ｜ "):"");
+  text("databentoStatus",cfg.databento?["Databento · 名录 "+(observed?.symbols??"待核实"),progress,...outstanding].join(" ｜ "):"");
   const form=$("collectForm");
   const collectSubmitBtn=form.querySelector('button:not([type=button])');
   if(collectSubmitBtn) collectSubmitBtn.disabled=!!(s.orders || s.signals || cfg.invalid || cfg.manual);
@@ -1888,14 +2048,14 @@ function renderCollection(s) {
   const stages={ready:"已验证",pending:"等待",blocked:"受阻"};
   for(const task of tick?.tasks||[]){
     const box=document.createElement("details"), heading=document.createElement("summary");
-    const progress=r=>[r.verified+"/"+r.required,stages[r.state]||r.state,r.code].filter(Boolean).join(" · ");
-    heading.textContent=task.request.slice(0,12)+" · "+progress(task);
+    const progressText=r=>[r.verified+"/"+r.required,stages[r.state]||"待核实",r.code?sanitizeDisplayReason(r.code,""):""].filter(Boolean).join(" · ");
+    heading.textContent=task.request.slice(0,12)+" · "+progressText(task);
     box.dataset.request=task.request;
     box.open=expanded.has(task.request);
     box.append(heading);
     for(const row of task.datasets){
       const line=document.createElement("p");
-      line.textContent=[row.instrument_id,row.source,row.product,row.dataset,row.frequency,row.version,progress(row)].filter(Boolean).join(" · ");
+      line.textContent=[row.instrument_id,row.source,row.product,row.frequency,progressText(row)].filter(Boolean).join(" · ");
       box.append(line);
     }
     if(task.state==="pending"){
@@ -1912,7 +2072,7 @@ function renderCollection(s) {
     }
     $("marketTasks").append(box);
   }
-  const messages={waiting:"等待持有机检查",version:"当前版本缺少补采组件",unavailable:"核对通道配置和采集授权"};
+  const messages={waiting:"等待主生产机检查",version:"当前版本缺少补采组件",unavailable:"请核对通道配置和采集授权"};
   const feedback=tick?.imported?" · 导入反馈 "+tick.imported:"";
   text("marketRequestsStatus",!tick?"":tick.state==="checked"?
     "本次检查 · 就绪 "+tick.ready+" · 等待 "+tick.pending+" · 受阻 "+tick.blocked+
@@ -1932,10 +2092,10 @@ function renderCollection(s) {
     if(macroStatus.root_notice && macroStatus.root_notice!==macroStatus.state && errors[macroStatus.root_notice])
       parts.push(errors[macroStatus.root_notice]);
     const srcItems=Object.entries(macroStatus.sources||{}).map(([src,row])=>
-      src+"："+(macroStates[row.status]||row.status)+(row.last_imported_at?"（上次导入 "+row.last_imported_at+"）":""));
+      src+"："+(macroStates[row.status]||sanitizeDisplayReason(row.status,"状态待核对"))+(row.last_imported_at?"（上次导入 "+row.last_imported_at+"）":""));
     if(srcItems.length) parts.push(srcItems.join("；"));
     if(macroStatus.anomalies?.length)
-      parts.push("跳过异常项 "+macroStatus.anomalies.map(a=>(a.source||a.entry||a.category)+"（"+(macroStates[a.reason]||a.reason)+"）").join("、"));
+      parts.push("跳过异常项 "+macroStatus.anomalies.map(a=>(a.source||a.entry||a.category)+"（"+(macroStates[a.reason]||sanitizeDisplayReason(a.reason,"异常待核对"))+"）").join("、"));
     text("macroImportStatus",parts.join(" · "));
   }
   const report=cfg.ib_report;
@@ -2273,12 +2433,12 @@ function render(s) {
   const managed=!["external","stopped"].includes(s.gateway);
   $("strategySource").disabled=running || managed || !s.localFeed;
   text("gatewayState",({external:"外部管理",stopped:"本页未启动",startup:"等待登录",ready:"已就绪",
-    waiting_for_2fa:"等待手机验证",needs_attention:"需检查",backoff:"等待重试"})[s.gateway]);
+    waiting_for_2fa:"等待手机验证",needs_attention:"需检查",backoff:"等待重试"})[s.gateway] || "待核实");
   $("gatewayControl").hidden=s.gateway==="external";
   text("gatewayHelp",s.gateway==="external" && s.production ?
-    "正在准备受管只读网关。请在管理后台查看安装或重试状态。" : s.gateway==="external" ?
-    "可使用已登录的外部只读网关。需要本页管理时，在主机执行 sudo fertile setup --with-gateway 安装。" :
-    "登录后请在手机确认二次验证。只管理本页启动的网关，端口固定为 Paper 4002、Live 4001。");
+    "正在准备受管只读网关，请稍后刷新状态。" : s.gateway==="external" ?
+    "当前使用外部只读网关；如需由本机托管，请联系运维启用受管网关。" :
+    "登录后请在手机确认二次验证。此处仅管理本页启动的只读网关。");
   const retry=["needs_attention","waiting_for_2fa"].includes(s.gateway);
   text("gatewayLogin",retry?"确认后重新登录":"登录只读网关");
   $("gatewayLogin").disabled=!(ib || (s.production?.ib && ["paper","live"].includes(s.mode))) || running || (managed && !retry);
@@ -2300,7 +2460,7 @@ function render(s) {
   text("sdk",s.sdk?"执行 SDK 已安装":"安装锁定版执行 SDK");
   $("reconcile").disabled=s.source!=="ib" || !channelNames[legacyMode] || !s.sdk || !limits || s.orders || writers.length>0;
   text("reconcile","仅对账"+(channelNames[legacyMode]?" · "+channelNames[legacyMode]:""));
-  text("strategyInfo", errors[s.failure] || "旧单账户计划仅供核对和停用。请在「双通道与停单」管理 Paper、Live 账户。");
+  text("strategyInfo", s.failure ? formatUserError(s.failure) : "旧单账户计划仅供核对和停用。请在「双通道与停单」管理 Paper、Live 账户。");
   for(const id of ["thetaForm","eqForm","connect","restore","backup","libraryForm"]) {
     $(id).querySelector("button").disabled=running;
   }
@@ -2328,7 +2488,7 @@ function renderListItems(el, items, emptyText) {
   const list = Array.isArray(items) && items.length ? items : [emptyText];
   el.replaceChildren(...list.map(item => {
     const li = document.createElement("li");
-    li.textContent = String(item);
+    li.textContent = sanitizeDisplayReason(item, String(item));
     return li;
   }));
 }
@@ -2344,6 +2504,20 @@ function renderTakeoverReport(report) {
   renderListItems($("takeoverPending"), report.pending_verification, "无待验证项");
   renderListItems($("takeoverBlocked"), report.blocked_reasons, "无阻断项");
 }
+const AGE_SYNC_LABELS = {
+  idle: "未同步",
+  pending_sync: "待同步",
+  uploaded_verified: "已上传并校验",
+  active: "已生效",
+  conflict: "冲突待核对",
+  blocked_migration_unlock_required: "远端已有待接管备份，请先解锁并恢复后再写入",
+  failed: "同步失败"
+};
+const AGE_VERIFY_LABELS = {
+  unverified: "未校验",
+  ciphertext_verified: "密文已校验",
+  decrypt_restore_verified: "实际解密恢复已验证"
+};
 function renderMigration(s, running) {
   const m = s.migration;
   const exportBtn = $("exportDriveBtn");
@@ -2352,15 +2526,15 @@ function renderMigration(s, running) {
   const confirmRootBtn = $("confirmCommonRootBtn");
   if (notice && m) {
     const msgs = [];
-    if (m.oauthStatus === "revoked") msgs.push("检测到 Google Drive OAuth 已过期或被撤销，请重新导入有效连接修复（无需重填业务配置）。");
+    if (m.oauthStatus === "revoked") msgs.push("检测到 Google Drive 授权已过期或被撤销，请重新导入有效连接修复（无需重填业务配置）。");
     else if (m.oauthStatus === "denied") msgs.push("检测到 Google Drive 子目录权限不足，请检查权限范围。");
     if (m.rootConfirmationRequired) {
       const rootMap = {
-        setup_root_config_only: "当前连接仅指向旧版 config/ 目录，请确认一次共同根目录（系统不会擅自扩大权限）。",
-        setup_root_data_only: "当前连接仅指向旧版 data/ 目录，请确认一次共同根目录（系统不会擅自扩大权限）。",
-        setup_root_ambiguous: "检测到 Drive 根目录结构存在歧义，请确认共同根目录。"
+        setup_root_config_only: "当前连接仅指向旧版配置目录，请确认一次共同根目录（不会自动扩大权限）。",
+        setup_root_data_only: "当前连接仅指向旧版数据目录，请确认一次共同根目录（不会自动扩大权限）。",
+        setup_root_ambiguous: "检测到 Google Drive 根目录结构存在歧义，请确认共同根目录。"
       };
-      msgs.push(rootMap[m.rootNotice] || "请确认 Drive 共同根目录。");
+      msgs.push(rootMap[m.rootNotice] || "请确认 Google Drive 共同根目录。");
     }
     notice.hidden = msgs.length === 0;
     notice.textContent = msgs.join(" ");
@@ -2378,34 +2552,21 @@ function renderMigration(s, running) {
   if ($("ageRotateKeyRow")) $("ageRotateKeyRow").hidden = viaWeb;
   if ($("ageFingerprint")) text("ageFingerprint", m.recipientFingerprint || "—");
   if ($("ageLastSync")) text("ageLastSync", m.lastSyncedAt || "尚未同步");
-  const syncLabels = {
-    idle: "未同步",
-    pending_sync: "待同步",
-    uploaded_verified: "已上传并校验",
-    active: "已生效",
-    conflict: "冲突待核对",
-    failed: "同步失败"
-  };
-  const verifyLabels = {
-    unverified: "未校验",
-    ciphertext_verified: "密文已校验",
-    decrypt_restore_verified: "实际解密恢复已验证"
-  };
   if ($("ageSyncState")) {
-    const label = syncLabels[m.syncState] || m.syncState || "未同步";
+    const label = AGE_SYNC_LABELS[m.syncState] || "待核实";
     text("ageSyncState", label);
     $("ageSyncState").className = "state " + (m.syncState === "active" ? "ok" : m.syncState === "conflict" || m.syncState === "failed" ? "bad" : "");
   }
-  if ($("ageVerifyState")) text("ageVerifyState", verifyLabels[m.verificationState] || m.verificationState || "未校验");
+  if ($("ageVerifyState")) text("ageVerifyState", AGE_VERIFY_LABELS[m.verificationState] || "未校验");
   if ($("agePendingSyncNote")) {
     if (m.hasPendingSync) {
-      text("agePendingSyncNote", "存在待续传修订：" + (m.pendingSyncRevision || "—") + "（状态：" + (syncLabels[m.pendingSyncState] || m.pendingSyncState || "待同步") + "）。断网或重启后可幂等重试，不会覆盖较新修订。");
+      text("agePendingSyncNote", "存在待续传修订：" + (m.pendingSyncRevision || "—") + "（状态：" + (AGE_SYNC_LABELS[m.pendingSyncState] || "待同步") + "）。网络恢复后可重试，不会覆盖较新修订。");
     } else if (m.lastSyncError) {
-      text("agePendingSyncNote", "上次同步异常：" + (errors[m.lastSyncError] || m.lastSyncError));
+      text("agePendingSyncNote", "上次同步异常：" + formatUserError(m.lastSyncError));
     } else if (m.lastCommittedRevision) {
       text("agePendingSyncNote", "当前已生效修订：" + m.lastCommittedRevision + "（第 " + m.generation + " 代）。");
     } else {
-      text("agePendingSyncNote", "保存任意凭据、采集参数或 Colab CU 设置后自动生成加密快照并回读校验。");
+      text("agePendingSyncNote", "保存凭据、采集参数或研究预算设置后将自动加密备份并校验。");
     }
   }
   if ($("ageRetrySyncBtn")) $("ageRetrySyncBtn").disabled = !s.drive || running;
@@ -2416,21 +2577,21 @@ function renderMigration(s, running) {
       const budget = pr.storage_budget ? pr.storage_budget.budget_gib + " GiB" : "—";
       text("plainRestoredSummary", "已自动恢复普通配置（修订 " + (pr.revision || "—") + "）：风控规则 " + (pr.risk_rules_count ?? 0) + " 项、策略绑定 " + (pr.strategy_bindings_count ?? 0) + " 项、存储预算 " + budget + "、研究目录映射与通知规则。不含任何敏感凭据。");
     } else {
-      text("plainRestoredSummary", "连接 Drive 后自动读取普通配置（风控、策略绑定、存储预算、研究目录映射与通知规则）。");
+      text("plainRestoredSummary", "连接 Google Drive 后自动读取普通配置（风控、策略绑定、存储预算、研究目录映射与通知规则）。");
     }
   }
   renderListItems($("pendingUnlockSummary"), [
-    "IBKR Paper / Live 双通道凭据与只读行情通道",
-    "Databento / ThetaData API Key 与 SMTP 邮件草稿",
-    "四类资产逐产品采集参数（含固定截止日、持续更新与关闭项）",
-    "Colab v4 调度参数（CU 预算上限、低余额阈值与最大并发）"
+    "IBKR Paper / Live 通道凭据与只读行情通道",
+    "Databento / ThetaData API Key 与邮件通知草稿",
+    "四类资产采集参数（含固定截止日、持续更新与关闭项）",
+    "研究调度预算与并发设置（CU 预算上限、低余额阈值与最大并发）"
   ], "无待解锁项");
   const missingBox = $("missingSnapshotBox");
   if (missingBox) {
     const rep = m.missingSnapshotReport;
     missingBox.hidden = !(m.remoteProbed && !m.remoteHasSnapshot && rep);
     if (rep) {
-      if ($("missingSnapshotNote")) text("missingSnapshotNote", rep.note || "");
+      if ($("missingSnapshotNote")) text("missingSnapshotNote", sanitizeDisplayReason(rep.note, "远端未发现加密快照，以下项目需重新配置。"));
       renderListItems($("missingSnapshotList"), rep.unrestorable_items, "无");
     }
   }
@@ -2440,7 +2601,7 @@ function renderDiscoveredLibrary(s) {
   const lib = s.strategyLibrary;
   if (!$("discoveredLibraryBox") || !lib) return;
   const sourceLabels = {
-    discovered: "已从 fertile/ 连接自动发现",
+    discovered: "已从 Google Drive 自动发现",
     dedicated: "已绑定独立策略库连接",
     none: "未连接"
   };
@@ -2456,9 +2617,8 @@ function renderDiscoveredLibrary(s) {
   }
   if ($("discoveredLibraryDetail")) {
     text("discoveredLibraryDetail",
-      "目录：" + (lib.discoveredPath || "—")
-      + " · 版本：" + (lib.version || "未检测到已发布版本")
-      + " · 同步状态：" + (syncLabels[lib.syncStatus] || lib.syncStatus || "—")
+      "版本：" + (lib.version || "未检测到已发布版本")
+      + " · 同步状态：" + (syncLabels[lib.syncStatus] || "待核实")
       + " · 最近只读拉取：" + (lib.lastPullResult === "ok" ? "成功" : "尚未执行")
       + " · 交易授权：否（导入策略不等于授权交易）");
   }
@@ -2511,13 +2671,20 @@ async function request(action,args={},auth=session,signal,options={}) {
     if(!session || auth!==session) throw new Error("auth");
     if(sensitive.has(action)) payload.confirmation=await confirmSensitive();
   }
-  const result=await fetch(viaWeb?"./action":"/api",{method:"POST",credentials:viaWeb?"same-origin":"omit",cache:"no-store",redirect:"error",signal,
-    headers:{"Content-Type":"application/json",
-      ...(viaWeb?{"X-CSRF-Token":auth}:{Authorization:"Bearer "+auth}),
-      ...(background?{"X-Fertile-Background-Poll":"1"}:{}),
-      ...(userAction?{"X-Fertile-User-Action":"1"}:{})},
-    body:JSON.stringify(payload)});
-  const body=await result.json();
+  let result;
+  try {
+    result=await fetch(viaWeb?"./action":"/api",{method:"POST",credentials:viaWeb?"same-origin":"omit",cache:"no-store",redirect:"error",signal,
+      headers:{"Content-Type":"application/json",
+        ...(viaWeb?{"X-CSRF-Token":auth}:{Authorization:"Bearer "+auth}),
+        ...(background?{"X-Fertile-Background-Poll":"1"}:{}),
+        ...(userAction?{"X-Fertile-User-Action":"1"}:{})},
+      body:JSON.stringify(payload)});
+  } catch(fetchErr) {
+    if(signal?.aborted) throw fetchErr;
+    throw new Error("network");
+  }
+  let body={};
+  try { body=await result.json(); } catch { body={}; }
   if(signal?.aborted || (action!=="login" && auth!==session)) throw new Error("auth");
   if(!result.ok) {
     if(result.status===401 || (viaWeb && result.status===403)) {
@@ -2532,7 +2699,9 @@ async function request(action,args={},auth=session,signal,options={}) {
       }
       await syncStatusAfterConflict(targetForm);
     }
-    const err=new Error(body.error || "invalid");
+    const err=new Error(body.error || "unknown_error");
+    const traceId=extractSafeTraceId(body,result.headers);
+    if(traceId) err.traceId=traceId;
     if(Array.isArray(body.details)) err.details=body.details;
     if(Array.isArray(body.fields)) err.fields=body.fields;
     if(body.current_state && typeof body.current_state==="object") err.currentState=body.current_state;
@@ -2575,7 +2744,7 @@ async function refresh(quiet) {
     await request("status",{},session,controller.signal,quiet?{background:true}:{userAction:true});
     if(!quiet) message("状态已更新");
   } catch(e) {
-    if(!controller.signal.aborted || e.message==="auth") message(errors[e.message] || errors.network,true);
+    if(!controller.signal.aborted || e.message==="auth") message(formatUserError(e),true);
   } finally {
     if(polling===controller) polling=null;
   }
@@ -2589,7 +2758,7 @@ async function run(task) {
     const result=await task();
     message(result || "");
   } catch(e) {
-    message(e?.displayMessage || errors[e.message] || errors.network,true);
+    message(formatUserError(e),true);
   } finally { busy=false; }
 }
 function submit(id,task) {
@@ -2817,7 +2986,7 @@ if($("ageRetrySyncBtn")) {
   click("ageRetrySyncBtn",async()=>{
     const res=await request("age-retry-sync",{});
     if(res?.sync?.synced) return "同步并远端回读校验通过。";
-    return "同步尚未完成（状态："+(res?.sync?.state || "待同步")+"），已保留上一可用版本。";
+    return "同步尚未完成（状态："+(AGE_SYNC_LABELS[res?.sync?.state] || "待同步")+"），已保留上一可用版本。";
   });
 }
 if($("takeoverVerifyBtn")) {
@@ -2837,6 +3006,14 @@ function finishUnlockDisplay(unlock) {
   }
   if(unlock?.takeover) renderTakeoverReport(unlock.takeover);
 }
+function formatDiffValue(val) {
+  if(val === null || val === undefined || val === "") return "未设置";
+  if(val === true) return "开启";
+  if(val === false) return "关闭";
+  if(typeof val === "string") return val;
+  if(typeof val === "number") return String(val);
+  return JSON.stringify(val);
+}
 if($("ageUnlockForm")) {
   submit("ageUnlockForm",async data=>{
     const identity=String(data.get("identity") || "");
@@ -2846,14 +3023,14 @@ if($("ageUnlockForm")) {
       pendingUnlockTicket=preview.ticket;
       if($("ageDiffPreviewBox")) $("ageDiffPreviewBox").hidden=false;
       if($("ageDiffPreview")) {
-        const lines=(preview.diff || []).map(d=>d.field+": 本机="+JSON.stringify(d.local)+" -> 远端="+JSON.stringify(d.incoming));
+        const lines=(preview.diff || []).map(d=>formatFieldLabel(d.field)+": 本机 "+formatDiffValue(d.local)+" → 远端 "+formatDiffValue(d.incoming));
         text("ageDiffPreview",lines.length ? lines.join("\n") : "本机已有配置，确认后将应用远端快照。");
       }
       return "检测到本机已有配置，请核对上方差异预览并点击「确认以远端快照覆盖本机」。";
     }
     const res=await request("age-unlock-apply",{ticket:preview.ticket,confirm_overwrite:false});
     finishUnlockDisplay(res?.unlock);
-    return "第二步完成：已解锁并恢复凭据、逐产品采集参数与 Colab CU 设置，已自动沿用对应公钥继续备份。实盘交易与研究派单保持关闭待核验。";
+    return "第二步完成：已解锁并恢复凭据、采集参数与研究预算设置，已自动沿用对应公钥继续备份。实盘交易与研究派单保持关闭待核验。";
   });
 }
 if($("ageConfirmOverwriteBtn")) {
@@ -2883,7 +3060,7 @@ if($("copyDerivedPubkeyBtn")) {
 }
 submit("eqForm",async data=>{
   await request("databento",{value:data.get("key")});
-  return "凭据已保存。请到「采集与存储」开启对应采集并核对进程与实际收数。";
+  return "凭据已保存。请到「采集与存储」开启对应采集并核对运行与收数状态。";
 });
 submit("smtpForm",async data=>{
   const account=Object.fromEntries(data);
@@ -2897,7 +3074,7 @@ click("smtpTest",async()=>{
 });
 click("smtpApply",async()=>{
   await request("production",{smtp:{operation:"apply"}});
-  return "已写入邮件主账号。邮件进程下次启动时读取。";
+  return "已设为邮件通知主账号。";
 });
 click("sourceKeys",async()=>panel("connections"));
 if($("marketQueryReset")) {
@@ -2956,9 +3133,9 @@ $("marketQuery").onsubmit=event=>{
       head.append(title,badge);
       const detail=document.createElement("p");
       detail.className="gapResultDetail";
-      const parts=[reasons[item.reason] || item.reason || "暂时无法核对"];
+      const parts=[reasons[item.reason] || sanitizeDisplayReason(item.reason, "暂时无法核对")];
       if(item.latest) parts.push("最近数据日 "+formatTimestampWithZone(item.latest));
-      if(item.reason==="unconfigured" && item.credential) parts.push("缺少对象："+item.credential+"（请到「连接与凭据」配置）");
+      if(item.reason==="unconfigured" && item.credential) parts.push("缺少："+item.credential+"（请到「连接与凭据」配置）");
       else if(item.reason==="not_entitled") parts.push("下一步：凭据已保存，请到下方对应资产采集设置开启产品（无需重配凭据）");
       parts.push(meta.summary);
       detail.textContent=parts.join(" · ");
@@ -2980,8 +3157,8 @@ if(viaWeb) {
 submit("thetaForm",async data=>{
   await request("theta",{value:data.get("key")});
   return state.production
-    ? "凭据已保存。请到「采集与存储」开启对应采集并核对进程与实际收数。"
-    : "凭据已保存，请按需重启 Theta Terminal。";
+    ? "凭据已保存。请到「采集与存储」开启对应采集并核对运行与收数状态。"
+    : "凭据已保存，请按需重启期权采集服务。";
 });
 click("reload",async()=>{await request("list");return "快照清单已更新";});
 submit("backup",async data=>{
@@ -3018,7 +3195,7 @@ click("pull",async()=>{await request("pull");return "拉取和回读校验完成
 click("sdk",async()=>{await request("sdk");return "已安装并校验执行 SDK";});
 click("stop",async()=>{await request("stop");return "旧策略进程已停止，请核对未结委托及持仓";});
 for(const id of ["stopOrders","quickStop"]) click(id,async()=>{
-  await request("stop-orders");return "已停止执行进程，请核对未结委托及持仓";
+  await request("stop-orders");return "已停止新增委托，不会自动撤单或平仓，请单独核对未结委托及持仓";
 });
 submit("orderForm",async data=>{
   const mode=state.legacyMode ?? state.mode;
@@ -3053,7 +3230,7 @@ function formatMarketChoiceStatus(s, ch) {
     needs_attention: "只读网关需检查", backoff: "只读网关等待重试"
   };
   const configText = c?.configured ? "已配置凭据" : "未配置凭据";
-  const gwText = c?.simulated ? "回放演练" : (gwLabels[gw] || "状态未知");
+  const gwText = c?.simulated ? "回放演练" : (gwLabels[gw] || "状态待核实");
   const reason = channelMarketReason(s, ch);
   const parts = [configText, gwText];
   if (c?.onboarding?.alias) parts.push("已建账 " + c.onboarding.alias);
@@ -3072,12 +3249,15 @@ function renderMarketChannel(s) {
   const active = s.marketChannel || "";
   const activeLabel = channelNames[active];
   const source = activeLabel
-    ? "当前生效来源：" + activeLabel + "（仅只读连接）。"
+    ? "行情通道 · " + activeLabel + "（只读）"
     : s.ibkr
-      ? "当前生效来源：未启用独立通道（沿用旧版独立行情凭据，切换后将停止旧网关并改用所选通道）。"
-      : "当前生效来源：未启用。";
+      ? "当前沿用旧版独立行情配置。切换为 Paper 或 Live 只读通道后，将停用旧行情网关。"
+      : "行情通道 · 未启用";
   text("marketSource", source);
   text("marketChannel", source);
+  if ($("openChannels")) {
+    text("openChannels", activeLabel ? "更换通道" : "接入 IBKR Paper / Live");
+  }
   const supported = "marketChannel" in s;
   $("marketChannelRow").hidden = !supported;
   if (!supported) {
@@ -3109,7 +3289,7 @@ function renderMarketChannel(s) {
   if (!selectable.length) {
     text("marketChannelPending", "待保存选择：无可选通道");
   } else if (!picked || picked === active) {
-    text("marketChannelPending", activeLabel ? "待保存选择：无未保存变更（当前已生效：" + activeLabel + "）" : "待保存选择：请选择通道");
+    text("marketChannelPending", activeLabel ? "" : "请选择一个已配置的只读通道");
   } else {
     const fromText = activeLabel || (s.ibkr ? "旧版独立行情" : "未启用");
     text("marketChannelPending", "待保存选择：" + channelNames[picked] + "（尚未生效，确认后将从「" + fromText + "」切换为「" + channelNames[picked] + "」）");
@@ -3119,8 +3299,8 @@ function renderMarketChannel(s) {
   btn.disabled = !picked || !!pickedReason || picked === active;
   text("setMarketChannel",
     !selectable.length ? "暂无可选行情通道"
-    : picked === active ? activeLabel + " 已生效为参考行情"
-    : "将参考行情切换为 " + channelNames[picked]);
+    : picked === active ? "更换通道（当前：" + activeLabel + "）"
+    : "更换通道 · 切至 " + channelNames[picked]);
 }
 function renderOnboarding(s,selected) {
   const cfg=s.channels[selected], gateway=s.channelGateways[selected], name=channelNames[selected];
@@ -3163,24 +3343,30 @@ function renderOnboarding(s,selected) {
 const BLOCK_REASON_LABELS={
   authorization_disabled:"未开启交易授权",
   legacy_temporary_authorization_not_migrated:"检测到旧版临时许可，未自动升级为持久授权，请重新核验后显式开启",
-  authorization_store_unreadable:"持久授权状态文件无法读取或权限异常，已阻断恢复",
+  authorization_store_unreadable:"交易授权状态无法读取或权限异常，已阻断恢复",
   credentials_missing:"未配置该通道凭据或允许账号",
-  account_identity_changed:"通道绑定的券商账号已变更，与持久授权账户主体不符（严禁跨账户转移许可）",
-  credentials_changed:"通道凭据文件已变更，请重新检查并确认交易授权",
+  account_identity_changed:"通道绑定的券商账号已变更，与已授权账户主体不符（严禁跨账户转移许可）",
+  credentials_changed:"通道凭据已变更，请重新检查并确认交易授权",
   gateway_not_ready:"只读行情网关未就绪",
   stop_new_orders_active:"全局或实体停单围栏生效中",
   ledger_unreadable:"账本无法读取或结果不明，已保守阻断新增委托",
   entity_binding_missing:"实体账户绑定缺失或与配置账号不匹配",
   reconciliation_required:"实体对账未清洁或资金待核验",
+  reconciliation_or_quarantine_block:"存在对账未清洁或外部持仓隔离，已阻断新增委托",
+  entity_reconciliation_conflict:"实体对账存在冲突，请先核对持仓与未结委托",
+  initial_funding_unverified:"初始资金尚未核验，暂不可分配或交易",
+  reconcile_open_orders_required:"存在待核对的未结委托，请先完成对账",
   external_positions_quarantined:"存在外部持仓隔离，需先核对持仓",
-  read_only_gateway_unverified:"账本中只读网关状态未核验",
+  read_only_gateway_unverified:"只读网关状态未核验",
   preflight_required:"Live 实盘预检未通过",
-  risk_profile_missing:"父子风控档案缺失或已变更",
+  missing_parent_risk_profile:"尚未设置账户风控",
+  risk_profile_missing:"尚未设置账户风控或风控档案已变更",
+  parent_child_dominance_violation:"子账户风控额度超出主账户风控上限，请先调整风控",
   strategy_binding_missing:"策略绑定缺失、未达稳态或绑定修订已变更",
   pending_orders_detected:"存在未决订单或未释放资金预留，已阻断恢复以防重复送单",
-  routes_or_quote_invalid:"交易合约对照表、本机报价许可或执行 SDK 未就绪或已变更",
-  worker_start_failed:"执行进程启动或握手失败",
-  worker_exited:"执行进程异常退出，请核对委托与持仓后再恢复"
+  routes_or_quote_invalid:"交易合约对照表、本机报价许可或执行依赖未就绪或已变更",
+  worker_start_failed:"执行服务启动或握手失败",
+  worker_exited:"执行服务异常退出，请核对委托与持仓后再恢复"
 };
 const EXEC_STATE_LABELS={
   executing:"执行中",
@@ -3209,7 +3395,7 @@ function deriveExecState(c) {
 function formatBlockReasons(c) {
   const list=Array.isArray(c.blockReasons) ? c.blockReasons : (c.armed ? [] : ["authorization_disabled"]);
   if(!list.length) return "无阻断";
-  return list.map(code=>BLOCK_REASON_LABELS[code] || errors[code] || code).join("；");
+  return list.map(code=>BLOCK_REASON_LABELS[code] || errors[code] || sanitizeDisplayReason(code, "当前存在阻断条件，请核对账户与风控状态")).join("；");
 }
 function renderTriplet(prefix,c) {
   const authEl=$(prefix+"AuthState"), execEl=$(prefix+"ExecState"), blockEl=$(prefix+"BlockReasons");
@@ -3218,7 +3404,7 @@ function renderTriplet(prefix,c) {
   authEl.textContent=formatAuthState(c);
   authEl.classList.toggle("stateExecuting",c.authorizationEnabled===true);
   authEl.classList.toggle("stateBlocked",!!c.legacyTemporaryDetected && !c.authorizationEnabled);
-  execEl.textContent=EXEC_STATE_LABELS[execState] || execState;
+  execEl.textContent=EXEC_STATE_LABELS[execState] || "待核实";
   execEl.classList.toggle("stateExecuting",execState==="executing");
   execEl.classList.toggle("stateBlocked",execState==="blocked");
   const reasonsText=formatBlockReasons(c);
@@ -3229,16 +3415,16 @@ function renderChannels(s) {
   const selected=$("channel").value;
   const cfg=s.channels[selected], gateway=s.channelGateways[selected];
   renderOnboarding(s,selected);
-  const modes={off:"未配置账户执行",stopped:"进程未启动",watch:"仅监听",execute:"账户执行进程已启动"};
+  const modes={off:"未配置账户执行",stopped:"执行未启动",watch:"仅监听",execute:"账户执行已启动"};
   const states={external:"未托管",stopped:"已停止",ready:"已就绪",startup:"登录中",
     waiting_for_2fa:"等待手机验证",needs_attention:"需检查",backoff:"等待重试"};
   for(const name of ["paper","live"]) {
     const c=s.channels[name];
     const authBrief=c.authorizationEnabled?"持久交易授权已开启":(c.armed?"本机已许可":"未开启交易授权");
     text(name+"Channel",authBrief+
-      "。只读 "+c.marketReadOnlyPort+" "+states[s.channelGateways[name]]+"，委托 "+c.executionPort+
-      "。子账户 "+c.subAccountCount+"，生效停单 "+c.activeFences+"，隔离标的 "+c.quarantinedSymbols+"。"+
-      (modes[c.worker?.mode] || "")+"。"+(errors[c.worker?.reason] || ""));
+      "。只读网关："+(states[s.channelGateways[name]] || "待核实")+
+      "，子账户 "+c.subAccountCount+"，生效停单 "+c.activeFences+"，隔离标的 "+c.quarantinedSymbols+"。"+
+      (modes[c.worker?.mode] || "")+(c.worker?.reason ? "。"+formatUserError(c.worker.reason) : ""));
     renderTriplet(name,c);
   }
   renderTriplet("selected",cfg);
@@ -3258,10 +3444,11 @@ function renderChannels(s) {
   if(target.value!==nextTarget) target.value=nextTarget;
   target.disabled=!!(cfg.executing || cfg.armed);
   const chosen=entities.find(e=>e.id===target.value);
+  const childModeLabels={watch:"仅观察",execute:"执行中",off:"已关闭",stopped:"已停止"};
   text("channelBindings",chosen ? [
     chosen.id+" · 实体执行开关"+(chosen.enabled?"已开":"已关"),
     ...chosen.children.map(c=>c.id+" · "+(c.plan || "未分配")+" "+(c.version || "")+
-      (c.digest?" · 摘要 "+c.digest+" · 绑定修订 "+c.bindingRevision:"")+" · 资金 "+c.capital+" · 风控 "+(c.risk || "未设置")+" · "+(c.mode || "未知")+
+      (c.digest?" · 摘要 "+c.digest+" · 绑定修订 "+c.bindingRevision:"")+" · 资金 "+(c.capital ?? "待核实")+" · 风控 "+(c.risk || "未设置")+" · "+(childModeLabels[c.mode] || "待核实")+
       " · 子账户开关"+(c.enabled?"已开":"已关")),
     (cfg.targetAccountId===chosen.id || (cfg.authorizationEnabled && cfg.authorizationAccountId===chosen.id))?
       "已绑定该实体；请在账户管理核对执行回执。":"尚无对应交易授权。"
@@ -3269,7 +3456,7 @@ function renderChannels(s) {
   if ($("tradableTargetsView")) {
     const tt = chosen?.tradableTargets || cfg.tradableTargets;
     if (!tt || (!tt.trade_targets?.length && !tt.reference_inputs?.length)) {
-      text("tradableTargetsView", "暂无绑定策略派生的交易标的（无需手工维护交易白名单或导入 IBKR conId；新增行情标的不扩大交易范围）。");
+      text("tradableTargetsView", "暂无绑定策略派生的交易标的（新增行情标的不扩大交易范围）。");
     } else {
       const tLines = [];
       tLines.push("可交易目标（由绑定策略自动确定）：" + (tt.trade_targets?.length
@@ -3288,8 +3475,8 @@ function renderChannels(s) {
   const worker=cfg.worker, route=worker?.route;
   const managed=worker && worker.mode!=="off";
   text("permissionHelp",managed?
-    "交易授权不会更改实体及子账户的执行开关。两层开关均打开且通过恢复前核验后，执行进程可提交通过审批和风控的新委托，旧信号不会补发。":
-    "当前只管理通道持久交易授权与停单。没有账户执行进程，授权不会自动开启账户执行。");
+    "交易授权不会更改实体及子账户的执行开关。两层开关均打开且通过恢复前核验后，执行服务可提交通过审批和风控的新委托，旧信号不会补发。":
+    "当前只管理通道持久交易授权与停单。未配置账户执行时，授权不会自动开启账户执行。");
   $("routeRow").hidden=!managed;
   text("routeInfo",route?route.accountId+" · "+Object.entries(route.contracts).map(([symbol,id])=>symbol+" → "+id).join("，"):"尚未保存合约。");
   $("routeSave").disabled=!chosen || cfg.armed || worker?.mode==="stopped";
