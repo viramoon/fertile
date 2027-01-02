@@ -2,7 +2,7 @@
 
 ## 调用链
 
-持有者在私有 Drive 的 `fertile/config` 编辑三份根清单，在同站「接口设置 → 管理生产机」核验版本。生产机只读这些文件。例子中增加 ES 意向只会发起获准的合约发现。到期时行情可从旧约切到已确认的新约，原账仍按旧约盯市。旧版要求手填每一个日期，行情不会自动接续。
+持有者在私有 Drive 的 `fertile/config/` 编辑三份根清单，主机 `[setup]` 连接绑定共同根目录 `fertile/` 并自动读取 `config/`（同级 `data/` 供已授权的宏观与基本面导入共用同一连接），在同站「接口设置 → 管理生产机」核验版本。生产机只读这些文件。例子中增加 ES 意向只会发起获准的合约发现。到期时行情可从旧约切到已确认的新约，原账仍按旧约盯市。旧版要求手填每一个日期，行情不会自动接续。
 
 | 步骤 | 谁读、谁写 | 失败与恢复 |
 | --- | --- | --- |
@@ -22,7 +22,9 @@
 
 ## 首次迁移和日常使用
 
-使用[原有配置盘连接](host-setup.md#首次连接或从云盘迁移)，目录固定到私有 `fertile/config`。不得将开发或留出目录作为配置盘。保持文件 ID 不变，原地编辑三份 UTF-8 单列 CSV。首行是 `root`，每个后续行是一个大写稳定根。不要附日期、注释、空行或账户。文件名、大小写和唯一性都要匹配。目录中其他文件原样保留。
+使用[原有配置盘连接](host-setup.md#首次连接或从云盘迁移)，标准布局将 `[setup]` 的 `root_folder_id` 固定到私有共同根目录 `fertile/`，主机自动解析 `config/` 子目录读取三份清单，并从同级 `data/` 读取已授权的宏观与基本面归档包，无需复制文件或反复切换绑定。不得将开发或留出目录作为配置盘。保持原有 `config/` 目录 ID 与三份 CSV 文件 ID 不变，原地编辑 UTF-8 单列 CSV。首行是 `root`，每个后续行是一个大写稳定根。不要附日期、注释、空行或账户。文件名、大小写和唯一性都要匹配。目录中其他文件原样保留。
+
+已有部署若仍将 `[setup]` 直接绑定在 `fertile/config` 或 `fertile/data`，主机不会擅自修改 `root_folder_id`、向上遍历父目录或扩大 rclone 访问范围：仅绑 `config/` 时保留清单读取并提示 `setup_root_config_only`；仅绑 `data/` 时保留数据导入并在清单面板明确返回 `setup_root_data_only`（而非笼统报 `intent_missing`）。迁移时只需在受信电脑导出 `root_folder_id` 指向共同根目录 `fertile/` 的单段 Drive rclone 配置，在「连接与凭据」重新上传。由于清单绑定摘要记录的是 `config` 目录自身的文件夹 ID 与三份文件 ID，从 `fertile/config` 改绑到 `fertile/`（或回退旧版本前切回 `fertile/config`）均保留 `intent-v1.sqlite` 既有绑定与当前生效代，不会触发 `intent_binding`，原 `config/` 或 `data/` 下的历史配置快照也继续可列举和恢复。
 
 | 文件 | 编辑什么 | 程序如何处理 |
 | --- | --- | --- |
@@ -73,6 +75,7 @@
 
 | 页面状态或错误码 | 下一步 |
 | --- | --- |
+| setup_root_config_only、setup_root_data_only、setup_root_ambiguous | 当前 `[setup]` 仅绑在 `config/` 或 `data/` 子目录，或根级与子目录混放。原绑定能工作的那一侧保留，请重新上传指向共同根目录 `fertile/` 的 `[setup]` rclone 配置，无需复制文件或改动原子目录 ID |
 | intent_binding、intent_duplicate、intent_changed | 检查目录、文件 ID 和修订。清理同名项后重新预览 |
 | intent_digest | 清单或回执内容与已提交的摘要不符。保留现场，在独立目录核对最近有效备份和配套版本 |
 | intent_removed、intent_empty、intent_quarantine | 对照当前代修正输入。只在核实确要移除时确认删行 |

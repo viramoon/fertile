@@ -1,19 +1,24 @@
 """Bounded host jobs using the verified release's research/market runtime."""
 
 from contextlib import closing
+import csv
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, timedelta
-import json
-import sqlite3
 import hashlib
 from importlib import import_module
+from io import StringIO
+import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
+import zlib
 from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve()
@@ -21,26 +26,29 @@ sys.path.insert(0, str(HERE.parent))
 if __name__ == "__main__":
     base = HERE.parents[1] if (HERE.parents[1] / ".git").exists() else HERE.parents[2]
     sys.path.insert(0, str(base / "finance/python"))
-from host_config import Config, check, private_dir, read, sync, write
-from production_policy import PROJECTIONS, clear_projection, current, encode
+from host_config import Config, Refused, check, decode, private_dir, read, sync, write
+from production_policy import (
+    AUTO_MACRO_SOURCE,
+    FUNDAMENTALS_SOURCES,
+    INTENT_FILES,
+    MACRO_SOURCES,
+    PROJECTIONS,
+    SUPPORTED_DRIVE_SOURCES,
+    TOKEN as SOURCE_TOKEN,
+    clear_projection,
+    current,
+    encode,
+)
 
 COORDINATOR = "fertile_finance.runtime.research.drive_colab"
-# Only these sources moved. Do not infer a folder from prefixes or Drive listings.
-FUNDAMENTALS_SOURCES = frozenset(
-    {
-        "earnings_archive_analyst_counts",
-        "earnings_archive_surprise_pct",
-        "earnings_github",
-        "earnings_nasdaq",
-        "earnings_nasdaq_unpaired_actuals",
-        "eps_archive",
-        "nasdaq",
-        "nasdaq_fields",
-        "sec_eps",
-        "sec_facts",
-        "sec_filings",
-        "sec_issuers",
-    }
+_SEED_SIDECARS = frozenset(
+    {"manifest.json", "sources.csv", "checks/macro-replay.json", "README.md"}
+)
+_SAFE_LABEL = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+_PERMISSION_PATTERNS = re.compile(
+    r"permission|forbidden|unauthorized|access[_ -]?denied|insufficient|"
+    r"invalid_grant|oauth|unauthenticated|\b40[13]\b|scope",
+    re.IGNORECASE,
 )
 
 
@@ -166,63 +174,461 @@ def project_watermarks(root, kind, path, products=None):
     check(base.stat().st_uid == os.getuid() and not base.stat().st_mode & 0o022, "unsafe")
     target = base / PROJECTIONS[kind][0]
     directory = private_dir(target.parent)
-    with TemporaryDirectory(dir=directory) as tmp, closing(_connect_readonly(path)) as source:
-        source.set_progress_handler(None, 0)
-        source.execute("BEGIN")
-        tables = {
-            row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
+    sources = [path] if isinstance(path, Path) else list(path)
+    check(bool(sources))
+    with TemporaryDirectory(dir=directory) as tmp:
         stage = Path(tmp) / "projection"
         stage.touch(mode=0o600)
         with closing(sqlite3.connect(stage)) as db, db:
             if kind == "macro":
-                check("events" in tables)
                 db.execute("CREATE TABLE events(available INTEGER,recorded INTEGER)")
-                db.executemany(
-                    "INSERT INTO events VALUES(?,?)",
-                    source.execute("SELECT available,recorded FROM events"),
-                )
                 db.execute("CREATE TABLE quarantine_receipts(present INTEGER)")
-                if "quarantine_receipts" in tables:
-                    db.executemany(
-                        "INSERT INTO quarantine_receipts VALUES(?)",
-                        source.execute("SELECT 1 FROM quarantine_receipts"),
-                    )
-            else:
-                check("publish_watermarks" in tables)
-                db.execute("""CREATE TABLE publish_watermarks(
-                    kind TEXT,object_id TEXT,visibility_partition TEXT,manifest_digest TEXT,
-                    updated_at_ns INTEGER,max_first_available_ts_ns INTEGER,
-                    PRIMARY KEY(kind,object_id)) WITHOUT ROWID""")
-                db.execute("""CREATE TABLE published_sessions(
-                    kind TEXT,object_id TEXT,manifest_digest TEXT,symbol TEXT,day TEXT,
-                    PRIMARY KEY(kind,object_id,symbol,day)) WITHOUT ROWID""")
-                if products is None:
-                    raise ValueError("Missing snapshot products")
-                for product, object_id in products.items():
-                    row = source.execute(
-                        """SELECT kind,object_id,visibility_partition,manifest_digest,
-                           updated_at_ns,max_first_available_ts_ns FROM publish_watermarks
-                           WHERE kind=? AND object_id=? AND visibility_partition='dev'
-                           AND object_id NOT LIKE 'feeds/%'""",
-                        (product, object_id),
-                    ).fetchone()
-                    if not row:
-                        continue
-                    db.execute("INSERT INTO publish_watermarks VALUES(?,?,?,?,?,?)", row)
-                    if "published_sessions" in tables:
+                for item in sources:
+                    with closing(_connect_readonly(item)) as source:
+                        source.set_progress_handler(None, 0)
+                        source.execute("BEGIN")
+                        tables = {
+                            row[0]
+                            for row in source.execute(
+                                "SELECT name FROM sqlite_master WHERE type='table'"
+                            )
+                        }
+                        check("events" in tables)
                         db.executemany(
-                            "INSERT INTO published_sessions VALUES(?,?,?,?,?)",
-                            source.execute(
-                                """SELECT kind,object_id,manifest_digest,symbol,day
-                                FROM published_sessions WHERE kind=? AND object_id=? AND manifest_digest=?""",
-                                (product, object_id, row[3]),
-                            ),
+                            "INSERT INTO events VALUES(?,?)",
+                            source.execute("SELECT available,recorded FROM events"),
                         )
+                        if "quarantine_receipts" in tables:
+                            db.executemany(
+                                "INSERT INTO quarantine_receipts VALUES(?)",
+                                source.execute("SELECT 1 FROM quarantine_receipts"),
+                            )
+            else:
+                check(len(sources) == 1)
+                with closing(_connect_readonly(sources[0])) as source:
+                    source.set_progress_handler(None, 0)
+                    source.execute("BEGIN")
+                    tables = {
+                        row[0]
+                        for row in source.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        )
+                    }
+                    check("publish_watermarks" in tables)
+                    db.execute("""CREATE TABLE publish_watermarks(
+                        kind TEXT,object_id TEXT,visibility_partition TEXT,manifest_digest TEXT,
+                        updated_at_ns INTEGER,max_first_available_ts_ns INTEGER,
+                        PRIMARY KEY(kind,object_id)) WITHOUT ROWID""")
+                    db.execute("""CREATE TABLE published_sessions(
+                        kind TEXT,object_id TEXT,manifest_digest TEXT,symbol TEXT,day TEXT,
+                        PRIMARY KEY(kind,object_id,symbol,day)) WITHOUT ROWID""")
+                    if products is None:
+                        raise ValueError("Missing snapshot products")
+                    for product, object_ids in products.items():
+                        targets = [object_ids] if isinstance(object_ids, str) else list(object_ids)
+                        for object_id in targets:
+                            row = source.execute(
+                                """SELECT kind,object_id,visibility_partition,manifest_digest,
+                                   updated_at_ns,max_first_available_ts_ns FROM publish_watermarks
+                                   WHERE kind=? AND object_id=? AND visibility_partition='dev'
+                                   AND object_id NOT LIKE 'feeds/%'""",
+                                (product, object_id),
+                            ).fetchone()
+                            if not row:
+                                continue
+                            db.execute("INSERT INTO publish_watermarks VALUES(?,?,?,?,?,?)", row)
+                            if "published_sessions" in tables:
+                                db.executemany(
+                                    "INSERT INTO published_sessions VALUES(?,?,?,?,?)",
+                                    source.execute(
+                                        """SELECT kind,object_id,manifest_digest,symbol,day
+                                        FROM published_sessions WHERE kind=? AND object_id=? AND manifest_digest=?""",
+                                        (product, object_id, row[3]),
+                                    ),
+                                )
         with stage.open("rb") as file:
             os.fsync(file.fileno())
         os.replace(stage, target)
         sync(directory)
+
+
+class _PackageError(ValueError):
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
+
+
+def _safe_label(value: str) -> str:
+    cleaned = value.rstrip("/")
+    if (
+        _SAFE_LABEL.fullmatch(cleaned)
+        and ".." not in cleaned
+        and not re.fullmatch(r"D?U[0-9]+", cleaned)
+    ):
+        return cleaned[:32]
+    return "<invalid>"
+
+
+def _classify_drive_error(exc: subprocess.CalledProcessError) -> str:
+    raw = exc.stderr
+    text = (
+        raw[:4096].decode("utf-8", errors="ignore")
+        if isinstance(raw, (bytes, bytearray))
+        else (raw[:4096] if isinstance(raw, str) else "")
+    )
+    if _PERMISSION_PATTERNS.search(text) or exc.returncode == 7:
+        return "permission_denied"
+    if exc.returncode == 3:
+        return "directory_missing"
+    return "transport_error"
+
+
+def _detect_setup_root_layout(entries: set[str]) -> tuple[str, str | None, str | None]:
+    intent_names = frozenset(INTENT_FILES.values())
+    has_data = "data/" in entries
+    has_config = "config/" in entries
+    has_root_csvs = bool(entries & intent_names)
+    has_legacy_data = bool(entries & {"macro/", "fundamentals/"})
+    if has_data:
+        if has_root_csvs:
+            return "ambiguous", None, "setup_root_ambiguous"
+        return "standard", "setup:data/", None
+    if has_config:
+        if has_root_csvs or has_legacy_data:
+            return "ambiguous", None, "setup_root_ambiguous"
+        return "standard", None, None
+    if has_root_csvs and has_legacy_data:
+        return "ambiguous", None, "setup_root_ambiguous"
+    if has_root_csvs:
+        return "legacy_config", None, "setup_root_config_only"
+    if has_legacy_data:
+        return "legacy_data", "setup:", "setup_root_data_only"
+    return "standard", None, None
+
+
+def _verify_seed_package(path: Path, expected_source: str, expected_sha256: str) -> None:
+    """Validate digest, bounded ZIP structure, macro-seed.v1 schema and stream source without extraction."""
+    check(not path.is_symlink(), "unsafe")
+    path.chmod(0o600)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        check(
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1
+            and info.st_uid == os.getuid()
+            and (info.st_mode & 0o077) == 0,
+            "unsafe",
+        )
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        if actual != expected_sha256:
+            raise _PackageError("checksum_mismatch")
+        if not 22 <= info.st_size <= 512 * 1024**2:
+            raise _PackageError("invalid_package_type")
+        stream.seek(-22, os.SEEK_END)
+        try:
+            magic, disk, start, local, total, length, offset, comment = struct.unpack(
+                "<4s4H2LH", stream.read(22)
+            )
+        except struct.error:
+            raise _PackageError("invalid_package_type") from None
+        if (
+            magic != b"PK\x05\x06"
+            or disk
+            or start
+            or comment
+            or not 1 <= local == total <= 128
+            or length > 1024**2
+            or offset + length != info.st_size - 22
+        ):
+            raise _PackageError("invalid_package_type")
+        stream.seek(0)
+        try:
+            with ZipFile(stream) as zf:
+                names: set[str] = set()
+                expanded = 0
+                for item in zf.infolist():
+                    member = item.filename
+                    expanded += item.file_size
+                    limit = 1024**2 if member in _SEED_SIDECARS else 2048 * 1024**2
+                    if (
+                        member != item.orig_filename
+                        or member in names
+                        or len(member) > 160
+                        or member.startswith("/")
+                        or "\\" in member
+                        or ".." in member.split("/")
+                        or stat.S_IFMT(item.external_attr >> 16) not in (0, stat.S_IFREG)
+                        or item.flag_bits & 1
+                        or item.compress_type not in (ZIP_STORED, ZIP_DEFLATED)
+                        or not 1 <= item.file_size <= limit
+                        or item.file_size > 256 * max(1, item.compress_size)
+                        or expanded > 4096 * 1024**2
+                    ):
+                        raise _PackageError("invalid_package_type")
+                    names.add(member)
+                if len(names) != total or not {"manifest.json", "sources.csv"} <= names:
+                    raise _PackageError("invalid_package_type")
+                manifest = decode(zf.read("manifest.json"))
+                streams = manifest.get("streams")
+                if (
+                    set(manifest) != {"schema", "edition", "rows", "streams"}
+                    or manifest.get("schema") != "macro-seed.v1"
+                    or not isinstance(streams, dict)
+                    or not streams
+                ):
+                    raise _PackageError("invalid_package_type")
+                if set(streams) != {expected_source}:
+                    raise _PackageError("source_conflict")
+                spec = streams[expected_source]
+                expected_member = f"streams/{expected_source}.jsonl"
+                if (
+                    not isinstance(spec, dict)
+                    or spec.get("source") != expected_source
+                    or spec.get("path") != expected_member
+                ):
+                    raise _PackageError("source_conflict")
+                if expected_member not in names or names - _SEED_SIDECARS != {expected_member}:
+                    raise _PackageError("invalid_package_type")
+                reader = csv.reader(
+                    StringIO(zf.read("sources.csv").decode("utf-8-sig"), newline=""),
+                    strict=True,
+                )
+                header = next(reader, [])
+                if header[:5] not in (
+                    ["source", "package", "rows", "first_utc", "last_utc"],
+                    ["source", "原包", "事件数", "首个可见UTC", "最后可见UTC"],
+                ) or len(header) != len(set(header)):
+                    raise _PackageError("invalid_package_type")
+                csv_rows = list(reader)
+                if not csv_rows:
+                    raise _PackageError("invalid_package_type")
+                for row in csv_rows:
+                    if len(row) != len(header):
+                        raise _PackageError("invalid_package_type")
+                    if row[0] != expected_source:
+                        raise _PackageError("source_conflict")
+                stream_size = zf.getinfo(expected_member).file_size
+                max_checked = None if stream_size <= 16 * 1024**2 else 64
+                checked_rows = 0
+                with zf.open(expected_member) as payload_stream:
+                    while raw_line := payload_stream.readline(64 * 1024 + 1):
+                        if len(raw_line) > 64 * 1024 or not raw_line.endswith(b"\n"):
+                            raise _PackageError("invalid_package_type")
+                        record = decode(raw_line)
+                        if record.get("schema") != "macro.v1":
+                            raise _PackageError("invalid_package_type")
+                        if record.get("source") != expected_source:
+                            raise _PackageError("source_conflict")
+                        checked_rows += 1
+                        if max_checked is not None and checked_rows >= max_checked:
+                            break
+                if checked_rows == 0:
+                    raise _PackageError("invalid_package_type")
+        except _PackageError:
+            raise
+        except (
+            BadZipFile,
+            zlib.error,
+            EOFError,
+            struct.error,
+            UnicodeDecodeError,
+            csv.Error,
+            ValueError,
+        ):
+            raise _PackageError("invalid_package_type") from None
+
+
+def _write_macro_import_status(
+    work: Path,
+    *,
+    mode: str,
+    layout: str,
+    root_notice: str | None,
+    state: str,
+    sources: dict[str, dict],
+    anomalies: list[dict],
+) -> None:
+    write(
+        work / "macro-import-status.json",
+        encode(
+            dict(
+                schema="macro-import-status.v1",
+                checked_at=_rfc3339_utc_now(),
+                mode=mode,
+                layout=layout,
+                root_notice=root_notice,
+                state=state,
+                sources=sources,
+                anomalies=anomalies,
+            )
+        ),
+    )
+
+
+def _read_source_progress(repo_root: Path) -> dict:
+    progress_file = repo_root / "import-progress.json"
+    if not progress_file.exists():
+        return {}
+    try:
+        data = decode(read(progress_file))
+    except (OSError, ValueError):
+        return {}
+    result: dict = {}
+    if isinstance(data.get("last_imported_sha256"), str) and re.fullmatch(
+        r"[0-9a-f]{64}", data["last_imported_sha256"]
+    ):
+        result["last_imported_sha256"] = data["last_imported_sha256"]
+    if isinstance(data.get("last_imported_at"), str):
+        result["last_imported_at"] = data["last_imported_at"]
+    if type(data.get("imported_count")) is int and data["imported_count"] >= 0:
+        result["imported_count"] = data["imported_count"]
+    return result
+
+
+def _import_one_source_folder(
+    *,
+    drive,
+    work: Path,
+    archive,
+    alias: str,
+    source: str,
+    category: str,
+    folder: str,
+    feed: bytes,
+    legacy_fallback: bool,
+    multi_source: bool,
+    anomalies: list[dict],
+) -> tuple[object, dict]:
+    check(len(feed) <= 4 * 1024**2)
+    status = archive.resume(alias)
+    check(status["status"] != "pending")
+    repo = archive._open(alias)
+    done = private_dir(repo.root / "inbox")
+    progress_file = repo.root / "import-progress.json"
+    prior = _read_source_progress(repo.root)
+    deduplicated = 0
+    last_error: str | None = None
+    imported_now = False
+    candidates: list[str] = []
+    for name in sorted(feed.decode().splitlines()):
+        if not re.fullmatch(r"[0-9a-f]{64}\.zip", name):
+            if multi_source:
+                anomalies.append(
+                    dict(
+                        category=category,
+                        source=source,
+                        entry=_safe_label(name),
+                        reason="invalid_package_name",
+                    )
+                )
+                last_error = "invalid_package_name"
+                continue
+            raise Refused("invalid_package_name")
+        candidates.append(name)
+    for name in candidates:
+        key = name[:-4]
+        marker = done / key
+        if marker.exists() and read(marker) == b"published":
+            deduplicated += 1
+            continue
+        with TemporaryDirectory(dir=work) as tmp:
+            path = Path(tmp) / "seed.zip"
+            drive(
+                "copyto",
+                folder + "/" + name,
+                path,
+                "--max-transfer",
+                "512M",
+                "--cutoff-mode",
+                "hard",
+            )
+            try:
+                _verify_seed_package(path, source, key)
+            except _PackageError as err:
+                if multi_source:
+                    anomalies.append(
+                        dict(
+                            category=category,
+                            source=source,
+                            package=key[:12],
+                            reason=err.reason,
+                        )
+                    )
+                    last_error = err.reason
+                    continue
+                raise Refused(err.reason) from None
+            try:
+                staged = archive.import_seed(alias, path, archive_sha256=key)
+            except ValueError:
+                if multi_source:
+                    anomalies.append(
+                        dict(
+                            category=category,
+                            source=source,
+                            package=key[:12],
+                            reason="invalid_package_type",
+                        )
+                    )
+                    last_error = "invalid_package_type"
+                    continue
+                raise
+            # resume() already checked both replicas. A previous successful
+            # commit may have been interrupted immediately before this marker.
+            if staged["status"] != "unchanged":
+                check(archive.publish(alias)["status"] != "pending")
+            write(marker, b"published")
+            stamp = _rfc3339_utc_now()
+            prior = dict(
+                last_imported_sha256=key,
+                last_imported_at=stamp,
+                imported_count=prior.get("imported_count", 0) + 1,
+            )
+            write(progress_file, encode(prior))
+            imported_now = True
+        break
+    report = dict(
+        category=category,
+        status="imported" if imported_now else (last_error or "no_new_packages"),
+        legacy_fallback=legacy_fallback,
+        deduplicated=deduplicated,
+        imported_count=prior.get("imported_count", 0),
+    )
+    if "last_imported_sha256" in prior:
+        report["last_imported_sha256"] = prior["last_imported_sha256"]
+    if "last_imported_at" in prior:
+        report["last_imported_at"] = prior["last_imported_at"]
+    return repo, report
+
+
+def _active_macro_indices(
+    archive, opened_repos: dict[str, object], multi_source: bool
+) -> list[Path]:
+    if not multi_source:
+        repo = opened_repos.get("events")
+        if repo is None:
+            status = archive.resume("events")
+            check(status["status"] != "pending")
+            repo = archive._open("events")
+        head = repo.active()  # type: ignore[attr-defined]
+        return [repo.index(head)] if head else []  # type: ignore[attr-defined]
+    paths: list[Path] = []
+    series_cfg = archive.settings["series"]
+    base_dir = archive.cache / "macro-v1"
+    for alias in sorted(series_cfg):
+        repo = opened_repos.get(alias)
+        if repo is None:
+            grant = series_cfg[alias]
+            identity = hashlib.sha256(
+                encode(["macro.v1", grant["source"], grant["license"]])
+            ).hexdigest()
+            if not (base_dir / identity / "head.json").exists():
+                continue
+            repo = archive._open(alias)
+        head = repo.active()  # type: ignore[attr-defined]
+        if head:
+            paths.append(repo.index(head))  # type: ignore[attr-defined]
+    return paths
 
 
 def macro(root):
@@ -241,16 +647,12 @@ def _macro_checkpoint(root):
     work = private_dir(root / "run/production")
     secrets = root / "secrets"
     archive = MacroArchive(secrets / "production/macro.json")
-    alias = "events"
-    source = archive.source(alias)
-    status = archive.resume(alias)
-    check(status["status"] != "pending")
-    repo = archive._open(alias)
-    # Inbox is restricted to immutable, digest-named evidence for this licensed
-    # source. Neither executable instructions nor destinations come from Drive.
-    folders = ("setup:macro/" + source,)
-    if source in FUNDAMENTALS_SOURCES:
-        folders = ("setup:fundamentals/" + source, *folders)
+    settings = getattr(archive, "settings", None)
+    series_cfg = settings.get("series", {}) if isinstance(settings, dict) else {}
+    multi_source = (
+        isinstance(series_cfg, dict) and bool(series_cfg) and set(series_cfg) != {"events"}
+    )
+    mode = "auto" if multi_source else "single"
 
     def drive(*args):
         return subprocess.run(
@@ -271,59 +673,373 @@ def _macro_checkpoint(root):
             ],
             timeout=600,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             check=True,
         )
 
-    folder = folders[0]
-    for folder in folders:
-        try:
-            feed = drive(
-                "lsf", folder, "--files-only", "--max-depth", "1", "--include", "/*.zip"
-            ).stdout
-            break
-        except subprocess.CalledProcessError as exc:
-            # Only rclone's directory-not-found status permits legacy fallback.
-            # Empty folders, stale markers, download failures and access errors do not.
-            if exc.returncode != 3:
-                raise
-    else:
-        feed = b""
-    check(len(feed) <= 4 * 1024**2)
-    done = private_dir(repo.root / "inbox")
-    for name in sorted(feed.decode().splitlines()):
-        check(re.fullmatch("[0-9a-f]{64}\\.zip", name))
-        key = name[:-4]
-        marker = done / key
-        if marker.exists() and read(marker) == b"published":
-            continue
-        with TemporaryDirectory(dir=work) as tmp:
-            path = Path(tmp) / "seed.zip"
-            drive(
-                "copyto",
-                folder + "/" + name,
-                path,
-                "--max-transfer",
-                "512M",
-                "--cutoff-mode",
-                "hard",
+    opened_repos: dict[str, object] = {}
+    source_reports: dict[str, dict] = {}
+    anomalies: list[dict] = []
+    if not multi_source:
+        alias = "events"
+        source = archive.source(alias)
+        status = archive.resume(alias)
+        check(status["status"] != "pending")
+        opened_repos[alias] = archive._open(alias)
+
+    try:
+        top_raw = drive("lsf", "setup:", "--max-depth", "1").stdout
+    except subprocess.CalledProcessError as exc:
+        reason = _classify_drive_error(exc)
+        _write_macro_import_status(
+            work,
+            mode=mode,
+            layout="unknown",
+            root_notice=None,
+            state=reason,
+            sources=source_reports,
+            anomalies=anomalies,
+        )
+        if reason == "directory_missing":
+            indices = _active_macro_indices(archive, opened_repos, multi_source)
+            if not indices:
+                clear_projection(root, "macro")
+                return
+            project_watermarks(root, "macro", indices)
+            target = root / "data/finance-state" / PROJECTIONS["macro"][0]
+            write(work / "events.json", encode(coverage("macro", target, EVENTS)))
+            return
+        raise
+
+    check(len(top_raw) <= 1024 * 1024)
+    top_entries = set(top_raw.decode().splitlines())
+    layout, data_prefix, root_notice = _detect_setup_root_layout(top_entries)
+
+    if data_prefix is None:
+        terminal_state = root_notice or "directory_missing"
+        if not multi_source:
+            single_source = archive.source("events")
+            cat = "fundamentals" if single_source in FUNDAMENTALS_SOURCES else "macro"
+            prior = _read_source_progress(opened_repos["events"].root)  # type: ignore[attr-defined]
+            entry_report = dict(
+                category=cat,
+                status=terminal_state,
+                legacy_fallback=False,
+                deduplicated=0,
+                imported_count=prior.get("imported_count", 0),
             )
-            with path.open("rb") as stream:
-                check(hashlib.file_digest(stream, "sha256").hexdigest() == key)
-            staged = archive.import_seed(alias, path, archive_sha256=key)
-            # resume() already checked both replicas. A previous successful
-            # commit may have been interrupted immediately before this marker.
-            if staged["status"] != "unchanged":
-                check(archive.publish(alias)["status"] != "pending")
-            write(marker, b"published")
-        break
-    head = repo.active()
-    if not head:
+            if "last_imported_sha256" in prior:
+                entry_report["last_imported_sha256"] = prior["last_imported_sha256"]
+            if "last_imported_at" in prior:
+                entry_report["last_imported_at"] = prior["last_imported_at"]
+            source_reports[single_source] = entry_report
+        _write_macro_import_status(
+            work,
+            mode=mode,
+            layout=layout,
+            root_notice=root_notice,
+            state=terminal_state,
+            sources=source_reports,
+            anomalies=anomalies,
+        )
+        indices = _active_macro_indices(archive, opened_repos, multi_source)
+        if not indices:
+            clear_projection(root, "macro")
+            return
+        project_watermarks(root, "macro", indices)
+        target = root / "data/finance-state" / PROJECTIONS["macro"][0]
+        write(work / "events.json", encode(coverage("macro", target, EVENTS)))
+        return
+
+    if not multi_source:
+        alias = "events"
+        source = archive.source(alias)
+        cat = "fundamentals" if source in FUNDAMENTALS_SOURCES else "macro"
+        # Inbox is restricted to immutable, digest-named evidence for this licensed
+        # source. Neither executable instructions nor destinations come from Drive.
+        folders: tuple[str, ...] = (f"{data_prefix}macro/{source}",)
+        if source in FUNDAMENTALS_SOURCES:
+            folders = (f"{data_prefix}fundamentals/{source}", *folders)
+        selected_folder: str | None = None
+        feed = b""
+        for candidate in folders:
+            try:
+                feed = drive(
+                    "lsf", candidate, "--files-only", "--max-depth", "1", "--include", "/*.zip"
+                ).stdout
+                selected_folder = candidate
+                break
+            except subprocess.CalledProcessError as exc:
+                # Only rclone's directory-not-found status permits legacy fallback.
+                # Empty folders, stale markers, download failures and access errors do not.
+                reason = _classify_drive_error(exc)
+                if reason != "directory_missing":
+                    source_reports[source] = dict(
+                        category=cat,
+                        status=reason,
+                        legacy_fallback=False,
+                        deduplicated=0,
+                    )
+                    _write_macro_import_status(
+                        work,
+                        mode=mode,
+                        layout=layout,
+                        root_notice=root_notice,
+                        state=reason,
+                        sources=source_reports,
+                        anomalies=anomalies,
+                    )
+                    raise
+        if selected_folder is None:
+            prior = _read_source_progress(opened_repos[alias].root)  # type: ignore[attr-defined]
+            missing_report = dict(
+                category=cat,
+                status="directory_missing",
+                legacy_fallback=False,
+                deduplicated=0,
+                imported_count=prior.get("imported_count", 0),
+            )
+            if "last_imported_sha256" in prior:
+                missing_report["last_imported_sha256"] = prior["last_imported_sha256"]
+            if "last_imported_at" in prior:
+                missing_report["last_imported_at"] = prior["last_imported_at"]
+            source_reports[source] = missing_report
+            overall = "directory_missing"
+        else:
+            fallback_used = (
+                source in FUNDAMENTALS_SOURCES and selected_folder == f"{data_prefix}macro/{source}"
+            )
+            try:
+                repo, report = _import_one_source_folder(
+                    drive=drive,
+                    work=work,
+                    archive=archive,
+                    alias=alias,
+                    source=source,
+                    category=cat,
+                    folder=selected_folder,
+                    feed=feed,
+                    legacy_fallback=fallback_used,
+                    multi_source=False,
+                    anomalies=anomalies,
+                )
+            except (subprocess.CalledProcessError, Refused) as exc:
+                err_state = (
+                    _classify_drive_error(exc)
+                    if isinstance(exc, subprocess.CalledProcessError)
+                    else str(exc)
+                )
+                source_reports[source] = dict(
+                    category=cat,
+                    status=err_state,
+                    legacy_fallback=fallback_used,
+                    deduplicated=0,
+                )
+                _write_macro_import_status(
+                    work,
+                    mode=mode,
+                    layout=layout,
+                    root_notice=root_notice,
+                    state=err_state,
+                    sources=source_reports,
+                    anomalies=anomalies,
+                )
+                raise
+            opened_repos[alias] = repo
+            source_reports[source] = report
+            overall = str(report["status"])
+        _write_macro_import_status(
+            work,
+            mode=mode,
+            layout=layout,
+            root_notice=root_notice,
+            state=overall,
+            sources=source_reports,
+            anomalies=anomalies,
+        )
+    else:
+        allowed = set(series_cfg)
+        category_Listing: dict[str, list[str] | None] = {}
+        for cat in ("fundamentals", "macro"):
+            parent = f"{data_prefix}{cat}"
+            try:
+                raw_cat = drive("lsf", parent, "--max-depth", "1").stdout
+                check(len(raw_cat) <= 1024 * 1024)
+                category_Listing[cat] = sorted(raw_cat.decode().splitlines())
+            except subprocess.CalledProcessError as exc:
+                reason = _classify_drive_error(exc)
+                if reason != "directory_missing":
+                    _write_macro_import_status(
+                        work,
+                        mode=mode,
+                        layout=layout,
+                        root_notice=root_notice,
+                        state=reason,
+                        sources=source_reports,
+                        anomalies=anomalies,
+                    )
+                    raise
+                category_Listing[cat] = None
+
+        discovered: list[tuple[str, str, str, bool]] = []
+        primary_fundamentals: set[str] = set()
+        if category_Listing["fundamentals"] is not None:
+            for item in category_Listing["fundamentals"]:
+                if not item.endswith("/"):
+                    anomalies.append(
+                        dict(
+                            category="fundamentals",
+                            entry=_safe_label(item),
+                            reason="unexpected_file",
+                        )
+                    )
+                    continue
+                name = item[:-1]
+                if not SOURCE_TOKEN.fullmatch(name):
+                    anomalies.append(
+                        dict(
+                            category="fundamentals",
+                            source=_safe_label(name),
+                            reason="invalid_path",
+                        )
+                    )
+                elif name in MACRO_SOURCES:
+                    anomalies.append(
+                        dict(category="fundamentals", source=name, reason="source_conflict")
+                    )
+                elif name not in FUNDAMENTALS_SOURCES or name not in allowed:
+                    anomalies.append(
+                        dict(category="fundamentals", source=name, reason="unknown_source")
+                    )
+                else:
+                    primary_fundamentals.add(name)
+                    discovered.append(
+                        ("fundamentals", name, f"{data_prefix}fundamentals/{name}", False)
+                    )
+
+        if category_Listing["macro"] is not None:
+            for item in category_Listing["macro"]:
+                if not item.endswith("/"):
+                    anomalies.append(
+                        dict(
+                            category="macro",
+                            entry=_safe_label(item),
+                            reason="unexpected_file",
+                        )
+                    )
+                    continue
+                name = item[:-1]
+                if not SOURCE_TOKEN.fullmatch(name):
+                    anomalies.append(
+                        dict(
+                            category="macro",
+                            source=_safe_label(name),
+                            reason="invalid_path",
+                        )
+                    )
+                elif name in FUNDAMENTALS_SOURCES:
+                    if name in primary_fundamentals:
+                        anomalies.append(
+                            dict(category="macro", source=name, reason="source_conflict")
+                        )
+                    elif name in allowed:
+                        discovered.append(
+                            ("fundamentals", name, f"{data_prefix}macro/{name}", True)
+                        )
+                    else:
+                        anomalies.append(
+                            dict(category="macro", source=name, reason="unknown_source")
+                        )
+                elif name not in MACRO_SOURCES or name not in allowed:
+                    anomalies.append(dict(category="macro", source=name, reason="unknown_source"))
+                else:
+                    discovered.append(("macro", name, f"{data_prefix}macro/{name}", False))
+
+        for cat, source, remote_folder, fallback_used in sorted(discovered, key=lambda row: row[1]):
+            try:
+                feed = drive("lsf", remote_folder, "--files-only", "--max-depth", "1").stdout
+            except subprocess.CalledProcessError as exc:
+                reason = _classify_drive_error(exc)
+                source_reports[source] = dict(
+                    category=cat,
+                    status=reason,
+                    legacy_fallback=fallback_used,
+                    deduplicated=0,
+                )
+                if reason != "directory_missing":
+                    _write_macro_import_status(
+                        work,
+                        mode=mode,
+                        layout=layout,
+                        root_notice=root_notice,
+                        state=reason,
+                        sources=source_reports,
+                        anomalies=anomalies,
+                    )
+                    raise
+                continue
+            try:
+                repo, report = _import_one_source_folder(
+                    drive=drive,
+                    work=work,
+                    archive=archive,
+                    alias=source,
+                    source=source,
+                    category=cat,
+                    folder=remote_folder,
+                    feed=feed,
+                    legacy_fallback=fallback_used,
+                    multi_source=True,
+                    anomalies=anomalies,
+                )
+            except subprocess.CalledProcessError as exc:
+                reason = _classify_drive_error(exc)
+                source_reports[source] = dict(
+                    category=cat,
+                    status=reason,
+                    legacy_fallback=fallback_used,
+                    deduplicated=0,
+                )
+                _write_macro_import_status(
+                    work,
+                    mode=mode,
+                    layout=layout,
+                    root_notice=root_notice,
+                    state=reason,
+                    sources=source_reports,
+                    anomalies=anomalies,
+                )
+                raise
+            opened_repos[source] = repo
+            source_reports[source] = report
+
+        if category_Listing["fundamentals"] is None and category_Listing["macro"] is None:
+            overall = "directory_missing"
+        elif any(r["status"] == "imported" for r in source_reports.values()):
+            overall = "imported"
+        elif anomalies or any(
+            r["status"] not in ("imported", "no_new_packages") for r in source_reports.values()
+        ):
+            overall = "attention"
+        else:
+            overall = "no_new_packages"
+        _write_macro_import_status(
+            work,
+            mode=mode,
+            layout=layout,
+            root_notice=root_notice,
+            state=overall,
+            sources=source_reports,
+            anomalies=anomalies,
+        )
+
+    indices = _active_macro_indices(archive, opened_repos, multi_source)
+    if not indices:
         clear_projection(root, "macro")
         return
-    path = repo.index(head)
-    summary = coverage("macro", path, EVENTS)
-    project_watermarks(root, "macro", path)
+    project_watermarks(root, "macro", indices)
+    target = root / "data/finance-state" / PROJECTIONS["macro"][0]
+    summary = coverage("macro", target, EVENTS)
     write(work / "events.json", encode(summary))
 
 
@@ -550,7 +1266,7 @@ def research_snapshot(root: Path) -> None:
     state_dir = private_dir(Path(spec["state_dir"]))
     watermarks_path = work / "research-snapshot-status.json"
     watermarks: dict[str, str] = {}
-    products: dict[str, str] = {}
+    products: dict[str, str | list[str]] = {}
 
     def license_for(product):
         entry = sources[product]
@@ -584,11 +1300,22 @@ def research_snapshot(root: Path) -> None:
 
         tick(root, spec, publisher, cutoff, license_for)
 
-    def publish(product, kind, object_id, rows, *, stamp=None, binding=None, **options):
+    def publish(
+        product,
+        kind,
+        object_id,
+        rows,
+        *,
+        stamp=None,
+        binding=None,
+        source_name=None,
+        **options,
+    ):
         if not rows:
             return
         entry = sources[product]
         license_policy = license_for(product)
+        resolved_source = source_name or entry.get("source", product)
         # Never reuse a version for changed data. Unchanged input does not
         # create new immutable manifests or advance the observed publication time.
         digest = hashlib.sha256(
@@ -615,7 +1342,7 @@ def research_snapshot(root: Path) -> None:
                 kind=kind,
                 object_id=object_id,
                 version=f"1.0.0-{now_ns}",
-                source=entry.get("source", product),
+                source=resolved_source,
                 license_policy=license_policy,
                 dev_cutoff_ns=cutoff,
                 rows=rows,
@@ -633,9 +1360,16 @@ def research_snapshot(root: Path) -> None:
             write(stamp, encode(previous))
         published_at = previous.get("published_at")
         if isinstance(published_at, str):
-            watermarks[product] = published_at
+            watermarks[product] = max(watermarks.get(product, published_at), published_at)
             if product in ("ibkr", "thetadata", "macro"):
-                products[kind] = object_id
+                existing_obj = products.get(kind)
+                if existing_obj is None:
+                    products[kind] = object_id
+                elif isinstance(existing_obj, str):
+                    if existing_obj != object_id:
+                        products[kind] = [existing_obj, object_id]
+                elif object_id not in existing_obj:
+                    existing_obj.append(object_id)
 
     for product, name, kind, object_id, extract in (
         (
@@ -690,7 +1424,38 @@ def research_snapshot(root: Path) -> None:
         archive = import_module("fertile_finance.data_layer.macro_archive").MacroArchive(
             macro_cfg_path
         )
-        if archive.resume("events").get("status") != "pending" and archive._open("events").active():
+        series_map = getattr(archive, "settings", {}).get("series", {})
+        if sources["macro"]["source"] == AUTO_MACRO_SOURCE and isinstance(series_map, dict):
+            combined_audit: list = []
+            base_macro = archive.cache / "macro-v1"
+            for alias in sorted(series_map):
+                grant = series_map[alias]
+                identity = hashlib.sha256(
+                    encode(["macro.v1", grant["source"], grant["license"]])
+                ).hexdigest()
+                if not (base_macro / identity / "head.json").exists():
+                    continue
+                if (
+                    archive.resume(alias).get("status") != "pending"
+                    and archive._open(alias).active()
+                ):
+                    src_name = archive.source(alias)
+                    events = archive.read(alias, cutoff_ns=str(now_ns), visibility="recorded")
+                    audit_part: list = []
+                    records = snap_mod.extract_macro_archive_records(events, audit=audit_part)
+                    combined_audit.extend(audit_part)
+                    publish(
+                        "macro",
+                        "dataset_macro",
+                        f"macro/{src_name}",
+                        records,
+                        stamp=state_dir / f"macro-{alias}-published.json",
+                        source_name=src_name,
+                    )
+            write(state_dir / "macro-audit.json", encode(combined_audit))
+        elif (
+            archive.resume("events").get("status") != "pending" and archive._open("events").active()
+        ):
             events = archive.read("events", cutoff_ns=str(now_ns), visibility="recorded")
             audit = []
             records = snap_mod.extract_macro_archive_records(events, audit=audit)

@@ -13,6 +13,9 @@ import tempfile
 from host_config import Refused, check, decode, fields, read, write
 
 NAME = re.compile(r"fertile-v1-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{24}\.bin")
+SNAPSHOT_PATH = re.compile(
+    r"(?:(?:config|data)/)?(fertile-v1-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{24}\.bin)"
+)
 LIMIT = 128 * 1024
 LIST_LIMIT = 1024 * 1024
 HEADER = b"fertile-setup-v1\0"
@@ -123,6 +126,7 @@ class Drive:
     def __init__(self, config):
         self.config = config
         self.path = config.directory / "setup-rclone.conf"
+        self._paths: dict[str, str] = {}
 
     def run(self, *args, body=b"", candidate=None):
         original = read(self.path) if candidate is None else candidate
@@ -166,19 +170,30 @@ class Drive:
             "setup:",
             "--files-only",
             "--max-depth",
-            "1",
+            "2",
             "--include",
             "/fertile-v1-*.bin",
+            "--include",
+            "/config/fertile-v1-*.bin",
+            "--include",
+            "/data/fertile-v1-*.bin",
             candidate=candidate,
         )
         check(len(raw) <= LIST_LIMIT, "drive")
         rows = raw.decode().splitlines()
-        check(all(NAME.fullmatch(item) for item in rows) and len(set(rows)) == len(rows), "drive")
-        return sorted(rows, reverse=True)
+        locations: dict[str, str] = {}
+        for item in rows:
+            match = SNAPSHOT_PATH.fullmatch(item)
+            check(match is not None and match[1] not in locations, "drive")
+            assert match is not None
+            locations[match[1]] = item
+        self._paths = locations
+        return sorted(locations, reverse=True)
 
     def get(self, name):
         check(isinstance(name, str) and NAME.fullmatch(name), "snapshot")
-        raw = self.run("cat", "setup:" + name, "--count", str(LIMIT + 1))
+        target = self._paths.get(name, name)
+        raw = self.run("cat", "setup:" + target, "--count", str(LIMIT + 1))
         check(len(raw) <= LIMIT, "snapshot")
         return raw
 
@@ -188,6 +203,7 @@ class Drive:
         blob = seal(name, self.config.export(), password)
         check(len(blob) <= LIMIT, "snapshot")
         self.run("rcat", "setup:" + name, "--immutable", body=blob)
+        self._paths[name] = name
         check(self.get(name) == blob, "drive")
         return name
 

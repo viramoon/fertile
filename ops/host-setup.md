@@ -47,8 +47,8 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8091:127.0.0.1:8091 "$HOST"
 
 三源版本请先阅读[按标的核对行情与许可](market-sources.md)。每个源可独立配置，下面的美股名录与旧股票采集步骤仅供换源前版本复核。
 
-1. 在“连接与凭据”上传专用 rclone 文件。当前配置盘仅支持 Google Drive。文件限一个 `type = drive` 的段，含 `root_folder_id`、OAuth `token` 中的访问和刷新令牌，可选 `scope`、成对的 `client_id` 与 `client_secret`。个人盘导出的空 `team_drive` 项可保留，不支持共享盘。请从受信电脑导出，保留最小必要授权。服务器固定为 `[setup]`，对配置快照执行列举、创建和回读。开启历史归档时复用授权访问指定历史文件夹，启用宏观数据时读取该目录下的授权来源。不接受命令、其他后端、自定义端点、整份多盘配置或任意本地路径。
-2. 已连接的配置盘会在登录且策略停止时自动列出历史快照。新机也可由运维提前配置运行账户的 `secrets/setup-rclone.conf`，权限 0600。选定 UTC 时间对应的快照，输入独立恢复口令，核对预览中的凭据种类和账户类型，再确认覆盖。3 分钟内仅原会话可确认指定密文和本机配置。云端有多个版本时不会自动覆盖本机。仅支持本页创建的 `fertile-v1-*.bin`，既有数据恢复点仍用[原备份流程](backup.md)。
+1. 在“连接与凭据”上传专用 rclone 文件。当前配置盘仅支持 Google Drive。文件限一个 `type = drive` 的段，含 `root_folder_id`、OAuth `token` 中的访问和刷新令牌，可选 `scope`、成对的 `client_id` 与 `client_secret`。个人盘导出的空 `team_drive` 项可保留，不支持共享盘。请从受信电脑导出，保留最小必要授权。标准布局将 `root_folder_id` 指向私有共同根目录 `fertile/`，服务器固定为 `[setup]`，一次连接同时用于对配置快照执行列举、创建和回读、从 `config/` 读取三份品种清单，以及在启用宏观/基本面导入时从 `data/` 读取已授权来源。开启历史归档时复用授权访问指定历史文件夹。不接受命令、其他后端、自定义端点、整份多盘配置或任意本地路径。
+2. 已连接的配置盘会在登录且策略停止时自动列出历史快照。新机也可由运维提前配置运行账户的 `secrets/setup-rclone.conf`，权限 0600。新建快照写入 `setup:` 顶层，从旧单子目录绑定改绑到 `fertile/` 后，原先保存在 `config/` 或 `data/` 下的 `fertile-v1-*.bin` 快照仍可自动列出和恢复。选定 UTC 时间对应的快照，输入独立恢复口令，核对预览中的凭据种类和账户类型，再确认覆盖。3 分钟内仅原会话可确认指定密文和本机配置。云端有多个版本时不会自动覆盖本机。仅支持本页创建的 `fertile-v1-*.bin`，既有数据恢复点仍用[原备份流程](backup.md)。
 3. 在[双通道与停单](#双通道与执行账本的许可核对)分别接入 IBKR Paper 和 Live。账户页为空也可从该页进入管理。采集行情需要显式选择已配置的只读通道。切换前先核对[历史未决委托和网关](ibgateway.md)，旧单账户凭据只供旧行情和历史对账。
 4. ThetaData 填写单独的 API Key。本机 `secrets/thetadata/.env` 中使用 `THETADATA_API_KEY`。生产机自动安装并启动 [Theta Terminal v3](https://thetadata.net/docs/Articles/Getting-Started/Getting-Started.html)。先停止同端口的手动进程，禁止把本机 25503、25520 端口暴露到公网。
 5. 三源版本的 IBKR 仅提供[参考合约、行情线预检和周报](minute-coverage.md#三源版本的-ibkr-参考清单)，请先按[根清单迁移步骤](market-contracts.md)核对许可、日历和实时回执。若显示版本不支持，保持未启用并核对当前发布锁。
@@ -57,10 +57,12 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8091:127.0.0.1:8091 "$HOST"
 6. ThetaData 独立按档位回补。Value、Standard、Pro 的起始下限分别为 2020 年、2016 年、2012 年 6 月。只有 Pro 请求实时逐笔。实际返回为空、受限或未到可用时间时，不把缺口标成完成。期权流、报价、OI、Greeks 和敞口继续走原分析及对账流程。
 7. 选择允许远程保存的产品。新建历史盘需两个独立空目录的链接或 ID，和配置、策略目录分开。已有历史盘请恢复加密配置，或在首次接入时上传旧历史配置及配套的 rclone 历史配置，沿用密钥与远端身份。只填非空文件夹不能恢复密钥。已有本地账本优先，空机先恢复签名索引、回执与覆盖，再接续采集。配置丢失且无恢复密钥时不要另建同名归档。
 8. 缓存预算默认 32 GiB。可选择已挂载且运行账户可写的 `/mnt`、`/media` 或 `/srv` 下的本地卷。预算约束按需读取的缓存，热数据、未完成归档和正在使用的分区还需预留空间。双副本校验后按既有保留规则释放本地文件。断网期间会重试。不要手工清理账本或远端对象。
-9. 可选的宏观、经济日历、财报和新闻沿用已授权的事件包。填写一个来源标识、许可和到期日，ZIP 按内容摘要命名。有原文许可时才启用正文。未设来源时不访问目录。配置盘在 Drive 改名为 `data` 后仍绑定原文件夹 ID，本机 rclone 段名保持 `[setup]`。
+9. 可选的宏观、经济日历、财报和新闻沿用已授权的事件包。填写单个来源标识或填 `auto`（自动发现多来源）、许可和到期日，ZIP 按内容 SHA-256 摘要命名。有原文许可时才启用正文。未设来源时不访问目录。标准布局通过绑定在 `fertile/` 的 `[setup]` 自动读取 `setup:data/`。
 
-   - 财报来源 `earnings_archive_analyst_counts`、`earnings_archive_surprise_pct`、`earnings_github`、`earnings_nasdaq`、`earnings_nasdaq_unpaired_actuals`、`eps_archive`、`nasdaq`、`nasdaq_fields`、`sec_eps`、`sec_facts`、`sec_filings`、`sec_issuers` 使用 `setup:fundamentals/<来源标识>/`。只有该来源目录不存在时才尝试旧的 `setup:macro/<同一来源标识>/`。
-   - 其他来源只使用 `setup:macro/<来源标识>/`。新目录为空时等待下次采集。权限、下载或摘要检查失败时修复对应来源，不切换目录。一次任务至多处理同一已授权来源的一个新包。
+   - 财报来源 `earnings_archive_analyst_counts`、`earnings_archive_surprise_pct`、`earnings_github`、`earnings_nasdaq`、`earnings_nasdaq_unpaired_actuals`、`eps_archive`、`nasdaq`、`nasdaq_fields`、`sec_eps`、`sec_facts`、`sec_filings`、`sec_issuers` 读取 `setup:data/fundamentals/<来源标识>/`（旧 `data/` 单目录绑定下为 `setup:fundamentals/<来源标识>/`）。**仅当该目录不存在（`directory_missing`）时**才尝试兼容路径 `macro/<同一来源标识>/`；遇到无权访问（`permission_denied`）、下载失败或摘要不匹配时立即报告失败，严禁静默回退到旧路径或当作空目录。
+   - 其他受支持的宏观、日历、调查和新闻来源只读取 `setup:data/macro/<来源标识>/`（旧 `data/` 单目录绑定下为 `setup:macro/<来源标识>/`）。对已启用来源严格区分 `directory_missing`（目录不存在）、`permission_denied`（无权访问）与 `no_new_packages`（目录存在但为空或包已去重）。一次任务对每个已发现来源至多导入一个新包，保留去重标记与各来源上次导入进度（`import-progress.json`）。
+   - `macro_source` 设为 `auto` 时，按固定布局自动发现 `data/fundamentals/` 与 `data/macro/` 下受支持的多个来源子目录，逐个校验文件名 SHA-256、`macro-seed.v1` 包类型及包内数据流来源标识后自动加载，后续新增受支持来源目录可被下一次同步自动发现；未知来源、非法目录或包内来源标识冲突会单独记录提示并跳过，不影响其他合法来源，绝不执行远端包或目录中的任何指令。
+   - **旧单子目录绑定的兼容、迁移与回退**：若既有 `[setup]` 仅绑定 `fertile/data` 或 `fertile/config`，主机保留该侧原有能力并提示 `setup_root_data_only` 或 `setup_root_config_only`，绝不把另一侧因绑定在子目录导致的缺失静默当作 `no_new_packages`，也不擅自修改 `root_folder_id` 或向上遍历父目录。迁移时保持 Drive 原目录与文件 ID 不变，重新上传指向共同根目录 `fertile/` 的 `[setup]` rclone 配置即可同时启用两侧并保留既有清单绑定与配置快照。若需回退到仅支持单目录的旧版本，先在配置中将 `macro_source` 从 `auto` 改回单一来源或留空，再按旧版本所需任务重新上传指向 `fertile/config` 或 `fertile/data` 的 `[setup]` rclone 配置。
 10. 在「备份与恢复」创建加密快照。另设至少 16 位恢复口令，放入独立密码管理器。通过 scrypt 派生密钥，AES-GCM 认证加密，上传后回读。双通道登录凭据、自动接入标记和账户清单不进入快照。快照包括原有的旧单通道账户、数据源密钥、SMTP 草稿、采集设置和历史归档密钥。管理员密钥、Drive OAuth、策略、交易许可、限额、持仓与账本不在快照中。请在首次启用归档和变更设置后及时备份。
 
 在管理页的「按标的核对行情」查看 Databento 的进程、有效名录和历史分区计数。主站「生产机」读取相同的采集状态和账本摘要。名录按当前美东日期与最新可见修订计数，未知表示暂时无法核对，0 表示已核对为空。历史按当前获准数据流、起始日期、标的和交易日统计。缺口表示已收到部分数据，受限表示等待归档复核。未收到过的分区无法从接收账本推断完整性，仍需逐标的核对。
@@ -137,7 +139,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8091:127.0.0.1:8091 "$HOST"
 需配套支持策略实验室的 Finance、Web、前端和 Agent 版本。以下为新版本运行配置，不会更新已有发布锁或自动启用服务。在 `config/runtime.env` 同时写入 `WEB_STRATEGY_LAB_PYTHON` 和 `FERTILE_LAB_ROOT` 两个绝对路径。前者是能以隔离模式导入配套 Finance 的受信 Python 3.12，后者是当前服务用户拥有的 0700 私有目录。解释器须在该目录外，两者均须与站点静态目录隔离。不要指向 Drive 根、交易配置、账户目录或备份。两项都不配置时保持关闭。配置变化后重建服务计划并重启 Web 和主机配置服务。通知进程、热切换候选和数据库迁移不会继承这两项设置。主机监管器直接读取私有运行配置，只将实验室目录传给相应的账户进程。回退到不支持这两个键的旧版前，先停用本地信号，再移除两项配置。
 
 - 私有目录由 Agent 单独核验并导入[活动对象](../docs/research-workflow.md#目录与开发试验)。优先读取 `registry/catalog/strategy-lab.v2.json`，明确缺失且未要求 v2 时才读同目录 `strategy-lab.v1.json`。Web 服务不需要 rclone 配置。程序按版本关联 `research/documents/records`、`factors/definitions`、`strategies/definitions` 和 `registry/links`。旧的独立策略同步仍须指向 `strategies/compiled` 的文件夹 ID。不要将策略同步根绑定到 definitions 的上级。
-- `setup` 仍绑定数据根 `data`，宏观与基本面收件分开。历史主备分别绑定 `data/history` 与 `backups/history`，整机备份绑定 `backups/system`。原研究投递、结果、开发、留出角色分别绑定 `research/inbox`、`research/results`、`research/development`、`research/holdout`。投递器在 inbox 下继续使用 plans 子目录。各角色保持原隔离要求。
+- `setup` 标准绑定共同根目录 `fertile/`，自动解析 `config/` 品种清单与 `data/` 下分开的宏观、基本面收件目录（旧版仅绑定 `config/` 或 `data/` 时保留该侧读取并提示一次性改绑 `fertile/`，不擅自扩大 rclone 访问范围）。历史主备分别绑定 `data/history` 与 `backups/history`，整机备份绑定 `backups/system`。原研究投递、结果、开发、留出角色分别绑定 `research/inbox`、`research/results`、`research/development`、`research/holdout`。投递器在 inbox 下继续使用 plans 子目录。各角色保持原隔离要求。
 - 登录后访问 `/strategies?library=lab`。无授权样本时只读，回测需登记开发面板。本地信号和交易执行分别确认，执行记录与研究预设分开。回滚、换版或换数据前先停发、查回执、处理未结仓位并停掉执行进程。
 
 ### 运行和检查执行进程
