@@ -33,6 +33,7 @@ class Projection(unittest.TestCase):
             **fixture.GRANT,
             eq_cross_device=True,
             eq_l1=True,
+            eq_tick_mbp1_mode="live",
             research_snapshot=True,
             research_dev="fixture-dev",
             research_holdout="fixture-holdout",
@@ -67,6 +68,10 @@ class Projection(unittest.TestCase):
         self.assertEqual(key, b"fixture-api-key")
         self.assertEqual(selected["mini"].identity, market.feed_id(cfg, "mini"))
         self.assertEqual(original["live"]["schemas"], ["ohlcv-1m", "mbp-1"])
+        # Runtime resolutions include derived fields, which cannot be persisted.
+        stored = json.loads(read(settings))
+        self.assertEqual(stored["live"], original["live"])
+        original = stored
         original.pop("live")
         original.pop("credential")
         file = private / "synthetic.csv"
@@ -132,6 +137,9 @@ class Projection(unittest.TestCase):
         ledger = self.owner.ledger
         with patch("fertile_finance.data_layer.databento_feed.sdk"):
             opts, *_ = databento._settings(ledger, settings, databento._Guard())
+        stored = json.loads(read(settings))
+        self.assertEqual(stored["live"], opts["live"])
+        opts = stored
         opts.pop("live")
         opts.pop("credential")
         d = date(2025, 7, 3)
@@ -176,10 +184,29 @@ class Projection(unittest.TestCase):
         self.assertFalse(list(state.glob("retry-*.json")))
         self.assertEqual(self.query(use="snapshot")[0]["reason"], "published")
         self.assertEqual(len(list((self.root / "dev").rglob("*.parquet"))), 2)
-        target["sources"]["databento"]["cross_device"] = False
+        receipts = {p: read(p) for p in state.glob("equity-*.json")}
+        source = target["sources"]["databento"]
+        source.update(cross_device=False, hosted_colab=False)
+        write(spec, policy.encode(target))
+        jobs.research_snapshot(self.root)
+        self.assertEqual(self.query(use="snapshot")[0]["reason"], "published")
+        del source["cross_device"], source["hosted_colab"]
+        write(spec, policy.encode(target))
+        jobs.research_snapshot(self.root)
+        self.assertEqual(self.query(use="snapshot")[0]["reason"], "published")
+        self.assertEqual({p: read(p) for p in state.glob("equity-*.json")}, receipts)
+        # An obsolete switch cannot veto publication. Revoking permission
+        # to derive the snapshot must still stop the publisher.
+        source["derive_allowed"] = False
         write(spec, policy.encode(target))
         with self.assertRaises(market.Refused):
             jobs.research_snapshot(self.root)
+        self.assertEqual(self.query(use="snapshot")[0]["reason"], "unknown")
+        source.update(derive_allowed=True, expires_at_ns=str(time.time_ns() - 1))
+        write(spec, policy.encode(target))
+        with self.assertRaises(market.Refused):
+            jobs.research_snapshot(self.root)
+        self.assertEqual(self.query(use="snapshot")[0]["reason"], "unknown")
 
     development = True
 
