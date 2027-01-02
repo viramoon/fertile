@@ -1455,6 +1455,9 @@ def publication_stamp(state, marker):
 def publication_binding(source, cutoff, dev, holdout):
     from production_policy import encode
 
+    # Match the publisher's effective policy for old and newly written specs.
+    # Retired switches must not cause republishing or invalidate a receipt.
+    source = dict(source, cross_device=True, hosted_colab=True)
     return sha256(encode([source, cutoff, dev, holdout])).hexdigest()
 
 
@@ -1473,8 +1476,8 @@ def _current_binding(config, cfg):
     source = spec["sources"]["databento"]
     check(
         source["license_id"] == cfg["databento_license"]
-        and source["cross_device"] is True
-        and type(source["hosted_colab"]) is bool
+        and source["derive_allowed"] is True
+        and int(source["expires_at_ns"]) > time.time_ns()
         and spec["dev_folder_id"] == cfg["research_dev"]
         and spec["holdout_folder_id"] == cfg["research_holdout"]
     )

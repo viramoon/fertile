@@ -226,9 +226,18 @@ class Owner(unittest.TestCase):
             dict(market_requests_new_history=False),
             dict(eq_start="2025-07-07"),
             dict(eq_mini=False),
+            dict(eq_mini_start="2025-07-07"),
+            dict(eq_daily_start="2025-07-07"),
+            dict(eq_mini_mode="off", eq_mini=False),
         ):
             with self.subTest(update=update):
-                write(path, policy.validate(dict(initial, **update)))
+                edited = dict(initial, **update)
+                if "eq_start" in update or update == {"eq_mini": False}:
+                    # Recreate the pre-split host configuration. Current per-feed
+                    # fields otherwise take precedence over the legacy mirrors.
+                    for field in ("eq_mini_start", "eq_daily_start", "eq_mini_mode"):
+                        edited.pop(field)
+                write(path, policy.validate(edited))
                 with self.assertRaisesRegex(Refused, "market_grant"):
                     self.catalog()
 
@@ -284,6 +293,42 @@ class Owner(unittest.TestCase):
                 case.binding(stream)
         self.assertEqual(case.sources.options, low)
 
+    def test_equity_fixed_end_caps_new_backfill_without_hiding_available_history(self):
+        self.configure_roster(read(self.private / "definitions.csv").decode())
+        path = self.private.parent / "production.json"
+        initial = decode(read(path))
+        settings = self.private / "equities.json"
+        collector = decode(read(settings))
+
+        def operations(freq):
+            part, = stock.requirements([stock.line(freq)])
+            now = time_ns()
+            binding = self.catalog().resolve(
+                part, stock.Rule(), as_of_ns=now, now_ns=now, data_only=True
+            )
+            return binding.access.operations
+
+        for alias, freq, other in (("mini", "1m", "1d"), ("daily", "1d", "1m")):
+            with self.subTest(alias=alias):
+                write(settings, policy.encode(collector))
+                for end, allowed in (("2025-07-03", True), ("2025-07-02", False)):
+                    edited = dict(initial, **{
+                        f"eq_{alias}_end_mode": "fixed", f"eq_{alias}_end": end,
+                    })
+                    write(path, policy.validate(edited))
+                    self.assertEqual("backfill" in operations(freq), allowed)
+                    self.assertIn("history", operations(freq))
+                    self.assertIn("backfill", operations(other))
+                write(path, policy.validate(initial))
+                write(settings, policy.encode(dict(
+                    collector, history_end={alias: "2025-07-02"}, history_end_mode={alias: "fixed"}
+                )))
+                self.assertNotIn("backfill", operations(freq))
+                self.assertIn("backfill", operations(other))
+                write(settings, policy.encode(dict(collector, history_end_mode={alias: "fixed"})))
+                with self.assertRaisesRegex(Refused, "market_grant"):
+                    self.catalog()
+
     def test_current_option_history_limit_applies_to_stale_collector(self):
         import test_option_requests as theta
         from fertile_finance.core.object_ref import LicensePolicy
@@ -314,16 +359,40 @@ class Owner(unittest.TestCase):
         resolve("2016-01-01", "2020-01-02")
         with self.assertRaises(Blocked):
             resolve("2025-11-01", "2020-01-02")
+        # An in-flight collector may still offer a product that the host just
+        # disabled or narrowed, even without a change of subscription tier.
+        path = self.private.parent / "production.json"
+        current = decode(read(path))
+        for overrides in (
+            {"enabled": False},
+            {"enabled": True, "history_start": "2020-01-03"},
+            {"enabled": True, "history_end": "2020-01-02"},
+        ):
+            with self.subTest(overrides=overrides):
+                write(path, policy.validate(dict(current, theta_items={"chain": overrides})))
+                if "history_end" in overrides:
+                    resolve("2016-01-01", "2020-01-02")
+                with self.assertRaises(Blocked):
+                    resolve("2016-01-01", "2020-01-03" if "history_end" in overrides else "2020-01-02")
 
-    def test_snapshot_cannot_publish_revoked_hosted_rights(self):
+    def test_snapshot_ignores_retired_switches_but_rejects_revoked_license(self):
         self.configure_roster(read(self.private / "definitions.csv").decode())
         path = self.private.parent / "production.json"
         cross_device_only = read(path)
         write(path, policy.validate(dict(decode(cross_device_only), eq_hosted_colab=True)))
-        self.catalog()  # A narrower snapshot remains valid without hosted rights.
+        self.catalog()
         self.policy = replace(self.policy, hosted_colab=True)
         self.catalog()
         write(path, cross_device_only)
+        self.catalog()
+        legacy = decode(cross_device_only)
+        legacy["eq_cross_device"] = False
+        write(path, policy.validate(legacy))
+        self.catalog()
+        del legacy["eq_cross_device"], legacy["eq_hosted_colab"]
+        write(path, policy.encode(legacy))
+        self.catalog()
+        write(path, policy.validate(dict(legacy, databento_license="changed-provider-license")))
         with self.assertRaisesRegex(Refused, "market_grant"):
             self.catalog()
 
