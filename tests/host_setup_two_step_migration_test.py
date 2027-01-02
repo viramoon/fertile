@@ -490,6 +490,67 @@ class TwoStepMigrationTests(unittest.TestCase):
                 _synthetic_paper()["account"],
             )
 
+    def test_history_switch_syncs_verified_target_and_retries_offline(self) -> None:
+        host = self._new_host("switch")
+        store = InMemoryDriveStore({"config/.keep": b"", "data/history/.keep": b""})
+        identity, pub = hm.generate_ephemeral_keypair(prefer_cli=True)
+        with store.patch():
+            host.invoke(
+                "drive", profile=_make_rclone_section("setup", "fertile-root-folder-10")
+            )
+            host.invoke("databento", value="dbk-initial-123456")
+            host.invoke("age-bind", recipient=pub)
+            initial = store.files[hm.REMOTE_COMMIT_LATEST]
+
+            def switch(*, target_primary, limit):
+                self.assertIsNone(limit)
+                if not target_primary:
+                    return {"switched": False}
+                cfg = policy.current(host.app.config)
+                cfg.update(
+                    primary=target_primary,
+                    backup="",
+                    history_encryption="plaintext",
+                    password="",
+                    key="1" * 64,
+                )
+                write(host.app.config.production, policy.validate(cfg))
+                return {"switched": True}
+
+            with patch.object(
+                host.app.production, "migrate_legacy_history", side_effect=switch
+            ):
+                host.invoke("migrate-history-plaintext")
+                self.assertEqual(initial, store.files[hm.REMOTE_COMMIT_LATEST])
+                for mode, folder in (
+                    (None, "synced-history-folder-01"),
+                    ("offline", "synced-history-folder-02"),
+                ):
+                    store.fail_mode = mode
+                    result = host.invoke(
+                        "migrate-history-plaintext", target_primary=folder
+                    )["migration"]
+                    self.assertTrue(result["switched"])
+                    self.assertEqual(result["config_sync"]["synced"], not mode)
+                    if mode:
+                        self.assertEqual(result["config_sync"]["state"], "pending_sync")
+                        self.assertEqual(initial, store.files[hm.REMOTE_COMMIT_LATEST])
+                        store.fail_mode = None
+                        self.assertTrue(
+                            host.app.migration.retry_pending_sync()["synced"]
+                        )
+                    new = store.files[hm.REMOTE_COMMIT_LATEST]
+                    self.assertNotEqual(initial, new)
+                    initial = new
+                    path = json.loads(new)["age"]["path"]
+                    saved = json.loads(hm.age_decrypt(store.files[path], identity))[
+                        "collection"
+                    ]
+                    self.assertEqual(
+                        (saved["primary"], saved["history_encryption"]),
+                        (folder, "plaintext"),
+                    )
+
     def test_field_level_acceptance_single_field_sync_and_raw_private_key_two_step_restore(
         self,
     ) -> None:

@@ -628,7 +628,7 @@ const { doc } = boot(async (url, init) => {
   if (req.action === "status") return jsonResponse(200, { status: serverStatus });
   if (req.action === "migrate-history-plaintext") {
     serverStatus.production.storage_status = {encryption:"plaintext",state:"verified",migration:{state:"switched"}};
-    return jsonResponse(200, { status: serverStatus, migration: {switched:true} });
+    return jsonResponse(200, { status: serverStatus, migration: {switched:true, config_sync:{synced:false,state:"pending_sync"}} });
   }
   if (req.action === "external-source-toggle") {
     serverStatus.production.drive_layout.external_sources[0].paused = req.args.paused;
@@ -774,4 +774,5 @@ await flushMicrotasks();
 assert.deepEqual(calls.filter(c=>c.action==="migrate-history-plaintext").map(c=>c.args), [{target_primary:"target-folder-new-001"}]);
 assert.equal(panel.hidden, true);
 assert.match(doc.getElementById("historyMigrationResult").textContent,/已校验并切换/);
+assert.match(doc.getElementById("historyMigrationResult").textContent,/配置待同步/);
 console.log("PASS #310 unified catalog, 4-class progressive UI, Equity/Option/Indi/Futures, IBKR shared budget, plaintext storage, and strategy tradable targets");

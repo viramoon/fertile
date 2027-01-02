@@ -2627,7 +2627,14 @@ if ($("migrateHistory")) click("migrateHistory",async()=>{
   const res=await request("migrate-history-plaintext",target ? {target_primary:target} : {});
   const switched=res.migration?.switched===true;
   let message=switched ? "已校验并切换至明文目录，旧库已保留。" : "尚未切换，仍使用旧库。请检查目标目录后重试。";
-  if (switched) $("historyMigrationTarget").value="";
+  if (switched) {
+    $("historyMigrationTarget").value="";
+    const sync=res.migration.config_sync;
+    if (sync?.synced) message+="新配置已同步，可以换机。";
+    else if (sync?.state==="pending_sync") message+="配置待同步，联网后会重试。请先不要换机。";
+    else if (sync?.state==="recipient_unbound") message+="换机前请先绑定备份公钥并同步配置。";
+    else message+="配置尚未同步，请在「备份与恢复」中检查后再换机。";
+  }
   text("historyMigrationResult",message);
   return message;
 });

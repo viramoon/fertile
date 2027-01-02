@@ -201,6 +201,26 @@ class Console:
             return self.migration.sync_after_mutation(reason, revoked=revoked)
         return None
 
+    def _migrate_history_and_sync(self, **kwargs):
+        if self.production is None or self.production.manual:
+            raise Refused("production")
+        result = self.production.migrate_legacy_history(**kwargs)
+        if not result.get("switched"):
+            return result
+        # Once the verified folder is active, capture exactly that configuration.
+        # Never copy history again on a network retry. The pending batch is durable.
+        try:
+            sync = self._auto_sync_migration("history-plaintext-switch") or {
+                "synced": False,
+                "state": "recipient_unbound",
+            }
+        except Refused as exc:
+            sync = {
+                "synced": False,
+                "state": "conflict" if exc.code == "remote_conflict" else "failed",
+            }
+        return {**result, "config_sync": {"synced": sync["synced"], "state": sync["state"]}}
+
     def _now(self):
         return self._clock() if self._clock is not None else time.monotonic()
 
@@ -446,15 +466,11 @@ class Console:
                 *(["target_primary"] if "target_primary" in args else []),
                 *(["limit"] if "limit" in args else []),
             )
-            if self.production is None or self.production.manual:
-                raise Refused("production")
             target_primary = args.get("target_primary", "")
             limit = args.get("limit")
             check(isinstance(target_primary, str), "invalid")
             check(limit is None or (type(limit) is int and limit > 0), "invalid")
-            result = self.production.migrate_legacy_history(
-                target_primary=target_primary, limit=limit
-            )
+            result = self._migrate_history_and_sync(target_primary=target_primary, limit=limit)
             return {"migration": result}
         if action == "external-source-toggle":
             from production_policy import current, encode, prepare
