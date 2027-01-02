@@ -180,6 +180,10 @@ class DualChannelSubAccountSupervisor:
         self._equity_lookups: dict[str, tuple[tuple, float, dict]] = {}
         self.probe_targets: dict[str, tuple[str, tuple]] = {}
         self.targets: dict[str, tuple[str, tuple]] = {}
+        # A manual restart may reconcile only the disconnects seen at its fresh
+        # probe. Neither this snapshot nor an active recovery survives a restart.
+        self._probe_disconnects: dict[str, frozenset[tuple[str, int]]] = {}
+        self._recovering: dict[str, frozenset[tuple[str, int]]] = {}
         self.grant: dict[str, Any] | None = None
         self._grant_persistent = False
         self.permits: dict[str, float] = {}
@@ -440,6 +444,8 @@ class DualChannelSubAccountSupervisor:
         self.pins.clear()
         self.probe_targets.clear()
         self.targets.clear()
+        self._probe_disconnects.clear()
+        self._recovering.clear()
         self.grant = None
         self._grant_persistent = False
         self.permits.clear()
@@ -633,17 +639,44 @@ class DualChannelSubAccountSupervisor:
                 return True
         return False
 
-    def _has_uncertain_orders(self, db: sqlite3.Connection, alias: str) -> bool:
+    @staticmethod
+    def _disconnects(
+        db: sqlite3.Connection, channel: str, alias: str
+    ) -> frozenset[tuple[str, int]]:
         if not _has_table(db, "coordinated_parent_orders"):
-            return False
-        return (
-            db.execute(
-                """SELECT 1 FROM coordinated_parent_orders
-                   WHERE account_id=? AND status='uncertain_disconnected' LIMIT 1""",
-                (alias,),
-            ).fetchone()
-            is not None
+            return frozenset()
+        rows = db.execute(
+            """SELECT parent_tracking_id,updated_ns,environment FROM coordinated_parent_orders
+               WHERE account_id=? AND status='uncertain_disconnected'""",
+            (alias,),
         )
+        result = set()
+        for ref, updated, environment in rows:
+            check(
+                environment == channel and isinstance(ref, str) and ref and type(updated) is int,
+                "pending",
+            )
+            result.add((ref, updated))
+        return frozenset(result)
+
+    def _recovery_matches(self, db: sqlite3.Connection, channel: str, alias: str) -> bool:
+        current = self._disconnects(db, channel, alias)
+        expected = self._recovering.get(channel, frozenset())
+        if not current.issubset(expected):
+            return False
+        for ref, _ in expected - current:
+            row = db.execute(
+                """SELECT status FROM coordinated_parent_orders
+                   WHERE account_id=? AND environment=? AND parent_tracking_id=?""",
+                (alias, channel, ref),
+            ).fetchone()
+            if not row or row[0] not in TERMINAL_ORDER_STATUSES:
+                return False
+        if current:
+            self._recovering[channel] = current
+        else:
+            self._recovering.pop(channel, None)
+        return True
 
     def _verify_target(self, channel: str) -> bool:
         alias, identity = self.targets[channel]
@@ -652,7 +685,8 @@ class DualChannelSubAccountSupervisor:
         with closing(
             sqlite3.connect(self.ledger_path(channel).as_uri() + "?mode=ro", uri=True, timeout=1)
         ) as db:
-            if self._has_uncertain_orders(db, alias):
+            db.execute("BEGIN")
+            if not self._recovery_matches(db, channel, alias):
                 return False
             if channel != "live":
                 return True
@@ -837,6 +871,7 @@ class DualChannelSubAccountSupervisor:
         self.pins.pop(channel, None)
         self.permits.pop(channel, None)
         self.probe_targets.pop(channel, None)
+        self._probe_disconnects.pop(channel, None)
         self.versions.pop(channel, None)
 
     def record_channel_probe(self, channel: str, gateway, *, target: str = "") -> None:
@@ -874,6 +909,12 @@ class DualChannelSubAccountSupervisor:
                     identity = self._target(channel, target)
                 self.pins[channel] = pin
                 self.workers.failures.pop(channel, None)
+                with closing(
+                    sqlite3.connect(
+                        self.ledger_path(channel).as_uri() + "?mode=ro", uri=True, timeout=1
+                    )
+                ) as db:
+                    self._probe_disconnects[channel] = self._disconnects(db, channel, target)
             self.probe_targets[channel] = (target, identity)
         self.versions[channel] = cfg.secret_version
         self.permits[channel] = time.monotonic() + 90
@@ -1484,9 +1525,36 @@ class DualChannelSubAccountSupervisor:
         if self.workers.requested:
             check(bound and pin, "target")
             check(pin == self.workers.pin(channel, target), "changed")
+        recovery = self._probe_disconnects.get(channel)
         self._forget_probe(channel)
         if bound:
             check(bound[1] == self._target(channel, target), "changed")
+            if recovery:
+                # Only a freshly confirmed, supervised temporary session can
+                # start Finance's recover-before-intents loop. Keep the entity
+                # off until its independent execution switch is confirmed.
+                check(self.workers.requested and pin and not self.simulated, "pending")
+                check(
+                    not self.is_persistent_enabled(channel) and not self._auth_store_error,
+                    "pending",
+                )
+                check(not any(self._has_pending_decision_orders(channel, account)), "pending")
+                with closing(
+                    sqlite3.connect(
+                        self.ledger_path(channel).as_uri() + "?mode=ro", uri=True, timeout=1
+                    )
+                ) as db:
+                    db.execute("BEGIN")
+                    check(self._disconnects(db, channel, target) == recovery, "changed")
+                    check(
+                        db.execute(
+                            "SELECT execution_enabled FROM entity_accounts WHERE account_id=? AND environment=?",
+                            (target, channel),
+                        ).fetchone()
+                        == (0,),
+                        "pending",
+                    )
+                self._recovering[channel] = recovery
             self.targets[channel] = bound
             try:
                 if channel == "live":
@@ -1548,6 +1616,7 @@ class DualChannelSubAccountSupervisor:
             self.workers.stop(channel)
         self._forget_probe(channel)
         self.targets.pop(channel, None)
+        self._recovering.pop(channel, None)
         self.armed_channels[channel] = False
         if channel == "live":
             self.live_grant_deadline = None
