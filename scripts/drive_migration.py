@@ -35,6 +35,7 @@ from typing import Any, Callable
 
 DRIVE_MANIFEST_SCHEMA = "fertile-drive-manifest.v1"
 DRIVE_FORMAT_SPEC_SCHEMA = "fertile-drive-format-spec.v1"
+DRIVE_CI_SUITE = "deploy/drive_format_migration_drill.py"
 SWITCH_JOURNAL_SCHEMA = "fertile-drive-switch-journal.v1"
 PROGRESS_SCHEMA = "fertile-drive-migration-progress.v1"
 FRESH_HOST_STATE_SCHEMA = "fertile-fresh-host-migration.v1"
@@ -1556,6 +1557,19 @@ def formats_equal(a: dict[str, Any], b: dict[str, Any]) -> bool:
     )
 
 
+def _drill_digest(root: Path) -> str:
+    """The release builder archives deploy/ and scripts/, not the CI checkout's tests/."""
+    path = root / DRIVE_CI_SUITE
+    if (
+        path.parent.is_symlink()
+        or path.is_symlink()
+        or not path.is_file()
+        or not path.stat().st_size
+    ):
+        return ""
+    return _file_sha256(path)
+
+
 def build_release_drive_format_spec(
     repo_root: Path | None = None,
     *,
@@ -1585,10 +1599,11 @@ def build_release_drive_format_spec(
     host_mig_script = root / "scripts/host_migration.py"
     host_mig_sha = _file_sha256(host_mig_script) if host_mig_script.is_file() else ""
 
-    test_suite = root / "tests/drive_format_migration_test.py"
+    suite_sha = _drill_digest(root)
     verification = {
-        "ci_suite": "tests/drive_format_migration_test.py",
-        "ci_suite_present": test_suite.is_file(),
+        "ci_suite": DRIVE_CI_SUITE,
+        "ci_suite_sha256": suite_sha,
+        "ci_suite_present": bool(suite_sha),
         "rclone_local_backend_drill": True,
         "fresh_host_phased_restore_drill": True,
         "encrypted_pubkey_upgrade_drill": True,
@@ -1733,12 +1748,14 @@ def validate_release_gate(
                 "release_gate_failed",
                 f"发布门禁拒绝放行：未完成或缺少必需的验证项 {flag}",
             )
-    if repo_root is not None:
-        suite_rel = str(verif.get("ci_suite", ""))
-        if not suite_rel or not (repo_root / suite_rel).is_file():
-            raise MigrationError(
-                "release_gate_failed", f"发布门禁拒绝放行：缺少验证套件 {suite_rel}"
-            )
+    suite_sha = verif.get("ci_suite_sha256")
+    if (
+        verif.get("ci_suite") != DRIVE_CI_SUITE
+        or not isinstance(suite_sha, str)
+        or not DIGEST_RE.fullmatch(suite_sha)
+        or (repo_root is not None and _drill_digest(repo_root) != suite_sha)
+    ):
+        raise MigrationError("release_gate_failed", "迁移验证套件缺失、路径或摘要与清单不符")
 
     return {
         "passed": True,
