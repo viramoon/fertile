@@ -121,6 +121,56 @@ AUDITED = frozenset(
     }
 )
 
+MIGRATION_BLOCKING_STATES = frozenset(
+    {
+        "pending_unlock",
+        "pending_unlock_direct_restore",
+        "pending_unlock_no_snapshot",
+        "preview_only_old_writer_active",
+        "stale_plan_re_preflight_required",
+        "pending_recovery",
+        "migrating",
+        "conflict",
+        "blocked",
+    }
+)
+
+MIGRATION_LOCK_ALLOWED_ACTIONS = frozenset(
+    {
+        # Read-only status / preflight / probe / preview queries
+        "status",
+        "research-status",
+        "research-preflight",
+        "drive-migration-preflight",
+        "drive-migration-status",
+        "takeover-verify",
+        "migration-probe",
+        "market-availability",
+        "source-switch-preview",
+        "list",
+        "preview",
+        "drive-export",
+        # Reconnect / repair Drive connection or confirm root
+        "drive",
+        "drive-discover",
+        "drive-confirm-root",
+        # Unlock & migration entrypoints
+        "age-unlock-preview",
+        "age-unlock-apply",
+        "restore",
+        # Safe read-only / shutdown / disarm controls
+        "logout",
+        "disable-channel-authorization",
+        "stop-new-orders",
+        "stop-channel-orders",
+        "stop-channel-gateway",
+        "stop-gateway",
+        "stop-orders",
+        "stop",
+        "research-disable",
+    }
+)
+
 
 def digest(value):
     return hashlib.sha256(value.encode()).digest()
@@ -195,10 +245,66 @@ class Console:
 
             self.production = Production(self)
         self.migration = MigrationManager(self)
-        self.migration.auto_retry_pending_sync()
+        if not self._drive_migration_write_blocked():
+            self.migration.auto_retry_pending_sync()
+
+    def _drive_migration_state(self):
+        path = self.config.directory / "fresh-host-migration.json"
+        if not path.is_file():
+            return None
+        try:
+            doc = decode(read(path, 256 * 1024))
+            return (
+                doc
+                if isinstance(doc, dict)
+                else {"state": "blocked", "business_writes_allowed": False}
+            )
+        except Exception:
+            return {"state": "blocked", "business_writes_allowed": False}
+
+    def _drive_migration_write_blocked(self):
+        state = self._drive_migration_state()
+        if state is None:
+            return False
+        state_name = str(state.get("state", ""))
+        if state_name in MIGRATION_BLOCKING_STATES:
+            return True
+        return (
+            state.get("business_writes_allowed") is False
+            and state_name != "ready_to_initialize_empty"
+        )
+
+    def _check_migration_write_allowed(self, action):
+        if action in MIGRATION_LOCK_ALLOWED_ACTIONS:
+            return
+        if not self._drive_migration_write_blocked():
+            return
+        state = self._drive_migration_state() or {}
+        state_name = str(state.get("state", "pending_unlock"))
+        raise Refused(
+            "migration_unlock_required",
+            details=[
+                {
+                    "field": "drive_migration",
+                    "label": "远端接管与格式迁移锁",
+                    "reason": (
+                        f"当前主机处于待接管/待解锁状态（{state_name}），"
+                        f"完成解锁与远端格式迁移前禁止执行业务写入或配置同步（{action}）。"
+                    ),
+                    "suggestion": "请先在「备份与恢复」完成 age 私钥解锁与逐版格式迁移后再保存配置。",
+                }
+            ],
+            current_state={
+                "migration_state": state_name,
+                "business_writes_allowed": False,
+                "blocked_action": action,
+            },
+        )
 
     def _auto_sync_migration(self, reason, *, revoked=None):
         """Trigger immediate incremental age + plain sync after any eligible mutation."""
+        if self._drive_migration_write_blocked():
+            return {"synced": False, "state": "blocked_migration_unlock_required"}
         if revoked or (self.drive.path.exists() and self.migration.load_state().get("recipient")):
             return self.migration.sync_after_mutation(reason, revoked=revoked)
         return None
@@ -304,6 +410,7 @@ class Console:
             "researchV4": self.research_manager.status() if self.production else None,
             "production": self.production.summary() if self.production else None,
             "migration": self.migration.status_summary(),
+            "driveFormatMigration": self._drive_migration_state(),
             "mode": mode,
             "drive": self.drive.path.exists(),
             "library": (self.config.directory / "paper-strategies.conf").exists(),
@@ -378,6 +485,7 @@ class Console:
                     check(revision == self.config.revision(), "changed")
                     check(not (self.root / "run/restore-journal.json").exists(), "busy")
                 try:
+                    self._check_migration_write_allowed(action)
                     result = self.apply(action, args, session)
                 except Exception:
                     if action in AUDITED:
@@ -811,28 +919,212 @@ class Console:
         elif action == "age-unlock-preview":
             fields(args, "identity", *(["revision"] if "revision" in args else []))
             check(self.drive.path.exists(), "drive")
-            return {
-                "preview": self.migration.preview_age_unlock(
-                    args["identity"],
-                    session_digest=digest(session).hex(),
-                    revision=args.get("revision"),
-                )
-            }
+            preview = self.migration.preview_age_unlock(
+                args["identity"],
+                session_digest=digest(session).hex(),
+                revision=args.get("revision"),
+            )
+            # Refresh read-only #311 format preflight (0 remote writes) when pending unlock
+            cur_mig = self._drive_migration_state()
+            if cur_mig is not None and cur_mig.get("state") in (
+                "pending_unlock",
+                "stale_plan_re_preflight_required",
+                "pending_recovery",
+                "preview_only_old_writer_active",
+            ):
+                try:
+                    import drive_migration
+
+                    adapter = drive_migration.HostDriveAdapter(self.drive, readonly=True)
+                    migrator = drive_migration.FreshHostDriveMigration(
+                        backend=adapter,
+                        state_dir=self.config.directory,
+                        host_id=self.migration.load_state().get("publisher_id") or "fresh-host",
+                    )
+                    migrator.prepare_and_preflight()
+                except Exception:
+                    pass
+            return {"preview": preview}
         elif action == "age-unlock-apply":
             fields(
                 args,
                 "ticket",
                 *(["confirm_overwrite"] if "confirm_overwrite" in args else []),
                 *(["identity"] if "identity" in args else []),
+                *(["confirm_takeover_isolated"] if "confirm_takeover_isolated" in args else []),
+                *(["migrate_legacy_history"] if "migrate_legacy_history" in args else []),
             )
             check(self.drive.path.exists(), "drive")
-            return {
-                "unlock": self.migration.apply_age_unlock(
-                    ticket=args["ticket"],
-                    session_digest=digest(session).hex(),
-                    confirm_overwrite=bool(args.get("confirm_overwrite", False)),
-                    identity_text=args.get("identity"),
+            confirm_isolated = bool(args.get("confirm_takeover_isolated", True))
+            # 1. Validate ticket, overwrite confirmation, and #324 remote commit.json consistency FIRST
+            bundle = self.migration.validate_age_unlock(
+                ticket=args["ticket"],
+                session_digest=digest(session).hex(),
+                confirm_overwrite=bool(args.get("confirm_overwrite", False)),
+                identity_text=args.get("identity"),
+            )
+
+            # 2. Check #311 drive format migration state and run adjacent conversion chain if pending_unlock
+            import drive_migration
+
+            mig_state = self._drive_migration_state()
+            host_id = self.migration.load_state().get("publisher_id") or "fresh-host"
+            if mig_state is None:
+                ro_adapter = drive_migration.HostDriveAdapter(self.drive, readonly=True)
+                ro_migrator = drive_migration.FreshHostDriveMigration(
+                    backend=ro_adapter,
+                    state_dir=self.config.directory,
+                    host_id=host_id,
                 )
+                try:
+                    mig_state = ro_migrator.prepare_and_preflight()
+                except drive_migration.MigrationError as exc:
+                    raise Refused(
+                        "drive_format_migration_blocked",
+                        details=[
+                            {
+                                "field": "drive_migration",
+                                "label": "远端格式预检阻断",
+                                "reason": exc.message,
+                                "suggestion": "请检查远端目录完整性与写入隔离后重试。",
+                            }
+                        ],
+                        current_state={"error": exc.to_dict()},
+                    ) from None
+
+            cur_state_name = str((mig_state or {}).get("state", ""))
+            format_migration_status = "up_to_date"
+            steps_executed: list[str] = list((mig_state or {}).get("steps_executed") or [])
+            manifest_summary = (mig_state or {}).get("manifest_summary")
+            manifest_published = bool((mig_state or {}).get("manifest_published", False))
+
+            if cur_state_name in ("preview_only_old_writer_active", "blocked", "conflict"):
+                raise Refused(
+                    "drive_format_migration_blocked",
+                    details=[
+                        {
+                            "field": "drive_migration",
+                            "label": "远端接管阻断",
+                            "reason": f"当前迁移状态为 {cur_state_name}，禁止执行解锁切换。",
+                            "suggestion": "请先停用并隔离旧机写入方或修复远端目录异常后重新预检。",
+                        }
+                    ],
+                    current_state={"migration_state": cur_state_name},
+                )
+
+            if cur_state_name in (
+                "pending_unlock",
+                "pending_recovery",
+                "stale_plan_re_preflight_required",
+            ):
+                resolved_identity = args.get("identity") or bundle.get("identity_text")
+                if not isinstance(resolved_identity, str) or not resolved_identity:
+                    raise Refused("auth")
+                rw_adapter = drive_migration.HostDriveAdapter(self.drive, readonly=False)
+                migrator = drive_migration.FreshHostDriveMigration(
+                    backend=rw_adapter,
+                    state_dir=self.config.directory,
+                    host_id=host_id,
+                )
+                try:
+                    mig_res = migrator.unlock_and_migrate(
+                        identity_text=resolved_identity,
+                        confirm_takeover_isolated=confirm_isolated,
+                    )
+                except drive_migration.MigrationError as exc:
+                    raise Refused(
+                        "drive_format_migration_failed",
+                        details=[
+                            {
+                                "field": "drive_migration",
+                                "label": "逐版格式转换失败",
+                                "reason": exc.message,
+                                "suggestion": "远端旧版已保留且写入封锁维持启用，请排查后重新预检。",
+                            }
+                        ],
+                        current_state={
+                            "migration_state": (self._drive_migration_state() or {}).get(
+                                "state", "pending_recovery"
+                            ),
+                            "error": exc.to_dict(),
+                        },
+                    ) from None
+                format_migration_status = "migrated"
+                steps_executed = list(mig_res.get("steps_executed") or [])
+                manifest_summary = mig_res.get("manifest_summary")
+                manifest_published = manifest_summary is not None
+                if mig_res.get("config_upgraded"):
+                    bundle["payload"] = mig_res["migrated_payload"]
+                    bundle["meta"] = mig_res["committed_config_meta"]
+            elif cur_state_name == "pending_unlock_direct_restore":
+                format_migration_status = "up_to_date"
+
+            # 3. Apply decrypted/migrated bundle into real local business stores (#308 trade auth remains OFF)
+            unlock_res = self.migration.apply_unlocked_bundle(bundle)
+
+            # 4. Finalize direct-restore state to completed after local business restore succeeds
+            if cur_state_name == "pending_unlock_direct_restore":
+                ro_adapter = drive_migration.HostDriveAdapter(self.drive, readonly=True)
+                migrator = drive_migration.FreshHostDriveMigration(
+                    backend=ro_adapter,
+                    state_dir=self.config.directory,
+                    host_id=host_id,
+                )
+                done_state = dict(mig_state or {})
+                done_state["state"] = "completed"
+                done_state["business_writes_allowed"] = True
+                done_state["completed_batch_id"] = unlock_res["batch_id"]
+                done_state["completed_revision"] = unlock_res["revision"]
+                done_state["completed_at"] = drive_migration._utc_now()
+                migrator._save_state(done_state)
+
+            # 5. Coordinate v1.1.1 legacy crypt history vault (never misclassify as plaintext!)
+            legacy_crypt_migration = None
+            takeover = unlock_res["takeover"]
+            hist_enc = str(
+                (takeover.get("format_migration") or {}).get("history_encryption", "plaintext")
+            )
+            legacy_crypt_pending = hist_enc == "legacy_crypt"
+            if (
+                legacy_crypt_pending
+                and bool(args.get("migrate_legacy_history", False))
+                and self.production is not None
+                and not self.production.manual
+            ):
+                legacy_crypt_migration = self.production.migrate_legacy_history()
+                if legacy_crypt_migration.get("switched"):
+                    legacy_crypt_pending = False
+                    hist_enc = "plaintext"
+
+            final_mig_state = self._drive_migration_state() or {}
+            files_restored = dict(takeover.get("files_restored") or {})
+            format_migration_report = {
+                "status": format_migration_status,
+                "state": str(final_mig_state.get("state", "completed")),
+                "steps_executed": steps_executed,
+                "manifest_published": manifest_published,
+                "manifest_summary": manifest_summary,
+                "history_encryption": hist_enc,
+                "legacy_crypt_pending": legacy_crypt_pending,
+                **(
+                    {"legacy_crypt_migration": legacy_crypt_migration}
+                    if legacy_crypt_migration is not None
+                    else {}
+                ),
+            }
+            business_effective = {
+                **dict(takeover.get("business_effective") or {}),
+                "trade_execution_armed": False,
+                "live_trading_auto_enabled": bool(takeover.get("live_trading_auto_enabled", False)),
+                "dispatch_auto_enabled": bool(takeover.get("dispatch_auto_enabled", False)),
+            }
+            return {
+                "unlock": {
+                    **unlock_res,
+                    "files_restored": files_restored,
+                    "format_migration": format_migration_report,
+                    "business_effective": business_effective,
+                }
             }
         elif action == "age-retry-sync":
             fields(args)
@@ -1037,13 +1329,21 @@ class Console:
                     try:
                         import drive_migration
 
+                        mig_meta_state = self.migration.load_state()
+                        already_owner = (
+                            not self.migration.is_blank_host()
+                            and bool(mig_meta_state.get("recipient"))
+                            and bool(mig_meta_state.get("last_committed_revision"))
+                        )
                         adapter = drive_migration.HostDriveAdapter(self.drive, readonly=True)
                         migrator = drive_migration.FreshHostDriveMigration(
                             backend=adapter,
                             state_dir=self.config.directory,
-                            host_id=self.migration.load_state().get("publisher_id") or "fresh-host",
+                            host_id=mig_meta_state.get("publisher_id") or "fresh-host",
                         )
-                        drive_format_preflight = migrator.prepare_and_preflight()
+                        drive_format_preflight = migrator.prepare_and_preflight(
+                            already_active_owner=already_owner
+                        )
                     except Exception as exc:
                         err_info = (
                             exc.to_dict()
@@ -1051,11 +1351,20 @@ class Console:
                             else {"code": "preflight_error", "message": str(exc)}
                         )
                         drive_format_preflight = {
+                            "schema": drive_migration.FRESH_HOST_STATE_SCHEMA,
                             "state": "blocked",
                             "error": err_info,
                             "remote_writes_performed": 0,
                             "business_writes_allowed": False,
+                            "checked_at": drive_migration._utc_now(),
                         }
+                        try:
+                            drive_migration._atomic_write_json(
+                                self.config.directory / "fresh-host-migration.json",
+                                drive_format_preflight,
+                            )
+                        except Exception:
+                            pass
                     return {
                         "snapshots": snapshots,
                         "format": imported["format"],
@@ -1215,7 +1524,7 @@ class Console:
                 self.strategy.poll()
                 if not self.closing and not (self.root / "run/restore-journal.json").exists():
                     self.onboarding.monitor()
-                if not self.closing:
+                if not self.closing and not self._drive_migration_write_blocked():
                     self.migration.auto_retry_pending_sync()
                 if self.production:
                     self.production.monitor()

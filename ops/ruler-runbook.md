@@ -311,7 +311,7 @@ fi
 
 含新增迁移的发布一律按[隔离恢复流程](#从升级前快照回滚并切回新版)回退。旧代码不得连接新版写过的数据库。整栈命令用于维护窗口，由获授权的部署账户在目标主机执行。开发与独立复测使用临时目录和合成或回放 fixture。
 
-涉及 Google Drive 远端格式升级时，先执行 `sudo fertile upgrade --dry-run`（或独立预演 `sudo fertile drive-migrate --dry-run`）只读核对转换链、受影响分区、暂存空间、凭据来源与回退条件；正式切换由持久化切换日志协调远端 `manifest.json`、候选加密配置与本机应用状态。切换后一旦存在新增写入、配置修订或凭据撤销记录，直接回滚会被阻止并转隔离恢复与对账，详见[安装与升级手册](../deploy/installation.md#已登记实例的操作)与[跨版本历史恢复点](backup.md#跨版本历史恢复点与热升级留存清理)。
+涉及 Google Drive 远端格式升级时，先执行 `sudo fertile upgrade --dry-run`（或独立预演 `sudo fertile drive-migrate --dry-run`）只读核对转换链、受影响活动与冷分区（含 `.parquet` 与目录元数据）、暂存空间、凭据来源与回退条件；正式切换经受管升级入口或 `sudo fertile drive-migrate --execute`（中断续做用 `--recover`）由持久化切换日志协调远端 `manifest.json`、候选加密配置与本机应用状态。回滚前先执行 `sudo fertile drive-migrate --rollback-check`；切换后一旦存在新增写入、配置修订或凭据撤销记录，直接回滚会被阻止并转隔离恢复与对账，详见[安装与升级手册](../deploy/installation.md#已登记实例的操作)与[跨版本历史恢复点](backup.md#跨版本历史恢复点与热升级留存清理)。
 
 ### 受监管启停与手动排空
 

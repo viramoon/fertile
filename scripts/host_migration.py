@@ -2062,9 +2062,42 @@ class MigrationManager:
             }
         return self._execute_pending_sync(pending)
 
+    def _drive_format_write_blocked(self) -> bool:
+        """Return True if #311 fresh-host format migration state forbids remote business writes."""
+        mig_path = self.directory / "fresh-host-migration.json"
+        if not mig_path.is_file():
+            return False
+        try:
+            doc = decode(read(mig_path, MAX_PLAIN_BYTES))
+        except Exception:
+            return True
+        if not isinstance(doc, dict):
+            return True
+        state_name = str(doc.get("state", ""))
+        if state_name in (
+            "pending_unlock",
+            "pending_unlock_direct_restore",
+            "pending_unlock_no_snapshot",
+            "preview_only_old_writer_active",
+            "stale_plan_re_preflight_required",
+            "pending_recovery",
+            "migrating",
+            "conflict",
+            "blocked",
+        ):
+            return True
+        return (
+            doc.get("business_writes_allowed") is False
+            and state_name != "ready_to_initialize_empty"
+        )
+
     def auto_retry_pending_sync(self) -> dict[str, Any] | None:
-        """Background/startup automatic idempotent resume when network returns. Never writes from blank host or over conflicts."""
-        if self.is_blank_host() or not self.console.drive.path.exists():
+        """Background/startup automatic idempotent resume when network returns. Never writes from blank host, pending takeover, or over conflicts."""
+        if (
+            self.is_blank_host()
+            or self._drive_format_write_blocked()
+            or not self.console.drive.path.exists()
+        ):
             return None
         pending = self.load_pending_sync()
         if pending is None:
@@ -2593,6 +2626,7 @@ class MigrationManager:
                 "payload": payload,
                 "plain_doc": plain_doc,
                 "explicit_revision": revision is not None,
+                "identity_text": identity_text,
             },
         )
         creds = payload["credentials"]
@@ -2647,7 +2681,7 @@ class MigrationManager:
         assert_no_sensitive_leaks(preview)
         return preview
 
-    def apply_age_unlock(
+    def validate_age_unlock(
         self,
         *,
         ticket: str,
@@ -2655,7 +2689,7 @@ class MigrationManager:
         confirm_overwrite: bool = False,
         identity_text: str | None = None,
     ) -> dict[str, Any]:
-        """Re-check remote commit, apply unlocked bundle to real business stores, materialize consumer plans, and run 3-layer takeover checks."""
+        """Validate unlock ticket, overwrite confirmation, and remote commit.json consistency without mutating local files."""
         # Never overwrite while any trade channel is armed/executing!
         check(not any(self.console.strategy.subaccounts.armed_channels.values()), "busy")
         old = self.unlock_ticket
@@ -2669,72 +2703,95 @@ class MigrationManager:
             derived_recipient, derived_fp, meta, payload, plain_doc = (
                 self._decrypt_and_upgrade_remote(identity_text)
             )
-            bundle = {
+            return {
                 "derived_recipient": derived_recipient,
                 "derived_fp": derived_fp,
                 "meta": meta,
                 "payload": payload,
                 "plain_doc": plain_doc,
                 "explicit_revision": False,
+                "identity_text": identity_text,
             }
-        else:
-            check(old is not None, "changed")
-            assert old is not None
-            binding, saved_ticket, expires_at, bundle = old
-            meta = bundle["meta"]
-            expected_binding = (
-                session_digest,
-                self.config.revision(),
-                str(meta["ciphertext_sha256"]),
-            )
-            check(
-                binding == expected_binding
-                and hmac.compare_digest(saved_ticket, ticket)
-                and self.console._now() < expires_at,
-                "changed",
-            )
-            if self.has_existing_local_config():
-                check(confirm_overwrite is True, "overwrite_confirmation_required")
 
-            # MANDATORY remote commit re-verification before applying preview!
-            if not bundle.get("explicit_revision"):
-                current_batch = self._load_consistent_remote_batch()
-                current_meta = current_batch["meta"] if current_batch is not None else None
-                if current_meta is None or (
-                    current_meta.get("batch_id") != meta.get("batch_id")
-                    or current_meta.get("revision") != meta.get("revision")
-                    or current_meta.get("ciphertext_sha256") != meta.get("ciphertext_sha256")
-                    or current_meta.get("plain_sha256") != meta.get("plain_sha256")
-                ):
-                    remote_bid = (
-                        str(current_meta.get("batch_id", "")) if current_meta is not None else ""
-                    )
-                    remote_rev = (
-                        str(current_meta.get("revision", "")) if current_meta is not None else ""
-                    )
-                    raise Refused(
-                        "remote_changed_refresh_preview",
-                        details=[
-                            {
-                                "field": "batch_id",
-                                "label": "远端提交批次",
-                                "reason": (
-                                    f"预览后远端提交已变更为批次 {remote_bid or '缺失'}（修订 {remote_rev or '无'}），"
-                                    f"已拒绝应用过期预览（批次 {meta.get('batch_id')} / 修订 {meta.get('revision')}）。"
-                                ),
-                                "suggestion": "请刷新远端备份并重新预览最新批次后再确认恢复。",
-                            }
-                        ],
-                        current_state={
-                            "remote_batch_id": remote_bid,
-                            "remote_revision": remote_rev,
-                            "preview_batch_id": str(meta.get("batch_id", "")),
-                            "preview_revision": str(meta.get("revision", "")),
-                        },
-                    )
-                if current_batch is not None and current_batch.get("plain") is not None:
-                    bundle["plain_doc"] = current_batch["plain"]
+        check(old is not None, "changed")
+        assert old is not None
+        binding, saved_ticket, expires_at, bundle = old
+        meta = bundle["meta"]
+        expected_binding = (
+            session_digest,
+            self.config.revision(),
+            str(meta["ciphertext_sha256"]),
+        )
+        check(
+            binding == expected_binding
+            and hmac.compare_digest(saved_ticket, ticket)
+            and self.console._now() < expires_at,
+            "changed",
+        )
+        if self.has_existing_local_config():
+            check(confirm_overwrite is True, "overwrite_confirmation_required")
 
+        # MANDATORY remote commit re-verification before applying preview!
+        if not bundle.get("explicit_revision"):
+            current_batch = self._load_consistent_remote_batch()
+            current_meta = current_batch["meta"] if current_batch is not None else None
+            if current_meta is None or (
+                current_meta.get("batch_id") != meta.get("batch_id")
+                or current_meta.get("revision") != meta.get("revision")
+                or current_meta.get("ciphertext_sha256") != meta.get("ciphertext_sha256")
+                or current_meta.get("plain_sha256") != meta.get("plain_sha256")
+            ):
+                remote_bid = (
+                    str(current_meta.get("batch_id", "")) if current_meta is not None else ""
+                )
+                remote_rev = (
+                    str(current_meta.get("revision", "")) if current_meta is not None else ""
+                )
+                raise Refused(
+                    "remote_changed_refresh_preview",
+                    details=[
+                        {
+                            "field": "batch_id",
+                            "label": "远端提交批次",
+                            "reason": (
+                                f"预览后远端提交已变更为批次 {remote_bid or '缺失'}（修订 {remote_rev or '无'}），"
+                                f"已拒绝应用过期预览（批次 {meta.get('batch_id')} / 修订 {meta.get('revision')}）。"
+                            ),
+                            "suggestion": "请刷新远端备份并重新预览最新批次后再确认恢复。",
+                        }
+                    ],
+                    current_state={
+                        "remote_batch_id": remote_bid,
+                        "remote_revision": remote_rev,
+                        "preview_batch_id": str(meta.get("batch_id", "")),
+                        "preview_revision": str(meta.get("revision", "")),
+                    },
+                )
+            if current_batch is not None and current_batch.get("plain") is not None:
+                bundle["plain_doc"] = current_batch["plain"]
+        if identity_text is not None:
+            bundle["identity_text"] = identity_text
+        return bundle
+
+    def apply_age_unlock(
+        self,
+        *,
+        ticket: str,
+        session_digest: str,
+        confirm_overwrite: bool = False,
+        identity_text: str | None = None,
+    ) -> dict[str, Any]:
+        """Re-check remote commit, apply unlocked bundle to real business stores, materialize consumer plans, and run 3-layer takeover checks."""
+        bundle = self.validate_age_unlock(
+            ticket=ticket,
+            session_digest=session_digest,
+            confirm_overwrite=confirm_overwrite,
+            identity_text=identity_text,
+        )
+        return self.apply_unlocked_bundle(bundle)
+
+    def apply_unlocked_bundle(self, bundle: dict[str, Any]) -> dict[str, Any]:
+        """Apply a validated (and optionally #311 format-migrated) bundle to real business stores."""
         payload = bundle["payload"]
         meta = bundle["meta"]
         plain_doc = bundle.get("plain_doc")
@@ -2963,9 +3020,37 @@ class MigrationManager:
         legacy_bin_only = bool(state.get("legacy_bin_snapshots")) and not bool(
             state.get("remote_has_snapshot")
         )
+        mig_state_doc: dict[str, Any] | None = None
+        mig_state_path = self.directory / "fresh-host-migration.json"
+        if mig_state_path.is_file():
+            try:
+                loaded_mig = decode(read(mig_state_path, MAX_PLAIN_BYTES))
+                if isinstance(loaded_mig, dict):
+                    mig_state_doc = loaded_mig
+            except Exception:
+                mig_state_doc = {"state": "blocked", "business_writes_allowed": False}
+        drive_fmt_state = str((mig_state_doc or {}).get("state", ""))
+        manifest_summary = (mig_state_doc or {}).get("manifest_summary")
+        manifest_published = bool((mig_state_doc or {}).get("manifest_published", False))
+        steps_executed = list((mig_state_doc or {}).get("steps_executed") or [])
+        config_converted = bool((mig_state_doc or {}).get("config_conversion_executed", False))
+
         mig_status = "not_required"
         mig_note = "远端配置与历史库均为当前格式，无需格式转换。"
-        if hist_enc == "legacy_crypt":
+        if drive_fmt_state in (
+            "pending_unlock",
+            "pending_unlock_direct_restore",
+            "pending_unlock_no_snapshot",
+            "preview_only_old_writer_active",
+            "stale_plan_re_preflight_required",
+            "pending_recovery",
+            "migrating",
+            "blocked",
+        ):
+            mig_status = "pending_unlock"
+            mig_note = f"远端格式转换尚未完成（当前状态：{drive_fmt_state}），业务写入保持封锁。"
+            pending_verification.append(mig_note)
+        elif hist_enc == "legacy_crypt":
             mig_status = "required"
             mig_note = "检测到旧版加密历史主盘，需经 #311 逐分区校验迁移至明文格式后才算完成转换。"
             pending_verification.append(mig_note)
@@ -2975,14 +3060,18 @@ class MigrationManager:
         elif legacy_bin_only:
             mig_status = "required"
             mig_note = "远端仅存在旧版口令快照（fertile-v1-*.bin），需先解锁并迁移至 age 快照格式。"
-        elif (
+        elif config_converted or (
             effective_meta is not None
             and int(effective_meta.get("payload_version", PAYLOAD_VERSION)) < PAYLOAD_VERSION
         ):
             mig_status = "completed"
-            mig_note = f"配置结构已由 v{effective_meta.get('payload_version')} 相邻转换至 v{PAYLOAD_VERSION}。"
+            mig_note = f"配置结构与远端清单已逐版转换并发布（当前 v{PAYLOAD_VERSION}）。"
         format_migration = {
             "status": mig_status,
+            "drive_format_state": drive_fmt_state or "not_initialized",
+            "manifest_published": manifest_published,
+            "manifest_summary": manifest_summary,
+            "steps_executed": steps_executed,
             "history_encryption": hist_enc,
             "layout_version": int((effective_meta or {}).get("layout_version", LAYOUT_VERSION)),
             "payload_version": int((effective_meta or {}).get("payload_version", PAYLOAD_VERSION)),

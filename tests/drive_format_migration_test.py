@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -36,6 +38,157 @@ def _encode(obj: object) -> bytes:
     return json.dumps(
         obj, separators=(",", ":"), sort_keys=True, ensure_ascii=False
     ).encode("utf-8")
+
+
+def _make_real_parquet_bytes(
+    *,
+    columns: list[tuple[str, int]],
+    num_rows: int,
+    kv_metadata: dict[str, str] | None = None,
+) -> bytes:
+    """Generate a real spec-compliant binary Apache Parquet file (PAR1 + data pages + Thrift Compact FileMetaData + footer_len + PAR1).
+
+    `columns` is a list of `(column_name, physical_type_id)` where physical types follow parquet.thrift:
+    1=INT32, 2=INT64, 5=DOUBLE, 6=BYTE_ARRAY.
+    """
+    body = bytearray(dm.PARQUET_MAGIC)
+
+    def _i32(val: int) -> bytes:
+        return dm._thrift_write_uvarint(dm._thrift_zigzag_encode(val))
+
+    def _bin(raw: bytes) -> bytes:
+        return dm._thrift_write_uvarint(len(raw)) + raw
+
+    def _list_structs(items: list[bytes]) -> bytes:
+        out = bytearray()
+        n = len(items)
+        if n < 15:
+            out.append((n << 4) | 12)
+        else:
+            out.append((15 << 4) | 12)
+            out.extend(dm._thrift_write_uvarint(n))
+        for item in items:
+            out.extend(item)
+        return bytes(out)
+
+    def _list_i32(vals: list[int]) -> bytes:
+        out = bytearray()
+        n = len(vals)
+        if n < 15:
+            out.append((n << 4) | 5)
+        else:
+            out.append((15 << 4) | 5)
+            out.extend(dm._thrift_write_uvarint(n))
+        for v in vals:
+            out.extend(_i32(v))
+        return bytes(out)
+
+    def _list_bin(vals: list[bytes]) -> bytes:
+        out = bytearray()
+        n = len(vals)
+        if n < 15:
+            out.append((n << 4) | 8)
+        else:
+            out.append((15 << 4) | 8)
+            out.extend(dm._thrift_write_uvarint(n))
+        for v in vals:
+            out.extend(_bin(v))
+        return bytes(out)
+
+    col_chunks: list[bytes] = []
+    total_rg_bytes = 0
+    for col_name, phys_type in columns:
+        page_offset = len(body)
+        # Synthesize PLAIN encoded data page bytes matching row count and physical type
+        if phys_type == 1:
+            page_payload = b"".join(struct.pack("<i", i + 1) for i in range(num_rows))
+        elif phys_type == 2:
+            page_payload = b"".join(
+                struct.pack("<q", 1_700_000_000_000_000_000 + i * 60_000_000_000)
+                for i in range(num_rows)
+            )
+        elif phys_type == 5:
+            page_payload = b"".join(
+                struct.pack("<d", 100.25 + i * 0.5) for i in range(num_rows)
+            )
+        else:
+            vals = [f"{col_name}-{i}".encode() for i in range(num_rows)]
+            page_payload = b"".join(struct.pack("<I", len(v)) + v for v in vals)
+        # DataPageHeader (field 1=num_values, 2=encoding=PLAIN(0), 3=def_enc=RLE(3), 4=rep_enc=RLE(3))
+        data_page_hdr = dm._thrift_encode_struct_fields(
+            [(1, 5, _i32(num_rows)), (2, 5, _i32(0)), (3, 5, _i32(3)), (4, 5, _i32(3))]
+        )
+        # PageHeader (field 1=type=DATA_PAGE(0), 2=uncompressed_size, 3=compressed_size, 5=data_page_header)
+        page_hdr = dm._thrift_encode_struct_fields(
+            [
+                (1, 5, _i32(0)),
+                (2, 5, _i32(len(page_payload))),
+                (3, 5, _i32(len(page_payload))),
+                (5, 12, data_page_hdr),
+            ]
+        )
+        chunk_bytes = page_hdr + page_payload
+        body.extend(chunk_bytes)
+        total_rg_bytes += len(chunk_bytes)
+
+        # ColumnMetaData
+        col_meta = dm._thrift_encode_struct_fields(
+            [
+                (1, 5, _i32(phys_type)),
+                (2, 9, _list_i32([0])),  # encodings: [PLAIN]
+                (3, 9, _list_bin([col_name.encode("utf-8")])),  # path_in_schema
+                (4, 5, _i32(0)),  # codec: UNCOMPRESSED
+                (5, 6, _i32(num_rows)),  # num_values
+                (6, 6, _i32(len(chunk_bytes))),  # total_uncompressed_size
+                (7, 6, _i32(len(chunk_bytes))),  # total_compressed_size
+                (9, 6, _i32(page_offset)),  # data_page_offset
+            ]
+        )
+        # ColumnChunk (field 2=file_offset, 3=meta_data)
+        col_chunks.append(
+            dm._thrift_encode_struct_fields(
+                [(2, 6, _i32(page_offset)), (3, 12, col_meta)]
+            )
+        )
+
+    # SchemaElement list: root group + one leaf per column
+    schema_elems: list[bytes] = [
+        dm._thrift_encode_struct_fields(
+            [(4, 8, _bin(b"schema")), (5, 5, _i32(len(columns)))]
+        )
+    ]
+    for col_name, phys_type in columns:
+        schema_elems.append(
+            dm._thrift_encode_struct_fields(
+                [
+                    (1, 5, _i32(phys_type)),
+                    (3, 5, _i32(0)),  # REQUIRED
+                    (4, 8, _bin(col_name.encode("utf-8"))),
+                ]
+            )
+        )
+
+    # RowGroup (field 1=columns, 2=total_byte_size, 3=num_rows)
+    row_group = dm._thrift_encode_struct_fields(
+        [
+            (1, 9, _list_structs(col_chunks)),
+            (2, 6, _i32(total_rg_bytes)),
+            (3, 6, _i32(num_rows)),
+        ]
+    )
+
+    fmd_fields: list[tuple[int, int, bytes]] = [
+        (1, 5, _i32(1)),  # version = 1
+        (2, 9, _list_structs(schema_elems)),
+        (3, 6, _i32(num_rows)),
+        (4, 9, _list_structs([row_group])),
+    ]
+    if kv_metadata:
+        fmd_fields.append((5, 9, dm._thrift_encode_kv_list(kv_metadata)))
+    fmd_fields.append((6, 8, _bin(b"fertile-v1.1.1-synthetic-writer")))
+
+    footer = dm._thrift_encode_struct_fields(fmd_fields)
+    return bytes(body) + footer + struct.pack("<I", len(footer)) + dm.PARQUET_MAGIC
 
 
 def _make_partition_bytes(
@@ -1496,8 +1649,15 @@ class DriveFormatMigrationTests(unittest.TestCase):
         spec = dm.build_release_drive_format_spec(REPO)
         res = dm.validate_release_gate(spec, repo_root=REPO)
         self.assertTrue(res["passed"])
-        self.assertIn("1.1.0", res["predecessor_chains"])
-        self.assertIn("1.0.0", res["predecessor_chains"])
+        self.assertIn("1.1.1", res["predecessor_chains"])
+        self.assertEqual(
+            res["predecessor_chains"]["1.1.1"], ["legacy-v0-to-v1", "v1-to-v2"]
+        )
+        pred_111 = spec["predecessors"][0]
+        self.assertEqual(pred_111["app_version"], "1.1.1")
+        self.assertEqual(pred_111["fertile_commit"], dm.V1_1_1_FERTILE_COMMIT)
+        self.assertEqual(pred_111["artifact_sha256"], dm.V1_1_1_ARTIFACT_SHA256)
+        self.assertEqual(pred_111["components"], dm.V1_1_1_COMPONENTS)
 
         # CLI gate check via release-manifest.py passes on current repo
         out = subprocess.check_output(
@@ -1512,7 +1672,7 @@ class DriveFormatMigrationTests(unittest.TestCase):
         )
         self.assertTrue(json.loads(out)["passed"])
 
-        # Negative gate tests: each omission MUST be rejected!
+        # Negative gate tests: each omission or fabricated predecessor MUST be rejected!
         bad_cases: list[tuple[str, dict[str, object]]] = []
 
         no_preds = deepcopy(spec)
@@ -1522,6 +1682,20 @@ class DriveFormatMigrationTests(unittest.TestCase):
         bad_pred_sha = deepcopy(spec)
         bad_pred_sha["predecessors"][0]["artifact_sha256"] = "not-a-sha256"
         bad_cases.append(("invalid_predecessor_digest", bad_pred_sha))
+
+        fake_label_sha = deepcopy(spec)
+        fake_label_sha["predecessors"][0]["artifact_sha256"] = _sha256(
+            b"fertile-format-lineage:1.1.1:legacy-v0"
+        )
+        bad_cases.append(("fabricated_placeholder_digest", fake_label_sha))
+
+        nonexistent_ver = deepcopy(spec)
+        nonexistent_ver["predecessors"][0]["app_version"] = "9.9.9"
+        bad_cases.append(("version_not_in_releases_md", nonexistent_ver))
+
+        bad_commit = deepcopy(spec)
+        bad_commit["predecessors"][0]["fertile_commit"] = "not-a-git-sha"
+        bad_cases.append(("invalid_fertile_commit", bad_commit))
 
         missing_step = deepcopy(spec)
         missing_step["adjacent_steps"] = []
@@ -1539,6 +1713,718 @@ class DriveFormatMigrationTests(unittest.TestCase):
             with self.subTest(case=name), self.assertRaises(dm.MigrationError) as cm:
                 dm.validate_release_gate(bad_spec, repo_root=REPO)
             self.assertEqual(cm.exception.code, "release_gate_failed")
+
+    # ------------------------------------------------------------------
+    # 8. Finding #5: Real Parquet Active + Cold Schema Variants & Unknown Object Block
+    # ------------------------------------------------------------------
+
+    def test_finding_5_real_parquet_active_and_cold_schema_variants_and_unknown_object_block(
+        self,
+    ) -> None:
+        """Exact Finding #5 repro: real Parquet active & different-schema cold partitions MUST appear
+        in `dry-run` affected_objects with rewrite_bytes > 0; unknown/corrupt files MUST block!"""
+        pq_root = self.tmp / "parquet-repro-remote"
+        (pq_root / "data/history/2025").mkdir(parents=True)
+        (pq_root / "data/history/cold").mkdir(parents=True)
+
+        active_pq = _make_real_parquet_bytes(
+            columns=[
+                ("ts_event", 2),
+                ("symbol", 6),
+                ("open", 5),
+                ("high", 5),
+                ("low", 5),
+                ("close", 5),
+                ("volume", 2),
+            ],
+            num_rows=5,
+        )
+        cold_pq = _make_real_parquet_bytes(
+            columns=[
+                ("ts", 2),
+                ("ticker", 6),
+                ("close", 5),
+            ],
+            num_rows=3,
+        )
+        (pq_root / "data/history/2025/active-bars.parquet").write_bytes(active_pq)
+        (pq_root / "data/history/cold/2021-legacy-bars.parquet").write_bytes(cold_pq)
+
+        # 1. Execute exact review command: scripts/drive_migration.py dry-run --local-remote <root>
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(REPO / "scripts/drive_migration.py"),
+                "dry-run",
+                "--local-remote",
+                str(pq_root),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        plan = json.loads(proc.stdout)
+        self.assertTrue(plan["dry_run"])
+        self.assertEqual(len(plan["affected_objects"]), 2)
+        affected_by_path = {obj["path"]: obj for obj in plan["affected_objects"]}
+        self.assertIn("data/history/2025/active-bars.parquet", affected_by_path)
+        self.assertIn("data/history/cold/2021-legacy-bars.parquet", affected_by_path)
+        self.assertEqual(
+            affected_by_path["data/history/2025/active-bars.parquet"][
+                "storage_encoding"
+            ],
+            "parquet",
+        )
+        self.assertEqual(
+            affected_by_path["data/history/2025/active-bars.parquet"]["columns"],
+            ["ts_event", "symbol", "open", "high", "low", "close", "volume"],
+        )
+        self.assertEqual(
+            affected_by_path["data/history/cold/2021-legacy-bars.parquet"]["columns"],
+            ["ts", "ticker", "close"],
+        )
+        self.assertEqual(
+            affected_by_path["data/history/cold/2021-legacy-bars.parquet"]["tier"],
+            "cold",
+        )
+        self.assertNotEqual(
+            affected_by_path["data/history/2025/active-bars.parquet"][
+                "schema_signature"
+            ],
+            affected_by_path["data/history/cold/2021-legacy-bars.parquet"][
+                "schema_signature"
+            ],
+        )
+        self.assertEqual(plan["rewrite_bytes"], len(active_pq) + len(cold_pq))
+        self.assertGreater(plan["rewrite_bytes"], 0)
+        self.assertEqual(len(plan["datasets"]["history"]["schema_variants"]), 2)
+
+        # 2. Real Parquet upgrade converts both active & cold partitions and passes strict v2 readback!
+        pq_backend = dm.RcloneBackend(local_root=pq_root)
+        self.addCleanup(pq_backend.close)
+        orch = dm.DriveUpgradeOrchestrator(
+            backend=pq_backend, state_dir=self.tmp / "pq-state", host_id="pq-host"
+        )
+        up_res = orch.run_upgrade()
+        self.assertEqual(up_res["status"], "committed")
+        hist_parts = up_res["manifest"]["datasets"]["history"]["partitions"]
+        self.assertEqual(len(hist_parts), 2)
+        for p_entry in hist_parts:
+            staged_raw = pq_backend.read_bytes(p_entry["storage_path"])
+            meta_v2 = dm.read_partition_strict(staged_raw, expected_version=2)
+            self.assertEqual(meta_v2["storage_encoding"], "parquet")
+            self.assertEqual(meta_v2["format_version"], 2)
+
+        # 3. Unknown file under data/history/ MUST block (NEVER empty-set pass!)
+        unk_root = self.tmp / "unknown-obj-remote"
+        (unk_root / "data/history").mkdir(parents=True)
+        (unk_root / "data/history/mystery.bin").write_bytes(b"\x00\x01unknown-payload")
+        proc_unk = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(REPO / "scripts/drive_migration.py"),
+                "dry-run",
+                "--local-remote",
+                str(unk_root),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc_unk.returncode, 0)
+        unk_out = json.loads(proc_unk.stdout)
+        self.assertEqual(unk_out["status"], "blocked")
+        self.assertFalse(unk_out["hot_switch_allowed"])
+        self.assertEqual(unk_out["error"]["code"], "unknown_partition_format")
+        self.assertIn("mystery.bin", unk_out["error"]["message"])
+
+        # 4. Corrupted .parquet file MUST block (NEVER silently ignored!)
+        corrupt_root = self.tmp / "corrupt-pq-remote"
+        (corrupt_root / "data/history").mkdir(parents=True)
+        (corrupt_root / "data/history/broken.parquet").write_bytes(
+            b"NOT_A_PARQUET_FILE"
+        )
+        proc_cor = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(REPO / "scripts/drive_migration.py"),
+                "dry-run",
+                "--local-remote",
+                str(corrupt_root),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc_cor.returncode, 0)
+        cor_out = json.loads(proc_cor.stdout)
+        self.assertEqual(cor_out["status"], "blocked")
+        self.assertFalse(cor_out["hot_switch_allowed"])
+        self.assertEqual(cor_out["error"]["code"], "corrupted_parquet_partition")
+
+    # ------------------------------------------------------------------
+    # 9. Finding #5: Real `production_catalog.py` Artifact Compatibility in `dry-run`
+    # ------------------------------------------------------------------
+
+    def test_finding_5_production_catalog_manifest_recognized_cleanly_in_dry_run(
+        self,
+    ) -> None:
+        """Exact Finding #5 repro: running real `production_catalog.UnifiedEquityCatalog.sync_to_drive`
+        writing `data/universe/catalog-manifest.v1.json`, snapshot, and definitions.csv MUST be recognized
+        as catalog metadata/index and NEVER raise `undeclared_partition_format`."""
+        import production_catalog as pcat
+
+        cat_remote = self.tmp / "catalog-remote"
+        cat_remote.mkdir(parents=True)
+        host_root = self.tmp / "catalog-host"
+        (host_root / "data").mkdir(parents=True)
+
+        # Write real UnifiedEquityCatalog data via production_catalog.py
+        catalog = pcat.UnifiedEquityCatalog(host_root)
+        catalog.record_new_listing(
+            "AAPL",
+            "XNAS",
+            "stock",
+            "2020-01-02",
+            first_known_ns=1577923200_000_000_000,
+            source="databento",
+        )
+        catalog.record_new_listing(
+            "MSFT",
+            "XNAS",
+            "stock",
+            "2020-01-02",
+            first_known_ns=1577923200_000_000_000,
+            source="databento",
+        )
+
+        # Minimal Drive proxy forwarding rclone commands to the real local-backend directory
+        local_backend = dm.RcloneBackend(local_root=cat_remote)
+        self.addCleanup(local_backend.close)
+
+        class _LocalCatalogDrive:
+            def run(self, *args: str, body: bytes = b"") -> bytes:
+                cmd = args[0]
+                rel = args[1].removeprefix("setup:").strip("/")
+                if cmd == "lsjson":
+                    return json.dumps(local_backend.list_entries(rel)).encode("utf-8")
+                if cmd == "rcat":
+                    local_backend.write_bytes(rel, body)
+                    return b""
+                if cmd == "cat":
+                    return local_backend.read_bytes(rel)
+                raise AssertionError(f"unexpected cmd {cmd}")
+
+        sync_res = catalog.sync_to_drive(_LocalCatalogDrive())
+        self.assertEqual(sync_res["status"], "synced")
+        self.assertTrue(
+            (cat_remote / "data/universe/catalog-manifest.v1.json").is_file()
+        )
+        self.assertTrue((cat_remote / "data/universe/definitions.csv").is_file())
+
+        # Also place a real SQLite index under data/universe/ and baseline config CSVs
+        idx_db = cat_remote / "data/universe/catalog-index.sqlite"
+        conn = sqlite3.connect(str(idx_db))
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        conn.commit()
+        conn.close()
+        (cat_remote / "config").mkdir(exist_ok=True)
+        (cat_remote / "config/equity-symbols.csv").write_text(
+            "symbol\nAAPL\nMSFT\n", encoding="utf-8"
+        )
+
+        # Run exact CLI dry-run against the real production_catalog output
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(REPO / "scripts/drive_migration.py"),
+                "dry-run",
+                "--local-remote",
+                str(cat_remote),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        plan = json.loads(proc.stdout)
+        self.assertTrue(plan["dry_run"])
+        meta_by_path = {m["path"]: m for m in plan["catalog_metadata"]}
+        self.assertIn("data/universe/catalog-manifest.v1.json", meta_by_path)
+        self.assertEqual(
+            meta_by_path["data/universe/catalog-manifest.v1.json"]["kind"],
+            "catalog_metadata",
+        )
+        self.assertEqual(
+            meta_by_path["data/universe/catalog-manifest.v1.json"]["schema"],
+            "equity-catalog-manifest.v1",
+        )
+        self.assertIn("data/universe/definitions.csv", meta_by_path)
+        self.assertIn("data/universe/catalog-index.sqlite", meta_by_path)
+        self.assertTrue(
+            any(m["kind"] == "catalog_snapshot" for m in plan["catalog_metadata"])
+        )
+        self.assertIn("equity-symbols.csv", plan["config_csvs"])
+
+    # ------------------------------------------------------------------
+    # 10. Finding #4: Old Host A -> Export -> Blank Host B Write-Lock & Real Unlock Upgrade
+    # ------------------------------------------------------------------
+
+    def test_finding_4_host_a_to_blank_host_b_write_lock_and_real_unlock_migration(
+        self,
+    ) -> None:
+        """Exact Finding #4 end-to-end repro on real `host_setup.Console` instances:
+        1) Host B imports rclone -> `pending_unlock`, 0 remote writes;
+        2) Host B attempts ThetaData / Databento / plain-config / age-bind saves -> ALL blocked with
+           `migration_unlock_required`, 0 remote writes (including background monitor());
+        3) Host B previews & confirms `age-unlock-apply` -> runs real FreshHostDriveMigration adjacent chain,
+           converts Parquet partition in staging, publishes root `manifest.json`, advances state to `completed`,
+           separates `files_restored` / `format_migration` / `business_effective`, keeps #308 trade auth OFF;
+        4) Only after `completed` does Host B saving ThetaData succeed and sync to remote!"""
+        from host_config import Refused, admin_token, initialize, private_dir
+        from host_drive import Drive, export_migration_rclone_json
+        from host_setup import Console
+
+        class _TTY:
+            def isatty(self) -> bool:
+                return True
+
+            def write(self, _text: str) -> int:
+                return len(_text)
+
+            def flush(self) -> None:
+                return None
+
+        def _make_console(name: str) -> tuple[Console, str, str]:
+            root = self.tmp / name
+            release = self.tmp / "releases" / ("c" * 40)
+            release.mkdir(parents=True, exist_ok=True)
+            if not (release / "fertile").exists():
+                (release / "fertile").symlink_to(REPO)
+            for d in ("run", "config", "cache", "data/replay", "data/finance-state"):
+                (root / d).mkdir(parents=True, exist_ok=True)
+            (root / "config/runtime.env").write_text(
+                "FERTILE_MARKET_SOURCE=replay\nFERTILE_ENABLE_STRATEGY_SYNC=0\n",
+                encoding="utf-8",
+            )
+            (root / "run/control.lock").touch(mode=0o600)
+            priv = private_dir(root / "secrets")
+            initialize(priv, "production", _TTY())
+            key = admin_token(priv)
+            app = Console(root, release)
+            self.addCleanup(app.strategy.stop)
+            sess = app.authenticate("login", key)
+            return app, key, sess
+
+        def _invoke(app: Console, sess: str, action: str, **kwargs: object) -> dict:
+            return app.dispatch(action, kwargs, app.config.revision(), sess)
+
+        # In-memory rclone store tracking exact remote write count!
+        remote_root = self.tmp / "f4-remote"
+        (remote_root / "data/history/2025").mkdir(parents=True)
+        (remote_root / "config").mkdir(parents=True)
+        (remote_root / "config/futures-roots.csv").write_text(
+            "root\nES\n", encoding="utf-8"
+        )
+        pq_v1 = _make_real_parquet_bytes(
+            columns=[("ts_event", 2), ("symbol", 6), ("close", 5)],
+            num_rows=4,
+        )
+        (remote_root / "data/history/2025/bars.parquet").write_bytes(pq_v1)
+
+        rclone_be = dm.RcloneBackend(local_root=remote_root)
+        self.addCleanup(rclone_be.close)
+        write_log: list[str] = []
+
+        def _patched_drive_run(
+            drive_self: Drive,
+            *args: str,
+            body: bytes = b"",
+            candidate: bytes | None = None,
+        ) -> bytes:
+            if candidate is not None:
+                from host_config import write as cfg_write
+
+                cfg_write(drive_self.path, candidate)
+            cmd = args[0]
+            rel = args[1].removeprefix("setup:").strip("/") if len(args) > 1 else ""
+            if cmd == "lsf":
+                return b""
+            if cmd == "lsjson":
+                return json.dumps(rclone_be.list_entries(rel)).encode("utf-8")
+            if cmd == "cat":
+                raw = rclone_be.read_bytes_optional(rel)
+                if raw is None:
+                    raise Refused("drive")
+                return raw
+            if cmd == "rcat":
+                write_log.append(rel)
+                rclone_be.write_bytes(rel, body)
+                return b""
+            if cmd == "mkdir":
+                write_log.append(f"mkdir:{rel}")
+                rclone_be.mkdir(rel)
+                return b""
+            raise AssertionError(f"unexpected drive cmd: {cmd}")
+
+        setup_conf = (
+            "[setup]\n"
+            "type = drive\n"
+            "scope = drive.file\n"
+            "root_folder_id = synthetic-f4-root-folder-001\n"
+            'token = {"access_token":"syn-acc-1","token_type":"Bearer","refresh_token":"syn-ref-1"}\n'
+        )
+        raw_identity, recipient = hm.generate_ephemeral_keypair(prefer_cli=False)
+        host_a, _, sess_a = _make_console("f4-host-a")
+        host_b, _, sess_b = _make_console("f4-host-b")
+
+        with patch.object(Drive, "run", new=_patched_drive_run):
+            # Host A binds Drive, configures Databento/ThetaData, binds age public key (writes commit.json, no manifest.json yet)
+            _invoke(host_a, sess_a, "drive", profile=setup_conf)
+            # Clear preflight lock on old Host A (simulating existing v1.1.1 host before upgrade)
+            (host_a.config.directory / "fresh-host-migration.json").unlink(
+                missing_ok=True
+            )
+            _invoke(host_a, sess_a, "databento", value="dbk-f4-old-host-a-123456")
+            _invoke(host_a, sess_a, "theta", value="thk-f4-old-host-a-123456")
+            _invoke(host_a, sess_a, "age-bind", recipient=recipient)
+            exported_json = json.dumps(export_migration_rclone_json(host_a.config))
+
+            # ---- Blank Host B: Step 1 import rclone ----
+            writes_before_b = len(write_log)
+            step1 = _invoke(host_b, sess_b, "drive", profile=exported_json)
+            self.assertEqual(step1["driveFormatPreflight"]["state"], "pending_unlock")
+            self.assertFalse(step1["driveFormatPreflight"]["business_writes_allowed"])
+            self.assertEqual(
+                len(write_log),
+                writes_before_b,
+                "Step 1 rclone import MUST perform ZERO remote writes!",
+            )
+
+            # ---- Blank Host B: Pending-unlock global write lock (Finding #4 exact repro!) ----
+            for blocked_action, blocked_args in (
+                ("theta", {"value": "thk-should-be-blocked-123"}),
+                ("databento", {"value": "dbk-should-be-blocked-123"}),
+                ("plain-config-save", {"value": {"risk_rules": {"max_dd": "5"}}}),
+                ("age-bind", {"recipient": recipient}),
+                ("age-retry-sync", {}),
+            ):
+                with self.subTest(blocked_action=blocked_action):
+                    with self.assertRaises(Refused) as cm_blk:
+                        _invoke(host_b, sess_b, blocked_action, **blocked_args)
+                    self.assertEqual(str(cm_blk.exception), "migration_unlock_required")
+            # Background monitor() must ALSO perform ZERO remote writes while pending_unlock!
+            host_b.monitor()
+            self.assertEqual(
+                len(write_log),
+                writes_before_b,
+                "Blocked writes + monitor() during pending_unlock MUST perform ZERO remote writes!",
+            )
+
+            # ---- Blank Host B: Step 2 preview & confirm unlock -> REAL step-by-step migration! ----
+            preview = _invoke(
+                host_b, sess_b, "age-unlock-preview", identity=raw_identity
+            )["preview"]
+            apply_res = _invoke(
+                host_b,
+                sess_b,
+                "age-unlock-apply",
+                ticket=preview["ticket"],
+                confirm_overwrite=False,
+            )
+            unlock = apply_res["unlock"]
+            self.assertTrue(unlock["restored"])
+
+            # Distinct 3-layer report in unlock response
+            self.assertTrue(unlock["files_restored"]["verified"])
+            self.assertTrue(unlock["files_restored"]["age_decrypted"])
+            self.assertEqual(unlock["format_migration"]["status"], "migrated")
+            self.assertEqual(unlock["format_migration"]["state"], "completed")
+            self.assertTrue(unlock["format_migration"]["manifest_published"])
+            self.assertIsNotNone(unlock["format_migration"]["manifest_summary"])
+            self.assertFalse(unlock["business_effective"]["trade_execution_armed"])
+            self.assertFalse(unlock["business_effective"]["live_trading_auto_enabled"])
+            self.assertFalse(host_b.strategy.subaccounts.armed_channels["paper"])
+            self.assertFalse(host_b.strategy.subaccounts.armed_channels["live"])
+
+            # Migration state MUST advance from pending_unlock -> completed, and root manifest.json MUST exist!
+            mig_status = _invoke(host_b, sess_b, "drive-migration-status")[
+                "driveFormatState"
+            ]
+            self.assertEqual(mig_status["state"], "completed")
+            self.assertTrue(mig_status["business_writes_allowed"])
+            root_manifest_bytes = rclone_be.read_bytes_optional(dm.ROOT_MANIFEST_PATH)
+            self.assertIsNotNone(root_manifest_bytes)
+            assert root_manifest_bytes is not None
+            root_manifest = json.loads(root_manifest_bytes.decode("utf-8"))
+            self.assertEqual(root_manifest["format_versions"]["layout_version"], 2)
+            # The Parquet partition was converted to v2 and referenced in root manifest.json!
+            hist_parts = root_manifest["datasets"]["history"]["partitions"]
+            self.assertEqual(len(hist_parts), 1)
+            self.assertEqual(hist_parts[0]["format_version"], 2)
+            staged_pq = rclone_be.read_bytes(hist_parts[0]["storage_path"])
+            self.assertEqual(
+                dm.read_partition_strict(staged_pq, expected_version=2)[
+                    "storage_encoding"
+                ],
+                "parquet",
+            )
+
+            # ---- Step 3: ONLY AFTER takeover completes does saving ThetaData succeed & sync! ----
+            writes_after_unlock = len(write_log)
+            _invoke(host_b, sess_b, "theta", value="thk-after-completed-takeover-999")
+            self.assertGreater(len(write_log), writes_after_unlock)
+
+    # ------------------------------------------------------------------
+    # 11. Finding #4: Formal Upgrade Entrypoints (`admin_upgrade.py` & `fertile_admin.py`)
+    # ------------------------------------------------------------------
+
+    def test_finding_4_formal_upgrade_entrypoints_admin_upgrade_and_fertile_admin(
+        self,
+    ) -> None:
+        """Exercise real `admin_upgrade.py` and `fertile_admin.py drive-migrate` entrypoints:
+        dry-run (0 writes) -> real upgrade with immediate #313 config sync + crash recovery ->
+        idempotent repeat run -> post-switch write blocks direct rollback."""
+        entry_remote = self.tmp / "formal-entry-remote"
+        entry_state = self.tmp / "formal-entry-state"
+        entry_root = self.tmp / "formal-entry-host"
+        (entry_root / "secrets").mkdir(parents=True)
+        entry_state.mkdir(parents=True)
+
+        be = dm.RcloneBackend(local_root=entry_remote)
+        self.addCleanup(be.close)
+        _, recipient = hm.generate_ephemeral_keypair(prefer_cli=False)
+        v1_payload = _make_v1_config_payload(
+            revision="rev-entry-v1", batch_id="batch-entry-v1"
+        )
+        _seed_legacy_fertile_baseline(
+            be,
+            include_manifest=True,
+            format_version=1,
+            recipient=recipient,
+            payload=v1_payload,
+            include_cold_partitions=True,
+        )
+        # Add a real v1 Parquet partition alongside baseline datasets
+        real_pq = _make_real_parquet_bytes(
+            columns=[("ts_event", 2), ("symbol", 6), ("close", 5)],
+            num_rows=3,
+        )
+        be.write_and_verify("data/history/2025/real-bars.parquet", real_pq)
+
+        # 1. `fertile_admin.py drive-migrate --dry-run` performs ZERO remote writes
+        before_files = sorted(
+            str(p.relative_to(entry_remote))
+            for p in entry_remote.rglob("*")
+            if p.is_file()
+        )
+        dry_proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(REPO / "scripts/fertile_admin.py"),
+                "drive-migrate",
+                "--dry-run",
+                "--local-remote",
+                str(entry_remote),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        dry_plan = json.loads(dry_proc.stdout)
+        self.assertTrue(dry_plan["dry_run"])
+        self.assertGreater(dry_plan["rewrite_bytes"], 0)
+        after_dry_files = sorted(
+            str(p.relative_to(entry_remote))
+            for p in entry_remote.rglob("*")
+            if p.is_file()
+        )
+        self.assertEqual(before_files, after_dry_files)
+
+        # 2. `admin_upgrade.execute_drive_upgrade` with immediate #313 candidate config sync & crash recovery
+        synced_candidates: dict[str, dict[str, object]] = {}
+        fp = hm.recipient_fingerprint(recipient)
+        local_state = {
+            "recipient_fingerprint": fp,
+            "last_committed_revision": "rev-entry-v1",
+            "local_config_complete": True,
+            "has_local_config": True,
+            "host_id": "entry-prod-host",
+        }
+
+        def _sync_cand(
+            *,
+            batch_id: str,
+            payload: dict[str, object],
+            from_version: int,
+            step_id: str = "",
+        ) -> dict[str, object]:
+            ct = hm.age_encrypt(_encode(payload), recipient, use_cli=False)
+            rev = str(payload["revision"])
+            meta = {
+                "schema": hm.AGE_ENVELOPE_SCHEMA,
+                "layout_version": 2,
+                "envelope_version": 1,
+                "payload_version": from_version,
+                "batch_id": batch_id,
+                "revision": rev,
+                "generation": 2,
+                "ciphertext_sha256": _sha256(ct),
+                "ciphertext_bytes": len(ct),
+                "recipient_fingerprint": fp,
+                "verification_state": "ciphertext_verified",
+                "created_at": "2026-01-02T00:00:00Z",
+            }
+            base = f"{hm.REMOTE_CANDIDATES_PREFIX}/{batch_id}/{rev}"
+            be.write_and_verify(f"{base}/bundle.age", ct)
+            be.write_and_verify(f"{base}/bundle.meta.json", _encode(meta))
+            rec = {
+                "synced": True,
+                "batch_id": batch_id,
+                "revision": rev,
+                "remote_base": base,
+                "ciphertext_sha256": meta["ciphertext_sha256"],
+                "verification_state": "ciphertext_verified",
+            }
+            synced_candidates[rev] = rec
+            return rec
+
+        def _commit_cand(bid: str, rev: str) -> dict[str, object]:
+            rec = synced_candidates[rev]
+            ct_r = be.read_bytes(f"{rec['remote_base']}/bundle.age")
+            m_r = be.read_bytes(f"{rec['remote_base']}/bundle.meta.json")
+            be.write_and_verify(f"{hm.REMOTE_AGE_REV_PREFIX}/{rev}.age", ct_r)
+            be.write_and_verify(f"{hm.REMOTE_AGE_REV_PREFIX}/{rev}.meta.json", m_r)
+            be.write_and_verify(hm.REMOTE_AGE_LATEST, m_r)
+            return {"committed": True, "batch_id": bid, "revision": rev}
+
+        target_manifest = {
+            "fertile_version": "1.2.0",
+            "drive_format": dm.build_release_drive_format_spec(REPO),
+        }
+        with patch.object(ahost, "ROOT", entry_root):
+            # Inject crash right before manifest publish -> recover_drive_upgrade safely rolls back pre-publish!
+            with self.assertRaises(dm.MigrationError) as cm_crash:
+                admin_upgrade.execute_drive_upgrade(
+                    {},
+                    target_manifest,
+                    backend=be,
+                    local_state=local_state,
+                    state_dir=entry_state,
+                    hooks=dm.UpgradeHooks(
+                        crash_at_journal_phase="before_manifest_publish",
+                        extract_local_payload=lambda rev, bid: deepcopy(v1_payload),
+                        sync_candidate_config=_sync_cand,
+                        commit_candidate_batch=_commit_cand,
+                    ),
+                )
+            self.assertEqual(cm_crash.exception.code, "injected_crash")
+            rec_res = admin_upgrade.recover_drive_upgrade(
+                backend=be, state_dir=entry_state
+            )
+            self.assertEqual(rec_res["status"], "rolled_back_pre_publish")
+            self.assertTrue(rec_res["old_version_intact"])
+
+            # Re-run execute_drive_upgrade cleanly -> resumes staged progress & commits v2!
+            commit_res = admin_upgrade.execute_drive_upgrade(
+                {},
+                target_manifest,
+                backend=be,
+                local_state=local_state,
+                state_dir=entry_state,
+                hooks=dm.UpgradeHooks(
+                    extract_local_payload=lambda rev, bid: deepcopy(v1_payload),
+                    sync_candidate_config=_sync_cand,
+                    commit_candidate_batch=_commit_cand,
+                ),
+            )
+            self.assertEqual(commit_res["status"], "committed")
+            self.assertEqual(
+                commit_res["manifest"]["format_versions"]["layout_version"], 2
+            )
+
+        # 3. Repeat execution via `fertile_admin.py drive-migrate --execute` is idempotent no-op!
+        repeat_proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(REPO / "scripts/fertile_admin.py"),
+                "drive-migrate",
+                "--execute",
+                "--local-remote",
+                str(entry_remote),
+                "--state-dir",
+                str(entry_state),
+                "--host-id",
+                "entry-prod-host",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        repeat_out = json.loads(repeat_proc.stdout)
+        self.assertEqual(repeat_out["status"], "already_current")
+        self.assertEqual(repeat_out["rewritten_partitions"], 0)
+
+        # 4. Rollback check allowed before new writes; blocked after a post-switch write!
+        chk_ok = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(REPO / "scripts/fertile_admin.py"),
+                "drive-migrate",
+                "--rollback-check",
+                "--local-remote",
+                str(entry_remote),
+                "--state-dir",
+                str(entry_state),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertTrue(json.loads(chk_ok.stdout)["direct_rollback_allowed"])
+
+        # Record a post-switch business write -> direct rollback MUST be blocked!
+        orch_post = dm.DriveUpgradeOrchestrator(
+            backend=be, state_dir=entry_state, host_id="entry-prod-host"
+        )
+        orch_post.record_post_switch_write(
+            {
+                "kind": "new_market_bar",
+                "dataset": "history",
+                "path": "data/history/2026/new.parquet",
+            }
+        )
+        chk_blocked = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(REPO / "scripts/fertile_admin.py"),
+                "drive-migrate",
+                "--rollback-check",
+                "--local-remote",
+                str(entry_remote),
+                "--state-dir",
+                str(entry_state),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        chk_blocked_doc = json.loads(chk_blocked.stdout)
+        self.assertFalse(chk_blocked_doc["direct_rollback_allowed"])
+        self.assertTrue(chk_blocked_doc["preserve_new_data"])
+        with patch.object(ahost, "ROOT", entry_root):
+            with self.assertRaises(dm.MigrationError) as cm_rb:
+                admin_upgrade.rollback_drive_upgrade(backend=be, state_dir=entry_state)
+            self.assertEqual(
+                cm_rb.exception.code, "rollback_blocked_post_switch_writes"
+            )
 
 
 if __name__ == "__main__":

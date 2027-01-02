@@ -1182,8 +1182,11 @@ class TwoStepMigrationTests(unittest.TestCase):
                 host_b.invoke("age-unlock-preview", identity=id_a)
             store.files[hm.REMOTE_COMMIT_LATEST] = good_commit_bytes
 
-            # Existing local config -> requires diff preview & explicit confirm_overwrite=True!
-            host_b.invoke("databento", value="dbk-existing-local-val")
+            # Pending-unlock host MUST block business writes (Finding #4: zero remote writes before unlock!)
+            with self.assertRaisesRegex(Refused, "migration_unlock_required"):
+                host_b.invoke("databento", value="dbk-existing-local-val")
+            # Existing local config on disk (pre-existing prior to unlock) -> requires diff preview & explicit confirm_overwrite=True!
+            host_b.app.config.save({"databento": "dbk-existing-local-val"})
             prev_existing = host_b.invoke("age-unlock-preview", identity=id_a)[
                 "preview"
             ]

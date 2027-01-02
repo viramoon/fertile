@@ -218,6 +218,9 @@ sudo fertile upgrade --from-source
 sudo fertile upgrade --from-source --commit "$SHA"
 sudo fertile upgrade --package-dir /srv/fertile-release
 sudo fertile drive-migrate --dry-run
+sudo fertile drive-migrate --execute
+sudo fertile drive-migrate --recover
+sudo fertile drive-migrate --rollback-check
 sudo fertile upgrade-status
 sudo fertile doctor
 sudo fertile status --json
@@ -227,11 +230,11 @@ sudo fertile status --json
 
 **Drive 远端逐版转换与新机直装绑定旧盘**：
 
-- **版本与前驱锁定**：发布清单显式锁定允许的直接前驱版本及制品摘要，独立记录应用版本、远端目录布局版本、六个数据集（`universe` / `history` / `options` / `macro` / `fundamentals` / `research`）格式版本与三轴配置版本（`layout_version` / `envelope_version` / `payload_version`）。补丁版本格式未变时按校验摘要复用原对象；跨版按相邻转换链（`A → B → C`）逐步执行，缺环、未知来源、远端版本更新或同目录混存未声明格式时立即停止并报告所需版本，禁止猜格式或跳步。
-- **首次接入既有 `fertile/` 基线**：对无 `manifest.json` 的存量目录逐个检查活动与冷分区格式，自动补齐根清单、暂存区与版本化配置目录，完整保留已有目录 ID、`config/` 三份根清单、`registry/releases/` 研究与策略登记目录、授权范围及历史恢复点，绝不对根目录执行删除远端独有文件的镜像同步；重复执行严格幂等。
-- **隔离暂存、立即配置同步与持久化切换日志**：热升级从当前已提交基线在 `.fertile-staging/<batch_id>/` 隔离生成目标格式并分批落盘断点，校验清单、行数、时间范围、稳定标识、精确数值语义、引用关系、SHA-256 及新版只读回读；每个相邻步骤生成并校验本机候选配置后，立即复用 `#313` 流程经 `rclone` 上传至候选位置并强制回读确认（仅需已确认的 age 公钥，不等待其余数据或下次启动）。切换前暂停写者、验证单写与基线未被并发改写、追平增量及最终配置修订，经持久化切换日志协调远端与本机提交；崩溃重启按日志幂等完成或撤销，新读者绝不见半转换目录。
-- **新机直装最新版绑定旧格式 Drive**：安装器准备离线迁移工具与本机恢复入口，不要求私钥即可正常结束。新机导入 rclone 后先调用独立远端迁移入口只读预检（`sudo fertile drive-migrate --dry-run` 或本机管理页 `drive-migration-preflight`），不依赖旧实例；发现旧格式后落盘非敏感计划进入「待解锁」（零远端写入、不跑配置转换、不启业务写入），旧机仍活跃写锁时仅允许预览。持有人在「备份与恢复」解锁并确认旧机隔离后，复核远端修订并执行同一套相邻链（`A → B → C`），全部校验通过后才发布并保持交易授权默认关闭。
-- **回滚保护**：切换后尚无新增写入时可安全回退到旧程序与旧清单；一旦产生新写入、配置修订或凭据撤销记录且无法证明无损反向转换，系统保留新数据并阻止直接回滚，转隔离恢复与对账。历史恢复点独立登记、按需解锁逐版转换，不批量改写；回滚窗口结束且恢复能力验证通过后才清理未引用旧对象。
+- **版本与前驱锁定**：发布清单显式锁定真实直接前驱版本（如 `v1.1.1` 提交 `e933e0aadd091e07e98278c2a5100c8bbe570e6d`）及制品与转换器摘要，独立记录应用版本、远端目录布局版本、六个数据集（`universe` / `history` / `options` / `macro` / `fundamentals` / `research`）格式版本与三轴配置版本（`layout_version` / `envelope_version` / `payload_version`）。补丁版本格式未变时按校验摘要复用原对象；跨版按相邻转换链（`A → B → C`）逐步执行，缺环、未知来源、远端版本更新或同目录混存未声明格式时立即停止并报告所需版本，禁止猜格式或跳步。
+- **首次接入既有 `fertile/` 基线与真实分区扫描**：对无 `manifest.json` 的存量目录扫描全部文件，读取 `.parquet` 魔数与 Footer/Schema（覆盖不同列结构的活动分区与冷分区）及 `.json` 分区，同时明确区分 `data/universe/catalog-manifest.v1.json`、`data/universe/snapshots/*.json`、`data/universe/definitions.csv`、`data/universe/*.sqlite` 等目录元数据与索引、`config/*.csv` 配置清单、`registry/releases/*` 研究与策略发布登记目录及历史恢复点；遇未知扩展名、损坏 Parquet 或未声明对象立即阻断，绝不按空集放行。转换时自动补齐根清单、暂存区与版本化配置目录，绝不对根目录执行删除远端独有文件的镜像同步；重复执行严格幂等。
+- **隔离暂存、立即配置同步与持久化切换日志**：受管升级入口（`admin_upgrade.py` 与 `sudo fertile drive-migrate --execute` / `--recover`）从当前已提交基线在 `.fertile-staging/<batch_id>/` 隔离生成目标格式并分批落盘断点，校验清单、行数、时间范围、稳定标识、精确数值语义、Parquet 数据页与列结构、引用关系、SHA-256 及新版只读回读；每个相邻步骤生成并校验本机候选配置后，立即复用 `#313` 流程经 `rclone` 上传至候选位置并强制回读确认（仅需已确认的 age 公钥，不等待其余数据或下次启动）。切换前暂停写者、验证单写与基线未被并发改写、追平增量及最终配置修订，经持久化切换日志协调远端与本机提交；崩溃重启按日志幂等完成或撤销，新读者绝不见半转换目录。
+- **新机直装最新版绑定旧格式 Drive 与待接管期全局写入封锁**：安装器准备离线迁移工具与本机恢复入口，不要求私钥即可正常结束。新机导入 rclone 后先调用独立远端迁移入口只读预检（`sudo fertile drive-migrate --dry-run` 或本机管理页 `drive-migration-preflight`），不依赖旧实例；发现旧格式后落盘非敏感计划进入「待解锁」（`pending_unlock`），期间 `host_setup.py` 全局拦截所有业务配置写入与后台自动重试同步（返回 `migration_unlock_required`，保证零远端写入），旧机仍活跃写锁时仅允许预览。持有人在「备份与恢复」预览并确认 `age-unlock-apply` 后，先核对远端 `commit.json` 修订与旧机隔离，再真实执行同一套相邻链（`A → B → C`）发布根 `manifest.json`（若存在 v1.1.1 旧 `crypt` 历史目录则协调独立暂存迁移校验后再切换，不误判明文），将状态推进至 `completed` 并分开回报 `files_restored`、`format_migration` 与 `business_effective`，保持 `#308` 交易授权默认关闭；失败时回滚保留旧远端状态并维持写入封锁。
+- **回滚保护**：切换后尚无新增写入时可通过 `sudo fertile drive-migrate --rollback-check` 核验并安全回退到旧程序与旧清单（`--rollback`）；一旦产生新写入、配置修订或凭据撤销记录且无法证明无损反向转换，系统保留新数据并阻止直接回滚，转隔离恢复与对账。历史恢复点独立登记、按需解锁逐版转换，不批量改写；回滚窗口结束且恢复能力验证通过后才清理未引用旧对象。
 
 默认升级和 `--hot` 均禁止退化为整栈停机。缺少依赖摘要、涉及写入端变更或有迁移时停止，先核对[热升级边界](hot-upgrade.md)。使用 `upgrade-status` 区分 current、下次启动选定版本和实际进程，未确认的版本保持未知。采集水位与缺口只证明核验过的来源和时间段。无法证明连续性时先保护现场。
 
