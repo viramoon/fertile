@@ -168,6 +168,8 @@ T3a 的五个核心服务入口继续沿用，其中回测 launcher 加载 F13 w
 - 快速回归覆盖合成水位、单写者释放、半段恢复、按产品记录缺口和中断重试。paper 冷恢复使用模拟 Gateway 和就绪状态。可用 `scripts/fertile verify-systemd` 检查渲染的 unit。[热升级事务演练](../tests/hot_upgrade_test.py) · [命令与管理器演练](../tests/hot_upgrade_cli_test.py) · [中断恢复](../tests/hot_upgrade_recovery_test.py)
 - `python3 -I -B tests/drive_format_migration_test.py -v` 使用真实 `rclone` 本地后端与临时 age 密钥，演练 Drive 远端格式逐版转换（`A → B → C`）、只读预演、既有 `fertile/` 基线导入（保留 `registry/releases/` 与冷分区）、新机直装最新版绑定旧格式 Drive 分阶段解锁、仅持公钥升级与空机恢复比对、持久化切换日志崩溃恢复、并发/断网/空间不足故障注入、切换后新增写入阻止直接回滚与发布门禁校验。详见[安装与升级手册](installation.md#已登记实例的操作)。
 
+部署包不含源码仓库的 `tests/` 目录。上述 Drive 测试入口加载随包交付的[离线迁移演练](drive_format_migration_drill.py)。在装有 `rclone` 的隔离环境中，也可以从包内 `fertile/` 目录运行 `python3 -I -B deploy/drive_format_migration_drill.py -v`。演练使用临时目录和临时 age 密钥。发布清单绑定演练文件的相对路径和 SHA-256，构建后和发布前分别与部署文件、源码核对，文件缺失或内容不符时停止发布。
+
 ### 升级前的配置核对和停写
 
 主机只在已提交批次与本机配置逐项一致时使用公钥升级。受保护的本机记录包含版本、批次、密文和普通配置摘要所绑定的字段校验值，不上传该校验值。断网后的重试使用原先暂存的记录。主动撤销凭证并成功同步后，新记录会反映该撤销。
