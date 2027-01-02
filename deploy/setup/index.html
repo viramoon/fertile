@@ -94,18 +94,46 @@
 <button class="primary">保存 SMTP 草稿</button></form></div>
 </section>
 <section id="collection" class="panel" hidden>
-<div id="historyStatus" hidden><h2>历史补数</h2>
-<p>实时采集优先。等待时保留进度，条件恢复后常驻进程会继续。进度按已完成分片或成功请求批次计。</p>
-<ul id="historySources"></ul></div>
-<div class="row"><div><h2>按标的核对行情</h2><p id="sourceStates"></p><p id="databentoStatus"></p>
-<small>只查本机账本，查询不会开户、换源或修改订阅。日期按纽约时间，最长 367 天。连接与实际收数分开核对。</small></div>
-<form id="marketQuery" method="post" autocomplete="off">
+<div id="historyStatus" class="collectionBlock">
+<div class="blockHead"><div><h2>历史回补进度（自动）</h2>
+<p class="blockSub">仅展示三源状态与后台自动历史回补进度，不在此开通或开启采集；开启采集请到下方四类资产配置区。实时采集优先，等待时保留进度，进度按已完成分片或成功请求批次计。</p></div></div>
+<div class="sourceGrid" id="historySourceGrid" role="table" aria-label="三源状态与历史回补进度">
+<div class="sourceRow sourceHeader" role="row">
+<div role="columnheader">数据源</div>
+<div role="columnheader">凭证状态</div>
+<div role="columnheader">采集开关</div>
+<div role="columnheader">进程状态</div>
+<div role="columnheader">历史回补进度</div>
+<div role="columnheader">下一步引导</div>
+</div>
+<div id="historySources" class="sourceBody" role="rowgroup"></div>
+</div>
+<ul id="historyExtraSources" class="extraSourceList" hidden></ul>
+<p id="sourceStates" hidden></p>
+<p id="databentoStatus" class="smallNote"></p>
+</div>
+<div id="gapQueryBlock" class="collectionBlock">
+<div class="blockHead"><div><h2>查询本机数据缺口（只读）</h2>
+<p class="blockSub">仅查本机账本，不会开启采集、不会换源、不连远端、不修改订阅配置。日期按纽约时间（America/New_York），单次最长 367 天；连接、本机记录与远端核验分开呈现。</p>
+<p id="marketDefaultDayNote" class="smallNote" role="status"></p></div></div>
+<form id="marketQuery" class="gapQueryForm" method="post" autocomplete="off">
+<div class="gapFieldGroup">
 <label>标的<input name="symbol" value="AAPL" maxlength="24" required></label>
-<label>类别<select name="asset"><option value="equity">股票、ETF 及关联期权</option><option value="option">期权根</option><option value="reference">参考合约</option></select></label>
+<label>资产类别<select name="asset"><option value="equity">股票、ETF 及关联期权</option><option value="option">期权根</option><option value="reference">参考合约</option></select></label>
 <label>用途<select name="use"><option value="history">历史</option><option value="live">实时</option><option value="snapshot">研究快照</option><option value="replay">回放</option></select></label>
-<label>开始<input type="date" name="start" required></label><label>结束<input type="date" name="end" required></label>
-<button class="primary">核对缺口</button><button type="button" id="sourceKeys">配置连接凭据</button>
-<div id="marketResult" aria-live="polite"></div></form></div>
+</div>
+<div class="gapDateRow">
+<label>开始日期（America/New_York）<input type="date" name="start" required></label>
+<label>结束日期（America/New_York）<input type="date" name="end" required></label>
+</div>
+<div class="gapActions actions">
+<button type="submit" class="primary" id="marketQuerySubmit">查询缺口</button>
+<button type="button" id="marketQueryReset">清空 / 重置</button>
+<button type="button" id="sourceKeys">前往连接与凭据</button>
+</div>
+<div id="marketResult" class="gapResultList" aria-live="polite"></div>
+</form>
+</div>
 <div class="row" id="intentPanel">
 <div><h2>统一标的清单（Equity · Option · Indi · Futures）</h2>
 <p>复用指向 <code>fertile/</code> 的统一 Drive 连接，自动解析 <code>config/</code>（兼容旧 <code>config/</code> 单目录绑定）、<code>data/history/</code>、<code>data/macro/</code>、<code>data/fundamentals/</code>、<code>data/universe/</code>、<code>backups/</code> 与 <code>research/</code>，无需逐类上传清单或手填许可 JSON。</p>
@@ -330,15 +358,24 @@
 </details>
 </div></div>
 
-<div class="row" id="storagePanel"><div><h2>缓存、明文存储与研究快照</h2>
+<div class="row" id="storagePanel"><div><h2>存储与主盘同步</h2>
+<p>独立管理可回收磁盘缓存、Drive 明文主盘（<code>data/history</code>）与副本同步及研究快照，与上方「历史回补进度（自动）」及「查询本机数据缺口（只读）」分开展示。</p>
 <p>历史行情主目录 <code>data/history</code> 与纯行情副本采用 Drive 明文存储（取消 rclone crypt 与应用层加密），研究端与 Colab 凭自身 Drive 权限即可直接读取、校验并重建快照，无需生产机在线或归档密钥。</p>
 <p>所有来源已取消 Fertile 额外的「跨机研究」「托管计算」复选框门限，保留实际供应商约束与 Drive 身份权限。</p>
-<p id="storageEncryptionStatus" role="status"></p></div>
+<div class="catalogBox" id="storageCacheBudgetSummary" role="status">当前可回收磁盘缓存预算：32 GiB（可按需调整，仅约束可回收的本地磁盘缓存；采集中的账本、数据库和未确认原始数据需另留磁盘空间）。</div>
+<p id="storageEncryptionStatus" role="status"></p>
+<div class="catalogBox" id="storageSourceSyncBox">
+<strong>各源主盘同步与备份状态（Databento · IBKR · ThetaData）</strong>
+<table class="itemTable storageSyncTable" id="storageSourceSyncTable">
+<thead><tr><th>数据源</th><th>主盘同步</th><th>备份副本</th><th>状态说明</th></tr></thead>
+<tbody id="storageSourceSyncBody"><tr><td colspan="4">等待读取各源主盘同步与备份状态。</td></tr></tbody>
+</table>
+</div></div>
 <div>
-<label>本地缓存预算（GiB）<input name="budget_gib" type="number" min="1" max="1048576" step="1" value="32" required></label>
+<label>可回收磁盘缓存预算（GiB）<input name="budget_gib" type="number" min="1" max="1048576" step="1" value="32" required></label>
 <label>存储位置<select name="location"><option value="">安装盘 · 默认</option><option value="keep" hidden>保留当前独立挂载盘</option><option value="mount">独立挂载盘</option></select></label>
 <label id="mountRow" hidden>挂载点<input name="cache" placeholder="/mnt/history"></label>
-<small>预算适用于可回收缓存。采集中的账本、数据库和未确认的原始数据需另留空间。</small>
+<small>32 GiB（及上方可调值）为可回收磁盘缓存预算，仅限制按需缓存与可回收文件占用；采集中的账本、数据库和未确认原始数据需另留磁盘空间。</small>
 <fieldset class="permissions"><legend>允许明文归档到个人 Drive</legend>
 <label class="check"><input name="archive_ib" type="checkbox">IBKR 行情和名录</label>
 <label class="check"><input name="archive_theta" type="checkbox">ThetaData 逐笔、期权链和研究明细</label>

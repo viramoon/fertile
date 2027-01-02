@@ -53,6 +53,7 @@ jobs:
           node --check tests/host_setup_disable_source_js_test.mjs
           node --check tests/host_setup_persistent_trade_auth_js_test.mjs
           node --check tests/host_setup_unified_catalog_js_test.mjs
+          node --check tests/host_setup_backfill_gap_layout_js_test.mjs
           node --check tests/ibkr-onboarding-browser.mjs
           node --check tests/production-role-browser.mjs
           cd "$RUNNER_TEMP"
@@ -68,6 +69,7 @@ jobs:
           python -I -B tests/host_setup_disable_source_test.py -v
           python -I -B tests/host_setup_persistent_trade_auth_test.py -v
           python -I -B tests/host_setup_unified_catalog_test.py -v
+          python -I -B tests/host_setup_backfill_gap_layout_test.py -v
           python -I -B tests/holder_service_test.py -v
           python -I -B tests/macro_schedule_test.py -v
           python -I -B tests/market_sources_test.py -v
