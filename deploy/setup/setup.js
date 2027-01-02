@@ -22,7 +22,7 @@ const FORM_LABELS = {
   channelProfile: "IBKR 通道凭据",
   marketChannelForm: "IBKR 参考行情通道",
   routeForm: "交易合约对照表",
-  channelGrant: "通道本机许可",
+  channelGrant: "通道交易授权",
   stopFence: "停止新增委托",
   libraryForm: "策略库连接",
   orderForm: "旧委托对账"
@@ -605,7 +605,11 @@ function clearConsole() {
   text("sourceStates","");
   updateFenceFields();
   text("fenceReport","");
-  for(const id of ["channelBindings","routeInfo","paperChannel","liveChannel","paperProgress","liveProgress","channelHelp","orderAlert"]) text(id,"");
+  for(const id of ["channelBindings","routeInfo","paperChannel","liveChannel","paperProgress","liveProgress","channelHelp","orderAlert",
+    "paperAuthState","paperExecState","paperBlockReasons","liveAuthState","liveExecState","liveBlockReasons",
+    "selectedAuthState","selectedExecState","selectedBlockReasons"]) {
+    if($(id)) text(id,"");
+  }
   $("channelTarget").replaceChildren();
   delete $("channelTarget").dataset.options;
   panel("connections");
@@ -1153,13 +1157,13 @@ function render(s) {
   if(readers.length) {
     text("source","按账户绑定监听");
   }
-  const writers=Object.entries(s.channels).filter(([,c])=>c.worker?.mode==="execute").map(([name])=>name.toUpperCase());
+  const writers=Object.entries(s.channels).filter(([,c])=>(c.executing ?? (c.worker?.mode==="execute"))).map(([name])=>name.toUpperCase());
+  const authorizedChannels=Object.entries(s.channels).filter(([,c])=>c.authorizationEnabled).map(([name])=>name.toUpperCase());
   text("signals",readers.length?readers.length+" 个通道监听中":s.signals?(s.following?"决策心跳正常":"等待决策心跳"):"已停止");
-  text("orders",writers.length?writers.join(" · ")+" 已许可":s.orders?(live?"Live · 已启动":"Paper · 已启动"):"已关闭");
-  const active=Object.entries(s.channels).filter(([,c])=>c.armed)
-    .map(([name,c])=>name.toUpperCase()+(c.simulated?" 回放演练":" 本机已许可"));
-  if(s.orders) active.unshift(live?"Live 真实委托已启动 · 授权剩余"+(s.liveMinutes>0?"约 "+s.liveMinutes+" 分钟":"不足 1 分钟"):
-    "Paper 模拟委托已启动");
+  text("orders",writers.length?writers.join(" · ")+" 执行中":authorizedChannels.length?authorizedChannels.join(" · ")+" 已授权（已阻断）":s.orders?(live?"Live · 已启动":"Paper · 已启动"):"已关闭");
+  const active=Object.entries(s.channels).filter(([,c])=>c.executing || c.armed)
+    .map(([name,c])=>name.toUpperCase()+(c.simulated?" 回放演练":c.authorizationMode==="persistent"?" 持久交易授权已开启（执行中）":" 本机已许可"));
+  if(s.orders) active.unshift(live?"Live 真实委托已启动":"Paper 模拟委托已启动");
   $("activeOrders").hidden=!active.length;
   text("orderAlert",active.join(" · "));
   for(const id of ["ibkr","theta","drive","selected"]) {
@@ -1694,6 +1698,71 @@ function renderOnboarding(s,selected) {
   })[stage] || (pending?"进度会自动刷新，无需重复提交。":
     !stopped?"更换凭据前先停用此通道并停止网关，核对未结委托与持仓。":"已保存的用户名、账号和密码不会回显。"));
 }
+const BLOCK_REASON_LABELS={
+  authorization_disabled:"未开启交易授权",
+  legacy_temporary_authorization_not_migrated:"检测到旧版临时许可，未自动升级为持久授权，请重新核验后显式开启",
+  authorization_store_unreadable:"持久授权状态文件无法读取或权限异常，已阻断恢复",
+  credentials_missing:"未配置该通道凭据或允许账号",
+  account_identity_changed:"通道绑定的券商账号已变更，与持久授权账户主体不符（严禁跨账户转移许可）",
+  credentials_changed:"通道凭据文件已变更，请重新检查并确认交易授权",
+  gateway_not_ready:"只读行情网关未就绪",
+  stop_new_orders_active:"全局或实体停单围栏生效中",
+  ledger_unreadable:"账本无法读取或结果不明，已保守阻断新增委托",
+  entity_binding_missing:"实体账户绑定缺失或与配置账号不匹配",
+  reconciliation_required:"实体对账未清洁或资金待核验",
+  external_positions_quarantined:"存在外部持仓隔离，需先核对持仓",
+  read_only_gateway_unverified:"账本中只读网关状态未核验",
+  preflight_required:"Live 实盘预检未通过",
+  risk_profile_missing:"父子风控档案缺失或已变更",
+  strategy_binding_missing:"策略绑定缺失、未达稳态或绑定修订已变更",
+  pending_orders_detected:"存在未决订单或未释放资金预留，已阻断恢复以防重复送单",
+  routes_or_quote_invalid:"交易合约对照表、本机报价许可或执行 SDK 未就绪或已变更",
+  worker_start_failed:"执行进程启动或握手失败",
+  worker_exited:"执行进程异常退出，请核对委托与持仓后再恢复"
+};
+const EXEC_STATE_LABELS={
+  executing:"执行中",
+  blocked:"已阻断（禁止新增委托）",
+  watching:"仅观察（未授权执行）",
+  stopped:"已停止"
+};
+function formatAuthState(c) {
+  const enabled=c.authorizationEnabled===true;
+  if(enabled) {
+    const alias=c.authorizationAccountId ? " · 实体 "+c.authorizationAccountId : "";
+    return "已开启（持久，无固定到期）"+alias;
+  }
+  if(c.legacyTemporaryDetected) {
+    return "未开启（检测到旧版临时许可，未自动升级）";
+  }
+  return "未开启";
+}
+function deriveExecState(c) {
+  if(typeof c.executionState==="string" && c.executionState) return c.executionState;
+  if(c.executing || c.armed) return "executing";
+  if(c.authorizationEnabled) return "blocked";
+  if(c.worker?.mode==="watch") return "watching";
+  return "stopped";
+}
+function formatBlockReasons(c) {
+  const list=Array.isArray(c.blockReasons) ? c.blockReasons : (c.armed ? [] : ["authorization_disabled"]);
+  if(!list.length) return "无阻断";
+  return list.map(code=>BLOCK_REASON_LABELS[code] || errors[code] || code).join("；");
+}
+function renderTriplet(prefix,c) {
+  const authEl=$(prefix+"AuthState"), execEl=$(prefix+"ExecState"), blockEl=$(prefix+"BlockReasons");
+  if(!authEl || !execEl || !blockEl) return;
+  const execState=deriveExecState(c);
+  authEl.textContent=formatAuthState(c);
+  authEl.classList.toggle("stateExecuting",c.authorizationEnabled===true);
+  authEl.classList.toggle("stateBlocked",!!c.legacyTemporaryDetected && !c.authorizationEnabled);
+  execEl.textContent=EXEC_STATE_LABELS[execState] || execState;
+  execEl.classList.toggle("stateExecuting",execState==="executing");
+  execEl.classList.toggle("stateBlocked",execState==="blocked");
+  const reasonsText=formatBlockReasons(c);
+  blockEl.textContent=reasonsText;
+  blockEl.classList.toggle("stateBlocked",execState==="blocked" || !!c.legacyTemporaryDetected);
+}
 function renderChannels(s) {
   const selected=$("channel").value;
   const cfg=s.channels[selected], gateway=s.channelGateways[selected];
@@ -1702,20 +1771,22 @@ function renderChannels(s) {
   const states={external:"未托管",stopped:"已停止",ready:"已就绪",startup:"登录中",
     waiting_for_2fa:"等待手机验证",needs_attention:"需检查",backoff:"等待重试"};
   for(const name of ["paper","live"]) {
-    const c=s.channels[name], minutes=c.liveGrantMinutes;
-    const grant=c.armed?"本机已许可"+(minutes===null?"":" · 余 "+minutes+" 分钟"):"未许可";
-    text(name+"Channel",grant+
+    const c=s.channels[name];
+    const authBrief=c.authorizationEnabled?"持久交易授权已开启":(c.armed?"本机已许可":"未开启交易授权");
+    text(name+"Channel",authBrief+
       "。只读 "+c.marketReadOnlyPort+" "+states[s.channelGateways[name]]+"，委托 "+c.executionPort+
       "。子账户 "+c.subAccountCount+"，生效停单 "+c.activeFences+"，隔离标的 "+c.quarantinedSymbols+"。"+
       (modes[c.worker?.mode] || "")+"。"+(errors[c.worker?.reason] || ""));
+    renderTriplet(name,c);
   }
-  text("channelNotice",cfg.simulated?"回放环境仅演练本机许可与停单，不连接券商，不授权真实交易。":
+  renderTriplet("selected",cfg);
+  text("channelNotice",cfg.simulated?"回放环境仅演练持久交易授权与停单，不连接券商，不授权真实交易。":
     cfg.onboarding && cfg.onboarding.state!=="disabled"?
-    "保存后自动连接只读网关。按提示完成手机验证，账户核验通过后自动建账。资金核验通过后方可分配，不会开启委托。":
-    "保存凭据不会授予委托许可。请核对账户服务和只读网关状态。");
-  text("channelTitle",selected.toUpperCase()+" · "+(cfg.simulated?"回放演练":"本机许可"));
+    "保存后自动连接只读网关。按提示完成手机验证，账户核验通过后自动建账。资金核验通过后方可分配，不会开启交易授权。":
+    "保存凭据不会开启交易授权。请核对账户服务和只读网关状态。");
+  text("channelTitle",selected.toUpperCase()+" · "+(cfg.simulated?"回放演练":"持久交易授权"));
   const target=$("channelTarget"), entities=cfg.entities || [];
-  const current=cfg.targetAccountId || target.value;
+  const current=cfg.targetAccountId || cfg.authorizationAccountId || target.value;
   const optionKey=entities.map(e=>e.id).join("\0");
   if(target.dataset.options!==optionKey) {
     target.dataset.options=optionKey;
@@ -1723,20 +1794,21 @@ function renderChannels(s) {
   }
   const nextTarget=entities.some(e=>e.id===current)?current:"";
   if(target.value!==nextTarget) target.value=nextTarget;
-  target.disabled=cfg.armed;
+  target.disabled=!!(cfg.executing || cfg.armed);
   const chosen=entities.find(e=>e.id===target.value);
   text("channelBindings",chosen ? [
     chosen.id+" · 实体执行开关"+(chosen.enabled?"已开":"已关"),
     ...chosen.children.map(c=>c.id+" · "+(c.plan || "未分配")+" "+(c.version || "")+
       (c.digest?" · 摘要 "+c.digest+" · 绑定修订 "+c.bindingRevision:"")+" · 资金 "+c.capital+" · 风控 "+(c.risk || "未设置")+" · "+(c.mode || "未知")+
       " · 子账户开关"+(c.enabled?"已开":"已关")),
-    cfg.targetAccountId===chosen.id?"本机已绑定；请在账户管理核对执行回执。":"尚无对应许可。"
-  ].join("；"):"选择实体并确认对应的券商账号。通道许可本身不代表可执行。");
+    (cfg.targetAccountId===chosen.id || (cfg.authorizationEnabled && cfg.authorizationAccountId===chosen.id))?
+      "已绑定该实体；请在账户管理核对执行回执。":"尚无对应交易授权。"
+  ].join("；"):"选择实体并确认对应的券商账号。开启交易授权不会自动修改实体或子账户开关。");
   const worker=cfg.worker, route=worker?.route;
   const managed=worker && worker.mode!=="off";
   text("permissionHelp",managed?
-    "许可不会更改实体及子账户的执行开关。两层开关均打开后，执行进程可提交通过审批和风控的新委托，旧信号不会补发。":
-    "当前只管理通道许可与停单。没有账户执行进程，许可不会开启账户执行。");
+    "交易授权不会更改实体及子账户的执行开关。两层开关均打开且通过恢复前核验后，执行进程可提交通过审批和风控的新委托，旧信号不会补发。":
+    "当前只管理通道持久交易授权与停单。没有账户执行进程，授权不会自动开启账户执行。");
   $("routeRow").hidden=!managed;
   text("routeInfo",route?route.accountId+" · "+Object.entries(route.contracts).map(([symbol,id])=>symbol+" → "+id).join("，"):"尚未保存合约。");
   $("routeSave").disabled=!chosen || cfg.armed || worker?.mode==="stopped";
@@ -1744,8 +1816,12 @@ function renderChannels(s) {
   $("routeSdk").disabled=s.sdk || s.signals;
   text("routeSdk",s.sdk?"执行 SDK 已安装":"安装锁定版执行 SDK");
   $("channelProbe").disabled=!cfg.configured || cfg.armed || (!cfg.simulated && gateway!=="ready");
-  $("channelArm").disabled=!cfg.probed || cfg.armed || (cfg.probeTargetAccountId ?? "")!==target.value ||
-    (managed && (!chosen || route?.accountId!==chosen.id || !s.sdk));
+  const sameEnabledTarget=cfg.authorizationEnabled===true && (cfg.authorizationAccountId ?? "")===target.value;
+  $("channelArm").disabled=!cfg.configured || (!sameEnabledTarget && (
+    !cfg.probed || (cfg.probeTargetAccountId ?? "")!==target.value ||
+    (managed && (!chosen || route?.accountId!==chosen.id || !s.sdk))
+  ));
+  $("channelStop").disabled=!cfg.configured && !cfg.authorizationEnabled && !cfg.armed;
 }
 $("channelTarget").onchange=()=>{
   clearFormState($("routeForm"));
@@ -1763,7 +1839,7 @@ $("marketChannelForm").onchange=()=>{
 };
 click("routeSdk",async()=>{
   await request("sdk");
-  return "已安装执行 SDK，未授予委托许可";
+  return "已安装执行 SDK，未开启交易授权";
 });
 async function changeRoutes(channel,routes) {
   const args={channel,routes};
@@ -1779,15 +1855,15 @@ submit("routeForm",async data=>{
 });
 click("routeRemove",async()=>{
   const channel=$("channel").value;
-  if(!confirm("确认撤销 "+channel.toUpperCase()+" 的合约和对应许可？请另行核对挂单与持仓。")) return;
+  if(!confirm("确认撤销 "+channel.toUpperCase()+" 的合约并暂停对应执行？请另行核对挂单与持仓。")) return;
   await changeRoutes(channel,{operation:"remove"});
-  return "合约与对应许可已撤销";
+  return "合约已撤销并已暂停对应执行";
 });
 submit("channelProfile",async data=>{
   const channel=$("channel").value;
-  if(channel==="live" && !confirm("确认保存 Live 账户凭据？只读接入不会开启委托。")) return;
+  if(channel==="live" && !confirm("确认保存 Live 账户凭据？只读接入不会开启交易授权。")) return;
   await request("ibkr-channel",{channel,value:{...Object.fromEntries(data),mode:channel}});
-  return channel.toUpperCase()+" 通道已保存，委托保持关闭";
+  return channel.toUpperCase()+" 通道已保存，交易授权保持关闭";
 });
 $("marketChannelForm").onsubmit=event=>{
   event.preventDefault();
@@ -1846,7 +1922,7 @@ click("channelLogin",async()=>{
 });
 click("channelLogout",async()=>{
   await request("stop-channel-gateway",{channel:$("channel").value});
-  return "所选网关已停止，已撤销本机许可";
+  return "所选网关已停止，已暂停该通道执行（持久授权选择已保留，重连就绪后须通过全量核验方可恢复）";
 });
 click("channelProbe",async()=>{
   const channel=$("channel").value;
@@ -1855,17 +1931,32 @@ click("channelProbe",async()=>{
 });
 submit("channelGrant",async data=>{
   const channel=$("channel").value;
-  if(channel==="live" && !state.channels[channel].simulated) {
-    const warning=state.channels[channel].worker?.mode==="watch"?"已开启的账户可提交真实委托。":"";
-    if(!confirm("确认授予 Live 一小时本机许可？"+warning)) return;
+  const target=data.get("target") || $("channelTarget").value || "";
+  const aliasLabel=target || "当前通道（未指定实体）";
+  const impact=channel==="live" && !state.channels[channel].simulated
+    ? "将持久开启 Live 实盘交易授权（无固定到期时间，直到手动关闭）。重启或网关重连后恢复执行前仍须重新核验账户、未决订单、资金、策略绑定与风控；已开启实体和子账户开关时可提交真实委托。"
+    : "将持久开启 "+channelNames[channel]+" 交易授权（无固定到期时间，直到手动关闭）。不会自动更改实体或子账户执行开关。";
+  if(!confirm("确认开启 "+channelNames[channel]+"（绑定实体："+aliasLabel+"）的持久交易授权？"+impact)) return;
+  const reply=await request("enable-channel-authorization",{channel,...Object.fromEntries(data)});
+  const auth=reply?.channelAuthorization;
+  const chState=reply?.status?.channels?.[channel] || state.channels[channel];
+  if(chState && deriveExecState(chState)==="blocked") {
+    return "已保留持久交易授权开关，但当前执行已阻断："+formatBlockReasons(chState)+"。请处理后再复核。";
   }
-  await request("arm-channel-orders",{channel,...Object.fromEntries(data)});
-  return state.channels[channel].worker?.mode==="execute" ?
-    "执行进程已启动，原有开关保持不变。请核对账户回执及券商记录。" : "已记录本机许可，不会自动开启账户执行";
+  if(auth?.idempotent) {
+    return channelNames[channel]+" 持久交易授权已处于开启状态（幂等确认，无固定到期时间）。";
+  }
+  return chState?.worker?.mode==="execute"
+    ? "已持久开启 "+channelNames[channel]+" 交易授权，执行进程已启动，原有开关保持不变。请核对账户回执及券商记录。"
+    : "已持久开启 "+channelNames[channel]+" 交易授权（无固定到期时间，不会自动开启实体/子账户开关）。";
 });
 click("channelStop",async()=>{
-  await request("stop-channel-orders",{channel:$("channel").value});
-  return "已停用所选通道委托，请核对在途订单和持仓";
+  const channel=$("channel").value;
+  const chState=state.channels[channel];
+  const aliasLabel=chState?.authorizationAccountId || chState?.targetAccountId || $("channelTarget").value || "当前通道";
+  if(!confirm("确认关闭 "+channelNames[channel]+"（绑定实体："+aliasLabel+"）的交易授权？关闭交易授权会立即阻止新增委托，不会自动撤单或平仓，请单独核对已有挂单与持仓。")) return;
+  await request("disable-channel-authorization",{channel});
+  return "已关闭 "+channelNames[channel]+" 交易授权并立即阻止新增委托；不会自动撤单或平仓，请单独核对已有挂单与持仓。";
 });
 function updateFenceFields() {
   const scope=$("scope").value;
@@ -1882,6 +1973,7 @@ $("stopFence").onsubmit=e=>{
   run(async()=>{
     text("fenceReport","");
     const args=Object.fromEntries(new FormData(form));
+    if(!confirm("确认立即触发紧急停单？关闭交易授权或紧急停单会立即阻止新增委托，不会自动撤单或平仓，请单独核对已有挂单与持仓。")) return;
     activeSubmittingForm=form;
     let fence;
     try {
@@ -1890,8 +1982,8 @@ $("stopFence").onsubmit=e=>{
       activeSubmittingForm=null;
     }
     clearFormState(form);
-    text("fenceReport","本次停单范围内，未结委托 "+fence.openOrders+" 笔，剩余持仓 "+fence.openPositions+" 项。");
-    return "停单已生效。请核对未结委托和持仓";
+    text("fenceReport","本次停单范围内，未结委托 "+fence.openOrders+" 笔，剩余持仓 "+fence.openPositions+" 项。不会自动撤单或平仓，请单独核对已有挂单与持仓。");
+    return "停单已生效并立即阻止新增委托；不会自动撤单或平仓，请单独核对已有挂单与持仓。";
   });
 };
 

@@ -35,6 +35,8 @@ ALLOWED = SENSITIVE | {
     "backup",
     "preview",
     "probe-channel",
+    "enable-channel-authorization",
+    "disable-channel-authorization",
     "arm-channel-orders",
     "stop-channel-orders",
     "login-channel-gateway",
@@ -82,7 +84,12 @@ def remove_credential(app, args):
             check(not settings["ib"], "busy")
             unlink_secret(cfg.market_selection)
         app.onboarding.stop(target)
-        strategy.subaccounts.disarm_channel(target)
+        if os.path.lexists(strategy.subaccounts.auth_state_path):
+            strategy.subaccounts.disable_channel_authorization(
+                target, operator="holder", reason="credentials_removed"
+            )
+        else:
+            strategy.subaccounts.disarm_channel(target)
         app.channel_probes.pop(target, None)
         unlink_secret(cfg.directory / CHANNEL_SECRETS[target])
     elif target == "databento":

@@ -283,10 +283,20 @@
 </section>
 <section id="channels" class="panel" hidden>
 <div class="notice" id="channelNotice"></div>
-<div class="row"><div><h2>IBKR 账户接入</h2>
-<p>可只接入一个通道。Paper 和 Live 须用不同的 IBKR 用户名，凭据仅保存在本机，不随旧单账户快照恢复。</p>
-<div class="channelStatus"><strong id="paperProgress" role="status"></strong><p id="paperChannel"></p></div>
-<div class="channelStatus"><strong id="liveProgress" role="status"></strong><p id="liveChannel"></p></div>
+<div class="row"><div><h2>IBKR 账户接入与双通道状态</h2>
+<p>可只接入一个通道。Paper 和 Live 须用不同的 IBKR 用户名，凭据仅保存在本机，不随旧单账户快照恢复。两边交易授权彼此独立。</p>
+<div class="channelStatus"><strong id="paperProgress" role="status"></strong><p id="paperChannel"></p>
+<div class="authTriplet" id="paperTriplet">
+<div><span>授权状态</span><strong id="paperAuthState">—</strong></div>
+<div><span>实际执行状态</span><strong id="paperExecState">—</strong></div>
+<div><span>阻断原因</span><strong id="paperBlockReasons">—</strong></div>
+</div></div>
+<div class="channelStatus"><strong id="liveProgress" role="status"></strong><p id="liveChannel"></p>
+<div class="authTriplet" id="liveTriplet">
+<div><span>授权状态</span><strong id="liveAuthState">—</strong></div>
+<div><span>实际执行状态</span><strong id="liveExecState">—</strong></div>
+<div><span>阻断原因</span><strong id="liveBlockReasons">—</strong></div>
+</div></div>
 <a id="openAccounts" hidden href="/portfolio?portfolio=subaccounts">查看账户与资金分配 ↗</a></div>
 <div><label>当前操作通道<select id="channel"><option value="paper">Paper · 模拟</option><option value="live">Live · 实盘</option></select></label>
 <form id="channelProfile" method="post" autocomplete="off">
@@ -325,19 +335,26 @@
 <label class="check"><input name="approved" type="checkbox" required>已核对所选实体、合约及本机非展示交易用途许可</label>
 <div class="actions"><button id="routeSave">保存合约</button><button id="routeRemove" type="button">撤销合约并停用对应许可</button></div>
 </form></div>
-<div class="row"><div><h2 id="channelTitle">本机许可</h2>
-<p>只读检查通过后，90 秒内重新验证管理员身份。Live 许可一小时有效。更换凭据、停止网关或重启后须重新验证。</p>
-<p id="permissionHelp">许可不会更改实体及子账户的执行开关。</p>
+<div class="row"><div><h2 id="channelTitle">持久交易授权</h2>
+<p>Paper 与 Live 按绑定账户独立维护持久交易授权开关，取消固定到期时间和强制续期；管理会话过期不会改变交易授权。首次默认关闭，旧版临时许可不会静默升级。</p>
+<p>重启、升级或网关重连后会保留开启选择，但恢复执行前会重新核验账户身份、持仓、未决订单、资金、策略绑定与风控；任一项失败或结果不明时保持阻断新增委托。</p>
+<p id="permissionHelp">交易授权不会更改实体及子账户的执行开关。</p>
+<p id="channelBoundaryNotice" class="boundaryNotice">关闭交易授权会立即阻止新增委托，不会自动撤单或平仓，请单独核对已有挂单与持仓。</p>
+<div class="authTriplet" id="selectedTriplet" aria-live="polite">
+<div><span>授权状态</span><strong id="selectedAuthState">—</strong></div>
+<div><span>实际执行状态</span><strong id="selectedExecState">—</strong></div>
+<div><span>阻断原因</span><strong id="selectedBlockReasons">—</strong></div>
+</div>
 </div>
 <form id="channelGrant" method="post" autocomplete="off">
 <button type="button" id="channelProbe">只读检查</button>
 <label>再次输入允许的唯一账号<input type="password" name="account" required autocomplete="off"></label>
 <label>确认通道<input name="confirm" required autocomplete="off" placeholder="输入 PAPER 或 LIVE"></label>
 <label>重新验证管理员密钥<input type="password" name="key" required autocomplete="off"></label>
-<div class="actions"><button id="channelArm" class="danger">授予本机许可</button><button id="channelStop" type="button">停止当前通道委托</button></div>
+<div class="actions"><button id="channelArm" class="danger">开启交易授权</button><button id="channelStop" type="button">关闭交易授权</button></div>
 </form></div>
 <div class="row"><div><h2>停止新增委托</h2>
-<p>按别名定位账户，全局停单同时覆盖两个通道。停单会持续到另行解除，不会撤单或平仓。请核对未结订单与剩余持仓。</p>
+<p>按别名定位账户，全局停单同时覆盖两个通道。停单会持续到另行解除；关闭交易授权或紧急停单会立即阻止新增委托，不会自动撤单或平仓，请单独核对已有挂单与持仓。</p>
 <p id="fenceReport" role="status"></p></div>
 <form id="stopFence" method="post" autocomplete="off">
 <label>停单范围<select id="scope" name="scope"><option value="global">全局</option><option value="entity">实体账户</option><option value="sub_account">虚拟子账户</option></select></label>

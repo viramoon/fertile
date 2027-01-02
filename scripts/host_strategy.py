@@ -339,15 +339,27 @@ class Strategy:
         check(args["confirm"] == "RECONCILE", "confirm")
         command([*base, "--reconcile-only"], env, "reconcile", 90)
 
-    def stop(self, *, orders_only=False, shutdown=False):
+    def stop(self, *, orders_only=False, shutdown=False, preserve_authorization=False):
         for channel in self.subaccounts.workers.executing:
             self.subaccounts.workers.revoke(channel)
         if not orders_only and not shutdown:
             self.auto.unlink(missing_ok=True)
         try:
-            self.subaccounts.disarm_channel("live")
+            if shutdown or preserve_authorization:
+                reason = "service_shutdown" if shutdown else "stop_new_orders_active"
+                self.subaccounts.suspend_channel_execution("live", reason=reason)
+            elif os.path.lexists(self.subaccounts.auth_state_path):
+                self.subaccounts.disable_channel_authorization("live", reason="operator_stop")
+            else:
+                self.subaccounts.disarm_channel("live")
         finally:
-            self.subaccounts.disarm_channel("paper")
+            if shutdown or preserve_authorization:
+                reason = "service_shutdown" if shutdown else "stop_new_orders_active"
+                self.subaccounts.suspend_channel_execution("paper", reason=reason)
+            elif os.path.lexists(self.subaccounts.auth_state_path):
+                self.subaccounts.disable_channel_authorization("paper", reason="operator_stop")
+            else:
+                self.subaccounts.disarm_channel("paper")
             if shutdown:
                 self.subaccounts.close()
 

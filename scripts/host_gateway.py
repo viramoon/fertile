@@ -98,7 +98,7 @@ class ManagedGateway:
             state = self.channel_state(channel) if channel else self.state()
             check(state in ("needs_attention", "waiting_for_2fa"), "gateway")
             if channel:
-                self.s.subaccounts.disarm_channel(channel)
+                self.s.subaccounts.suspend_channel_execution(channel, reason="gateway_not_ready")
             command([*argv, "reset"], self.s.env, "gateway")
             return
         check(not processes, "gateway")
@@ -162,7 +162,7 @@ class ManagedGateway:
         self.stop_legacy()
         for ch in ("paper", "live"):
             if self.channels[ch]["processes"]:
-                self.s.subaccounts.disarm_channel(ch)
+                self.s.subaccounts.suspend_channel_execution(ch, reason="gateway_not_ready")
                 self.stop_channel(ch)
 
     def poll(self):
@@ -180,7 +180,7 @@ class ManagedGateway:
                 check(self.channel_credentials(ch).secret_version == slot["version"])
                 check(all(p.poll() is None for p in slot["processes"]))
                 if ch in self.s.subaccounts.versions and self.channel_state(ch) != "ready":
-                    self.s.subaccounts.disarm_channel(ch)
+                    self.s.subaccounts.suspend_channel_execution(ch, reason="gateway_not_ready")
             except Exception:
-                self.s.subaccounts.disarm_channel(ch)
+                self.s.subaccounts.suspend_channel_execution(ch, reason="gateway_not_ready")
                 self.stop_channel(ch)
