@@ -488,8 +488,10 @@
 <div class="catalogBox" id="derivedPubkeyBox" hidden><strong>已核对并沿用的 age 公钥</strong><code id="derivedPubkeyValue"></code><button type="button" id="copyDerivedPubkeyBtn">复制公钥</button></div>
 </div>
 <div>
+<aside id="ageActiveWriterNotice" class="pausedHint" hidden role="alert"></aside>
 <form id="ageUnlockForm" method="post" autocomplete="off">
 <label>age 私钥（仅内存解锁，支持单行私钥）<input id="ageIdentityInput" name="identity" type="password" autocomplete="off" spellcheck="false" required></label>
+<label class="check"><input type="checkbox" id="ageConfirmTakeoverIsolated" name="confirm_takeover_isolated">我已确认旧生产机已停止写入并完成隔离，接管后本机将写入同一云盘目录</label>
 <button id="ageUnlockSubmit" class="primary">解锁并恢复</button>
 </form>
 <div id="ageDiffPreviewBox" class="previewBox" hidden>

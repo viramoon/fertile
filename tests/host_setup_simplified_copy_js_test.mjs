@@ -907,12 +907,20 @@ async function flush() {
   await flush();
   assert.equal(hFail.doc.getElementById("message").textContent, "操作未能完成，请刷新状态后重试");
 
-  // Trigger #324/#326 migration error codes -> clear Chinese business copy, zero raw snake_case enum
+  // Trigger #324/#326/#322 recheck error codes -> clear Chinese business copy, zero raw snake_case enum or filename leak
   for (const [code, expectedRe] of [
     ["legacy_migration_required", /旧版加密存储格式.*版本升级迁移/],
     ["cross_batch_inconsistent", /不同批次.*跨批次拼装恢复/],
     ["remote_changed_refresh_preview", /远端备份批次已更新.*重新预览/],
     ["migration_unlock_required", /待接管的加密备份.*解锁并恢复/],
+    ["old_writer_active_or_unconfirmed", /旧生产机仍在写入.*只读预览/],
+    ["takeover_isolation_confirmation_required", /旧生产机已停止写入并完成隔离/],
+    ["business_ledger_unavailable", /本机业务账本损坏或不可读/],
+    ["ledger_schema_incompatible", /本机业务账本结构.*不兼容/],
+    ["ledger_unreadable", /本机业务账本不可读/],
+    ["preview_only_old_writer_active", /旧生产机仍在写入.*只读预览/],
+    ["legacy_history_tick_unsupported", /暂不支持历史逐笔\/盘口回补/],
+    ["remote_changed_during_unlock", /远端备份状态已变化.*未写入远端/],
   ]) {
     mockApiReply = {
       ok: false,
@@ -925,6 +933,19 @@ async function flush() {
     const shown = hFail.doc.getElementById("message").textContent;
     assert.match(shown, expectedRe, `Expected business copy for ${code}, got: ${shown}`);
     assert.doesNotMatch(shown, new RegExp(`\\b${code}\\b`), `Raw enum ${code} must not leak`);
+    assert.doesNotMatch(shown, /subaccounts\.sqlite3/i, `Internal sqlite filename must not leak for ${code}`);
+  }
+
+  // Verify #ageConfirmTakeoverIsolated defaults unchecked and historical Tick options remain disabled & concise
+  const isoCheckbox = hFail.doc.getElementById("ageConfirmTakeoverIsolated");
+  assert.ok(isoCheckbox, "#ageConfirmTakeoverIsolated must exist");
+  assert.equal(isoCheckbox.checked, false, "#ageConfirmTakeoverIsolated must default unchecked");
+  for (const selId of ["eqTickTradesMode", "eqTickMbp1Mode"]) {
+    const sel = hFail.doc.getElementById(selId);
+    const byVal = Object.fromEntries(sel.options.map((o) => [o.value, o]));
+    assert.equal(byVal.history.disabled, true, `${selId} history must stay disabled`);
+    assert.equal(byVal.live_and_history.disabled, true, `${selId} live_and_history must stay disabled`);
+    assert.match(byVal.history.textContent, /当前适配器暂不支持历史逐笔\/盘口回补/);
   }
 
   // Trigger market query with unknown reason -> sanitized Chinese fallback

@@ -159,6 +159,13 @@ const errors = {
   business_ledger_unavailable: "本机业务账本损坏或不可读，已拒绝导入，请核对或修复业务账本后重试。",
   ledger_schema_incompatible: "本机业务账本结构与当前正式表不兼容，已拒绝导入，请先修复业务账本后重试。",
   ledger_unreadable: "本机业务账本不可读，已拒绝导入，请检查账本完整性后重试。",
+  old_writer_active_or_unconfirmed: "检测到旧生产机仍在写入或尚未确认隔离，当前保持只读预览，请先停止旧机后再刷新预览。",
+  old_writer_still_active: "检测到旧生产机仍在写入，当前保持只读预览，请先停止旧机后再刷新预览。",
+  preview_only_old_writer_active: "检测到旧生产机仍在写入，当前保持只读预览，请先停止旧机后再刷新预览。",
+  takeover_isolation_confirmation_required: "请先勾选确认旧生产机已停止写入并完成隔离，再执行解锁恢复。",
+  takeover_confirmation_required: "请先勾选确认旧生产机已停止写入并完成隔离，再执行解锁恢复。",
+  remote_changed_during_unlock: "解锁期间远端备份状态已变化，已停止应用且未写入远端，请刷新预览后重试。",
+  legacy_history_tick_unsupported: "当前适配器暂不支持历史逐笔/盘口回补，历史计划仅支持分钟线与日线，请改选「关闭」或「仅实时」。",
   batch_inconsistent: "远端提交批次的对象摘要或批次号不一致，已阻止恢复以防拼装不同版本。",
   legacy_migration_required: "检测到旧版加密存储格式，请先完成版本升级迁移并通过校验后再执行后续同步。",
   migration_unlock_required: "远端已存在待接管的加密备份，请先完成解锁并恢复后再执行写入或同步，防止覆盖旧机配置。",
@@ -504,9 +511,13 @@ function syncFormDirty(form) {
 function clearFormState(form, { reset = true } = {}) {
   if (!form) return;
   if (reset) {
+    const keepTakeoverChecked = form.id === "ageUnlockForm" && !!pendingUnlockTicket && !!$("ageConfirmTakeoverIsolated")?.checked;
     form.reset();
     for (const el of form.elements) {
       if (el.type === "password" || el.type === "file") el.value = "";
+    }
+    if (keepTakeoverChecked && $("ageConfirmTakeoverIsolated")) {
+      $("ageConfirmTakeoverIsolated").checked = true;
     }
   }
   dirtyForms.delete(form);
@@ -825,9 +836,13 @@ function clearConsole() {
     if($(id)) text(id,"");
   }
   pendingUnlockTicket=null;
-  for(const id of ["ageDiffPreviewBox","derivedPubkeyBox","ageSecretKeyAlert","takeoverReportBox"]) {
+  if($("ageConfirmTakeoverIsolated")) $("ageConfirmTakeoverIsolated").checked=false;
+  for(const id of ["ageDiffPreviewBox","derivedPubkeyBox","ageSecretKeyAlert","takeoverReportBox","ageActiveWriterNotice"]) {
     if($(id)) $(id).hidden=true;
   }
+  if($("ageActiveWriterNotice")) text("ageActiveWriterNotice","");
+  if($("ageUnlockSubmit")) $("ageUnlockSubmit").disabled=false;
+  if($("ageConfirmOverwriteBtn")) $("ageConfirmOverwriteBtn").disabled=false;
   $("channelTarget").replaceChildren();
   delete $("channelTarget").dataset.options;
   panel("connections");
@@ -2504,6 +2519,24 @@ function renderTakeoverReport(report) {
   renderListItems($("takeoverPending"), report.pending_verification, "无待验证项");
   renderListItems($("takeoverBlocked"), report.blocked_reasons, "无阻断项");
 }
+const AGE_ACTIVE_WRITER_MESSAGE = "检测到旧生产机仍在写入，当前保持只读预览，请先停止旧机后再刷新预览";
+function isActiveWriterState(obj) {
+  if (!obj || typeof obj !== "object") return false;
+  const st = obj.state || obj.migration_state || obj.syncState || obj.error || "";
+  if (st === "preview_only_old_writer_active" || st === "old_writer_active_or_unconfirmed" || st === "old_writer_still_active") return true;
+  if (obj.old_writer_active === true) return true;
+  if (obj.active_writer && typeof obj.active_writer === "object" && obj.active_writer.active === true) return true;
+  return false;
+}
+function setAgeActiveWriterBlocked(blocked, running = false) {
+  const alertEl = $("ageActiveWriterNotice");
+  if (alertEl) {
+    alertEl.hidden = !blocked;
+    text("ageActiveWriterNotice", blocked ? AGE_ACTIVE_WRITER_MESSAGE : "");
+  }
+  if ($("ageUnlockSubmit")) $("ageUnlockSubmit").disabled = !!(blocked || running);
+  if ($("ageConfirmOverwriteBtn")) $("ageConfirmOverwriteBtn").disabled = !!(blocked || running);
+}
 const AGE_SYNC_LABELS = {
   idle: "未同步",
   pending_sync: "待同步",
@@ -2511,6 +2544,7 @@ const AGE_SYNC_LABELS = {
   active: "已生效",
   conflict: "冲突待核对",
   blocked_migration_unlock_required: "远端已有待接管备份，请先解锁并恢复后再写入",
+  preview_only_old_writer_active: "检测到旧生产机仍在写入，当前保持只读预览",
   failed: "同步失败"
 };
 const AGE_VERIFY_LABELS = {
@@ -2555,7 +2589,7 @@ function renderMigration(s, running) {
   if ($("ageSyncState")) {
     const label = AGE_SYNC_LABELS[m.syncState] || "待核实";
     text("ageSyncState", label);
-    $("ageSyncState").className = "state " + (m.syncState === "active" ? "ok" : m.syncState === "conflict" || m.syncState === "failed" ? "bad" : "");
+    $("ageSyncState").className = "state " + (m.syncState === "active" ? "ok" : m.syncState === "conflict" || m.syncState === "failed" || m.syncState === "preview_only_old_writer_active" ? "bad" : "");
   }
   if ($("ageVerifyState")) text("ageVerifyState", AGE_VERIFY_LABELS[m.verificationState] || "未校验");
   if ($("agePendingSyncNote")) {
@@ -2571,6 +2605,8 @@ function renderMigration(s, running) {
   }
   if ($("ageRetrySyncBtn")) $("ageRetrySyncBtn").disabled = !s.drive || running;
   if ($("takeoverVerifyBtn")) $("takeoverVerifyBtn").disabled = running;
+  const activeWriterBlocked = isActiveWriterState(s.driveFormatMigration) || isActiveWriterState(m);
+  setAgeActiveWriterBlocked(activeWriterBlocked, running);
   if ($("plainRestoredSummary")) {
     const pr = m.plainRestored;
     if (pr) {
@@ -3000,11 +3036,30 @@ function finishUnlockDisplay(unlock) {
   pendingUnlockTicket=null;
   if($("ageDiffPreviewBox")) $("ageDiffPreviewBox").hidden=true;
   if($("ageIdentityInput")) $("ageIdentityInput").value="";
+  if($("ageConfirmTakeoverIsolated")) $("ageConfirmTakeoverIsolated").checked=false;
+  setAgeActiveWriterBlocked(false, false);
   if(unlock?.derived_recipient && $("derivedPubkeyBox") && $("derivedPubkeyValue")) {
     $("derivedPubkeyBox").hidden=false;
     text("derivedPubkeyValue",unlock.derived_recipient);
   }
   if(unlock?.takeover) renderTakeoverReport(unlock.takeover);
+}
+async function applyAgeUnlock(ticket, confirmOverwrite) {
+  if($("ageConfirmTakeoverIsolated")?.checked !== true) {
+    throw new Error("takeover_isolation_confirmation_required");
+  }
+  try {
+    return await request("age-unlock-apply",{
+      ticket,
+      confirm_overwrite:!!confirmOverwrite,
+      confirm_takeover_isolated:true
+    });
+  } catch(err) {
+    if(isActiveWriterState({ error: err?.message, ...(err?.currentState || {}) })) {
+      setAgeActiveWriterBlocked(true, false);
+    }
+    throw err;
+  }
 }
 function formatDiffValue(val) {
   if(val === null || val === undefined || val === "") return "未设置";
@@ -3018,17 +3073,27 @@ if($("ageUnlockForm")) {
   submit("ageUnlockForm",async data=>{
     const identity=String(data.get("identity") || "");
     if($("ageIdentityInput")) $("ageIdentityInput").value="";
-    const {preview}=await request("age-unlock-preview",{identity});
+    const previewRes=await request("age-unlock-preview",{identity});
+    const preview=previewRes?.preview;
+    const activeWriter=isActiveWriterState(preview) || isActiveWriterState(previewRes?.driveFormatMigration) || isActiveWriterState(previewRes?.status?.driveFormatMigration);
     if(preview?.existing_config_present) {
-      pendingUnlockTicket=preview.ticket;
+      pendingUnlockTicket=activeWriter ? null : preview.ticket;
       if($("ageDiffPreviewBox")) $("ageDiffPreviewBox").hidden=false;
       if($("ageDiffPreview")) {
         const lines=(preview.diff || []).map(d=>formatFieldLabel(d.field)+": 本机 "+formatDiffValue(d.local)+" → 远端 "+formatDiffValue(d.incoming));
         text("ageDiffPreview",lines.length ? lines.join("\n") : "本机已有配置，确认后将应用远端快照。");
       }
-      return "检测到本机已有配置，请核对上方差异预览并点击「确认以远端快照覆盖本机」。";
+      if(activeWriter) {
+        setAgeActiveWriterBlocked(true, false);
+        throw new Error("preview_only_old_writer_active");
+      }
+      return "检测到本机已有配置，请核对上方差异预览、勾选确认旧机已停止写入并点击「确认以远端快照覆盖本机」。";
     }
-    const res=await request("age-unlock-apply",{ticket:preview.ticket,confirm_overwrite:false});
+    if(activeWriter) {
+      setAgeActiveWriterBlocked(true, false);
+      throw new Error("preview_only_old_writer_active");
+    }
+    const res=await applyAgeUnlock(preview.ticket, false);
     finishUnlockDisplay(res?.unlock);
     return "第二步完成：已解锁并恢复凭据、采集参数与研究预算设置，已自动沿用对应公钥继续备份。实盘交易与研究派单保持关闭待核验。";
   });
@@ -3037,7 +3102,7 @@ if($("ageConfirmOverwriteBtn")) {
   click("ageConfirmOverwriteBtn",async()=>{
     if(!pendingUnlockTicket) throw new Error("changed");
     const ticket=pendingUnlockTicket;
-    const res=await request("age-unlock-apply",{ticket,confirm_overwrite:true});
+    const res=await applyAgeUnlock(ticket, true);
     finishUnlockDisplay(res?.unlock);
     return "已确认覆盖并完成恢复，实盘交易与研究派单保持关闭待核验。";
   });
@@ -3046,6 +3111,7 @@ if($("ageCancelOverwriteBtn")) {
   $("ageCancelOverwriteBtn").onclick=()=>{
     pendingUnlockTicket=null;
     if($("ageDiffPreviewBox")) $("ageDiffPreviewBox").hidden=true;
+    if($("ageConfirmTakeoverIsolated")) $("ageConfirmTakeoverIsolated").checked=false;
     message("已取消覆盖，保留本机现有配置与第一步已恢复内容。");
   };
 }
