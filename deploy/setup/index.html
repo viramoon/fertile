@@ -156,7 +156,8 @@
 <div class="notice" id="collectHelp">只启用已获准的用途。保存后将自动连接相应数据源，申请或购买订阅仍须在供应商处完成。</div>
 <div class="row"><div><h2>IBKR 参考行情</h2>
 <p>三源版通过只读 Gateway 接收指定合约。换源前版本仍使用原有股票名录，不支持扩展清单。</p>
-<p>在「双通道与停单」选择行情通道并核对只读登录状态。旧版独立行情网关仍在「连接与凭据」中管理。</p></div>
+<p>在「双通道与停单」独立选择参考行情通道并核对只读登录状态。旧版独立行情网关仍在「连接与凭据」中管理。</p>
+<div id="ibCollectSummary" class="ibSummary" role="status"><p id="ibCollectSource"></p><p id="ibCollectStates"></p></div></div>
 <div><label class="check"><input type="checkbox" name="ib">启用 IBKR 只读行情采集</label>
 <small>请确认所选产品的显示、记录、名录和非展示计算许可。历史范围与可用行情以券商返回为准。</small>
 <div id="initialReferences" hidden>
@@ -294,10 +295,20 @@
 <p id="channelHelp"></p>
 <div class="actions"><button id="channelLogin">重新登录只读网关</button><button id="channelRetry">重新核验并建账</button><button id="channelLogout">停止网关</button></div>
 </div></div>
-<div class="row"><div><h2>IBKR 参考行情</h2>
-<p id="marketChannel"></p></div>
-<div><button id="setMarketChannel">选择行情通道</button>
-<p>仅复用该通道的只读连接。行情品种、许可与采集开关仍在「采集与存储」单独设置。</p></div></div>
+<div class="row" id="marketChannelRow"><div><h2>IBKR 参考行情</h2>
+<p id="marketChannel" role="status"></p>
+<p id="marketChannelPending" aria-live="polite"></p>
+<p>独立选择只读参考行情通道，不依赖上方「当前操作通道」，也不会改变账户绑定、委托许可、风控或采集开关。</p></div>
+<div><form id="marketChannelForm" method="post" autocomplete="off">
+<fieldset><legend>参考行情通道（仅只读）</legend>
+<div class="marketChoices">
+<label class="marketChoice" id="marketChoicePaper"><input type="radio" name="marketChannel" value="paper"><span><strong>Paper · 模拟</strong><small id="marketPaperStatus"></small></span></label>
+<label class="marketChoice" id="marketChoiceLive"><input type="radio" name="marketChannel" value="live"><span><strong>Live · 实盘</strong><small id="marketLiveStatus"></small></span></label>
+</div></fieldset>
+<p id="marketChannelReason"></p>
+<button id="setMarketChannel" class="primary">保存参考行情来源</button>
+</form>
+<p>仅复用所选通道的只读连接。行情品种、许可与采集开关仍在「采集与存储」单独设置。</p></div></div>
 <div class="row"><div><h2>账户绑定</h2>
 <p>以下设置仅用于执行策略。建账后可在账户管理分配资金并绑定已审核的策略版本和参数。切换计划后须重新检查与授权。</p>
 </div><div><label>绑定该通道的实体别名<select id="channelTarget" name="target" form="channelGrant"></select></label>

@@ -20,6 +20,7 @@ const FORM_LABELS = {
   restore: "恢复主机配置",
   backup: "创建加密快照",
   channelProfile: "IBKR 通道凭据",
+  marketChannelForm: "IBKR 参考行情通道",
   routeForm: "交易合约对照表",
   channelGrant: "通道本机许可",
   stopFence: "停止新增委托",
@@ -32,6 +33,7 @@ let activeSubmittingForm = null;
 const dirtyForms = new Map();
 const conflictedForms = new Map();
 let collectBaseline = new Map();
+let marketChannelBaseline = "";
 const errors = {
   invalid: "请核对文件格式、字段和本机环境。未确认结果时请先刷新状态。",
   auth: "管理员密钥无效或会话已过期，请重新验证。",
@@ -316,6 +318,9 @@ function syncFormDirty(form) {
         : (el.type === "checkbox" ? !!el.defaultChecked : "");
       if (current !== base) set.add(key);
     }
+  } else if (form.id === "marketChannelForm") {
+    const picked = selectedMarketRadio(form);
+    if (picked !== marketChannelBaseline) set.add("marketChannel");
   } else {
     const radios = new Map();
     for (const el of form.elements) {
@@ -395,12 +400,14 @@ function clearConsole() {
   dirtyForms.clear();
   conflictedForms.clear();
   collectBaseline = new Map();
+  marketChannelBaseline = "";
   renderConflictBanner();
   globalThis.renderResearch?.(null);
   delete $("collectForm").dataset.revision;
   text("ibReport","");
   text("ibUsage","");
-  for (const id of ["permissionStatus","intentReceipts","intentDiff","intentStatus","intentCoverage",
+  for (const id of ["ibCollectSource","ibCollectStates","marketChannelPending","marketChannelReason",
+    "marketPaperStatus","marketLiveStatus","permissionStatus","intentReceipts","intentDiff","intentStatus","intentCoverage",
     "contractStatus","workerVersion","oldScope","directoryStatus","macroImportStatus"]) text(id,"");
   $("initialIndexes").replaceChildren();
   delete $("initialIndexes").dataset.options;
@@ -622,11 +629,51 @@ function offerMiniDefaults(form, start) {
     }
   };
 }
+function renderIbCollectSummary(s, cfg) {
+  const active = s.marketChannel;
+  const activeLabel = channelNames[active];
+  const sourceText = activeLabel
+    ? "当前生效行情来源：" + activeLabel + "（仅只读通道）"
+    : s.ibkr
+      ? "当前生效行情来源：旧版独立行情凭据" + (s.mode ? "（" + (channelNames[s.mode] || s.mode) + "）" : "")
+      : "当前生效行情来源：未选择（请先在「双通道与停单」配置并选择 Paper 或 Live 只读通道）";
+  text("ibCollectSource", sourceText);
+  const gw = active ? s.channelGateways?.[active] : (s.ibkr ? s.gateway : null);
+  const gwText = active && s.channels?.[active]?.simulated
+    ? "只读连接：回放演练（未连券商）"
+    : ({
+      ready: "只读连接：已就绪",
+      external: "只读连接：外部管理",
+      startup: "只读连接：登录中",
+      waiting_for_2fa: "只读连接：等待手机验证",
+      needs_attention: "只读连接：需检查",
+      backoff: "只读连接：等待重试",
+      stopped: "只读连接：未连接（网关已停止）"
+    })[gw] || "只读连接：未配置";
+  const enabledText = cfg.ib ? "采集开关：已启用" : "采集开关：未启用";
+  const ref = cfg.reference_status;
+  let receptionText;
+  if (!cfg.ib) {
+    receptionText = "实际收数：未启用采集";
+  } else if (ref && !ref.stale && ref.counts?.realtime > 0) {
+    receptionText = "实际收数：实时已收数（实时 " + ref.counts.realtime + " 条，期货 " + ref.counts.realtime_futures + "，指数 " + ref.counts.realtime_indexes + "）";
+  } else if (ref && !ref.stale) {
+    receptionText = "实际收数：暂无实时回执（已申请 " + (ref.counts?.requested ?? 0) + "，确认 " + (ref.counts?.confirmed ?? 0) + "，缺口 " + (ref.gaps ?? 0) + "）";
+  } else if (cfg.history?.ibkr?.completed > 0) {
+    receptionText = "实际收数：暂无实时回执，历史已完成 " + cfg.history.ibkr.completed + " 批";
+  } else if (cfg.ib_report && Object.values(cfg.ib_report.days || {}).some(days => Object.values(days).some(k => k === "complete" || k === "settled_sparse"))) {
+    receptionText = "实际收数：仅有历史分钟证据，实时收数未确认";
+  } else {
+    receptionText = "实际收数：尚未收到有效回执（连接就绪与启用开关不代表已实际收数）";
+  }
+  text("ibCollectStates", [gwText, enabledText, receptionText].join(" ｜ "));
+}
 function renderCollection(s) {
   const cfg=s.production;
   $("collectionTab").hidden=!cfg;
   $("eqConnection").hidden=!cfg;
   if(!cfg) return;
+  renderIbCollectSummary(s,cfg);
   renderHistory(cfg.history);
   renderIntent(s,cfg);
   const directory=cfg.listing_status;
@@ -1029,7 +1076,7 @@ async function request(action,args={},auth=session,signal,options={}) {
     if(hadConflict) throw new Error("changed");
     return body;
   }
-  if(activeSubmittingForm && !["status","preview","list"].includes(action)) {
+  if(activeSubmittingForm && activeSubmittingForm.id!=="marketChannelForm" && !["status","preview","list"].includes(action)) {
     dirtyForms.delete(activeSubmittingForm);
     conflictedForms.delete(activeSubmittingForm);
     renderConflictBanner();
@@ -1109,6 +1156,8 @@ $("conflictReload").onclick=()=>{
     if(form.id==="collectForm") {
       delete form.dataset.revision;
       if(state) renderCollection(state);
+    } else if(form.id==="marketChannelForm") {
+      if(state) renderMarketChannel(state);
     } else {
       form.reset();
       for(const el of form.elements) {
@@ -1278,6 +1327,93 @@ const onboardingStates={
   ready:"已建账",reconciliation_required:"已建账，资金待核验",retry:"未完成，请重试",
   replay:"回放演练",disabled:"账户服务未启用"
 };
+function channelMarketReason(s, ch) {
+  if (!("marketChannel" in s)) return "当前版本不支持独立参考行情通道";
+  const c = s.channels?.[ch];
+  if (!c) return "未配置凭据";
+  if (c.simulated) return "回放演练模式，不连接券商只读行情";
+  if (c.onboarding?.state === "disabled") return "账户服务未启用";
+  if (!c.configured) return "未配置凭据，请先在上方保存该通道凭据";
+  return "";
+}
+function formatMarketChoiceStatus(s, ch) {
+  const c = s.channels?.[ch];
+  const gw = s.channelGateways?.[ch];
+  const gwLabels = {
+    external: "外部管理", stopped: "只读网关已停止", ready: "只读网关已就绪",
+    startup: "只读网关登录中", waiting_for_2fa: "等待手机验证",
+    needs_attention: "只读网关需检查", backoff: "只读网关等待重试"
+  };
+  const configText = c?.configured ? "已配置凭据" : "未配置凭据";
+  const gwText = c?.simulated ? "回放演练" : (gwLabels[gw] || "状态未知");
+  const reason = channelMarketReason(s, ch);
+  const parts = [configText, gwText];
+  if (c?.onboarding?.alias) parts.push("已建账 " + c.onboarding.alias);
+  if (s.marketChannel === ch) parts.push("当前生效");
+  if (reason && c?.configured) parts.push("不可选：" + reason);
+  return parts.join(" · ");
+}
+function marketChannelRadios(form) {
+  return form ? Array.from(form.elements).filter(el => el.type === "radio" && el.name === "marketChannel") : [];
+}
+function selectedMarketRadio(form) {
+  return marketChannelRadios(form).find(el => el.checked)?.value || "";
+}
+function renderMarketChannel(s) {
+  const form = $("marketChannelForm");
+  const active = s.marketChannel || "";
+  const activeLabel = channelNames[active];
+  const source = activeLabel
+    ? "当前生效来源：" + activeLabel + "（仅只读连接）。"
+    : s.ibkr
+      ? "当前生效来源：未启用独立通道（沿用旧版独立行情凭据，切换后将停止旧网关并改用所选通道）。"
+      : "当前生效来源：未启用。";
+  text("marketSource", source);
+  text("marketChannel", source);
+  const supported = "marketChannel" in s;
+  $("marketChannelRow").hidden = !supported;
+  if (!supported) {
+    text("marketChannelPending", "");
+    text("marketChannelReason", "");
+    $("setMarketChannel").hidden = true;
+    return;
+  }
+  $("setMarketChannel").hidden = false;
+  const radios = Object.fromEntries(marketChannelRadios(form).map(el => [el.value, el]));
+  const reasons = [];
+  const selectable = [];
+  for (const ch of ["paper", "live"]) {
+    const reason = channelMarketReason(s, ch);
+    if (radios[ch]) radios[ch].disabled = !!reason;
+    text(ch === "paper" ? "marketPaperStatus" : "marketLiveStatus", formatMarketChoiceStatus(s, ch));
+    if (reason) reasons.push(channelNames[ch] + " 不可选：" + reason);
+    else selectable.push(ch);
+  }
+  const defaultChoice = selectable.includes(active) ? active : (selectable[0] || "");
+  if (!isFormDirty(form)) {
+    marketChannelBaseline = defaultChoice;
+    for (const ch of ["paper", "live"]) {
+      if (radios[ch]) radios[ch].checked = ch === defaultChoice;
+    }
+  }
+  const picked = selectedMarketRadio(form);
+  const pickedReason = picked ? channelMarketReason(s, picked) : "";
+  if (!selectable.length) {
+    text("marketChannelPending", "待保存选择：无可选通道");
+  } else if (!picked || picked === active) {
+    text("marketChannelPending", activeLabel ? "待保存选择：无未保存变更（当前已生效：" + activeLabel + "）" : "待保存选择：请选择通道");
+  } else {
+    const fromText = activeLabel || (s.ibkr ? "旧版独立行情" : "未启用");
+    text("marketChannelPending", "待保存选择：" + channelNames[picked] + "（尚未生效，确认后将从「" + fromText + "」切换为「" + channelNames[picked] + "」）");
+  }
+  text("marketChannelReason", reasons.join("；"));
+  const btn = $("setMarketChannel");
+  btn.disabled = !picked || !!pickedReason || picked === active;
+  text("setMarketChannel",
+    !selectable.length ? "暂无可选行情通道"
+    : picked === active ? activeLabel + " 已生效为参考行情"
+    : "将参考行情切换为 " + channelNames[picked]);
+}
 function renderOnboarding(s,selected) {
   const cfg=s.channels[selected], gateway=s.channelGateways[selected], name=channelNames[selected];
   const stage=cfg.onboarding?.state;
@@ -1290,14 +1426,7 @@ function renderOnboarding(s,selected) {
     $(id).classList.toggle("ready",ready);
   }
   $("openAccounts").hidden=!viaWeb || !Object.values(s.channels).some(c=>c.onboarding?.alias || c.entities?.length);
-  const market=channelNames[s.marketChannel];
-  const source=market?"当前行情通道为 "+market+"。":s.ibkr?
-    "沿用旧版独立行情凭据。迁移时请先停止旧网关，在对应通道重新填写凭据并选作行情通道。":"尚未选择行情通道。";
-  text("marketSource",source);
-  text("marketChannel",source);
-  $("setMarketChannel").hidden=!("marketChannel" in s) || cfg.simulated || stage==="disabled";
-  $("setMarketChannel").disabled=!cfg.configured || selected===s.marketChannel;
-  text("setMarketChannel",selected===s.marketChannel?name+" 已用于行情":"选择 "+name+" 为行情通道");
+  renderMarketChannel(s);
   const account=$("channelProfile").elements.namedItem("account");
   account.placeholder=selected==="live"?"Live 用 U 加数字":"Paper 用 DU 加英文字母或数字";
   account.pattern=selected==="live"?"U[0-9]+":"DU[A-Za-z0-9]+";
@@ -1386,6 +1515,10 @@ $("channel").onchange=()=>{
   clearFormState($("channelGrant"));
   renderChannels(state);
 };
+$("marketChannelForm").onchange=()=>{
+  syncFormDirty($("marketChannelForm"));
+  if(state) renderMarketChannel(state);
+};
 click("routeSdk",async()=>{
   await request("sdk");
   return "已安装执行 SDK，未授予委托许可";
@@ -1414,12 +1547,49 @@ submit("channelProfile",async data=>{
   await request("ibkr-channel",{channel,value:{...Object.fromEntries(data),mode:channel}});
   return channel.toUpperCase()+" 通道已保存，委托保持关闭";
 });
-click("setMarketChannel",async()=>{
-  const channel=$("channel").value;
-  if(!confirm("确认将 IBKR 参考行情连接切换到 "+channelNames[channel]+"？请核对行情订阅和许可。")) return;
-  await request("ibkr-channel",{channel,market:true});
-  return "已选择行情通道，请在采集与存储中核对许可与回执。";
-});
+$("marketChannelForm").onsubmit=event=>{
+  event.preventDefault();
+  const form=$("marketChannelForm");
+  if(guardConflict(form)) return;
+  if(!state) return;
+  const targetChannel=selectedMarketRadio(form);
+  if(!["paper","live"].includes(targetChannel)) {
+    message("请先选择可用的参考行情通道。",true);
+    return;
+  }
+  const reason=channelMarketReason(state,targetChannel);
+  if(reason) {
+    message(channelNames[targetChannel]+" 不可选："+reason,true);
+    return;
+  }
+  if(targetChannel===state.marketChannel) {
+    message(channelNames[targetChannel]+" 已是当前生效的参考行情来源。");
+    return;
+  }
+  const fromLabel=channelNames[state.marketChannel] || (state.ibkr?"旧版独立行情":"未启用");
+  const toLabel=channelNames[targetChannel];
+  if(!confirm("确认将 IBKR 参考行情来源从「"+fromLabel+"」切换为「"+toLabel+"」（仅只读连接）？不会改变上方当前操作通道、账户绑定、委托许可、风控或采集开关。")) {
+    message("已取消切换，当前生效来源仍为 "+fromLabel+"。");
+    return;
+  }
+  run(async()=>{
+    activeSubmittingForm=form;
+    let reply;
+    try {
+      reply=await request("ibkr-channel",{channel:targetChannel,market:true});
+    } finally {
+      activeSubmittingForm=null;
+    }
+    if(reply?.status?.marketChannel!==targetChannel) {
+      throw new Error("changed");
+    }
+    dirtyForms.delete(form);
+    conflictedForms.delete(form);
+    renderConflictBanner();
+    renderMarketChannel(reply.status);
+    return "IBKR 参考行情来源已从「"+fromLabel+"」切换为「"+channelNames[reply.status.marketChannel]+"」（仅只读），请在「采集与存储」核对连接与实际收数。";
+  });
+};
 click("channelRetry",async()=>{
   const channel=$("channel").value;
   await request("probe-channel",{channel,target:""});

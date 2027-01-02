@@ -49,6 +49,7 @@ jobs:
           node --check deploy/setup/setup.js
           node --check tests/host-setup-browser.mjs
           node --check tests/host_setup_session_form_js_test.mjs
+          node --check tests/host_setup_ibkr_market_channel_js_test.mjs
           node --check tests/ibkr-onboarding-browser.mjs
           node --check tests/production-role-browser.mjs
           cd "$RUNNER_TEMP"
@@ -60,6 +61,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           python -I -B tests/host_setup_test.py -v
           python -I -B tests/host_setup_session_form_test.py -v
+          python -I -B tests/host_setup_ibkr_market_channel_test.py -v
           python -I -B tests/holder_service_test.py -v
           python -I -B tests/macro_schedule_test.py -v
           python -I -B tests/market_sources_test.py -v
