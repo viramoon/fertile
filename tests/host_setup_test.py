@@ -181,8 +181,11 @@ class Setup(unittest.TestCase):
 
     def test_auth_ttl_and_throttling(self):
         self.console()
+        base = time.monotonic()
+        with patch.object(time, "monotonic", return_value=base + 901):
+            self.app.authenticate("status", self.session)
         with (
-            patch.object(time, "monotonic", return_value=time.monotonic() + 901),
+            patch.object(time, "monotonic", return_value=base + 3601),
             self.assertRaises(Refused),
         ):
             self.app.authenticate("status", self.session)

@@ -6,6 +6,7 @@ import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -49,6 +50,13 @@ STATIC = {
     "/setup.css": ("setup.css", "text/css"),
 }
 PORT = 8091
+DEFAULT_SESSION_TTL_SECONDS = 3600
+MIN_SESSION_TTL_SECONDS = 1
+MAX_SESSION_TTL_SECONDS = 86400
+BACKGROUND_POLL_HEADER = "X-Fertile-Background-Poll"
+USER_ACTION_HEADER = "X-Fertile-User-Action"
+SESSION_EXPIRES_IN_HEADER = "X-Admin-Session-Expires-In"
+PASSIVE_ACTIONS = frozenset({"status", "research-status"})
 # These are the only action names eligible for the local service journal.
 AUDITED = frozenset(
     {
@@ -92,8 +100,50 @@ def digest(value):
     return hashlib.sha256(value.encode()).digest()
 
 
+def parse_session_ttl(raw):
+    if isinstance(raw, bool):
+        raise Refused("invalid")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        stripped = raw.strip()
+        check(stripped.isascii() and stripped.isdigit(), "invalid")
+        value = int(stripped)
+    else:
+        raise Refused("invalid")
+    check(MIN_SESSION_TTL_SECONDS <= value <= MAX_SESSION_TTL_SECONDS, "invalid")
+    return value
+
+
+def resolve_session_ttl(root, session_ttl=None):
+    if session_ttl is not None:
+        return parse_session_ttl(session_ttl)
+    env_raw = os.environ.get("HOST_SETUP_SESSION_TTL_SECONDS")
+    if env_raw is not None and env_raw.strip() != "":
+        return parse_session_ttl(env_raw)
+    runtime = read_settings(root / "config/runtime.env")
+    runtime_raw = runtime.get("WEB_ADMIN_SESSION_TTL_SECONDS")
+    if runtime_raw is not None and runtime_raw.strip() != "":
+        return parse_session_ttl(runtime_raw)
+    return DEFAULT_SESSION_TTL_SECONDS
+
+
+def is_background_poll(headers):
+    for value in headers.get_all(BACKGROUND_POLL_HEADER) or ():
+        if value.strip().lower() not in ("", "0", "false"):
+            return True
+    return False
+
+
+def has_explicit_user_action(headers):
+    if is_background_poll(headers):
+        return False
+    values = headers.get_all(USER_ACTION_HEADER) or ()
+    return len(values) == 1 and values[0].strip().lower() in ("1", "true")
+
+
 class Console:
-    def __init__(self, root, release):
+    def __init__(self, root, release, *, session_ttl=None, clock=None):
         self.config = Config(root)
         self.mail = MailSetup(self.config)
         self.root = root
@@ -103,6 +153,8 @@ class Console:
         self.onboarding = Onboarding(self)
         self.lock = threading.Lock()
         self.auth_lock = threading.Lock()
+        self._clock = clock
+        self.session_ttl = resolve_session_ttl(root, session_ttl)
         self.sessions = {}
         self.failures = deque(maxlen=8)
         self.ticket = None
@@ -116,6 +168,9 @@ class Console:
 
             self.production = Production(self)
 
+    def _now(self):
+        return self._clock() if self._clock is not None else time.monotonic()
+
     def current_key(self):
         check(read(self.config.directory / "host-setup.enabled") == b"primary-v1\n", "admin")
         return digest(admin_token(self.config.directory))
@@ -128,10 +183,17 @@ class Console:
             raise Refused("auth")
         self.failures.clear()
 
-    def authenticate(self, action, token):
+    def authenticate(self, action, token, *, renew=False):
         with self.auth_lock:
-            check(hmac.compare_digest(self.key, self.current_key()), "auth")
-            now = time.monotonic()
+            try:
+                current = self.current_key()
+            except Exception:
+                self.sessions.clear()
+                raise
+            if not hmac.compare_digest(self.key, current):
+                self.sessions.clear()
+                raise Refused("auth")
+            now = self._now()
             self.sessions = {s: t for s, t in self.sessions.items() if t > now}
             hashed = digest(token)
             if action == "login":
@@ -139,12 +201,23 @@ class Console:
                 session = secrets.token_urlsafe(32)
                 if len(self.sessions) >= 8:
                     self.sessions.pop(next(iter(self.sessions)))
-                self.sessions[digest(session)] = now + 900
+                self.sessions[digest(session)] = now + self.session_ttl
                 return session
             check(hashed in self.sessions, "auth")
             if action == "logout":
                 self.sessions.pop(hashed)
+            elif action == "renew" or renew:
+                self.sessions[hashed] = now + self.session_ttl
             return ""
+
+    def session_expires_in(self, token):
+        with self.auth_lock:
+            now = self._now()
+            self.sessions = {s: t for s, t in self.sessions.items() if t > now}
+            expires_at = self.sessions.get(digest(token))
+            if expires_at is None:
+                return None
+            return max(1, math.ceil(expires_at - now))
 
     def status(self, session=""):
         files = self.config.available()
@@ -221,7 +294,7 @@ class Console:
         if self.production and values.keys() & self.config.market_paths.keys():
             self.production.changed()
 
-    def dispatch(self, action, args, revision, session, *, holder=False):
+    def dispatch(self, action, args, revision, session, *, holder=False, renew=None):
         check(type(args) is dict)
         check(self.lock.acquire(timeout=0.5), "busy")
         try:
@@ -242,7 +315,8 @@ class Console:
                     if holder:
                         check(hmac.compare_digest(self.key, self.current_key()), "auth")
                     else:
-                        self.authenticate("session", session)
+                        should_renew = action not in PASSIVE_ACTIONS if renew is None else renew
+                        self.authenticate("session", session, renew=should_renew)
                     check(revision == self.config.revision(), "changed")
                     check(not (self.root / "run/restore-journal.json").exists(), "busy")
                 try:
@@ -367,7 +441,7 @@ class Console:
             key = args.pop("key", None)
             check(isinstance(key, str), "auth")
             with self.auth_lock:
-                self.verify_key(digest(key), time.monotonic())
+                self.verify_key(digest(key), self._now())
             check(self.channel_probes.get(args.get("channel")) == digest(session), "probe")
             fields(
                 args,
@@ -393,7 +467,7 @@ class Console:
                 key = args.pop("key", None)
                 check(isinstance(key, str), "auth")
                 with self.auth_lock:
-                    self.verify_key(digest(key), time.monotonic())
+                    self.verify_key(digest(key), self._now())
             fields(args, "channel", "routes")
             s.subaccounts.configure_routes(args["channel"], args["routes"])
             self.channel_probes.pop(args["channel"], None)
@@ -428,7 +502,7 @@ class Console:
                 key = args.pop("key", None)
                 check(isinstance(key, str), "auth")
                 with self.auth_lock:
-                    self.verify_key(digest(key), time.monotonic())
+                    self.verify_key(digest(key), self._now())
             return self.research_manager.apply(action, args)
         elif action == "stop-gateway":
             fields(args)
@@ -536,7 +610,7 @@ class Console:
                 binding = (digest(session), self.config.revision(), checksum, name)
                 if action == "preview":
                     ticket = secrets.token_urlsafe(24)
-                    self.ticket = (binding, ticket, time.monotonic() + 180)
+                    self.ticket = (binding, ticket, self._now() + 180)
                     return {
                         "preview": {
                             "ticket": ticket,
@@ -550,7 +624,7 @@ class Console:
                 old = self.ticket
                 self.ticket = None
                 check(
-                    old and old[:2] == (binding, args["ticket"]) and time.monotonic() < old[2],
+                    old and old[:2] == (binding, args["ticket"]) and self._now() < old[2],
                     "changed",
                 )
                 self.save(values)
@@ -608,7 +682,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Never log a request line, body, headers or raw parser errors.
 
-    def reply(self, status, data, content_type="application/json"):
+    def reply(self, status, data, content_type="application/json", extra_headers=None):
         raw = data if isinstance(data, bytes) else json.dumps(data).encode()
         self.send_response(status)
         self.send_header("Cache-Control", "no-store")
@@ -621,6 +695,9 @@ class Handler(BaseHTTPRequestHandler):
             "Content-Security-Policy",
             "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         )
+        if extra_headers:
+            for name, value in extra_headers:
+                self.send_header(name, value)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -632,6 +709,18 @@ class Handler(BaseHTTPRequestHandler):
         check(self.headers.get_all("Host") == [host], "origin")
         return "http://" + host
 
+    def check_same_origin(self):
+        check(
+            self.headers.get_all("Origin") == [self.origin()]
+            and self.headers.get("Sec-Fetch-Site", "same-origin") == "same-origin",
+            "origin",
+        )
+
+    def bearer_token(self):
+        auth = self.headers.get_all("Authorization", [])
+        check(len(auth) == 1 and auth[0].startswith("Bearer ") and len(auth[0]) <= 1024, "auth")
+        return auth[0][7:]
+
     def do_GET(self):
         try:
             self.origin()
@@ -642,37 +731,63 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.reply(200, raw, kind)
 
+    def renew_data(self, app):
+        self.check_same_origin()
+        check("Transfer-Encoding" not in self.headers)
+        lengths = self.headers.get_all("Content-Length", [])
+        if lengths:
+            check(len(lengths) == 1 and lengths[0].isdigit() and int(lengths[0]) <= 1024)
+            if int(lengths[0]) > 0:
+                self.rfile.read(int(lengths[0]))
+        check(not is_background_poll(self.headers), "background_poll_cannot_renew")
+        token = self.bearer_token()
+        app.authenticate("renew", token)
+        expires_in = app.session_expires_in(token)
+        return {"expiresIn": expires_in, "expires_in": expires_in}, expires_in
+
     def request_data(self, app):
-        check(
-            self.path == "/api"
-            and self.headers.get_all("Origin") == [self.origin()]
-            and self.headers.get("Sec-Fetch-Site", "same-origin") == "same-origin",
-            "origin",
-        )
+        if self.path == "/api/session/renew":
+            return self.renew_data(app)
+        check(self.path == "/api", "origin")
+        self.check_same_origin()
         check(
             self.headers.get_all("Content-Type") == ["application/json"]
             and "Transfer-Encoding" not in self.headers
         )
         lengths = self.headers.get_all("Content-Length", [])
         check(len(lengths) == 1 and lengths[0].isdigit() and 0 < int(lengths[0]) <= 131072)
-        auth = self.headers.get_all("Authorization", [])
-        check(len(auth) == 1 and auth[0].startswith("Bearer ") and len(auth[0]) <= 1024, "auth")
-        token = auth[0][7:]
+        token = self.bearer_token()
         body = decode(self.rfile.read(int(lengths[0])))
         fields(body, "action", "args", "revision")
         action = body["action"]
         check(type(action) is str)
-        session = app.authenticate(action, token)
         if action == "login":
+            session = app.authenticate("login", token)
+            expires_in = app.session_expires_in(session)
             # Status also supervises children. Serialize first login with monitor and grants.
-            return {"session": session, **app.dispatch("status", {}, "", session)}
+            return (
+                {
+                    "session": session,
+                    "expiresIn": expires_in,
+                    "expires_in": expires_in,
+                    **app.dispatch("status", {}, "", session),
+                },
+                expires_in,
+            )
         if action == "logout":
-            return {}
-        return app.dispatch(action, body["args"], body["revision"], token)
+            app.authenticate("logout", token)
+            return {}, None
+        background_poll = is_background_poll(self.headers)
+        explicit_user = has_explicit_user_action(self.headers)
+        should_renew = (not background_poll) and (action not in PASSIVE_ACTIONS or explicit_user)
+        app.authenticate(action, token, renew=should_renew)
+        result = app.dispatch(action, body["args"], body["revision"], token, renew=False)
+        expires_in = app.session_expires_in(token)
+        return result, expires_in
 
-    def do_POST(self):
+    def _finish_api(self, fn):
         try:
-            result = self.request_data(getattr(self.server, "console"))
+            result, expires_in = fn(getattr(self.server, "console"))
         except Refused as error:
             code = str(error)
             self.reply(
@@ -682,7 +797,20 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self.reply(400, {"error": "invalid"})
         else:
-            self.reply(200, result)
+            extra = (
+                [(SESSION_EXPIRES_IN_HEADER, str(expires_in))] if expires_in is not None else None
+            )
+            self.reply(200, result, extra_headers=extra)
+
+    def do_POST(self):
+        self._finish_api(self.request_data)
+
+    def do_PUT(self):
+        def handle_put(app):
+            check(self.path == "/api/session", "origin")
+            return self.renew_data(app)
+
+        self._finish_api(handle_put)
 
 
 class Server(ThreadingHTTPServer):

@@ -134,7 +134,7 @@ Hyperliquid 使用独立的公共行情连接。`FERTILE_MARKET_SOURCE` 继续�
 | 参数 | 用途和默认行为 |
 | --- | --- |
 | `WEB_PUBLIC_ORIGIN` | HTTPS 入口填写与浏览器 `Origin` 完全一致的值，省略默认端口、路径和尾部斜杠。未设置时，浏览器管理会话限同源 `http://127.0.0.1:<port>` 或 `http://localhost:<port>`，须精确匹配请求的 `Host`。此设置独立于 `FERTILE_PUBLIC_ORIGIN` 公网巡检。 |
-| `WEB_ADMIN_SESSION_TTL_SECONDS` | 会话期限，默认 900 秒，允许 1 至 900 秒。重启 web 后已有会话需要重新登录。 |
+| `WEB_ADMIN_SESSION_TTL_SECONDS` | 管理会话期限，默认 3600 秒（60 分钟），允许 1 至 86400 秒。配套 Web（见上游 `viramoon/web#256`）与本机 `:8091` 维护入口均按此期限在用户有效操作时自动滑动续期，后台轮询不续期；重启服务后已有会话需要重新登录。 |
 | `WEB_CREDENTIAL_DIR` | 与公钥路径成对设置。填写 web 运行账户所有的 0700 持久绝对目录，例如 `$FERTILE_ROOT/secrets/web-credentials`。目录须避开版本、静态资源及整栈备份采集路径。两项均省略时，集成凭据录入返回 503。 |
 | `WEB_CREDENTIAL_RECIPIENT_PUBLIC_KEY_FILE` | 与密文目录成对设置。填写 web 可读的 RSA 公钥 PEM 绝对路径。公钥由 web 运行账户或 root 所有，组和其他用户不可写。私钥由获授权的接收方保管。 |
 | `WEB_RESEARCH_LIBRARY_FILE` | 可选的研究资料库 JSON 绝对路径。仅传给 web，默认未配置。资料库与原始导出放在仓库、发布目录、静态目录和公开归档之外。详见[研究与战绩](#研究与战绩)。 |
