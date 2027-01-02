@@ -412,7 +412,8 @@ class Production:
                 for row in (self.detail.get("coverage") or [])
                 if isinstance(row, dict)
             }
-            history_map = result.get("history") if isinstance(result.get("history"), dict) else {}
+            raw_history = result.get("history")
+            history_map: dict = raw_history if isinstance(raw_history, dict) else {}
             remote_bound = bool(drive_ok or result.get("remote"))
 
             def _source_storage(
@@ -424,9 +425,8 @@ class Production:
                 hist_key: str,
             ) -> dict:
                 cov = cov_by_product.get(cov_key) or {}
-                hist = (
-                    history_map.get(hist_key) if isinstance(history_map.get(hist_key), dict) else {}
-                )
+                raw_hist = history_map.get(hist_key)
+                hist: dict = raw_hist if isinstance(raw_hist, dict) else {}
                 archived_count = int(cov.get("archived") or 0)
                 completed_count = int(hist.get("completed") or 0)
                 if not enabled:
@@ -444,7 +444,9 @@ class Production:
                 elif store_state == "recoverable" and (archived_count > 0 or completed_count > 0):
                     sync_state = "verified"
                     backup_state = "recoverable"
-                    detail = f"已同步至 Drive 主盘（已归档 {archived_count} 个分区，可离线校验恢复）"
+                    detail = (
+                        f"已同步至 Drive 主盘（已归档 {archived_count} 个分区，可离线校验恢复）"
+                    )
                 elif archive_state in ("running", "ok", "ready"):
                     sync_state = "syncing"
                     backup_state = "ready"
