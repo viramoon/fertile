@@ -1657,6 +1657,10 @@ class DriveFormatMigrationTests(unittest.TestCase):
         self.assertEqual(pred_111["app_version"], "1.1.1")
         self.assertEqual(pred_111["fertile_commit"], dm.V1_1_1_FERTILE_COMMIT)
         self.assertEqual(pred_111["artifact_sha256"], dm.V1_1_1_ARTIFACT_SHA256)
+        self.assertEqual(
+            pred_111["artifact_sha256"],
+            "1b9497fb9e9145b80cdadd19b13e668666eb955c59020d104aef8328f8999b88",
+        )
         self.assertEqual(pred_111["components"], dm.V1_1_1_COMPONENTS)
 
         # CLI gate check via release-manifest.py passes on current repo
@@ -1682,6 +1686,24 @@ class DriveFormatMigrationTests(unittest.TestCase):
         bad_pred_sha = deepcopy(spec)
         bad_pred_sha["predecessors"][0]["artifact_sha256"] = "not-a-sha256"
         bad_cases.append(("invalid_predecessor_digest", bad_pred_sha))
+
+        for field, changed in (
+            ("artifact_sha256", "a" * 64),
+            ("fertile_commit", "a" * 40),
+            ("components", {**dm.V1_1_1_COMPONENTS, "finance": "b" * 40}),
+            ("file_digests", {**dm.V1_1_1_FILE_DIGESTS, "VERSION": "c" * 64}),
+            (
+                "format_versions",
+                {**pred_111["format_versions"], "layout_version": False},
+            ),
+        ):
+            mismatched = deepcopy(spec)
+            mismatched["predecessors"][0][field] = changed
+            bad_cases.append((f"wrong_predecessor_{field}", mismatched))
+
+        duplicate = deepcopy(spec)
+        duplicate["predecessors"].append(deepcopy(pred_111))
+        bad_cases.append(("duplicate_predecessor", duplicate))
 
         fake_label_sha = deepcopy(spec)
         fake_label_sha["predecessors"][0]["artifact_sha256"] = _sha256(

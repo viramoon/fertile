@@ -159,19 +159,9 @@ V1_1_1_FILE_DIGESTS: dict[str, str] = {
     "nautilus_release_wheel_sha256": "854449ed3bb1088a09a82b597e53878663427a66733f1bef435f86396a41a736",
     "scripts/production_policy.py": "243a8fd4e11be4f22f324e66a9a77426dc8cf015451d5ff39194c098c3d97a87",
 }
-V1_1_1_ARTIFACT_SHA256 = hashlib.sha256(
-    json.dumps(
-        {
-            "app_version": "1.1.1",
-            "fertile_commit": V1_1_1_FERTILE_COMMIT,
-            "components": V1_1_1_COMPONENTS,
-            "file_digests": V1_1_1_FILE_DIGESTS,
-        },
-        separators=(",", ":"),
-        sort_keys=True,
-        ensure_ascii=False,
-    ).encode("utf-8")
-).hexdigest()
+# SHA256SUMS from the immutable v1.1.1 release, also bound by its annotated tag.
+# This identifies the shipped Linux archive independently of the source file hashes.
+V1_1_1_ARTIFACT_SHA256 = "1b9497fb9e9145b80cdadd19b13e668666eb955c59020d104aef8328f8999b88"
 
 # Explicitly locked predecessor artifacts bound to real v1.1.1 release commit & digests
 # (never inferred by decrementing version numbers or hashing synthetic labels)
@@ -1662,6 +1652,13 @@ def validate_release_gate(
             "发布清单必须显式锁定至少一个直接前驱版本及制品摘要，禁止靠版本号减一猜测前驱",
         )
 
+    # Require exactly the released files, gitlinks and format declared for this
+    # chain. Canonical JSON distinguishes a boolean from the integer 0 or 1.
+    if _encode_json(predecessors) != _encode_json(LOCKED_PREDECESSORS):
+        raise MigrationError(
+            "release_gate_failed", "直接前驱制品、组件或格式与锁定的正式发布记录不符"
+        )
+
     reg = registry or default_step_registry()
     converter = spec.get("converter")
     if not isinstance(converter, dict) or not DIGEST_RE.fullmatch(str(converter.get("sha256", ""))):
@@ -1690,13 +1687,6 @@ def validate_release_gate(
                 "release_gate_failed",
                 f"前驱版本 {p_ver} 缺少合法的 64 位十六进制制品摘要 artifact_sha256",
             )
-        # Reject fabricated static-label placeholder hashes
-        for fake_tag in ("v1", "legacy-v0", "v0", "v2"):
-            if p_sha == _sha256_hex(f"fertile-format-lineage:{p_ver}:{fake_tag}".encode("utf-8")):
-                raise MigrationError(
-                    "release_gate_failed",
-                    f"前驱版本 {p_ver} 使用了编造的占位摘要，必须绑定真实发布制品",
-                )
         if p_commit is not None and (
             not isinstance(p_commit, str) or not COMMIT_SHA_RE.fullmatch(p_commit)
         ):
