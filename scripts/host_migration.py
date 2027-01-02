@@ -20,12 +20,6 @@ import subprocess
 import tempfile
 from typing import Any, Callable
 
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
-from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-
 from host_config import (
     drive_write_blocked,
     Refused,
@@ -310,6 +304,30 @@ def recipient_fingerprint(recipient: str) -> str:
     return hashlib.sha256(b"fertile-age-recipient-v1\0" + clean.encode("ascii")).hexdigest()
 
 
+class _AgeBackend:
+    """Keep the optional Python provider out of setup and the isolated strategy runtime."""
+
+    def __init__(self) -> None:
+        try:
+            from cryptography.exceptions import InvalidTag
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric.x25519 import (
+                X25519PrivateKey,
+                X25519PublicKey,
+            )
+            from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+            from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+        except (ImportError, OSError):
+            raise Refused("age_backend_unavailable") from None
+        self.InvalidTag = InvalidTag
+        self.hashes = hashes
+        self.serialization = serialization
+        self.X25519PrivateKey = X25519PrivateKey
+        self.X25519PublicKey = X25519PublicKey
+        self.ChaCha20Poly1305 = ChaCha20Poly1305
+        self.HKDF = HKDF
+
+
 def generate_ephemeral_keypair(*, prefer_cli: bool = False) -> tuple[str, str]:
     """Generate a disposable (identity, recipient) age X25519 pair at runtime (never static)."""
     if prefer_cli:
@@ -328,9 +346,16 @@ def generate_ephemeral_keypair(*, prefer_cli: bool = False) -> tuple[str, str]:
             ident = parse_age_identity(text)
             recip = derive_recipient_from_identity(ident)
             return ident, recip
-    priv = X25519PrivateKey.generate()
-    priv_bytes = priv.private_bytes_raw()
-    pub_bytes = priv.public_key().public_bytes_raw()
+    backend = _AgeBackend()
+    priv = backend.X25519PrivateKey.generate()
+    priv_bytes = priv.private_bytes(
+        backend.serialization.Encoding.Raw,
+        backend.serialization.PrivateFormat.Raw,
+        backend.serialization.NoEncryption(),
+    )
+    pub_bytes = priv.public_key().public_bytes(
+        backend.serialization.Encoding.Raw, backend.serialization.PublicFormat.Raw
+    )
     identity = _bech32_encode("age-secret-key-", _convertbits(priv_bytes, 8, 5, pad=True)).upper()
     recipient = _bech32_encode("age", _convertbits(pub_bytes, 8, 5, pad=True)).lower()
     return identity, recipient
@@ -360,8 +385,11 @@ def derive_recipient_from_identity(
                 return validate_age_recipient(proc.stdout.decode("ascii").strip())
             except (OSError, subprocess.SubprocessError, UnicodeError, Refused):
                 pass
-    priv = X25519PrivateKey.from_private_bytes(_identity_bytes(identity))
-    pub_bytes = priv.public_key().public_bytes_raw()
+    backend = _AgeBackend()
+    priv = backend.X25519PrivateKey.from_private_bytes(_identity_bytes(identity))
+    pub_bytes = priv.public_key().public_bytes(
+        backend.serialization.Encoding.Raw, backend.serialization.PublicFormat.Raw
+    )
     return _bech32_encode("age", _convertbits(pub_bytes, 8, 5, pad=True)).lower()
 
 
@@ -377,14 +405,20 @@ def _b64_nopad_decode(text: str) -> bytes:
 
 
 def _hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int = 32) -> bytes:
-    return HKDF(algorithm=hashes.SHA256(), length=length, salt=salt, info=info).derive(ikm)
+    backend = _AgeBackend()
+    return backend.HKDF(
+        algorithm=backend.hashes.SHA256(), length=length, salt=salt, info=info
+    ).derive(ikm)
 
 
 def _age_encrypt_python(plaintext: bytes, recipient: str) -> bytes:
     recip_pub_bytes = _recipient_bytes(recipient)
-    recip_pub = X25519PublicKey.from_public_bytes(recip_pub_bytes)
-    eph_priv = X25519PrivateKey.generate()
-    eph_pub_bytes = eph_priv.public_key().public_bytes_raw()
+    backend = _AgeBackend()
+    recip_pub = backend.X25519PublicKey.from_public_bytes(recip_pub_bytes)
+    eph_priv = backend.X25519PrivateKey.generate()
+    eph_pub_bytes = eph_priv.public_key().public_bytes(
+        backend.serialization.Encoding.Raw, backend.serialization.PublicFormat.Raw
+    )
     shared = eph_priv.exchange(recip_pub)
     if all(b == 0 for b in shared):
         raise Refused("age_encrypt_failed")
@@ -392,7 +426,7 @@ def _age_encrypt_python(plaintext: bytes, recipient: str) -> bytes:
         shared, eph_pub_bytes + recip_pub_bytes, b"age-encryption.org/v1/X25519"
     )
     file_key = os.urandom(16)
-    wrapped = ChaCha20Poly1305(wrap_key).encrypt(b"\x00" * 12, file_key, b"")
+    wrapped = backend.ChaCha20Poly1305(wrap_key).encrypt(b"\x00" * 12, file_key, b"")
 
     header_body = (
         f"age-encryption.org/v1\n"
@@ -406,7 +440,7 @@ def _age_encrypt_python(plaintext: bytes, recipient: str) -> bytes:
 
     nonce16 = os.urandom(16)
     payload_key = _hkdf_sha256(file_key, nonce16, b"payload")
-    aead = ChaCha20Poly1305(payload_key)
+    aead = backend.ChaCha20Poly1305(payload_key)
 
     chunks = [header, nonce16]
     if not plaintext:
@@ -471,8 +505,11 @@ def _age_decrypt_python(ciphertext: bytes, identity: str) -> bytes:
     except ValueError:
         raise Refused("age_decrypt_failed") from None
 
-    priv = X25519PrivateKey.from_private_bytes(_identity_bytes(identity))
-    own_pub_bytes = priv.public_key().public_bytes_raw()
+    backend = _AgeBackend()
+    priv = backend.X25519PrivateKey.from_private_bytes(_identity_bytes(identity))
+    own_pub_bytes = priv.public_key().public_bytes(
+        backend.serialization.Encoding.Raw, backend.serialization.PublicFormat.Raw
+    )
     file_key: bytes | None = None
     for args, wrapped in stanzas:
         if len(args) != 2 or args[0] != "X25519":
@@ -481,18 +518,18 @@ def _age_decrypt_python(ciphertext: bytes, identity: str) -> bytes:
             eph_pub_bytes = _b64_nopad_decode(args[1])
             if len(eph_pub_bytes) != 32:
                 continue
-            eph_pub = X25519PublicKey.from_public_bytes(eph_pub_bytes)
+            eph_pub = backend.X25519PublicKey.from_public_bytes(eph_pub_bytes)
             shared = priv.exchange(eph_pub)
             if all(b == 0 for b in shared):
                 continue
             wrap_key = _hkdf_sha256(
                 shared, eph_pub_bytes + own_pub_bytes, b"age-encryption.org/v1/X25519"
             )
-            candidate = ChaCha20Poly1305(wrap_key).decrypt(b"\x00" * 12, wrapped, b"")
+            candidate = backend.ChaCha20Poly1305(wrap_key).decrypt(b"\x00" * 12, wrapped, b"")
             if len(candidate) == 16:
                 file_key = candidate
                 break
-        except (ValueError, InvalidTag):
+        except (ValueError, backend.InvalidTag):
             continue
     if file_key is None:
         raise Refused("age_decrypt_failed")
@@ -508,7 +545,7 @@ def _age_decrypt_python(ciphertext: bytes, identity: str) -> bytes:
     nonce16 = payload[:16]
     stream = payload[16:]
     payload_key = _hkdf_sha256(file_key, nonce16, b"payload")
-    aead = ChaCha20Poly1305(payload_key)
+    aead = backend.ChaCha20Poly1305(payload_key)
 
     out: list[bytes] = []
     pos = 0
@@ -523,7 +560,7 @@ def _age_decrypt_python(ciphertext: bytes, identity: str) -> bytes:
         nonce = counter.to_bytes(11, "big") + (b"\x01" if is_last else b"\x00")
         try:
             plain = aead.decrypt(nonce, chunk, b"")
-        except InvalidTag:
+        except backend.InvalidTag:
             if not is_last:
                 raise Refused("age_decrypt_failed") from None
             raise Refused("age_decrypt_failed") from None

@@ -256,6 +256,47 @@ class TwoStepMigrationTests(unittest.TestCase):
         self.addCleanup(host.app.strategy.stop)
         return host
 
+    def test_isolated_setup_starts_but_unavailable_python_age_provider_fails_closed(
+        self,
+    ):
+        _, recipient = hm.generate_ephemeral_keypair()
+        script = """
+from pathlib import Path
+import shutil
+import sys
+import unittest
+sys.path.insert(0, sys.argv[1])
+from host_setup_two_step_migration_test import _HostHarness, Refused, hm
+host = _HostHarness(Path(sys.argv[2]), Path(sys.argv[3]))
+try:
+    assert host.session and "cryptography" not in sys.modules
+    with unittest.TestCase().assertRaisesRegex(Refused, "^age_backend_unavailable$"):
+        hm.age_encrypt(b"synthetic", sys.argv[4], use_cli=False)
+    if shutil.which("age") and shutil.which("age-keygen"):
+        identity, recipient = hm.generate_ephemeral_keypair(prefer_cli=True)
+        sealed = hm.age_encrypt(b"synthetic", recipient)
+        assert hm.age_decrypt(sealed, identity) == b"synthetic"
+        assert "cryptography" not in sys.modules
+finally:
+    host.app.strategy.stop()
+"""
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                script,
+                str(REPO / "tests"),
+                str(self.tmp / "isolated"),
+                str(self.release),
+                recipient,
+            ],
+            check=True,
+            timeout=15,
+        )
+
     def test_step1_rclone_json_export_import_security_native_conf_oauth_client_and_repair(
         self,
     ) -> None:
