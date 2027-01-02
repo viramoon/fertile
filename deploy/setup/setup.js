@@ -690,6 +690,9 @@ function clearConsole() {
   } else $("auth").elements.namedItem("key").focus();
 }
 function lock(reason = "") {
+  if ($("historyMigrationTarget")) $("historyMigrationTarget").value="";
+  if ($("historyMigrationPanel")) $("historyMigrationPanel").hidden=true;
+  if ($("historyMigrationResult")) text("historyMigrationResult","");
   clearConsole();
   if(viaWeb) location.replace("/");
   else if(reason === "auth") message(errors.auth, true);
@@ -1226,6 +1229,8 @@ function renderAssetPanels(s, cfg, form) {
     );
   }
   // Storage plaintext status
+  const migration = $("historyMigrationPanel");
+  if (migration) migration.hidden = !(cfg.storage_status?.migration_required || cfg.storage_status?.legacy_encrypted || ["legacy_encrypted", "legacy_crypt"].includes(cfg.storage_status?.encryption));
   if ($("storageEncryptionStatus") && cfg.storage_status) {
     const st = cfg.storage_status;
     const isLegacy = st.encryption === "legacy_encrypted" || st.encryption === "legacy_crypt" || !!st.legacy_encrypted;
@@ -1762,7 +1767,7 @@ function confirmSensitive() {
     dialog.showModal();
   });
 }
-const sensitive = new Set(["ibkr-channel","databento","theta","production","market-intent","market-permission","catalog-restore","catalog-sync","external-source-toggle","drive","library","restore","remove-credential"]);
+const sensitive = new Set(["ibkr-channel","databento","theta","production","market-intent","market-permission","catalog-restore","catalog-sync","external-source-toggle","migrate-history-plaintext","drive","library","restore","remove-credential"]);
 async function syncStatusAfterConflict(conflictForm) {
   if(!session || closingAttempt) return;
   const auth=session;
@@ -1904,6 +1909,17 @@ function submit(id,task) {
   };
 }
 function click(id,task) { $(id).onclick=()=>run(task); }
+if ($("migrateHistory")) click("migrateHistory",async()=>{
+  if ($("historyMigrationPanel").hidden) return;
+  const target=$("historyMigrationTarget").value.trim();
+  if (!confirm("将旧行情复制到"+(target || "主盘的历史目录")+"，以明文保存。校验通过后切换，保留旧库。确认继续？")) return;
+  const res=await request("migrate-history-plaintext",target ? {target_primary:target} : {});
+  const switched=res.migration?.switched===true;
+  let message=switched ? "已校验并切换至明文目录，旧库已保留。" : "尚未切换，仍使用旧库。请检查目标目录后重试。";
+  if (switched) $("historyMigrationTarget").value="";
+  text("historyMigrationResult",message);
+  return message;
+});
 async function file(data,key,limit=32768) {
   const value=data.get(key);
   if(!value || value.size>limit) throw new Error("invalid");

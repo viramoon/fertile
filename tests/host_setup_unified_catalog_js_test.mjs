@@ -626,6 +626,10 @@ const { doc } = boot(async (url, init) => {
   if (req.action === "login") return jsonResponse(200, { session: "tok-310", expires_in: 3600, status: serverStatus });
   if (req.action === "list") return jsonResponse(200, { snapshots: [] });
   if (req.action === "status") return jsonResponse(200, { status: serverStatus });
+  if (req.action === "migrate-history-plaintext") {
+    serverStatus.production.storage_status = {encryption:"plaintext",state:"verified",migration:{state:"switched"}};
+    return jsonResponse(200, { status: serverStatus, migration: {switched:true} });
+  }
   if (req.action === "external-source-toggle") {
     serverStatus.production.drive_layout.external_sources[0].paused = req.args.paused;
     return jsonResponse(200, { status: serverStatus });
@@ -756,4 +760,18 @@ assert.equal(prodCall.args.value.eq_tick_mbp1_mode, "live");
 assert.equal(prodCall.args.value.theta_items.live_trades.enabled, false);
 assert.equal(prodCall.args.value.theta_items.minute_greeks.enabled, true);
 
+
+// A saved legacy archive has a separate migration action even when the normal fields are hidden.
+const panel = doc.getElementById("historyMigrationPanel");
+assert.equal(panel.hidden, true);
+serverStatus.production.storage_status = {encryption:"legacy_encrypted", migration_required:true};
+doc.getElementById("refresh").dispatchEvent({ type: "click" });
+await flushMicrotasks();
+assert.equal(panel.hidden, false);
+doc.getElementById("historyMigrationTarget").value="  target-folder-new-001  ";
+doc.getElementById("migrateHistory").dispatchEvent({ type: "click" });
+await flushMicrotasks();
+assert.deepEqual(calls.filter(c=>c.action==="migrate-history-plaintext").map(c=>c.args), [{target_primary:"target-folder-new-001"}]);
+assert.equal(panel.hidden, true);
+assert.match(doc.getElementById("historyMigrationResult").textContent,/已校验并切换/);
 console.log("PASS #310 unified catalog, 4-class progressive UI, Equity/Option/Indi/Futures, IBKR shared budget, plaintext storage, and strategy tradable targets");

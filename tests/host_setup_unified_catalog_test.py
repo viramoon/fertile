@@ -39,6 +39,23 @@ from production_policy import encode  # noqa: E402
 import production_test as base  # noqa: E402
 
 
+def _valid_parquet(body: bytes) -> bytes:
+    """One uncompressed binary(32) sample, no dictionary, statistics or checksum.
+
+    The fixed page header and footer come from pyarrow.parquet.write_table
+    with store_schema=False. This also works in the dependency-free host tests.
+    """
+    assert 0 < len(body) <= 32
+    header = bytes.fromhex("504152311506154415445c150215001502150015041500121c0000000201")
+    footer = bytes.fromhex(
+        "1504192c35001806736368656d61150200150e15401502180673616d706c65001602191c"
+        "191c26001c150e1925060019180673616d706c6515001602167416742608491c15001500"
+        "1502003c2906192600020000001674160226081674002820706172717565742d6370702d"
+        "6172726f772076657273696f6e2032372e302e30191c1c0000008600000050415231"
+    )
+    return header + body.ljust(32, bytes(1)) + footer
+
+
 class InMemoryDrive:
     """Deterministic in-memory Drive stub for rclone lsjson / cat / rcat testing."""
 
@@ -1039,10 +1056,6 @@ class UnifiedCatalogAndSourcesTests(unittest.TestCase):
         self.assertTrue(st_before["storage_status"]["migration_required"])
 
         # 3. Real production migration path: fail Finance reader check -> keeps legacy crypt intact!
-        def _valid_parquet(body: bytes) -> bytes:
-            footer = b"footer-" + body
-            return b"PAR1" + body + footer + len(footer).to_bytes(4, "little") + b"PAR1"
-
         partitions_map = {
             "ibkr/2024-01-02/SPX.parquet": _valid_parquet(b"synthetic-spx-bar-payload"),
             "databento/2024-01-02/AAPL.parquet": _valid_parquet(
@@ -1902,10 +1915,6 @@ class UnifiedCatalogAndSourcesTests(unittest.TestCase):
             "type = crypt", read(priv_legacy / "history.conf").decode("utf-8")
         )
 
-        def _valid_parquet(body: bytes) -> bytes:
-            footer = b"parquet-footer-" + body
-            return b"PAR1" + body + footer + len(footer).to_bytes(4, "little") + b"PAR1"
-
         legacy_remote = {
             "ibkr/2024-01-02/SPX.parquet": _valid_parquet(b"spx-bars-20240102"),
             "databento/2024-01-02/AAPL.parquet": _valid_parquet(b"aapl-bars-20240102"),
@@ -2634,6 +2643,74 @@ class UnifiedCatalogAndSourcesTests(unittest.TestCase):
         self.assertEqual(r4_ok["status"], "synced")
         self.assertEqual(r4_ok["contracts"], {"MSFT.XNAS": 272093})
         self.assertEqual(workers.route("paper")[0]["contracts"], {"MSFT.XNAS": 272093})
+
+    def test_readonly_broker_resolves_current_binding_without_contract_database(self):
+        from host_account_workers import AccountWorkers
+        from host_onboarding import subject
+        from host_subaccounts import DualChannelSubAccountSupervisor
+
+        lab = private_dir(self.root / "lab")
+        write(lab / "execution-grant.json", encode(dict(
+            directory=str(private_dir(self.root / "quotes")), license="private-equities",
+            version="v1", schema="mbp-1", non_display_execution=True,
+        )))
+        strategy = SimpleNamespace(
+            root=self.root, config=self.cfg, release=REPO,
+            settings={"FERTILE_LAB_ROOT": str(lab)}, base=("live", self.root / "data"),
+            session=None, sdk=Path(sys.executable), env={},
+        )
+        sup = DualChannelSubAccountSupervisor(strategy)
+        private_dir(sup.path.parent)
+        sup.workers = AccountWorkers(strategy, sup.path, enabled=True, requested=False)
+        cfg = SimpleNamespace(secret_version=(1, 2, 3), allowed_account="DU" + "TEST123")
+        slot = dict(version=cfg.secret_version, started_ns=1)
+        gw = SimpleNamespace(
+            channel_credentials=lambda ch: cfg,
+            channel_state=lambda ch: "ready",
+            channels={"paper": slot},
+        )
+        sup.attach_gateway(gw)
+        bindings = [dict(strategy_id="alpha", strategy_version="1", strategy_digest="digest")]
+        specs = {"digest": dict(trade_targets=["SPY"], reference_inputs=["VIX"])}
+        responses = [17]
+
+        def transport(command, **options):
+            self.assertEqual(command[-1], "--equity-contracts")
+            self.assertNotIn(cfg.allowed_account, str(command))
+            request = json.loads(options["input"])
+            self.assertEqual(request, dict(mode="paper", account=cfg.allowed_account, symbols=["SPY"]))
+            rows = [dict(symbol="SPY", asset="stk", venue="ARCA", currency="USD", con_id=cid)
+                    for cid in responses]
+            return Mock(returncode=0, stdout=encode(dict(
+                mode="paper", subject=subject(cfg.allowed_account), contracts={"SPY": rows},
+            )))
+
+        def resolve():
+            return sup.sync_derived_routes("paper", "test-account", strategy_specs=specs)
+
+        with patch.object(sup, "_read_channel_bindings", return_value=bindings), patch(
+            "host_subaccounts.subprocess.run", side_effect=transport
+        ) as sdk:
+            self.assertEqual(resolve()["contracts"], {"SPY.ARCX": 17})
+            self.assertEqual(sup.workers.route("paper")[0]["contracts"], {"SPY.ARCX": 17})
+            self.assertEqual(resolve()["status"], "synced")
+            self.assertEqual(sdk.call_count, 1)
+            self.assertFalse(sup.workers.routes["live"].exists())
+            slot["started_ns"] += 1
+            responses.append(18)
+            self.assertEqual(resolve()["block_reasons"], ["contract_ambiguous"])
+            self.assertFalse(sup.workers.routes["paper"].exists())
+            responses.pop()
+            specs["digest"]["trade_targets"] = ["SPY.XNAS"]
+            self.assertEqual(resolve()["block_reasons"], ["contract_unresolved"])
+            specs["digest"]["trade_targets"] = ["SPY.ARCX"]
+            slot["started_ns"] += 1
+            self.assertEqual(resolve()["contracts"], {"SPY.ARCX": 17})
+            slot["started_ns"] += 1
+            sdk.side_effect = subprocess.TimeoutExpired("lookup", 15)
+            self.assertEqual(resolve()["block_reasons"], ["contract_unresolved"])
+            self.assertFalse(sup.workers.routes["paper"].exists())
+            self.assertFalse(any(sup.armed_channels.values()))
 
     def test_js_unified_catalog_ui_regression_suite(self):
         result = subprocess.run(

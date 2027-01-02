@@ -379,6 +379,13 @@
 <aside class="formError" id="collectError" hidden role="alert"><strong id="collectErrorTitle">保存失败：本次修改未生效</strong><ul id="collectErrorFields"></ul><p id="collectErrorRunning"></p></aside>
 <button class="primary wide">保存采集与存储设置</button></div></div>
 </form>
+<div class="row" id="historyMigrationPanel" hidden>
+<div><h2>迁移旧版加密行情</h2>
+<p>将旧行情复制到新的明文目录。校验成功后才切换，旧库会保留。请确认只有你信任的人可以访问新目录。</p></div>
+<div><label>新历史目录（可选）<input id="historyMigrationTarget" autocomplete="off" placeholder="留空使用已连接主盘的历史目录"></label>
+<button id="migrateHistory" type="button">复制、校验并切换</button>
+<p id="historyMigrationResult" role="status"></p></div>
+</div>
 </section>
 <section id="v4" class="panel" hidden>
 <div class="row"><div><h2>正式研究调度 · v4</h2>

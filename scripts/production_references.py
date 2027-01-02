@@ -332,6 +332,61 @@ def _valid_con_id(raw: object) -> int | None:
     return None
 
 
+_BROKER_VENUE = {
+    "XNYS": "NYSE",
+    "XNAS": "NASDAQ",
+    "ARCX": "ARCA",
+    "NYSE": "NYSE",
+    "NASDAQ": "NASDAQ",
+    "ARCA": "ARCA",
+}
+_BROKER_MIC = {"NYSE": "XNYS", "NASDAQ": "XNAS", "ARCA": "ARCX"}
+
+
+def broker_equity_routes(target_symbols, query):
+    """Keep broker identifiers separate from market-data and past route identifiers."""
+    requests = {}
+    for raw in target_symbols:
+        symbol, dot, venue = raw.partition(".")
+        if (
+            re.fullmatch(r"[A-Z][A-Z0-9-]{0,15}", symbol)
+            and cash_candidate(symbol)
+            and (not dot or venue in _BROKER_VENUE)
+        ):
+            requests[raw] = (symbol, venue)
+    symbols = sorted({symbol for symbol, _ in requests.values()})
+    if not symbols or len(symbols) > 32:
+        return {}, {}
+    contracts = query(symbols)
+    check(isinstance(contracts, dict) and set(contracts) == set(symbols), "ib_contract")
+    resolved, canonical = {}, {}
+    for raw, (symbol, venue) in requests.items():
+        rows = contracts[symbol]
+        check(isinstance(rows, list) and len(rows) <= 32, "ib_contract")
+        ids, venues = set(), set()
+        for row in rows:
+            check(
+                isinstance(row, dict)
+                and row.get("symbol") == symbol
+                and row.get("asset") == "stk"
+                and row.get("currency") == "USD"
+                and row.get("venue") in _BROKER_MIC
+                and type(row.get("con_id")) is int
+                and _valid_con_id(row["con_id"]) is not None,
+                "ib_contract",
+            )
+            if venue and _BROKER_VENUE[venue] != row["venue"]:
+                continue
+            ids.add(row["con_id"])
+            venues.add(row["venue"])
+        if len(ids) == 1 and len(venues) == 1:
+            canonical[raw] = f"{symbol}.{venue or _BROKER_MIC[next(iter(venues))]}"
+        elif len(ids) == 1:
+            continue
+        resolved[raw] = sorted(ids)
+    return resolved, canonical
+
+
 def resolve_equity_contract_catalog(
     root: Path,
     *,

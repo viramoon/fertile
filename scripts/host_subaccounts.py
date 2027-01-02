@@ -12,6 +12,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 from typing import Any
@@ -31,6 +32,7 @@ from ibkr_config import (
 from production_catalog import resolve_strategy_trade_targets
 from production_references import (
     ALLOWED_EQUITY_VENUES,
+    broker_equity_routes,
     cash_candidate,
     resolve_equity_contract_catalog,
 )
@@ -130,6 +132,7 @@ class DualChannelSubAccountSupervisor:
         self.coordinator: Any = None
         self._gateway: Any = None
         self._contract_provider: Any = None
+        self._equity_lookups: dict[str, tuple[tuple, float, dict]] = {}
         self.probe_targets: dict[str, tuple[str, tuple]] = {}
         self.targets: dict[str, tuple[str, tuple]] = {}
         self.grant: dict[str, Any] | None = None
@@ -144,6 +147,7 @@ class DualChannelSubAccountSupervisor:
         self._manual_resume_required = {"paper": False, "live": False}
 
     def attach_gateway(self, gateway: Any) -> None:
+        self._equity_lookups.clear()
         self._gateway = gateway
 
     def set_contract_provider(self, provider: Any) -> None:
@@ -784,6 +788,7 @@ class DualChannelSubAccountSupervisor:
         return self._issue_live_grant(target, persistent=True)
 
     def _forget_probe(self, channel: str) -> None:
+        self._equity_lookups.pop(channel, None)
         self.pins.pop(channel, None)
         self.permits.pop(channel, None)
         self.probe_targets.pop(channel, None)
@@ -1781,6 +1786,54 @@ class DualChannelSubAccountSupervisor:
                 syms.append(target_val.strip().upper())
         return tuple(dict.fromkeys(syms))
 
+    def _broker_contracts(self, channel: str, symbols: list[str]) -> dict:
+        """Use the isolated read-only SDK. Never pass an account on the command line."""
+        gateway = self._gateway
+
+        def generation():
+            cfg = gateway.channel_credentials(channel)
+            check(gateway.channel_state(channel) == "ready", "probe")
+            slot = gateway.channels[channel]
+            check(slot["version"] == cfg.secret_version, "changed")
+            return (
+                subject(cfg.allowed_account),
+                cfg.secret_version,
+                slot["started_ns"],
+                tuple(symbols),
+            ), cfg
+
+        key, cfg = generation()
+        cached = self._equity_lookups.get(channel)
+        if cached and cached[0] == key and cached[1] > time.monotonic():
+            return cached[2]
+        self._equity_lookups.pop(channel, None)
+        result = subprocess.run(
+            [
+                self.s.sdk,
+                "-I",
+                "-B",
+                self.s.release / "finance/python/fertile_finance/runtime/accounts/sdk_worker.py",
+                "--equity-contracts",
+            ],
+            input=_encode_json(dict(mode=channel, account=cfg.allowed_account, symbols=symbols)),
+            env=self.s.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+        check(result.returncode == 0 and len(result.stdout) <= 128 * 1024, "ib_contract")
+        response = decode(result.stdout)
+        fields(response, "mode", "subject", "contracts")
+        check(
+            response["mode"] == channel
+            and response["subject"] == key[0]
+            and generation()[0] == key
+            and isinstance(response["contracts"], dict),
+            "changed",
+        )
+        self._equity_lookups[channel] = key, time.monotonic() + 60, response["contracts"]
+        return response["contracts"]
+
     def _load_contract_resolution(
         self,
         channel: str,
@@ -1790,6 +1843,28 @@ class DualChannelSubAccountSupervisor:
     ) -> tuple[dict[str, list[int]], dict[str, str]]:
         """Auto-resolve contracts from verified Finance ContractCatalog, caches & provider hook (no manual conId needed)."""
         provider = contract_provider if contract_provider is not None else self._contract_provider
+        # Replay without a configured channel can still inspect historical route evidence.
+        offline_replay = (
+            self.s.base[0] == "replay"
+            and not self.workers.requested
+            and not (self.secrets / CHANNEL_SECRETS[channel]).exists()
+        )
+        if target_symbols and provider is None and self._gateway is not None and not offline_replay:
+            try:
+                return broker_equity_routes(
+                    target_symbols, lambda names: self._broker_contracts(channel, names)
+                )
+            except (
+                GatewayError,
+                Refused,
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError,
+                subprocess.TimeoutExpired,
+            ):
+                self._equity_lookups.pop(channel, None)
+                return {}, {}
         auto_ids, canonical = resolve_equity_contract_catalog(
             self.root,
             extra_data_dirs=(self.data,),
