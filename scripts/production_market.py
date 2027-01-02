@@ -21,9 +21,18 @@ DEFAULTS = dict(
     eq_mini=False,
     eq_summary=False,  # retired, never grant a replacement product
     eq_mini_live_only=False,
+    eq_mini_mode="off",
+    eq_mini_start="",
+    eq_mini_end="",
+    eq_mini_end_mode="continuous",
     eq_daily=False,
+    eq_daily_start="",
+    eq_daily_end="",
+    eq_daily_end_mode="continuous",
     eq_live=False,
     eq_l1=False,
+    eq_tick_trades_mode="off",
+    eq_tick_mbp1_mode="off",
     eq_unmetered=False,
     eq_start="",
     eq_definitions="",
@@ -32,6 +41,9 @@ DEFAULTS = dict(
     eq_hosted_colab=False,
     references_only=False,
 )
+MINI_MODES = ("off", "live_only", "history_only", "live_and_history")
+END_MODES = ("continuous", "fixed")
+TICK_MODES = ("off", "live", "history", "live_and_history")
 PRODUCTS = {
     "mini": ("equs.mini", "bars.1m", "2023-03-28"),
     "daily": ("equs.summary", "bars.1d", "2018-01-01"),
@@ -81,18 +93,245 @@ def definitions(text, *, verified=False):
     return result
 
 
+def effective_mini_mode(cfg) -> str:
+    """Resolve MINI 4-way mode from explicit field or v1.1.1 legacy booleans."""
+    if cfg.get("eq_mini_live_only") and cfg.get("eq_mini", True):
+        return "live_only"
+    raw = cfg.get("eq_mini_mode", "")
+    if isinstance(raw, str) and raw in MINI_MODES and (raw != "off" or not cfg.get("eq_mini")):
+        return raw
+    if not cfg.get("eq_mini"):
+        return "off"
+    if cfg.get("eq_live"):
+        start = cfg.get("eq_mini_start") or cfg.get("eq_start")
+        return "live_and_history" if start else "live_only"
+    return "history_only"
+
+
+def upgrade_equity_fields(cfg: dict) -> dict:
+    """Smoothly migrate v1.1.1 shared eq_start and booleans without inventing end dates or Tick."""
+    out = dict(cfg)
+    mode = out.get("eq_mini_mode", "")
+    if out.get("eq_mini_live_only") and not out.get("eq_live"):
+        # Preserve invalid legacy combo so validate() explicitly rejects it.
+        return out
+    if out.get("eq_mini_live_only") and out.get("eq_mini"):
+        out["eq_mini_mode"] = "live_only"
+        mode = "live_only"
+    elif mode in MINI_MODES and (mode != "off" or not out.get("eq_mini")):
+        out["eq_mini"] = mode != "off"
+        out["eq_live"] = mode in ("live_only", "live_and_history")
+        out["eq_mini_live_only"] = mode == "live_only"
+    else:
+        mode = effective_mini_mode(out)
+        out["eq_mini_mode"] = mode
+
+    # Migrate legacy shared eq_start only for products that actually have history enabled.
+    legacy_start = out.get("eq_start", "")
+    if (
+        isinstance(legacy_start, str)
+        and legacy_start
+        and not out.get("eq_mini_start")
+        and mode in ("history_only", "live_and_history")
+    ):
+        # When shared with SUMMARY daily (e.g. 2018-01-01), clamp MINI start to MINI earliest (2023-03-28);
+        # when MINI-only, keep raw date so explicit pre-2023-03-28 invalid submissions are still rejected!
+        if out.get("eq_daily") and legacy_start < PRODUCTS["mini"][2]:
+            out["eq_mini_start"] = PRODUCTS["mini"][2]
+        else:
+            out["eq_mini_start"] = legacy_start
+    if (
+        isinstance(legacy_start, str)
+        and legacy_start
+        and not out.get("eq_daily_start")
+        and out.get("eq_daily")
+    ):
+        out["eq_daily_start"] = legacy_start
+
+    # Migrate legacy eq_l1 to MBP-1 live without enabling Trades or inventing history ticks.
+    out.setdefault("eq_tick_trades_mode", "off")
+    mbp1 = out.get("eq_tick_mbp1_mode", "off")
+    if mbp1 == "off" and out.get("eq_l1") and "eq_tick_mbp1_mode" not in cfg:
+        out["eq_tick_mbp1_mode"] = "live"
+        mbp1 = "live"
+    elif mbp1 in ("live", "live_and_history"):
+        out["eq_l1"] = True
+    elif mbp1 in ("off", "history") and "eq_tick_mbp1_mode" in cfg:
+        out["eq_l1"] = False
+    out.setdefault("eq_tick_mbp1_mode", mbp1)
+
+    if not out.get("eq_mini_end"):
+        out.setdefault("eq_mini_end_mode", "continuous")
+    if not out.get("eq_daily_end"):
+        out.setdefault("eq_daily_end_mode", "continuous")
+    return out
+
+
 def selected(cfg):
-    return [name for name in PRODUCTS if cfg["eq_" + name]]
+    mode = effective_mini_mode(cfg)
+    result = []
+    if mode != "off":
+        result.append("mini")
+    if cfg.get("eq_daily"):
+        result.append("daily")
+    return result
+
+
+def history_ranges(cfg) -> dict[str, dict[str, str | None]]:
+    """Per-product effective history windows (never mutates user-configured start/end dates)."""
+    ranges: dict[str, dict[str, str | None]] = {}
+    mode = effective_mini_mode(cfg)
+    if mode in ("history_only", "live_and_history"):
+        user_start = cfg.get("eq_mini_start") or cfg.get("eq_start") or ""
+        if user_start:
+            end_mode = cfg.get("eq_mini_end_mode", "continuous")
+            user_end = cfg.get("eq_mini_end", "") if end_mode == "fixed" else ""
+            ranges["mini"] = {
+                "user_start": user_start,
+                "effective_start": max(user_start, PRODUCTS["mini"][2]),
+                "end_mode": end_mode,
+                "user_end": user_end or None,
+                "effective_end": user_end or None,
+            }
+    if cfg.get("eq_daily"):
+        user_start = cfg.get("eq_daily_start") or cfg.get("eq_start") or ""
+        if user_start:
+            end_mode = cfg.get("eq_daily_end_mode", "continuous")
+            user_end = cfg.get("eq_daily_end", "") if end_mode == "fixed" else ""
+            ranges["daily"] = {
+                "user_start": user_start,
+                "effective_start": max(user_start, PRODUCTS["daily"][2]),
+                "end_mode": end_mode,
+                "user_end": user_end or None,
+                "effective_end": user_end or None,
+            }
+    return ranges
 
 
 def history_starts(cfg):
     """Historical grants are narrower than the set of locally archived feeds."""
-    if not cfg["eq_start"]:
-        return {}
+    return {alias: info["effective_start"] for alias, info in history_ranges(cfg).items()}
+
+
+def equity_collection_plan(cfg, ledger: Path | None = None, *, cost_estimator=None) -> dict:
+    """Compute pre-save & runtime equity collection plan without mutating user settings."""
+    mode = effective_mini_mode(cfg)
+    today = str(market_day())
+    ranges = history_ranges(cfg)
+    ingested: dict[str, str | None] = {"mini": None, "daily": None}
+    if ledger is not None and (ledger / "databento-v1.sqlite").is_file():
+        from production_status import _connect_readonly
+
+        try:
+            with closing(_connect_readonly(ledger / "databento-v1.sqlite")) as db:
+                for alias in ("mini", "daily"):
+                    row = db.execute(
+                        "SELECT max(day) FROM received WHERE feed=? AND actual>0",
+                        (feed_id(cfg, alias),),
+                    ).fetchone()
+                    if row and row[0]:
+                        ingested[alias] = str(row[0])
+        except (OSError, sqlite3.Error, ValueError):
+            pass
+
+    def _cost_check(alias: str, has_history: bool) -> dict:
+        if not has_history:
+            return {"required": False, "status": "not_applicable", "backfill_blocked": False}
+        if cost_estimator is None:
+            return {
+                "required": True,
+                "status": "verified_zero_required_at_runtime",
+                "backfill_blocked": False,
+                "live_affected": False,
+                "note": "回补前自动核验零费用（unmetered_only）；估价非零或无法核实时仅阻止该产品历史回补，不影响实时流。",
+            }
+        try:
+            est = cost_estimator(alias, ranges[alias])
+        except Exception:
+            return {
+                "required": True,
+                "status": "unverifiable",
+                "backfill_blocked": True,
+                "live_affected": False,
+                "reason": "费用无法核实，已阻止该产品历史回补（实时流不受影响）。",
+            }
+        if est is None or not isinstance(est, dict) or est.get("verifiable") is False:
+            return {
+                "required": True,
+                "status": "unverifiable",
+                "backfill_blocked": True,
+                "live_affected": False,
+                "reason": "费用无法核实，已阻止该产品历史回补（实时流不受影响）。",
+            }
+        cost_val = est.get("estimated_cost_usd", 0)
+        if cost_val != 0:
+            return {
+                "required": True,
+                "status": "nonzero_cost",
+                "estimated_cost_usd": str(cost_val),
+                "backfill_blocked": True,
+                "live_affected": False,
+                "reason": "估价非零，已阻止该产品历史回补（不替用户接受费用，实时流不受影响）。",
+            }
+        return {
+            "required": True,
+            "status": "zero_cost_verified",
+            "estimated_cost_usd": "0",
+            "backfill_blocked": False,
+            "live_affected": False,
+        }
+
+    mini_hist = "mini" in ranges
+    daily_hist = "daily" in ranges
+    mini_live = mode in ("live_only", "live_and_history")
+    trades_mode = cfg.get("eq_tick_trades_mode", "off")
+    mbp1_mode = cfg.get("eq_tick_mbp1_mode", "live" if cfg.get("eq_l1") else "off")
+    mbp1_needs_mini_live = mbp1_mode in ("live", "live_and_history")
     return {
-        alias: max(cfg["eq_start"], PRODUCTS[alias][2])
-        for alias in selected(cfg)
-        if alias != "mini" or not cfg.get("eq_mini_live_only")
+        "enabled": bool(cfg.get("databento")),
+        "mini": {
+            "mode": mode,
+            "live": mini_live,
+            "history": mini_hist,
+            "user_start": cfg.get("eq_mini_start") or (cfg.get("eq_start") if mini_hist else ""),
+            "user_end_mode": cfg.get("eq_mini_end_mode", "continuous"),
+            "user_end": cfg.get("eq_mini_end", ""),
+            "requestable_start": ranges["mini"]["effective_start"] if mini_hist else None,
+            "requestable_end": (ranges["mini"]["effective_end"] or today) if mini_hist else None,
+            "ingested_latest_day": ingested["mini"],
+            "cost_check": _cost_check("mini", mini_hist),
+        },
+        "daily": {
+            "enabled": bool(cfg.get("eq_daily")),
+            "history": daily_hist,
+            "user_start": cfg.get("eq_daily_start") or (cfg.get("eq_start") if daily_hist else ""),
+            "user_end_mode": cfg.get("eq_daily_end_mode", "continuous"),
+            "user_end": cfg.get("eq_daily_end", ""),
+            "requestable_start": ranges["daily"]["effective_start"] if daily_hist else None,
+            "requestable_end": (ranges["daily"]["effective_end"] or today) if daily_hist else None,
+            "ingested_latest_day": ingested["daily"],
+            "cost_check": _cost_check("daily", daily_hist),
+        },
+        "ticks": {
+            "trades": {
+                "mode": trades_mode,
+                "data_type": "trades",
+                "label": "逐笔成交（Trades）",
+                "supported_by_adapter": False,
+                "substitutable_by_mbp1": False,
+                "status": "adapter_unavailable",
+                "note": "逐笔成交（Trades）独立于 MBP-1，当前适配器暂不可用，不可用 MBP-1 代替。",
+            },
+            "mbp1": {
+                "mode": mbp1_mode,
+                "data_type": "mbp-1",
+                "label": "事件级一档盘口（MBP-1）",
+                "supported_by_adapter": mbp1_mode in ("off", "live"),
+                "requires_mini_live": mbp1_needs_mini_live,
+                "dependency_met": (not mbp1_needs_mini_live) or mini_live,
+                "note": "MBP-1 实时一档依赖 MINI 实时分钟流；历史 MBP-1 当前适配器暂不可用。",
+            },
+        },
     }
 
 
@@ -103,15 +342,50 @@ def validate(cfg):
         field="eq_daily",
         label="允许 SUMMARY 日线",
         reason="旧版 EQUS.SUMMARY 标志已停用。",
-        suggestion="请使用新版「允许 SUMMARY 日线」选项。",
+        suggestion="请使用新版「SUMMARY 日线」选项。",
     )
+    raw_mode = cfg.get("eq_mini_mode", "")
     check(
-        not cfg["eq_mini_live_only"] or cfg["eq_live"],
+        isinstance(raw_mode, str) and raw_mode in ("", *MINI_MODES),
         "market_grant",
-        field="eq_mini_live_only",
-        label="MINI 只积累实时分钟，不回补历史",
-        reason="仅积累实时分钟需要先开启「订阅 MINI 实时分钟线」。",
-        suggestion="请勾选「订阅 MINI 实时分钟线」，或取消勾选此项。",
+        field="eq_mini_mode",
+        label="MINI 分钟线模式",
+        reason="MINI 分钟线模式无效。",
+        suggestion="请选择关闭、仅实时、仅历史或实时及历史。",
+    )
+    for key, label in (
+        ("eq_mini_end_mode", "MINI 历史截止方式"),
+        ("eq_daily_end_mode", "SUMMARY 历史截止方式"),
+    ):
+        check(
+            cfg.get(key, "continuous") in END_MODES,
+            "market_range",
+            field=key,
+            label=label,
+            reason=f"{label}无效。",
+            suggestion="请选择固定截止日或持续更新至最新可用日。",
+        )
+    for key, label in (
+        ("eq_tick_trades_mode", "逐笔成交（Trades）"),
+        ("eq_tick_mbp1_mode", "事件级一档盘口（MBP-1）"),
+    ):
+        check(
+            cfg.get(key, "off") in TICK_MODES,
+            "market_grant",
+            field=key,
+            label=label,
+            reason=f"{label}模式无效。",
+            suggestion="请选择关闭、实时、历史或实时及历史。",
+        )
+    mode = effective_mini_mode(cfg)
+    mini_live = mode in ("live_only", "live_and_history")
+    check(
+        not cfg["eq_mini_live_only"] or cfg["eq_live"] or mode == "live_only",
+        "market_grant",
+        field="eq_mini_mode",
+        label="MINI 分钟线模式",
+        reason="仅积累实时分钟需要先开启 MINI 实时分钟线。",
+        suggestion="请将 MINI 分钟线设为「仅实时」或「实时及历史」。",
     )
     check(
         re.fullmatch("[a-z0-9][a-z0-9_.-]{0,63}", cfg["databento_license"]),
@@ -122,7 +396,7 @@ def validate(cfg):
         suggestion="请核对并填写有效的 Databento 许可标识。",
     )
     try:
-        rows = definitions(cfg["eq_definitions"])
+        definitions(cfg["eq_definitions"])
     except Refused as exc:
         if not exc.details:
             raise Refused(
@@ -130,102 +404,136 @@ def validate(cfg):
                 details=[
                     dict(
                         field="eq_definitions",
-                        label="手填名录 CSV",
+                        label="名录 CSV",
                         reason="名录 CSV 格式、标的、市场、资产类型、起止日期、可用时间或版本字段无效。",
                         suggestion="请按 symbol,venue,asset,since,until,available_ns,version 逐行核对。",
                     )
                 ],
             ) from None
         raise
+    mbp1_mode = cfg.get("eq_tick_mbp1_mode", "off")
+    mbp1_live = bool(cfg["eq_l1"] or mbp1_mode in ("live", "live_and_history"))
     check(
-        not cfg["eq_l1"] or cfg["eq_live"],
+        not mbp1_live or mini_live,
         "license",
-        field="eq_l1",
-        label="另行授权 MINI 实时一档 mbp-1",
-        reason="启用实时一档前须先勾选「订阅 MINI 实时分钟线」。",
-        suggestion="请勾选「订阅 MINI 实时分钟线」，或取消勾选实时一档。",
+        field="eq_tick_mbp1_mode" if "eq_tick_mbp1_mode" in cfg and mbp1_mode != "off" else "eq_l1",
+        label="事件级一档盘口（MBP-1）",
+        reason="启用实时 MBP-1 一档盘口前须先开启 MINI 实时分钟线。",
+        suggestion="请将 MINI 分钟线设为「仅实时」或「实时及历史」，或关闭实时 MBP-1。",
     )
     check(
-        not cfg["eq_live"] or cfg["eq_mini"],
+        not cfg["eq_live"] or cfg["eq_mini"] or mode != "off",
         "license",
-        field="eq_live",
-        label="订阅 MINI 实时分钟线",
-        reason="订阅实时分钟前须先勾选「允许 MINI 分钟线」。",
-        suggestion="请勾选「允许 MINI 分钟线」，或取消勾选实时订阅。",
+        field="eq_mini_mode",
+        label="MINI 分钟线模式",
+        reason="订阅实时分钟前须启用 MINI 分钟线。",
+        suggestion="请将 MINI 分钟线设为「仅实时」或「实时及历史」。",
     )
-    check(
-        not cfg["eq_hosted_colab"] or cfg["eq_cross_device"],
-        "license",
-        field="eq_hosted_colab",
-        label="Databento 另行允许托管计算",
-        reason="允许托管计算前须先勾选「另行允许跨机发布已核验的分钟研究快照」。",
-        suggestion="请先勾选跨机发布，或取消勾选托管计算。",
-    )
-    if cfg["databento"]:
+    if cfg.get("eq_mini_live_only"):
         check(
-            cfg["eq_archive"],
-            "market_grant",
-            field="eq_archive",
-            label="允许本机记录、显示、非展示计算及个人 Drive 双副本加密归档",
-            reason="启用 Databento 时必须勾选个人双副本归档许可。",
-            suggestion="请勾选此归档许可，或先停用 Databento。",
+            cfg["eq_mini"] and cfg["eq_live"],
+            "mini_live_only",
+            field="eq_mini_live_only",
+            label="MINI 仅实时模式",
+            reason="启用「MINI 只积累实时分钟」前须启用 MINI 分钟线及实时分钟订阅。",
+            suggestion="请将 MINI 分钟线设为「仅实时」并开启实时订阅。",
         )
+
+    def _validate_product_dates(alias, start_field, end_field, end_mode_field, label):
+        start_val = cfg.get(start_field) or cfg.get("eq_start") or ""
         check(
-            selected(cfg),
+            bool(start_val),
             "market_grant",
-            field="eq_mini",
-            label="允许 MINI 分钟线 / 允许 SUMMARY 日线",
-            reason="启用 Databento 时至少须勾选 MINI 分钟线或 SUMMARY 日线之一。",
-            suggestion="请至少勾选一种 Databento 产品，或停用 Databento。",
+            field=start_field if cfg.get("eq_mini_mode") else "eq_start",
+            label=f"{label}历史起点",
+            reason=f"启用 {label} 历史回补时须填写历史起点日期。",
+            suggestion="请填写有效历史起点日期（YYYY-MM-DD）。",
         )
+        try:
+            first = day(start_val)
+        except Refused:
+            raise Refused(
+                "market_range",
+                details=[
+                    dict(
+                        field=start_field,
+                        label=f"{label}历史起点",
+                        reason="历史起点日期格式无效。",
+                        suggestion="请使用 YYYY-MM-DD 格式填写历史起点。",
+                    )
+                ],
+            ) from None
+        today = datetime.now(NY).date()
+        # Allow a shared legacy eq_start >= min floor across enabled products, or per-product floor.
+        floor = day(PRODUCTS[alias][2])
+        if not cfg.get(start_field) and cfg.get("eq_start") and len(history_starts(cfg)) > 1:
+            floor = min(day(PRODUCTS[a][2]) for a in history_starts(cfg))
         check(
-            rows or cfg.get("eq_official"),
+            floor <= first <= today,
             "market_range",
-            field="eq_definitions",
-            label="手填名录 CSV / 官方时点名录",
-            reason="启用 Databento 时须提供有效手填名录或勾选官方时点名录。",
-            suggestion="请填写手填名录 CSV 或勾选「使用经过授权的官方时点名录」。",
+            field=start_field if cfg.get(start_field) else "eq_start",
+            label=f"{label}历史起点",
+            reason=f"{label}历史起点超出该产品可用范围（最早 {floor}）或晚于当前美东日期。",
+            suggestion=f"请将{label}历史起点调整至 {floor} 至 {today} 之间。",
         )
-        if cfg["eq_start"] or cfg["eq_daily"] or not cfg["eq_live"]:
+        if cfg.get(end_mode_field, "continuous") == "fixed":
+            end_val = cfg.get(end_field, "")
             check(
-                cfg["eq_unmetered"],
-                "market_grant",
-                field="eq_unmetered",
-                label="已核对历史授权、免计量范围与费用限制",
-                reason="启用历史回补或 SUMMARY 日线时必须确认免计量历史授权。",
-                suggestion="请核对并勾选免计量授权，或改为仅实时分钟并留空历史起点。",
-            )
-            check(
-                cfg["eq_start"],
-                "market_grant",
-                field="eq_start",
-                label="历史起点",
-                reason="启用历史回补或 SUMMARY 日线时必须填写历史起点日期。",
-                suggestion="请填写有效历史起点日期（YYYY-MM-DD）。",
+                bool(end_val),
+                "market_range",
+                field=end_field,
+                label=f"{label}历史截止日",
+                reason=f"选择固定截止日时须填写 {label} 历史截止日期。",
+                suggestion="请填写不早于历史起点的截止日期（含当天），或切换为持续更新。",
             )
             try:
-                first = day(cfg["eq_start"])
+                last = day(end_val)
             except Refused:
                 raise Refused(
                     "market_range",
                     details=[
                         dict(
-                            field="eq_start",
-                            label="历史起点",
-                            reason="历史起点日期格式无效。",
-                            suggestion="请使用 YYYY-MM-DD 格式填写历史起点。",
+                            field=end_field,
+                            label=f"{label}历史截止日",
+                            reason="历史截止日期格式无效。",
+                            suggestion="请使用 YYYY-MM-DD 格式填写历史截止日期。",
                         )
                     ],
                 ) from None
-            starts = history_starts(cfg)
             check(
-                starts
-                and min(day(PRODUCTS[a][2]) for a in starts) <= first <= datetime.now(NY).date(),
+                first <= last <= today,
                 "market_range",
-                field="eq_start",
-                label="历史起点",
-                reason="历史起点超出所选产品的可用历史范围，或晚于当前美东日期。",
-                suggestion="请调整历史起点至所选产品有效覆盖区间内。",
+                field=end_field,
+                label=f"{label}历史截止日",
+                reason=f"{label}历史截止日不能早于起点或晚于当前美东日期。",
+                suggestion="请调整截止日期，或改为持续更新至最新可用日。",
+            )
+
+    if cfg["databento"]:
+        check(
+            selected(cfg),
+            "market_grant",
+            field="eq_mini_mode",
+            label="MINI 分钟线 / SUMMARY 日线",
+            reason="启用 Databento 时至少须启用 MINI 分钟线或 SUMMARY 日线之一。",
+            suggestion="请为 MINI 选择采集模式或启用 SUMMARY 日线，或停用 Databento。",
+        )
+        if mode in ("history_only", "live_and_history"):
+            _validate_product_dates(
+                "mini", "eq_mini_start", "eq_mini_end", "eq_mini_end_mode", "MINI 分钟线"
+            )
+            if cfg.get("eq_start") and not cfg.get("eq_daily"):
+                check(
+                    day(cfg["eq_start"]) >= day(PRODUCTS["mini"][2]),
+                    "market_range",
+                    field="eq_start",
+                    label="MINI 分钟线历史起点",
+                    reason=f"MINI 分钟线历史起点不能早于 {PRODUCTS['mini'][2]}。",
+                    suggestion=f"请将起点调整为 {PRODUCTS['mini'][2]} 或之后。",
+                )
+        if cfg.get("eq_daily"):
+            _validate_product_dates(
+                "daily", "eq_daily_start", "eq_daily_end", "eq_daily_end_mode", "SUMMARY 日线"
             )
 
 
@@ -279,6 +587,8 @@ def materialize(cfg, private, key, save):
         settings.unlink(missing_ok=True)
         roster.unlink(missing_ok=True)
         return
+    rows = []
+    unified_db = private.parents[1] / "data/universe/catalog-v1.sqlite"
     if cfg.get("eq_official"):
         from production_listings import published
 
@@ -288,9 +598,23 @@ def materialize(cfg, private, key, save):
         except (ValueError, KeyError, OSError):
             settings.unlink(missing_ok=True)
             return
-    else:
+    elif cfg.get("eq_definitions"):
         rows = definitions(cfg["eq_definitions"])
         save(roster, (HEADER + "\n" + "".join(",".join(row) + "\n" for row in rows)).encode())
+    elif unified_db.is_file():
+        from production_catalog import UnifiedEquityCatalog
+
+        catalog = UnifiedEquityCatalog(private.parents[1])
+        text = catalog.export_definitions_csv()
+        rows = definitions(text, verified=True)
+        save(roster, text.encode("utf-8"))
+    else:
+        save(roster, (HEADER + "\n").encode("utf-8"))
+
+    mode = effective_mini_mode(cfg)
+    mini_live = mode in ("live_only", "live_and_history")
+    mbp1_mode = cfg.get("eq_tick_mbp1_mode", "live" if cfg.get("eq_l1") else "off")
+    mbp1_live = bool(cfg.get("eq_l1") or mbp1_mode in ("live", "live_and_history"))
     data: dict = dict(
         version=1,
         history=str(private / "history.json"),
@@ -298,15 +622,28 @@ def materialize(cfg, private, key, save):
         series=selected(cfg),
         credential=str(key),
     )
-    if cfg["eq_live"] and live_symbols(rows):
+    if mini_live and live_symbols(rows):
         data["live"] = dict(
             series="mini",
             symbols=live_symbols(rows),
-            schemas=["ohlcv-1m", "mbp-1"] if cfg["eq_l1"] else ["ohlcv-1m"],
+            schemas=["ohlcv-1m", "mbp-1"] if mbp1_live else ["ohlcv-1m"],
         )
-    if starts := history_starts(cfg):
+    ranges = history_ranges(cfg)
+    if ranges:
         data["unmetered_only"] = True
-        data["history_start"] = starts
+        data["history_start"] = {alias: info["effective_start"] for alias, info in ranges.items()}
+        fixed_ends = {
+            alias: info["effective_end"]
+            for alias, info in ranges.items()
+            if info["effective_end"] is not None
+        }
+        if fixed_ends:
+            data["history_end"] = fixed_ends
+    if cfg.get("eq_tick_trades_mode", "off") != "off" or mbp1_mode != "off":
+        data["ticks"] = {
+            "trades": cfg.get("eq_tick_trades_mode", "off"),
+            "mbp1": mbp1_mode,
+        }
     save(settings, json.dumps(data, sort_keys=True).encode())
 
 
@@ -357,13 +694,23 @@ def schedule(owner, cfg, private):
 
             permission(owner.config, cfg)
             scope = owner.official_definitions
-        else:
+        elif cfg.get("eq_definitions"):
             scope = definitions(cfg["eq_definitions"])
-        if cfg["eq_live"] and not live_symbols(scope) and not cfg["eq_start"]:
+        elif (owner.root / "data/universe/catalog-v1.sqlite").is_file():
+            from production_catalog import UnifiedEquityCatalog
+
+            scope = definitions(
+                UnifiedEquityCatalog(owner.root).export_definitions_csv(), verified=True
+            )
+        else:
+            scope = []
+        mode = effective_mini_mode(cfg)
+        mini_live = mode in ("live_only", "live_and_history")
+        if mini_live and not live_symbols(scope) and not history_starts(cfg):
             return "scope_changed"
         # Finance history uses all prior approved definitions. Never reuse a
         # broader roster silently after the holder narrows or changes scope.
-        if cfg["eq_start"] and (owner.ledger / "databento-v1.sqlite").is_file():
+        if history_starts(cfg) and (owner.ledger / "databento-v1.sqlite").is_file():
             from production_status import _connect_readonly
 
             allowed = {
@@ -597,11 +944,18 @@ def availability(owner, symbol, start, end, asset, use):
         )
 
     if asset == "equity":
-        roster = (
-            getattr(owner, "official_definitions", [])
-            if cfg.get("eq_official")
-            else definitions(cfg["eq_definitions"])
-        )
+        if cfg.get("eq_official"):
+            roster = getattr(owner, "official_definitions", [])
+        elif cfg.get("eq_definitions"):
+            roster = definitions(cfg["eq_definitions"])
+        elif (owner.root / "data/universe/catalog-v1.sqlite").is_file():
+            from production_catalog import UnifiedEquityCatalog
+
+            roster = definitions(
+                UnifiedEquityCatalog(owner.root).export_definitions_csv(), verified=True
+            )
+        else:
+            roster = []
         matches = [r for r in roster if r[0] == symbol]
         rows = [
             r for r in visible_definitions(matches) if r[3] <= end and (not r[4] or r[4] >= start)
@@ -616,17 +970,24 @@ def availability(owner, symbol, start, end, asset, use):
                 for r in matches
                 if r[3] <= end and (not r[4] or r[4] >= start)
             )
+        mode = effective_mini_mode(cfg)
+        ranges = history_ranges(cfg)
         for alias in PRODUCTS:
             mini = alias == "mini"
-            permitted = cfg["databento"] and cfg["eq_" + alias]
+            permitted = cfg["databento"] and (mode != "off" if mini else bool(cfg["eq_daily"]))
             if use == "snapshot":
-                permitted = permitted and cfg["eq_cross_device"] and cfg["research_snapshot"]
+                permitted = permitted and cfg["research_snapshot"]
             if use == "live":
-                permitted = permitted and cfg["eq_live"]
+                permitted = permitted and mode in ("live_only", "live_and_history")
             in_scope = covered
             if use == "history":
-                starts = history_starts(cfg)
-                in_scope = in_scope and alias in starts and start >= starts[alias]
+                rinfo = ranges.get(alias)
+                in_scope = (
+                    in_scope
+                    and rinfo is not None
+                    and start >= str(rinfo["effective_start"])
+                    and (rinfo["effective_end"] is None or end <= str(rinfo["effective_end"]))
+                )
             assess(
                 "databento",
                 alias,
@@ -655,10 +1016,7 @@ def availability(owner, symbol, start, end, asset, use):
                 label,
                 "ThetaData Options Pro",
                 "ThetaData API Key",
-                cfg["theta"] == "pro"
-                and cfg["archive_theta"]
-                and cfg["theta_cross_device"]
-                and cfg["research_snapshot"],
+                cfg["theta"] == "pro" and cfg["archive_theta"] and cfg["research_snapshot"],
                 True,
             )
     elif asset in ("equity", "option"):
@@ -668,8 +1026,7 @@ def availability(owner, symbol, start, end, asset, use):
             "关联期权链",
             "ThetaData Options Pro",
             "ThetaData API Key",
-            cfg["theta"] == "pro"
-            and (use != "snapshot" or (cfg["theta_cross_device"] and cfg["research_snapshot"])),
+            cfg["theta"] == "pro" and (use != "snapshot" or cfg["research_snapshot"]),
             True,
             use != "snapshot",
         )
@@ -701,12 +1058,7 @@ def availability(owner, symbol, start, end, asset, use):
             cfg["ib"]
             and (
                 use != "snapshot"
-                or (
-                    cfg["references_only"]
-                    and cfg["archive_ib"]
-                    and cfg["research_snapshot"]
-                    and cfg["ib_cross_device"]
-                )
+                or (cfg["references_only"] and cfg["archive_ib"] and cfg["research_snapshot"])
             ),
             symbol in names,
             (use != "snapshot" or contract_snapshot)
@@ -741,7 +1093,7 @@ def _current_binding(config, cfg):
     check(
         source["license_id"] == cfg["databento_license"]
         and source["cross_device"] is True
-        and source["hosted_colab"] is cfg["eq_hosted_colab"]
+        and type(source["hosted_colab"]) is bool
         and spec["dev_folder_id"] == cfg["research_dev"]
         and spec["holdout_folder_id"] == cfg["research_holdout"]
     )

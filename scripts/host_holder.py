@@ -23,6 +23,9 @@ SENSITIVE = {
     "production",
     "market-intent",
     "market-permission",
+    "catalog-restore",
+    "catalog-sync",
+    "external-source-toggle",
     "drive",
     "library",
     "restore",
@@ -31,6 +34,8 @@ SENSITIVE = {
 ALLOWED = SENSITIVE | {
     "status",
     "market-availability",
+    "source-switch-preview",
+    "drive-discover",
     "list",
     "backup",
     "preview",

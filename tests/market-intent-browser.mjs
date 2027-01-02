@@ -54,11 +54,9 @@ try {
   await view.click('#collectionTab');
   await view.locator('#intentPanel').waitFor();
   assert.equal(await view.locator('[name=eq_summary]').count(),0);
-  assert.ok(await view.isChecked('[name=eq_mini]'));
-  await view.uncheck('[name=databento]');
-  await view.check('[name=databento]');
-  assert.equal(await view.inputValue('[name=eq_start]'),'2024-01-01');
-  assert.ok(!await view.isChecked('[name=eq_live]'));
+  assert.equal(await view.locator('#permissionsPanel').count(),0);
+  assert.equal(await view.inputValue('[name=eq_mini_mode]'),'history_only');
+  assert.equal(await view.inputValue('[name=eq_mini_start]'),'2024-01-01');
   assert.match(await view.textContent('#marketCapabilities'),/MINI 1m/);
   assert.match(await view.textContent('#marketRequestsStatus'), /核对通道配置和采集授权.*导入反馈 1/);
   assert.match(await view.textContent('#intentDiff'), /移除 6E 6J/);
@@ -81,33 +79,22 @@ try {
   assert.ok(await view.isDisabled('#intentActivate'));
   assert.match(await view.textContent('#intentDiff'), /当前 ES 6E/);
   assert.doesNotMatch(await view.textContent('#intentDiff'), /移除 6E 6J/);
-  await view.setInputFiles('#permissionForm [name=proof]', {
-    name:'synthetic.json', mimeType:'application/json',
-    buffer:Buffer.from(JSON.stringify({schema:'listing-grant.v1',license:'private-equities',
-      official_pair:true,definitions:true,extend_scope:true,cloud:false,
-      evidence:'private-proof-example',expires_ns:(Date.now()+600000)*1e6})),
-  });
-  await confirm('#permissionForm button[value=import]');
-  await view.locator('#permissionStatus').filter({hasText:'格式已核对'}).waitFor();
-  assert.equal(await view.inputValue('#permissionForm [name=proof]'),'');
-  await confirm('#permissionForm button[value=revoke]');
-  await view.locator('#permissionStatus').filter({hasText:'官方名录许可 · 缺少文件'}).waitFor();
   await confirm('#intentDisable');
   await view.locator('#intentStatus').filter({hasText:'已停用'}).waitFor();
   assert.ok(await view.isDisabled('#intentDisable'));
   assert.ok(await view.isDisabled('#intentRollback'));
   assert.ok(await view.isDisabled('#intentActivate'));
   assert.match(await view.textContent('#intentDiff'), /停用前 ES 6E/);
-  for (const name of ['eq_daily','eq_live','eq_mini_live_only']) {
-    await view.check('[name='+name+']');
-  }
+  await view.selectOption('[name=eq_mini_mode]','live_only');
+  await view.check('[name=eq_daily]');
+  await view.fill('[name=eq_daily_start]','2024-01-01');
   await confirm('#collectForm button.primary.wide');
   await view.locator('#marketCapabilities').filter({hasText:'SUMMARY 1d'}).waitFor();
   assert.doesNotMatch(await view.textContent('#marketCapabilities'),/MINI 1m|SUMMARY 1m/);
-  assert.ok(await view.isChecked('[name=eq_mini_live_only]'));
+  assert.equal(await view.inputValue('[name=eq_mini_mode]'),'live_only');
   assert.equal(await view.evaluate(()=>localStorage.length+sessionStorage.length),0);
   assert.deepEqual(errors,[]);
-  console.log('PASS private root preview, rollback, grant, revoke and disable on desktop and mobile');
+  console.log('PASS private root preview, rollback, and disable on desktop and mobile');
 } finally {
   await browser.close();
 }

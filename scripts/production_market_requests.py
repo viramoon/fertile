@@ -138,8 +138,6 @@ def _active_definitions(private, settings, policy, reserve):
             cfg["market_requests_enabled"]
             and (not reserve or cfg["market_requests_new_history"])
             and cfg["databento_license"] == policy.license_id
-            # Finance writes the entire snapshot license into the development manifest.
-            and (not policy.hosted_colab or cfg["eq_hosted_colab"])
             and all(
                 alias in permitted and start >= permitted[alias]
                 for alias, start in settings["history_start"].items()
@@ -154,7 +152,7 @@ def _active_definitions(private, settings, policy, reserve):
     # Legacy settings may omit the path. Never open a path supplied by equities.json.
     check(target == str(manual), "market_range")
     rows = definitions(read(manual).decode())
-    if cfg is not None:
+    if cfg is not None and cfg["eq_definitions"]:
         check(rows == definitions(cfg["eq_definitions"]), "market_range")
     return rows
 
@@ -282,11 +280,7 @@ def _licenses(spec, host, license_for):
             policy = license_for(name)
             if host is not None:
                 key = "databento" if name == "databento" else prefix
-                check(
-                    policy.license_id == host[key + "_license"]
-                    and (not policy.hosted_colab or host[prefix + "_hosted_colab"]),
-                    "market_grant",
-                )
+                check(policy.license_id == host[key + "_license"], "market_grant")
             result[name] = policy
         except (KeyError, ValueError, TypeError):
             continue

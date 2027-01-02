@@ -74,6 +74,10 @@ AUDITED = frozenset(
         "production",
         "market-intent",
         "market-permission",
+        "drive-discover",
+        "catalog-restore",
+        "catalog-sync",
+        "external-source-toggle",
         "theta",
         "remove-credential",
         "drive",
@@ -361,7 +365,93 @@ class Console:
                 cfg = current(self.config)
                 check(not cfg["ib"] or cfg["references_only"], "ib_migrate")
             self.production.intent.command(args["operation"], args["generation"])
+            if args["operation"] == "preview" and self.drive.path.exists():
+                self.production.intent.drive = self.drive
+                self.production.intent.synchronize()
             return {}
+        if action == "source-switch-preview":
+            from production_policy import current, source_switch_preview
+
+            fields(args, "asset_class", "target_source")
+            if self.production is None or self.production.manual:
+                raise Refused("production")
+            return {
+                "preview": source_switch_preview(
+                    current(self.config), args["asset_class"], args["target_source"]
+                )
+            }
+        if action == "drive-discover":
+            from production_catalog import discover_drive_layout
+            from production_policy import current, encode
+
+            fields(args)
+            if self.production is None or self.production.manual:
+                raise Refused("production")
+            check(self.drive.path.exists(), "drive")
+            cfg = current(self.config)
+            layout = discover_drive_layout(
+                self.drive, paused_sources=cfg.get("external_source_paused", [])
+            )
+            write(self.production.run / "drive-layout.json", encode(layout))
+            return {"layout": layout}
+        if action == "catalog-restore":
+            from production_catalog import UnifiedEquityCatalog
+
+            fields(args)
+            if self.production is None or self.production.manual:
+                raise Refused("production")
+            check(self.drive.path.exists(), "drive")
+            restore = UnifiedEquityCatalog(self.root).auto_restore_from_drive(self.drive)
+            return {"restore": restore}
+        if action == "catalog-sync":
+            from production_catalog import UnifiedEquityCatalog
+
+            fields(args)
+            if self.production is None or self.production.manual:
+                raise Refused("production")
+            check(self.drive.path.exists(), "drive")
+            synced = UnifiedEquityCatalog(self.root).sync_to_drive(self.drive)
+            return {"sync": synced}
+        if action == "external-source-toggle":
+            from production_policy import current, encode, prepare
+
+            fields(args, "source", "paused")
+            if self.production is None or self.production.manual:
+                raise Refused("production")
+            src_name = args["source"]
+            paused_flag = args["paused"]
+            check(
+                isinstance(src_name, str)
+                and 0 < len(src_name.strip()) <= 64
+                and type(paused_flag) is bool,
+                "invalid",
+            )
+            src_name = src_name.strip()
+            cfg = current(self.config)
+            paused_set = set(cfg.get("external_source_paused", []))
+            if paused_flag:
+                paused_set.add(src_name)
+            else:
+                paused_set.discard(src_name)
+            next_cfg = {k: v for k, v in cfg.items() if k not in ("key", "password", "legacy")}
+            next_cfg["external_source_paused"] = sorted(paused_set)
+            self.save({"production": prepare(self.config, next_cfg)})
+            layout_path = self.production.run / "drive-layout.json"
+            if layout_path.is_file():
+                try:
+                    layout = decode(read(layout_path, 2 * 1024 * 1024))
+                    for item in layout.get("external_sources", []):
+                        if isinstance(item, dict) and item.get("source") == src_name:
+                            item["paused"] = paused_flag
+                            item["status"] = (
+                                "paused"
+                                if paused_flag
+                                else ("ok" if item.get("package_count", 0) > 0 else "empty")
+                            )
+                    write(layout_path, encode(layout))
+                except (OSError, ValueError, Refused):
+                    pass
+            return {"source": src_name, "paused": paused_flag}
         if action == "market-availability":
             from production_market import availability
 
@@ -661,6 +751,26 @@ class Console:
                 if action == "drive":
                     snapshots = self.drive.listing(raw)
                     if self.production:
+                        try:
+                            from production_catalog import (
+                                UnifiedEquityCatalog,
+                                discover_drive_layout,
+                            )
+                            from production_policy import current, encode
+
+                            cfg = current(self.config)
+                            layout = discover_drive_layout(
+                                self.drive,
+                                paused_sources=cfg.get("external_source_paused", []),
+                            )
+                            write(self.production.run / "drive-layout.json", encode(layout))
+                            if (
+                                layout.get("directories", {}).get("universe", {}).get("status")
+                                == "present"
+                            ):
+                                UnifiedEquityCatalog(self.root).auto_restore_from_drive(self.drive)
+                        except Exception:
+                            pass
                         self.production.changed()
                     return {"snapshots": snapshots}
                 check(self.strategy.manual_sync_allowed(), "sync_mode")

@@ -13,7 +13,6 @@ const FORM_LABELS = {
   eqForm: "Databento API Key",
   thetaForm: "ThetaData API Key",
   smtpForm: "SMTP 邮件草稿",
-  permissionForm: "名录与归档许可",
   collectForm: "采集与存储",
   v4Form: "研究调度配置",
   v4Enable: "启用隔离调度",
@@ -272,9 +271,47 @@ function defaultSelectValue(select) {
   }
   return select.options[0]?.value ?? "";
 }
+const THETA_ITEM_META = {
+  chain: { tier: "value", label: "期权链" },
+  daily_oi: { tier: "value", label: "每日 OI" },
+  minute_ohlcv: { tier: "value", label: "分钟 OHLCV" },
+  historical_trade_quote: { tier: "standard", label: "历史成交与配对报价" },
+  eod_greeks: { tier: "standard", label: "日终 Greeks" },
+  minute_greeks: { tier: "pro", label: "分钟 Greeks" },
+  live_trades: { tier: "pro", label: "实时逐笔成交", liveOnly: true }
+};
+const THETA_TIER_RANK = { off: 0, value: 1, standard: 2, pro: 3 };
+function deriveAssetSources(cfg) {
+  if (!cfg) return { option: "", indi: "", equity: "", futures: "" };
+  const s = cfg.asset_sources || {};
+  const indi = s.indi !== undefined ? s.indi : (cfg.ib && (cfg.ib_indi_enabled ?? true) ? "ibkr" : "");
+  const futures = s.futures !== undefined ? s.futures : (cfg.ib && (cfg.ib_futures_enabled ?? true) ? "ibkr" : "");
+  const option = s.option !== undefined ? s.option : (cfg.theta && cfg.theta !== "off" ? "thetadata" : "");
+  const equity = s.equity !== undefined ? s.equity : (cfg.databento ? "databento" : "");
+  return { option, indi, equity, futures };
+}
+function deriveMiniMode(cfg) {
+  if (!cfg) return "off";
+  if (["off", "live_only", "history_only", "live_and_history"].includes(cfg.eq_mini_mode)) return cfg.eq_mini_mode;
+  if (!cfg.eq_mini) return "off";
+  if (cfg.eq_mini_live_only) return "live_only";
+  if (cfg.eq_live && (cfg.eq_mini_start || cfg.eq_start)) return "live_and_history";
+  if (cfg.eq_live) return "live_only";
+  return "history_only";
+}
+function deriveThetaItemChecked(cfg, itemKey) {
+  const eff = cfg?.theta_effective_items?.[itemKey];
+  if (eff && typeof eff.enabled === "boolean") return eff.enabled;
+  const raw = cfg?.theta_items?.[itemKey];
+  if (raw && typeof raw.enabled === "boolean") return raw.enabled;
+  const rank = THETA_TIER_RANK[cfg?.theta || "off"] || 0;
+  return rank >= THETA_TIER_RANK[THETA_ITEM_META[itemKey].tier];
+}
 function computeCollectBaseline(form, cfg) {
   const map = new Map();
   if (!cfg) return map;
+  const sources = deriveAssetSources(cfg);
+  const miniMode = deriveMiniMode(cfg);
   for (const el of form.elements) {
     const key = fieldKey(el);
     if (!key || el.type === "button" || el.type === "submit") continue;
@@ -282,7 +319,23 @@ function computeCollectBaseline(form, cfg) {
     else if (el.name === "indexes") map.set(key, !!cfg.indexes?.includes(el.value));
     else if (el.name === "ib_futures") map.set(key, (cfg.ib_futures || []).join(" "));
     else if (el.name === "location") map.set(key, cfg.external ? "keep" : "");
-    else if (Object.hasOwn(cfg, el.name)) {
+    else if (el.name === "asset_source_option") map.set(key, sources.option);
+    else if (el.name === "asset_source_indi") map.set(key, sources.indi);
+    else if (el.name === "asset_source_equity") map.set(key, sources.equity);
+    else if (el.name === "asset_source_futures") map.set(key, sources.futures);
+    else if (el.name === "eq_mini_mode") map.set(key, miniMode);
+    else if (el.name === "eq_mini_start") map.set(key, String(cfg.eq_mini_start || (miniMode !== "live_only" ? cfg.eq_start : "") || ""));
+    else if (el.name === "eq_daily_start") map.set(key, String(cfg.eq_daily_start || (cfg.eq_daily ? cfg.eq_start : "") || ""));
+    else if (el.name === "eq_tick_mbp1_mode") map.set(key, String(cfg.eq_tick_mbp1_mode || (cfg.eq_l1 ? "live" : "off")));
+    else if (el.name === "eq_tick_trades_mode") map.set(key, String(cfg.eq_tick_trades_mode || "off"));
+    else if (el.name === "ib_indi_start") map.set(key, String(cfg.ib_indi_history_start || ""));
+    else if (el.name === "ib_indi_end") map.set(key, String(cfg.ib_indi_history_end || ""));
+    else if (el.name === "ib_futures_start") map.set(key, String(cfg.ib_futures_history_start || ""));
+    else if (el.name === "ib_futures_end") map.set(key, String(cfg.ib_futures_history_end || ""));
+    else if (el.name.startsWith("theta_item_")) {
+      const itemKey = el.name.slice("theta_item_".length);
+      map.set(key, deriveThetaItemChecked(cfg, itemKey));
+    } else if (Object.hasOwn(cfg, el.name)) {
       map.set(key, el.type === "checkbox" ? !!cfg[el.name] : String(cfg[el.name] ?? ""));
     } else {
       map.set(key, el.type === "checkbox" ? !!el.defaultChecked : String(el.defaultValue ?? ""));
@@ -390,29 +443,42 @@ function panel(id) {
   if (session) noteUserActivity();
 }
 const COLLECT_FIELD_LABELS = {
+  asset_source_option: "Option 数据源",
+  asset_source_indi: "Indi 数据源",
+  asset_source_equity: "Equity 数据源",
+  asset_source_futures: "Futures 数据源",
   databento: "启用 Databento",
   databento_license: "Databento 许可标识",
-  eq_mini: "允许 MINI 分钟线",
-  eq_daily: "允许 SUMMARY 日线",
-  eq_live: "订阅 MINI 实时分钟线",
-  eq_l1: "另行授权 MINI 实时一档 mbp-1",
-  eq_mini_live_only: "MINI 只积累实时分钟，不回补历史",
+  eq_mini_mode: "MINI 分钟线采集模式",
+  eq_mini_start: "MINI 历史起点",
+  eq_mini_end_mode: "MINI 历史截止方式",
+  eq_mini_end: "MINI 历史截止日",
+  eq_daily: "启用 SUMMARY 日线",
+  eq_daily_start: "SUMMARY 历史起点",
+  eq_daily_end_mode: "SUMMARY 历史截止方式",
+  eq_daily_end: "SUMMARY 历史截止日",
+  eq_tick_trades_mode: "逐笔成交（Trades）",
+  eq_tick_mbp1_mode: "事件级一档盘口（MBP-1）",
   eq_start: "历史起点",
-  eq_unmetered: "已核对历史授权、免计量范围与费用限制",
-  eq_official: "使用经过授权的官方时点名录",
-  eq_definitions: "手填名录 CSV",
-  eq_archive: "Databento 个人 Drive 双副本加密归档",
-  eq_cross_device: "Databento 允许跨机研究快照",
-  eq_hosted_colab: "Databento 允许托管计算",
   ib: "启用 IBKR 只读行情采集",
+  ib_indi_live: "指数实时行情",
+  ib_indi_history: "指数 1 分钟历史回补",
+  ib_indi_start: "指数历史起点",
+  ib_indi_end: "指数历史截止日",
+  ib_futures_live: "期货实时行情",
+  ib_futures_history: "期货 1 分钟历史回补",
+  ib_futures_start: "期货历史起点",
+  ib_futures_end: "期货历史截止日",
   indexes: "迁移前的指数范围",
   vx: "CFE Enhanced · VX 标准月",
-  ib_lines: "行情线总额",
+  ib_lines: "总行情线",
   ib_reserve: "其他客户端预留",
-  theta: "已授权的 ThetaData Options 档位",
+  theta: "已购 ThetaData Options 档位",
+  theta_history_start: "ThetaData 历史回补起点",
+  theta_history_end: "ThetaData 历史回补截止日",
   budget_gib: "本地缓存预算（GiB）",
   cache: "挂载点",
-  archive_ib: "IBKR 行情和名录双副本归档",
+  archive_ib: "IBKR 行情和名录归档",
   archive_theta: "ThetaData 逐笔、期权链和研究明细归档",
   primary: "历史主目录",
   backup: "历史副本目录",
@@ -431,12 +497,6 @@ const COLLECT_FIELD_LABELS = {
   market_requests_feedback: "将研究反馈与补采进度导入策略实验室",
   market_requests_in: "请求目录（market-in）",
   market_requests_out: "回执目录（market-out）",
-  ib_cross_device: "IBKR 允许跨机研究",
-  ib_hosted_colab: "IBKR 允许托管计算",
-  theta_cross_device: "ThetaData 允许跨机 24h 研究节点",
-  theta_hosted_colab: "ThetaData 允许托管 Colab GPU",
-  macro_cross_device: "宏观事件允许跨机 24h 研究节点",
-  macro_hosted_colab: "宏观事件允许托管 Colab GPU",
   ib_license: "IBKR 许可标识",
   theta_license: "ThetaData 许可标识",
   drive_colab_enabled: "旧版 Drive Colab 研究调度"
@@ -469,28 +529,27 @@ function renderCollectPausedHint(form, cfg) {
   const box = $("collectPausedHint");
   if (!box || !form) return;
   const checked = (name) => !!form.elements.namedItem(name)?.checked;
-  const thetaVal = form.elements.namedItem("theta")?.value ?? cfg?.theta ?? "off";
+  const val = (name, fallback = "") => form.elements.namedItem(name)?.value ?? fallback;
+  const thetaOff = val("asset_source_option") === "" || val("theta", cfg?.theta ?? "off") === "off";
+  const ibOff = !checked("ib") && val("asset_source_indi") === "" && val("asset_source_futures") === "";
+  const eqOff = !checked("databento") && val("asset_source_equity") === "";
   const hints = [];
-  if (thetaVal === "off" && (checked("archive_theta") || checked("theta_cross_device") || checked("theta_hosted_colab"))) {
+  if (thetaOff && checked("archive_theta")) {
     hints.push(
       cfg?.theta === "off"
-        ? "ThetaData 当前已停用：其归档与跨机/托管依赖任务已暂停，原有归档选项、凭据、清单和历史数据已保留，重新选择档位即可沿用。"
-        : "ThetaData 已设为「不采集」：保存后将暂停其归档与跨机/托管依赖任务，并保留原有归档选项、凭据、清单和历史数据，无需手动取消下方勾选。"
+        ? "ThetaData 当前已停用：其归档与依赖任务已暂停，原有归档选项、凭据、清单和历史数据已保留，重新选择档位即可沿用。"
+        : "ThetaData 已设为「不采集」：保存后将暂停其归档与依赖任务，并保留原有归档选项、凭据、清单和历史数据，无需手动取消下方勾选。"
     );
   }
-  if (!checked("ib") && (checked("archive_ib") || checked("ib_cross_device") || checked("ib_hosted_colab"))) {
+  if (ibOff && checked("archive_ib")) {
     hints.push(
       cfg && !cfg.ib
-        ? "IBKR 当前已停用：其归档与跨机/托管依赖任务已暂停，原有归档选项、凭据、清单和历史数据已保留，重新勾选启用即可沿用。"
-        : "IBKR 已设为停用：保存后将暂停其归档与跨机/托管依赖任务，并保留原有归档选项、凭据、清单和历史数据，无需手动取消下方勾选。"
+        ? "IBKR 当前已停用：其归档与依赖任务已暂停，原有归档选项、凭据、清单和历史数据已保留，重新勾选启用即可沿用。"
+        : "IBKR 已设为停用：保存后将暂停其归档与依赖任务，并保留原有归档选项、凭据、清单和历史数据，无需手动取消下方勾选。"
     );
   }
-  if (!checked("databento") && (checked("eq_archive") || checked("eq_cross_device") || checked("eq_hosted_colab"))) {
-    hints.push(
-      cfg && !cfg.databento
-        ? "Databento 当前已停用：其归档与跨机/托管依赖任务已暂停，原有归档选项、凭据、名录和历史数据已保留，重新勾选启用即可沿用。"
-        : "Databento 已设为停用：保存后将暂停其归档与跨机/托管依赖任务，并保留原有归档选项、凭据、名录和历史数据，无需手动取消下方勾选。"
-    );
+  if (eqOff && cfg?.databento) {
+    hints.push("Databento 已设为停用：保存后将暂停美股与 ETF 采集，并保留原有参数、凭据、统一名录和历史数据，重新选择数据源即可找回原参数。");
   }
   box.textContent = hints.join(" ");
   box.hidden = !hints.length;
@@ -507,7 +566,7 @@ function formatRunningStateSummary(currentState, fallbackCfg) {
       src.label + "（" + (stateLabels[src.state] || "已启用") + (src.archiving ? "，归档开启" : "") + "）"
     );
   } else if (fallbackCfg) {
-    if (fallbackCfg.databento) active.push("Databento 美股与 ETF（" + (stateLabels[fallbackCfg.source_states?.databento] || "已启用") + (fallbackCfg.eq_archive ? "，归档开启" : "") + "）");
+    if (fallbackCfg.databento) active.push("Databento 美股与 ETF（" + (stateLabels[fallbackCfg.source_states?.databento] || "已启用") + "）");
     if (fallbackCfg.ib) active.push("IBKR 参考行情（" + (stateLabels[fallbackCfg.source_states?.ib] || "已启用") + (fallbackCfg.archive_ib ? "，归档开启" : "") + "）");
     if (fallbackCfg.theta && fallbackCfg.theta !== "off") active.push("ThetaData 期权（" + fallbackCfg.theta + "，" + (stateLabels[fallbackCfg.source_states?.theta] || "已启用") + (fallbackCfg.archive_theta ? "，归档开启" : "") + "）");
     if (fallbackCfg.macro_source) active.push("宏观、日历和新闻（已启用，归档开启）");
@@ -582,13 +641,25 @@ function clearConsole() {
     $("collectPausedHint").textContent = "";
     $("collectPausedHint").hidden = true;
   }
+  if ($("sourceSwitchPreview")) {
+    $("sourceSwitchPreview").textContent = "";
+    $("sourceSwitchPreview").hidden = true;
+  }
   globalThis.renderResearch?.(null);
   delete $("collectForm").dataset.revision;
   text("ibReport","");
   text("ibUsage","");
   for (const id of ["ibCollectSource","ibCollectStates","marketChannelPending","marketChannelReason",
     "marketPaperStatus","marketLiveStatus","permissionStatus","intentReceipts","intentDiff","intentStatus","intentCoverage",
-    "contractStatus","workerVersion","oldScope","directoryStatus","macroImportStatus"]) text(id,"");
+    "contractStatus","workerVersion","oldScope","directoryStatus","macroImportStatus","driveLayoutNotice","activeCatalogView",
+    "previewCatalogView","trackDriveSync","trackCatalogEffective","trackMarketCollection","trackSubscriptionReceipt",
+    "equityCatalogSummary","equityCatalogDetail","equityPlanPreview","ibSharedBudgetDetail",
+    "ibIndiStatusList","ibFuturesContracts","storageEncryptionStatus","tradableTargetsView",
+    "assetOptionCatalogSummary","assetIndiCatalogSummary","assetFuturesCatalogSummary","thetaFocusCoverage",
+    "externalAnomalies"]) {
+    if ($(id)) text(id,"");
+  }
+  if ($("previewCatalogPanel")) $("previewCatalogPanel").hidden = true;
   $("initialIndexes").replaceChildren();
   delete $("initialIndexes").dataset.options;
   for (const form of document.forms) {
@@ -681,18 +752,95 @@ function renderHistory(history) {
     return li;
   }));
 }
+function renderCatalogTracks(cfg) {
+  const tracks = cfg.catalog_tracks;
+  if (!tracks) return;
+  const setTrack = (id, t) => {
+    const el = $(id);
+    if (!el || !t) return;
+    el.textContent = [t.detail || t.state || "—", t.next_step].filter(Boolean).join(" · ");
+  };
+  setTrack("trackDriveSync", tracks.drive_sync);
+  setTrack("trackCatalogEffective", tracks.catalog_effective);
+  setTrack("trackMarketCollection", tracks.market_collection);
+  setTrack("trackSubscriptionReceipt", tracks.subscription_receipt);
+}
+function renderDriveLayout(cfg) {
+  const notice = $("driveLayoutNotice");
+  const layout = cfg.drive_layout;
+  if (notice) {
+    if (!layout) {
+      notice.textContent = "连接指向 fertile/ 的 Drive 配置后，将自动识别 config/ 与 data/ 标准目录。";
+    } else {
+      const modeLabels = {
+        standard: "标准 fertile/ 目录结构已识别",
+        legacy_config: "兼容模式：仅识别到根目录 CSV（建议迁移至 fertile/config/）",
+        legacy_data: "兼容模式：仅识别到根目录数据目录",
+        ambiguous: "根目录结构不明确，请确认指向 fertile/ 共同根目录",
+        empty: "Drive 根目录为空",
+        permission_denied: "Drive 目录权限不足，请检查 rclone 授权范围",
+        read_failed: "Drive 目录读取失败，请检查网络后重试"
+      };
+      const dirs = Object.entries(layout.directories || {})
+        .map(([k, v]) => k + ":" + (v.status === "present" ? "已发现(" + v.entries + ")" : v.status))
+        .join(" · ");
+      notice.textContent = (modeLabels[layout.layout_mode] || layout.layout_mode) + (dirs ? " ｜ " + dirs : "");
+    }
+  }
+  const tbody = $("externalSourcesBody");
+  if (tbody) {
+    const sources = layout?.external_sources || [];
+    if (!sources.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.textContent = layout ? "当前 Drive 目录未发现外部宏/财报/日历/新闻来源。" : "尚未扫描 Drive 外部来源，请点击上方「重新识别目录」。";
+      tr.append(td);
+      tbody.replaceChildren(tr);
+    } else {
+      tbody.replaceChildren(...sources.map(src => {
+        const tr = document.createElement("tr");
+        const cells = [
+          src.source,
+          src.category,
+          src.paused ? "已暂停" : src.status,
+          (src.imported_count ?? 0) + "/" + (src.package_count ?? 0)
+        ];
+        for (const c of cells) {
+          const td = document.createElement("td");
+          td.textContent = String(c);
+          tr.append(td);
+        }
+        const actTd = document.createElement("td");
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = src.paused ? "恢复" : "暂停";
+        btn.onclick = () => run(async () => {
+          await request("external-source-toggle", { source: src.source, paused: !src.paused });
+          return (src.paused ? "已恢复外部来源 " : "已暂停外部来源 ") + src.source;
+        });
+        actTd.append(btn);
+        tr.append(actTd);
+        return tr;
+      }));
+    }
+  }
+  if ($("externalAnomalies")) {
+    const anomalies = layout?.anomalies || [];
+    text("externalAnomalies", anomalies.length
+      ? "隔离异常项（不影响正常行情采集）：" + anomalies.map(a => (a.source || a.bucket) + "：" + a.detail).join("；")
+      : "");
+  }
+}
 function renderIntent(s,cfg) {
   const info=cfg.market_intent;
   const status=cfg.reference_status;
   const label={futures:"期货",indexes:"指数",focus:"期权底层"};
   const format=ns=>ns?new Date(ns/1e6).toLocaleString("zh-CN"):"暂无";
-  $("permissionsPanel").hidden=!viaWeb || !cfg.market_permissions || !!cfg.manual || !!cfg.invalid;
-  const purpose={directory:"官方名录许可",archive:"合约归档许可",publication:"名录专盘",
-    reference:"参考合约证据",options:"期权定义",definitions:"证券定义",notices:"官方公告"};
-  const available={missing:"缺少文件",stored:"格式已核对",present:"文件已到位，等待核验",invalid:"无效或已过期"};
-  text("permissionStatus",Object.entries(cfg.market_permissions||{}).map(([key,value])=>purpose[key]+" · "+available[value]).join("\n"));
   $("intentPanel").hidden=!info || !!cfg.manual || !!cfg.invalid;
   text("oldScope",[...(cfg.indexes||[]),...(cfg.ib_futures||[]),...(cfg.vx?["VX 自动目录"]:[])].join(" · ")||"未设置");
+  renderCatalogTracks(cfg);
+  renderDriveLayout(cfg);
   if(!info) return;
   const initial=cfg.initial_indexes||[];
   $("initialReferences").hidden=!initial.length;
@@ -718,10 +866,69 @@ function renderIntent(s,cfg) {
   text("contractStatus",proof && !proof.reason?
     ["合约快照本轮回读 "+format(proof.at),...Object.entries(proof.datasets).map(([key,row])=>
       key+" · 已核验 "+row.committed+" · 受阻 "+row.blocked+(row.blocked?" · "+row.reason:""))].join("\n")
-    :"合约快照暂无有效回读。需单独核验双份归档、跨设备许可和研究目录。");
+    :"合约快照暂无有效回读。");
   const intentNotice=info.root_notice && info.root_notice!==info.reason ? errors[info.root_notice] : "";
   text("intentStatus",[(info.reason==="ok"?"自动同步中":errors[info.reason]||"等待核验"),
     ...(intentNotice?[intentNotice]:[]),"上次应用 "+format(info.applied),"最近检查 "+format(info.checked)].join(" · "));
+
+  // Always-visible active catalog view covering all 4 asset classes
+  const eqCat = cfg.equity_catalog || {};
+  const activeRoots = info.roots || {};
+  const activeLines = [
+    "Equity（股票及 ETF）：在采 " + (eqCat.active_count || 0) + " · 已退市 " + (eqCat.delisted_count || 0) + " · 待同步 " + (eqCat.pending_sync_count || 0) + (eqCat.active_symbols?.length ? " [" + eqCat.active_symbols.join(", ") + "]" : ""),
+    "Futures（期货原文根）：" + ((activeRoots.futures || []).length ? activeRoots.futures.join(", ") : "无"),
+    "Indi（指数原文根）：" + ((activeRoots.indexes || []).length ? activeRoots.indexes.join(", ") : "无"),
+    "Option（底层原文根）：" + ((activeRoots.focus || []).length ? activeRoots.focus.join(", ") : "无") + (info.active_focus?.length ? " → 推导期权优先系列：" + info.active_focus.join(", ") : "")
+  ];
+  if (status?.target_names?.length) {
+    activeLines.push("实际订阅定月合约/参考目标：" + status.target_names.join(", "));
+  }
+  if ($("activeCatalogView")) text("activeCatalogView", activeLines.join("\n"));
+
+  // One-click full candidate preview view
+  const previewPanel = $("previewCatalogPanel");
+  const hasPreview = !!(info.preview && (info.preview_groups || info.diff));
+  if (previewPanel) {
+    previewPanel.hidden = !hasPreview;
+    if (hasPreview) {
+      const unchanged = !!info.unchanged;
+      const expired = !!info.preview_expired;
+      if ($("intentUnchangedNotice")) $("intentUnchangedNotice").hidden = !unchanged;
+      if ($("intentExpiryNotice")) {
+        $("intentExpiryNotice").hidden = !expired;
+        if (expired) text("intentExpiryNotice", "当前候选预览已过期，请重新点击「从 Drive 读取并预览」后再应用。");
+      }
+      const pLines = [];
+      if (info.is_first_apply) {
+        const oldText = [...(cfg.indexes || []), ...(cfg.ib_futures || []), ...(cfg.vx ? ["VX 自动目录"] : [])].join(", ") || "无旧静态范围";
+        pLines.push("首次应用接管范围：应用后将由统一 Drive 清单接管原有范围（" + oldText + "），不改写数据源选择或交易授权。");
+      }
+      pLines.push("Equity（股票及 ETF · data/universe）：在采 " + (eqCat.active_count || 0) + " · 已退市 " + (eqCat.delisted_count || 0) + " · 待同步 " + (eqCat.pending_sync_count || 0) + (eqCat.active_symbols?.length ? " ｜ 代码：" + eqCat.active_symbols.join(", ") : ""));
+      const groups = info.preview_groups || {};
+      for (const key of ["futures", "indexes", "focus"]) {
+        const g = groups[key];
+        if (!g) continue;
+        pLines.push(
+          label[key] + "（来源：" + g.source_file + " · 共 " + g.candidate_count + " 项）：" + (g.candidate?.join(", ") || "无")
+        );
+        pLines.push(
+          "  变更：新增 " + (g.added?.length ? g.added.join(", ") : "无") +
+          " ｜ 移除 " + (g.removed?.length ? g.removed.join(", ") : "无") +
+          " ｜ 未变化 " + (g.unchanged?.length || 0) + " 项"
+        );
+        if (g.quarantined?.length) {
+          pLines.push("  隔离项：" + g.quarantined.map(q => q.symbol + "（" + q.reason + "）").join("；"));
+        }
+      }
+      if (info.focus?.length) {
+        pLines.push("推导出的期权优先系列：" + info.focus.join(", ") + "（区分于上方文件原文根代码）");
+      }
+      if (status?.target_names?.length) {
+        pLines.push("当前实际订阅定月合约：" + status.target_names.join(", "));
+      }
+      if ($("previewCatalogView")) text("previewCatalogView", pLines.join("\n"));
+    }
+  }
   const rows=Object.keys(info.diff||info.roots||{}).flatMap(key=>{
     const diff=info.diff?.[key];
     return [
@@ -734,7 +941,9 @@ function renderIntent(s,cfg) {
   if(info.focus) rows.push("候选优先系列 "+info.focus.join(" "));
   text("intentDiff",rows.join("\n"));
   $("intentPreview").disabled=!s.drive || info.mode==="unsupported";
-  $("intentActivate").disabled=!s.drive || !info.preview || !info.checked || (active && info.preview===info.active);
+  if ($("driveDiscoverBtn")) $("driveDiscoverBtn").disabled=!s.drive;
+  $("intentActivate").disabled=!s.drive || !info.preview || !info.checked || !!info.preview_expired || (active && info.preview===info.active);
+  if ($("intentCancelPreview")) $("intentCancelPreview").disabled=!info.preview;
   $("intentRollback").disabled=!info.can_rollback;
   $("intentDisable").disabled=!info.active || info.mode==="disabled";
   const verified=cfg.ib && cfg.references_only && info.active && info.mode!=="disabled" &&
@@ -770,48 +979,44 @@ for(const operation of ["preview","activate","rollback","disable"]){
     const info=state.production.market_intent;
     const generation=operation==="preview"?"":operation==="activate"?info.preview:info.active;
     await request("market-intent",{operation,generation});
+    if(operation==="preview") {
+      const next=state.production.market_intent;
+      if(next?.unchanged) return "已从 Drive 读取：与当前清单一致，无需操作。";
+      if(next?.preview) return "已从 Drive 读取完整候选预览，请核对后决定是否应用。";
+    }
     return "操作已记录，请核对后台同步和回执。";
   });
 }
-$("permissionForm").onsubmit=event=>{
-  event.preventDefault();
-  const form=event.currentTarget;
-  if(guardConflict(form)) return;
-  const data=new FormData(form);
-  const operation=event.submitter?.value;
-  run(async()=>{
-    if(!operation || !viaWeb) throw new Error("invalid");
-    if(operation==="revoke" && !confirm("撤销所选用途的许可或连接？")) return "保留原设置。";
-    const value=operation==="import"?await file(data,"proof",49152):"";
-    activeSubmittingForm=form;
-    try {
-      await request("market-permission",{purpose:data.get("purpose"),operation,value});
-    } finally {
-      activeSubmittingForm=null;
-    }
-    clearFormState(form);
-    return operation==="import"?"已保存。实际发布还需当前授权、数据和回读证据。":"已撤销，历史回执保留。";
+if ($("intentCancelPreview")) {
+  $("intentCancelPreview").onclick=()=>run(async()=>{
+    await request("market-intent",{operation:"cancel_preview",generation:""});
+    return "已取消本次预览，当前生效清单未变化。";
   });
-};
-function offerMiniDefaults(form, start) {
-  // Stop suggesting products once the holder has saved an equity configuration.
-  form.onchange=null;
-  if(!start) return;
-  const {databento,eq_mini,eq_live,eq_start,eq_daily,eq_mini_live_only}=form.elements;
-  let untouched=true, suggestedDate=false;
-  form.onchange=({target})=>{
-    if(target===databento && untouched) {
-      eq_mini.checked=eq_live.checked=databento.checked;
-      suggestedDate=databento.checked;
-      eq_start.value=suggestedDate?start:"";
-    } else if([eq_mini,eq_live,eq_start,eq_daily,eq_mini_live_only].includes(target)) {
-      if(target===eq_mini && !eq_mini.checked) eq_live.checked=false;
-      untouched=false;
-      if(target===eq_start) suggestedDate=false;
-      const history=eq_daily.checked || (eq_mini.checked && !eq_mini_live_only.checked);
-      if(suggestedDate) eq_start.value=history?start:"";
-    }
-  };
+}
+if ($("driveDiscoverBtn")) {
+  $("driveDiscoverBtn").onclick=()=>run(async()=>{
+    await request("drive-discover",{});
+    return "已重新识别 Drive 目录结构与外部来源。";
+  });
+}
+if ($("catalogRestoreBtn")) {
+  $("catalogRestoreBtn").onclick=()=>run(async()=>{
+    const res=await request("catalog-restore",{});
+    const st=res?.restore?.status;
+    if(st==="restored") return "已从 Drive 恢复统一股票/ETF 清单（共 "+res.restore.restored+" 条，含已退市记录）。";
+    if(st==="already_populated") return "本机名录已有记录，未覆盖。";
+    if(st==="remote_empty") return "Drive 远端名录目录为空。";
+    return "恢复未完成（"+(st||"unknown")+"），请核对权限或网络。";
+  });
+}
+if ($("catalogSyncBtn")) {
+  $("catalogSyncBtn").onclick=()=>run(async()=>{
+    const res=await request("catalog-sync",{});
+    const st=res?.sync?.status;
+    if(st==="synced") return "名录已增量写回 Drive 并回读校验通过。";
+    if(st==="retry_pending") return "Drive 暂不可写，变更保持待同步状态，恢复后可重试。";
+    return "名录同步状态："+(st||"ok");
+  });
 }
 function renderIbCollectSummary(s, cfg) {
   const active = s.marketChannel;
@@ -852,6 +1057,188 @@ function renderIbCollectSummary(s, cfg) {
   }
   text("ibCollectStates", [gwText, enabledText, receptionText].join(" ｜ "));
 }
+function renderEquityPlanPreview(form, cfg) {
+  const box = $("equityPlanPreview");
+  if (!box || !form) return;
+  const src = form.elements.namedItem("asset_source_equity")?.value || "";
+  if (src !== "databento") {
+    box.textContent = "未选择 Equity 数据源，不触发 Databento 请求。";
+    return;
+  }
+  const miniMode = form.elements.namedItem("eq_mini_mode")?.value || "off";
+  const miniStart = form.elements.namedItem("eq_mini_start")?.value || "";
+  const miniEndMode = form.elements.namedItem("eq_mini_end_mode")?.value || "continuous";
+  const miniEnd = miniEndMode === "fixed" ? (form.elements.namedItem("eq_mini_end")?.value || "") : "持续更新至最新可用日";
+  const dailyOn = !!form.elements.namedItem("eq_daily")?.checked;
+  const dailyStart = form.elements.namedItem("eq_daily_start")?.value || "";
+  const dailyEndMode = form.elements.namedItem("eq_daily_end_mode")?.value || "continuous";
+  const dailyEnd = dailyEndMode === "fixed" ? (form.elements.namedItem("eq_daily_end")?.value || "") : "持续更新至最新可用日";
+  const trades = form.elements.namedItem("eq_tick_trades_mode")?.value || "off";
+  const mbp1 = form.elements.namedItem("eq_tick_mbp1_mode")?.value || "off";
+  const plan = cfg?.equity_plan || {};
+  const lines = [];
+  if (miniMode === "live_only") {
+    lines.push("MINI 分钟线：仅实时流（绝不请求历史分钟）");
+  } else if (miniMode === "off") {
+    lines.push("MINI 分钟线：已关闭");
+  } else {
+    lines.push("MINI 分钟线（" + (miniMode === "history_only" ? "仅历史" : "实时+历史") + "）：起点 " + (miniStart || "未填") + " → " + miniEnd + (plan.mini?.ingested_latest_day ? "（已入库最新日 " + plan.mini.ingested_latest_day + "）" : ""));
+  }
+  if (dailyOn) {
+    lines.push("SUMMARY 日线：起点 " + (dailyStart || "未填") + " → " + dailyEnd + (plan.daily?.ingested_latest_day ? "（已入库最新日 " + plan.daily.ingested_latest_day + "）" : ""));
+  } else {
+    lines.push("SUMMARY 日线：已关闭");
+  }
+  lines.push("Tick：Trades=" + trades + " ｜ MBP-1=" + mbp1 + ((mbp1 === "live" || mbp1 === "live_and_history") && !["live_only", "live_and_history"].includes(miniMode) ? "（⚠ 实时 MBP-1 依赖 MINI 实时流）" : ""));
+  if (plan.mini?.cost_check?.backfill_blocked || plan.daily?.cost_check?.backfill_blocked) {
+    lines.push("费用核验提醒：存在非零或无法核实的回补估价，已仅阻止对应历史回补，不影响实时流。");
+  }
+  box.textContent = lines.join("\n");
+}
+function renderAssetPanels(s, cfg, form) {
+  const sources = deriveAssetSources(cfg);
+  const srcName = { "": "未选来源", thetadata: "ThetaData", ibkr: "IBKR", databento: "Databento" };
+  const setBadge = (id, src) => {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = srcName[src] || src;
+    el.classList.toggle("ok", !!src);
+  };
+  const optSrc = form.elements.namedItem("asset_source_option")?.value ?? sources.option;
+  const indiSrc = form.elements.namedItem("asset_source_indi")?.value ?? sources.indi;
+  const eqSrc = form.elements.namedItem("asset_source_equity")?.value ?? sources.equity;
+  const futSrc = form.elements.namedItem("asset_source_futures")?.value ?? sources.futures;
+  setBadge("assetOptionSourceBadge", optSrc);
+  setBadge("assetIndiSourceBadge", indiSrc);
+  setBadge("assetEquitySourceBadge", eqSrc);
+  setBadge("assetFuturesSourceBadge", futSrc);
+
+  // Level 2 -> Level 3 progressive disclosure
+  if ($("providerOptionTheta")) $("providerOptionTheta").hidden = optSrc !== "thetadata";
+  if ($("providerIndiIbkr")) $("providerIndiIbkr").hidden = indiSrc !== "ibkr";
+  if ($("providerEquityDatabento")) $("providerEquityDatabento").hidden = eqSrc !== "databento";
+  if ($("providerFuturesIbkr")) $("providerFuturesIbkr").hidden = futSrc !== "ibkr";
+
+  // Fixed end-date inputs
+  const miniEndMode = form.elements.namedItem("eq_mini_end_mode")?.value || "continuous";
+  if ($("eqMiniEndRow")) $("eqMiniEndRow").hidden = miniEndMode !== "fixed";
+  const dailyEndMode = form.elements.namedItem("eq_daily_end_mode")?.value || "continuous";
+  if ($("eqDailyEndRow")) $("eqDailyEndRow").hidden = dailyEndMode !== "fixed";
+
+  // ThetaData tier eligibility locks (never force live_trades on, and never wipe when Option panel is hidden!)
+  if (optSrc === "thetadata") {
+    const tierVal = form.elements.namedItem("theta")?.value || "off";
+    const rank = THETA_TIER_RANK[tierVal] || 0;
+    for (const [itemKey, meta] of Object.entries(THETA_ITEM_META)) {
+      const box = form.elements.namedItem("theta_item_" + itemKey);
+      if (!box) continue;
+      const entitled = rank >= THETA_TIER_RANK[meta.tier];
+      box.disabled = !entitled;
+      if (!entitled) box.checked = false;
+    }
+  }
+
+  // Catalog summaries per class
+  const roots = cfg.market_intent?.roots || {};
+  const focus = cfg.market_intent?.active_focus || cfg.market_intent?.focus || [];
+  if ($("assetOptionCatalogSummary")) {
+    text("assetOptionCatalogSummary", "统一清单底层根：" + ((roots.focus || []).join(", ") || "暂无") + (focus.length ? " ｜ 推导优先系列：" + focus.join(", ") : ""));
+  }
+  if ($("thetaFocusCoverage")) {
+    text("thetaFocusCoverage", "优先底层清单（" + (roots.focus?.length || 0) + " 项）与实际 ThetaData 返回覆盖分开核算，缺失数据绝不记为完整覆盖。");
+  }
+  if ($("assetIndiCatalogSummary")) {
+    const idxList = roots.indexes?.length ? roots.indexes : (cfg.indexes || []);
+    text("assetIndiCatalogSummary", "统一清单指数：" + (idxList.length ? idxList.join(", ") : "暂无"));
+  }
+  if ($("assetFuturesCatalogSummary")) {
+    const futList = roots.futures?.length ? roots.futures : (cfg.ib_futures || []);
+    text("assetFuturesCatalogSummary", "统一清单期货根：" + (futList.length ? futList.join(", ") : "暂无"));
+  }
+  // Per-index status list (Indi only; no futures rollover/volume)
+  if ($("ibIndiStatusList")) {
+    const report = cfg.ib_report?.days || {};
+    const idxList = roots.indexes?.length ? roots.indexes : (cfg.indexes || []);
+    if (!idxList.length) {
+      text("ibIndiStatusList", "尚未配置指数代码。");
+    } else {
+      const idxMap = { not_entitled: "缺权限", no_trade: "未开市/无成交", gap: "未收到/缺口", complete: "已入库", settled_sparse: "已入库（稀疏复核）", pending: "待核验" };
+      text("ibIndiStatusList", idxList.map(sym => {
+        const days = report[sym];
+        const latest = days ? Object.entries(days).slice(-1)[0] : null;
+        return sym + " · " + (latest ? latest[0] + " " + (idxMap[latest[1]] || latest[1]) : "未收到/待核验");
+      }).join("\n"));
+    }
+  }
+  // Futures dated contracts expandable view
+  if ($("ibFuturesContracts")) {
+    const ref = cfg.reference_status;
+    const futTargets = (ref?.targets || []).filter(t => (t.asset || t.kind) === "future");
+    if (futTargets.length) {
+      text("ibFuturesContracts", futTargets.map(t =>
+        [t.name || t.symbol, t.last_trade_date ? "最后交易日 " + t.last_trade_date : "", t.next_roll_date ? "下一换月 " + t.next_roll_date : "", t.state || "待核验"].filter(Boolean).join(" · ")
+      ).join("\n") + "\n说明：换月仅切换行情订阅，绝不自动移动持仓。");
+    } else {
+      text("ibFuturesContracts", "暂无已解析的期货定月合约回执（待应用统一清单并连接 IBKR 只读通道后显示实际合约、最后交易日与下一换月；换月只切行情不移仓）。");
+    }
+  }
+  // Equity read-only catalog summary
+  const eqCat = cfg.equity_catalog || {};
+  if ($("equityCatalogSummary")) {
+    text("equityCatalogSummary", "在采 " + (eqCat.active_count || 0) + " · 已退市 " + (eqCat.delisted_count || 0) + " · 待同步 " + (eqCat.pending_sync_count || 0) + " · 最近同步 " + (eqCat.last_sync_at || "暂无"));
+  }
+  if ($("equityCatalogDetail")) {
+    const syms = eqCat.symbols || [];
+    text("equityCatalogDetail", syms.length
+      ? syms.map(r => r.symbol + " (" + r.venue + "/" + r.asset + ") · " + r.status + " · 生效 " + r.effective_date + (r.delist_date ? " · 退市 " + r.delist_date : "") + " · " + r.sync_state).join("\n")
+      : "当前本机统一名录为空。");
+  }
+  if ($("catalogRestoreBtn")) $("catalogRestoreBtn").disabled = !s.drive;
+  if ($("catalogSyncBtn")) $("catalogSyncBtn").disabled = !s.drive;
+
+  // IBKR single shared 100-line budget detail
+  const budget = cfg.ibkr_shared_budget;
+  if ($("ibSharedBudgetDetail") && budget) {
+    text("ibSharedBudgetDetail",
+      "共享预算：总行情线 " + budget.total_lines +
+      " − 生效预留 " + budget.effective_reserve + "（用户预留 " + budget.user_reserve + "，系统最低 " + budget.system_min_reserve + "）" +
+      "= 最多常驻 " + budget.shared_limit + " 条 ｜ 当前汇总占用 " + budget.total_used +
+      "（Indi " + budget.indi_used + " + Futures " + budget.futures_used + " + 换月重叠 " + budget.roll_overlap + "）" +
+      " · 剩余 " + budget.remaining + (budget.over_budget ? " · ⚠ 超出共享上限" : "")
+    );
+  }
+  // Storage plaintext status
+  if ($("storageEncryptionStatus") && cfg.storage_status) {
+    const st = cfg.storage_status;
+    const encLabel = st.encryption === "legacy_crypt" ? "旧版加密主盘（支持逐分区校验迁移至明文并保留回退）" : "明文存储（data/history 无 rclone crypt，研究与 Colab 可直接校验读取）";
+    const stateLabel = { not_uploaded: "未上传", uploaded: "已上传", verified: "已校验", recoverable: "可恢复" }[st.state] || st.state;
+    text("storageEncryptionStatus", "存储格式：" + encLabel + " ｜ 状态：" + stateLabel + (st.migration?.state && st.migration.state !== "idle" ? " ｜ 迁移状态：" + st.migration.state : ""));
+  }
+  renderEquityPlanPreview(form, cfg);
+}
+function updateSourceSwitchPreview(form, cfg) {
+  const box = $("sourceSwitchPreview");
+  if (!box || !form || !cfg) return;
+  const saved = deriveAssetSources(cfg);
+  const current = {
+    option: form.elements.namedItem("asset_source_option")?.value ?? saved.option,
+    indi: form.elements.namedItem("asset_source_indi")?.value ?? saved.indi,
+    equity: form.elements.namedItem("asset_source_equity")?.value ?? saved.equity,
+    futures: form.elements.namedItem("asset_source_futures")?.value ?? saved.futures
+  };
+  const labels = { option: "Option（期权）", indi: "Indi（指数）", equity: "Equity（股票及 ETF）", futures: "Futures（期货）" };
+  const notes = [];
+  for (const cls of ["option", "indi", "equity", "futures"]) {
+    if (current[cls] !== saved[cls]) {
+      const from = saved[cls] || "未选择";
+      const to = current[cls] || "不采集";
+      const hasSaved = !!(current[cls] && cfg.source_profiles?.[cls]?.[current[cls]]);
+      notes.push(labels[cls] + "：将从「" + from + "」切换为「" + to + "」（保留统一标的清单与交易授权" + (hasSaved ? "，将自动恢复此前保存的该来源参数" : "") + "）。");
+    }
+  }
+  box.textContent = notes.join(" ");
+  box.hidden = !notes.length;
+}
 function renderCollection(s) {
   const cfg=s.production;
   $("collectionTab").hidden=!cfg;
@@ -864,7 +1251,7 @@ function renderCollection(s) {
   text("directoryStatus",directory?directory.day+" · 待核验 "+directory.unresolved+" · 冲突 "+directory.conflicts+
     " · 缺行观察 "+directory.missing+" · 公开证据待复核 "+directory.pending+
     (directory.cloud==="verified"?" · 名录已回读":" · 云端未获授权或未回读"):
-    "等待官方目录和已授权的证券定义。只有核验通过的变更会生效。");
+    "统一股票/ETF 名录由 Drive data/universe 自动同步与维护。");
   const today=new Intl.DateTimeFormat("sv-SE",{timeZone:"America/New_York"}).format(new Date());
   for(const input of $("marketQuery").querySelectorAll('input[type=date]')) if(!input.value) input.value=today;
   text("eqKey",s.databento?"凭据已保存":"未配置");
@@ -888,7 +1275,8 @@ function renderCollection(s) {
   if(history?.next_retry_at) outstanding.push("最早可重试 "+new Date(history.next_retry_at).toLocaleString("zh-CN"));
   text("databentoStatus",cfg.databento?["Databento · 名录 "+(observed?.symbols??"未知"),progress,...outstanding].join(" ｜ "):"");
   const form=$("collectForm");
-  form.querySelector('button:not([type=button])').disabled=!!(s.orders || s.signals || cfg.invalid || cfg.manual);
+  const collectSubmitBtn=form.querySelector('button:not([type=button])');
+  if(collectSubmitBtn) collectSubmitBtn.disabled=!!(s.orders || s.signals || cfg.invalid || cfg.manual);
   const expanded=new Set(Array.from($("marketTasks").querySelectorAll("details[open]"),e=>e.dataset.request));
   $("marketTasks").replaceChildren();
   if(cfg.manual || cfg.invalid) {
@@ -905,10 +1293,11 @@ function renderCollection(s) {
   }
   const tick=cfg.market_requests_status;
   const grants=cfg.market_request_sources||{};
+  const miniMode=deriveMiniMode(cfg);
   text("marketCapabilities",[
-    ["databento","Databento", [cfg.eq_mini&&!cfg.eq_mini_live_only&&"MINI 1m",cfg.eq_daily&&"SUMMARY 1d"].filter(Boolean).join("、")],
+    ["databento","Databento", [miniMode!=="off"&&miniMode!=="live_only"&&"MINI 1m",cfg.eq_daily&&"SUMMARY 1d"].filter(Boolean).join("、")],
     ["ibkr","IBKR","指数和期货分钟线"],["thetadata","ThetaData","期权链、持仓量及订阅内的价格、Greeks、成交报价"]
-  ].map(([key,label,scope])=>label+" · "+(grants[key]?scope:"未启用或未授权")).join(" ｜ "));
+  ].map(([key,label,scope])=>label+" · "+(grants[key]&&scope?scope:"未启用或未授权")).join(" ｜ "));
   const stages={ready:"已验证",pending:"等待",blocked:"受阻"};
   for(const task of tick?.tasks||[]){
     const box=document.createElement("details"), heading=document.createElement("summary");
@@ -964,17 +1353,33 @@ function renderCollection(s) {
   }
   const report=cfg.ib_report;
   const labels={not_entitled:"未授权",no_trade:"确认无成交",settled_sparse:"已复核部分分钟无成交",gap:"数据缺口",complete:"已齐备",pending:"待处理"};
-  text("ibUsage",errors[cfg.ib_problem] || (cfg.ib ? "实时清单 "+cfg.ib_usage+" / "+(cfg.ib_lines-cfg.ib_reserve)+" 条（计划值）" : "未启用"));
+  const sharedLimit=cfg.ibkr_shared_budget?.shared_limit ?? Math.max(0, (cfg.ib_lines||100) - Math.max(cfg.ib_reserve||0, 5));
+  text("ibUsage",errors[cfg.ib_problem] || (cfg.ib ? "实时清单 "+cfg.ib_usage+" / "+sharedLimit+" 条（共享上限）" : "未启用"));
   text("ibReport",report ? [report.start+" 至 "+report.end+" · 仅历史分钟账本",
     ...Object.entries(report.days).map(([symbol,days])=>symbol+" · "+(
       Object.entries(days).map(([day,kind])=>day.slice(5)+" "+labels[kind]).join("，") || "暂无证据"))].join("\n") : "");
-  if(form.dataset.revision===s.revision) return;
+  const sources=deriveAssetSources(cfg);
   const applyCollectControl=(input)=>{
     if(input.type==="file") return;
     if(input.name==="indexes") input.checked=!!cfg.indexes?.includes(input.value);
     else if(input.name==="ib_futures") input.value=(cfg.ib_futures||[]).join(" ");
     else if(input.name==="location") input.value=cfg.external?"keep":"";
-    else if(Object.hasOwn(cfg,input.name)) {
+    else if(input.name==="asset_source_option") input.value=sources.option;
+    else if(input.name==="asset_source_indi") input.value=sources.indi;
+    else if(input.name==="asset_source_equity") input.value=sources.equity;
+    else if(input.name==="asset_source_futures") input.value=sources.futures;
+    else if(input.name==="eq_mini_mode") input.value=miniMode;
+    else if(input.name==="eq_mini_start") input.value=String(cfg.eq_mini_start || (miniMode!=="live_only" ? cfg.eq_start : "") || "");
+    else if(input.name==="eq_daily_start") input.value=String(cfg.eq_daily_start || (cfg.eq_daily ? cfg.eq_start : "") || "");
+    else if(input.name==="eq_tick_mbp1_mode") input.value=String(cfg.eq_tick_mbp1_mode || (cfg.eq_l1 ? "live" : "off"));
+    else if(input.name==="eq_tick_trades_mode") input.value=String(cfg.eq_tick_trades_mode || "off");
+    else if(input.name==="ib_indi_start") input.value=String(cfg.ib_indi_history_start || "");
+    else if(input.name==="ib_indi_end") input.value=String(cfg.ib_indi_history_end || "");
+    else if(input.name==="ib_futures_start") input.value=String(cfg.ib_futures_history_start || "");
+    else if(input.name==="ib_futures_end") input.value=String(cfg.ib_futures_history_end || "");
+    else if(input.name.startsWith("theta_item_")) {
+      input.checked=deriveThetaItemChecked(cfg, input.name.slice("theta_item_".length));
+    } else if(Object.hasOwn(cfg,input.name)) {
       if(input.type==="checkbox") input.checked=!!cfg[input.name];
       else input.value=String(cfg[input.name] ?? "");
     }
@@ -993,19 +1398,60 @@ function renderCollection(s) {
       designate.disabled=!needs.checked;
       if(!needs.checked) designate.checked=false;
     }
+    renderAssetPanels(s, cfg, form);
+    updateSourceSwitchPreview(form, cfg);
   };
-  const locationEl=form.elements.namedItem("location");
-  const needsEl=form.elements.namedItem("market_requests_enabled");
-  locationEl.onchange=syncCollectUi;
-  needsEl.onchange=syncCollectUi;
+  form.onchange=(ev)=>{
+    const t=ev.target;
+    if(t?.name==="asset_source_option") {
+      const th=form.elements.namedItem("theta");
+      if(th) {
+        if(t.value==="") {
+          if(th.value && th.value!=="off") th.dataset.prevTier=th.value;
+          th.value="off";
+        } else if(th.value==="off") {
+          const savedTheta=th.dataset.prevTier || cfg.source_profiles?.option?.thetadata?.theta || (cfg.theta && cfg.theta!=="off" ? cfg.theta : "");
+          if(savedTheta && savedTheta!=="off") th.value=savedTheta;
+        }
+      }
+    } else if(t?.name==="theta") {
+      const optSel=form.elements.namedItem("asset_source_option");
+      if(optSel) optSel.value=t.value==="off" ? "" : "thetadata";
+    } else if(t?.name==="asset_source_equity") {
+      const db=form.elements.namedItem("databento");
+      if(db) db.checked=t.value==="databento";
+    } else if(t?.name==="databento") {
+      const eqSel=form.elements.namedItem("asset_source_equity");
+      if(eqSel) eqSel.value=t.checked ? "databento" : "";
+    } else if(t?.name==="asset_source_indi" || t?.name==="asset_source_futures") {
+      const ibEl=form.elements.namedItem("ib");
+      const hasIndi=form.elements.namedItem("asset_source_indi")?.value==="ibkr";
+      const hasFut=form.elements.namedItem("asset_source_futures")?.value==="ibkr";
+      if(ibEl) ibEl.checked=hasIndi || hasFut;
+    } else if(t?.name==="ib") {
+      const indiSel=form.elements.namedItem("asset_source_indi");
+      const futSel=form.elements.namedItem("asset_source_futures");
+      if(!t.checked) {
+        if(indiSel) indiSel.value="";
+        if(futSel) futSel.value="";
+      } else if(indiSel?.value==="" && futSel?.value==="") {
+        if(indiSel) indiSel.value="ibkr";
+        if(futSel) futSel.value="ibkr";
+      }
+    }
+    syncCollectUi();
+  };
+  if(form.dataset.revision===s.revision) {
+    renderAssetPanels(s, cfg, form);
+    return;
+  }
   const hadRevision=!!form.dataset.revision;
   if(!isFormDirty(form)) {
     $("marketResult").replaceChildren();
     form.dataset.revision=s.revision;
-    form.reset(); // Clear pasted paths and folder links on each acknowledged change.
+    form.reset();
     for(const input of form.elements) applyCollectControl(input);
     collectBaseline=computeCollectBaseline(form,cfg);
-    offerMiniDefaults(form,cfg.mini_default_start);
     syncCollectUi();
   } else {
     for(const input of form.elements) {
@@ -1040,10 +1486,69 @@ $("collectForm").onsubmit=event=>{
     try {
       const data=new FormData(form);
       const value=Object.fromEntries(data);
+      const assetSources={
+        option: String(value.asset_source_option || ""),
+        indi: String(value.asset_source_indi || ""),
+        equity: String(value.asset_source_equity || ""),
+        futures: String(value.asset_source_futures || "")
+      };
+      delete value.asset_source_option;
+      delete value.asset_source_indi;
+      delete value.asset_source_equity;
+      delete value.asset_source_futures;
+      value.asset_sources=assetSources;
+
       for(const key of ["ib","vx","archive_ib","archive_theta","news_text","research_snapshot",
         "market_requests_enabled","market_requests_new_history","market_requests_feedback",
-        "ib_cross_device","ib_hosted_colab","theta_cross_device","theta_hosted_colab",
-        "macro_cross_device","macro_hosted_colab"]) value[key]=data.has(key);
+        "ib_indi_live","ib_indi_history","ib_futures_live","ib_futures_history",
+        "databento","eq_daily"]) value[key]=data.has(key);
+
+      // Keep flat toggles aligned with 4-class source selectors
+      value.ib_indi_enabled=assetSources.indi==="ibkr";
+      value.ib_futures_enabled=assetSources.futures==="ibkr";
+      value.ib=value.ib || value.ib_indi_enabled || value.ib_futures_enabled;
+      if(!value.ib) { value.ib_indi_enabled=false; value.ib_futures_enabled=false; }
+      value.databento=assetSources.equity==="databento" && value.databento;
+      if(assetSources.option==="") value.theta="off";
+
+      // Indi & Futures date mapping
+      value.ib_indi_history_start=String(value.ib_indi_start || "");
+      value.ib_indi_history_end=String(value.ib_indi_end || "");
+      value.ib_futures_history_start=String(value.ib_futures_start || "");
+      value.ib_futures_history_end=String(value.ib_futures_end || "");
+      delete value.ib_indi_start; delete value.ib_indi_end;
+      delete value.ib_futures_start; delete value.ib_futures_end;
+
+      // ThetaData 7-row independent item selection (live_trades never sets history dates!)
+      const thetaItems={};
+      for(const itemKey of Object.keys(THETA_ITEM_META)) {
+        const el=form.elements.namedItem("theta_item_"+itemKey);
+        thetaItems[itemKey]={ enabled: !!(el && !el.disabled && el.checked) };
+        delete value["theta_item_"+itemKey];
+      }
+      value.theta_items=thetaItems;
+
+      // Equity MINI 4-way + SUMMARY + separated Tick Trades / MBP-1
+      const miniMode=String(value.eq_mini_mode || "off");
+      value.eq_mini_mode=miniMode;
+      value.eq_mini=miniMode!=="off";
+      value.eq_live=miniMode==="live_only" || miniMode==="live_and_history";
+      value.eq_mini_live_only=miniMode==="live_only";
+      value.eq_mini_end_mode=String(value.eq_mini_end_mode || "continuous");
+      value.eq_mini_end=value.eq_mini_end_mode==="fixed" ? String(value.eq_mini_end || "") : "";
+      value.eq_daily_end_mode=String(value.eq_daily_end_mode || "continuous");
+      value.eq_daily_end=value.eq_daily_end_mode==="fixed" ? String(value.eq_daily_end || "") : "";
+      value.eq_tick_trades_mode=String(value.eq_tick_trades_mode || "off");
+      value.eq_tick_mbp1_mode=String(value.eq_tick_mbp1_mode || "off");
+      value.eq_l1=value.eq_tick_mbp1_mode==="live" || value.eq_tick_mbp1_mode==="live_and_history";
+      if(value.databento && value.eq_l1 && !value.eq_live) {
+        throw makeFormError("market_grant",[{
+          field:"eq_tick_mbp1_mode",
+          label:COLLECT_FIELD_LABELS.eq_tick_mbp1_mode,
+          reason:"实时 MBP-1 依赖 MINI 实时分钟流，请先将 MINI 模式设为「仅实时」或「实时及历史」。"
+        }]);
+      }
+
       for(const key of ["market_requests_priority","market_requests_ttl_days"]) value[key]=Number(value[key]);
       if((value.market_requests_enabled||value.market_requests_feedback)&&!value.research_snapshot) {
         throw makeFormError("market_requests_grant",[{
@@ -1053,14 +1558,6 @@ $("collectForm").onsubmit=event=>{
         }]);
       }
 
-      for(const key of ["databento","eq_official","eq_archive","eq_mini","eq_mini_live_only","eq_daily","eq_live","eq_l1","eq_unmetered","eq_cross_device","eq_hosted_colab"]) value[key]=data.has(key);
-      if(value.eq_mini_live_only&&(!value.eq_mini||!value.eq_live||(!value.eq_daily&&value.eq_start))) {
-        throw makeFormError("mini_live_only",[{
-          field:"eq_mini_live_only",
-          label:COLLECT_FIELD_LABELS.eq_mini_live_only,
-          reason:errors.mini_live_only
-        }]);
-      }
       value.references_only=true;
       value.budget_gib=Number(value.budget_gib);
       const initial=state.production.initial_indexes?.length;
@@ -1108,9 +1605,7 @@ $("collectForm").onsubmit=event=>{
       if(disabledSources.length) {
         return "已停用 "+disabledSources.join("、")+"（以服务端回读为准）：相关采集、归档及依赖任务已暂停，原有归档选项、凭据、清单和历史数据已保留，其他已启用来源不受影响。";
       }
-      const activeRemote=savedCfg.databento || (savedCfg.ib && savedCfg.archive_ib) || (savedCfg.theta!=="off" && savedCfg.archive_theta) || savedCfg.macro_source;
-      return activeRemote ?
-        "设置已保存。请在备份与恢复中创建加密快照，保管归档密钥。" : "已保存，后台将自动应用新的采集设置。";
+      return "采集与存储设置已保存，后台将自动应用最新配置。";
     } catch(err) {
       if(err?.message!=="auth" && err?.message!=="confirm") renderCollectError(form,err);
       throw err;
@@ -1234,7 +1729,7 @@ function confirmSensitive() {
     dialog.showModal();
   });
 }
-const sensitive = new Set(["ibkr-channel","databento","theta","production","market-intent","market-permission","drive","library","restore","remove-credential"]);
+const sensitive = new Set(["ibkr-channel","databento","theta","production","market-intent","market-permission","catalog-restore","catalog-sync","external-source-toggle","drive","library","restore","remove-credential"]);
 async function syncStatusAfterConflict(conflictForm) {
   if(!session || closingAttempt) return;
   const auth=session;
@@ -1804,6 +2299,25 @@ function renderChannels(s) {
     (cfg.targetAccountId===chosen.id || (cfg.authorizationEnabled && cfg.authorizationAccountId===chosen.id))?
       "已绑定该实体；请在账户管理核对执行回执。":"尚无对应交易授权。"
   ].join("；"):"选择实体并确认对应的券商账号。开启交易授权不会自动修改实体或子账户开关。");
+  if ($("tradableTargetsView")) {
+    const tt = chosen?.tradableTargets || cfg.tradableTargets;
+    if (!tt || (!tt.trade_targets?.length && !tt.reference_inputs?.length)) {
+      text("tradableTargetsView", "暂无绑定策略派生的交易标的（无需手工维护交易白名单或导入 IBKR conId；新增行情标的不扩大交易范围）。");
+    } else {
+      const tLines = [];
+      tLines.push("可交易目标（由绑定策略自动确定）：" + (tt.trade_targets?.length
+        ? tt.trade_targets.map(t => {
+          const srcs = (t.strategies || []).map(p => p.strategy_id + (p.strategy_version ? "@" + p.strategy_version : "")).join(",");
+          const st = t.order_allowed ? ("conId " + t.con_id + " · 可委托") : ("已阻断新增委托：" + (t.block_reason === "contract_ambiguous" ? "合约多候选无法唯一确认" : "合约未确认"));
+          return t.symbol + " [" + srcs + "] · " + st;
+        }).join("；")
+        : "无"));
+      tLines.push("仅供参考行情输入（不进入交易范围）：" + (tt.reference_inputs?.length
+        ? tt.reference_inputs.map(r => r.symbol + " [" + (r.strategies || []).map(p => p.strategy_id).join(",") + "]").join("；")
+        : "无"));
+      text("tradableTargetsView", tLines.join("\n"));
+    }
+  }
   const worker=cfg.worker, route=worker?.route;
   const managed=worker && worker.mode!=="off";
   text("permissionHelp",managed?

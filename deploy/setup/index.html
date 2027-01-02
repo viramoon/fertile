@@ -107,119 +107,259 @@
 <button class="primary">核对缺口</button><button type="button" id="sourceKeys">配置连接凭据</button>
 <div id="marketResult" aria-live="polite"></div></form></div>
 <div class="row" id="intentPanel">
-<div><h2>Drive 品种清单</h2>
-<p>配置盘指向共同根目录 fertile/（自动读取 config/，兼容旧 config/ 单目录绑定）。只读期货、指数和期权焦点三份根清单。首轮请对照旧范围确认，后续按交易所日历换月。删行会等你确认。</p>
-<small>停用后仍监控有权限的持仓和未结委托。这里不会下单、移仓或购买行情。</small>
+<div><h2>统一标的清单（Equity · Option · Indi · Futures）</h2>
+<p>复用指向 <code>fertile/</code> 的统一 Drive 连接，自动解析 <code>config/</code>（兼容旧 <code>config/</code> 单目录绑定）、<code>data/history/</code>、<code>data/macro/</code>、<code>data/fundamentals/</code>、<code>data/universe/</code>、<code>backups/</code> 与 <code>research/</code>，无需逐类上传清单或手填许可 JSON。</p>
+<small>停用清单后仍监控已有持仓和未结委托。这里不会下单、移仓或自动购买行情。</small>
+<p id="driveLayoutNotice" role="status"></p>
+<div class="trackGrid" id="catalogTracks" aria-live="polite">
+<div class="trackCard"><span>1. Drive 同步</span><strong id="trackDriveSync">—</strong></div>
+<div class="trackCard"><span>2. 清单生效</span><strong id="trackCatalogEffective">—</strong></div>
+<div class="trackCard"><span>3. 行情采集</span><strong id="trackMarketCollection">—</strong></div>
+<div class="trackCard"><span>4. 订阅回执</span><strong id="trackSubscriptionReceipt">—</strong></div>
+</div>
 <p id="workerVersion"></p><pre id="contractStatus"></pre></div>
-<div><p id="intentStatus" role="status"></p>
-<pre id="intentDiff"></pre>
+<div>
+<div class="catalogBox"><strong>当前生效清单（四类资产始终可见）</strong><pre id="activeCatalogView"></pre></div>
+<p id="intentStatus" role="status"></p>
 <div class="actions">
-<button type="button" id="intentPreview">检查清单</button>
-<button type="button" id="intentActivate" class="primary">应用预览</button>
+<button type="button" id="intentPreview" class="primary">从 Drive 读取并预览</button>
+<button type="button" id="driveDiscoverBtn">重新识别目录</button>
 <button type="button" id="intentRollback">回退上一版</button>
 <button type="button" id="intentDisable">停用清单</button>
-</div><p id="intentCoverage"></p>
+</div>
+<div id="previewCatalogPanel" class="previewBox" hidden>
+<strong>候选清单完整预览（未应用前可核对）</strong>
+<p id="intentUnchangedNotice" hidden>与当前清单一致，无需操作。</p>
+<p id="intentExpiryNotice" class="warnText" hidden></p>
+<pre id="previewCatalogView"></pre>
+<div class="actions" id="previewConfirmActions">
+<button type="button" id="intentActivate" class="primary">确认应用变更</button>
+<button type="button" id="intentCancelPreview">取消预览</button>
+</div>
+</div>
+<pre id="intentDiff"></pre>
+<p id="intentCoverage"></p>
 <details><summary>订阅回执与历史窗口</summary><pre id="intentReceipts"></pre></details>
 </div></div>
-<div class="row" id="permissionsPanel" hidden>
-<div><h2>名录与归档许可</h2><p>只导入已获批准的用途和私有目录连接。导入不会开通产品或启动交易。撤销后停止对应发布，既有回执和持仓保留。</p>
-<small>机器证据由已绑定来源更新。这里只显示文件是否到位，实际许可和收数以有效回执为准。</small>
-<pre id="permissionStatus"></pre></div>
-<form id="permissionForm" method="post" autocomplete="off">
-<label>用途<select name="purpose">
-<option value="directory">官方名录许可 · JSON</option><option value="publication">名录专用 Drive 连接 · rclone</option><option value="archive">实际合约归档许可 · JSON</option>
-</select></label>
-<label>许可文件<input type="file" name="proof"></label>
-<div class="actions"><button class="primary" name="operation" value="import">校验并导入</button>
-<button name="operation" value="revoke">撤销此项</button></div></form></div>
 <form id="collectForm" method="post" autocomplete="off">
-<div class="row"><div><h2>美股与 ETF</h2>
-<p>EQUS.MINI 分钟线自 2023-03-28 起按许可回补，成交量仅覆盖所观测场所。EQUS.SUMMARY 仅采集 T+1 日线，价格限常规时段，综合量含盘前盘后。只有已确认的免计量历史请求且估价为零才可下载。两种产品不互补。采集许可不包括交易前报价或委托授权。</p>
-<p>使用经审核的时点名录。每行填写 symbol,venue,asset,since,until,available_ns,version。资产为 stock 或 etf，日期为 YYYY-MM-DD，未到期可留空 until。不得用今天的成分反推过去。</p></div>
-<div><label class="check"><input type="checkbox" name="databento">启用 Databento</label>
-<small>首次启用默认选中 MINI 实时分钟和历史回补，起点为 2023-03-28。可按需修改。确认许可并保存后生效，已有配置沿用原选择。</small>
-<label>许可标识<input name="databento_license" required maxlength="64"></label>
-<label class="check"><input type="checkbox" name="eq_mini">允许 MINI 分钟线</label>
-<label class="check"><input type="checkbox" name="eq_daily">允许 SUMMARY 日线</label>
-<label class="check"><input type="checkbox" name="eq_live">订阅 MINI 实时分钟线</label>
-<label class="check"><input type="checkbox" name="eq_l1">另行授权 MINI 实时一档 mbp-1</label>
-<label class="check"><input type="checkbox" name="eq_mini_live_only">MINI 只积累实时分钟，不回补历史（仍可回补 SUMMARY 日线）</label>
-<label>历史起点（仅实时时留空）<input type="date" name="eq_start" min="2018-01-01"></label>
-<label class="check"><input type="checkbox" name="eq_unmetered">已核对历史授权、免计量范围与费用限制</label>
-<label class="check"><input name="eq_official" type="checkbox">使用经过授权的官方时点名录</label>
-<small id="directoryStatus">核对 Nasdaq Trader 两份目录和证券定义。只有已核验的变更会生效。</small>
-<label>手填名录 CSV（仅在未选自动名录时使用）<textarea name="eq_definitions" rows="4" maxlength="32768"></textarea></label>
-<label class="check"><input type="checkbox" name="eq_archive">允许本机记录、显示、非展示计算及个人 Drive 双副本加密归档</label>
-<label class="check"><input type="checkbox" name="eq_cross_device">另行允许跨机发布已核验的分钟研究快照</label>
-<label class="check"><input type="checkbox" name="eq_hosted_colab">另行允许托管计算</label>
+<div class="notice" id="collectHelp">按「资产类别 → 数据源 → 产品与参数」逐级配置。未选来源不展开表单且不预启用产品；切换来源保留清单与各来源历史参数，不改变交易授权。</div>
+<aside id="sourceSwitchPreview" class="pausedHint" hidden role="status"></aside>
+
+<div class="row assetRow" id="assetPanelOption">
+<div><h2>1. Option（期权）<span id="assetOptionSourceBadge" class="state">未选来源</span></h2>
+<p>期权链、每日 OI、分钟 OHLCV、历史成交与配对报价、日终/分钟 Greeks 与实时逐笔按项独立配置；已购档位控制可选项，关闭 Pro 实时逐笔后仍可使用已获准历史功能。</p>
+<p id="assetOptionCatalogSummary" class="catalogSummary"></p>
+</div>
+<div>
+<label>Option 数据源<select name="asset_source_option" id="assetSourceOption">
+<option value="">不采集（未选择来源）</option>
+<option value="thetadata">ThetaData</option>
+</select></label>
+<div id="providerOptionTheta" class="providerPanel" hidden>
+<label>已购 ThetaData Options 档位<select name="theta">
+<option value="off">不采集</option>
+<option value="value">Value · 期权链、每日 OI 与分钟 OHLCV</option>
+<option value="standard">Standard · 加历史成交与配对报价、日终 Greeks</option>
+<option value="pro">Pro · 加分钟 Greeks 与实时逐笔成交</option>
+</select></label>
+<small>档位仅控制可选项，实际采集项请在下方独立勾选；不会把未返回的数据记为完整覆盖。</small>
+<div class="pair">
+<label>历史回补起点<input type="date" name="theta_history_start" min="2012-01-01"></label>
+<label>历史回补截止日（留空持续更新）<input type="date" name="theta_history_end" min="2012-01-01"></label>
+</div>
+<table class="itemTable" id="thetaItemsTable">
+<thead><tr><th>采集项</th><th>所需档位</th><th>启用</th><th>范围说明</th></tr></thead>
+<tbody>
+<tr><td>期权链（Chain）</td><td>Value+</td><td><input type="checkbox" name="theta_item_chain"></td><td>按历史回补范围</td></tr>
+<tr><td>每日持仓量（Daily OI）</td><td>Value+</td><td><input type="checkbox" name="theta_item_daily_oi"></td><td>按历史回补范围</td></tr>
+<tr><td>分钟 OHLCV</td><td>Value+</td><td><input type="checkbox" name="theta_item_minute_ohlcv"></td><td>按历史回补范围</td></tr>
+<tr><td>历史成交与配对报价</td><td>Standard+</td><td><input type="checkbox" name="theta_item_historical_trade_quote"></td><td>按历史回补范围</td></tr>
+<tr><td>日终 Greeks（EOD Greeks）</td><td>Standard+</td><td><input type="checkbox" name="theta_item_eod_greeks"></td><td>按历史回补范围</td></tr>
+<tr><td>分钟 Greeks</td><td>Pro</td><td><input type="checkbox" name="theta_item_minute_greeks"></td><td>按历史回补范围</td></tr>
+<tr><td>实时逐笔成交（Live Trades）</td><td>Pro</td><td><input type="checkbox" name="theta_item_live_trades"></td><td>仅实时流（不套用历史日期）</td></tr>
+</tbody>
+</table>
+<p id="thetaFocusCoverage" class="smallNote"></p>
+</div>
 </div></div>
-<div class="notice" id="collectHelp">只启用已获准的用途。保存后将自动连接相应数据源，申请或购买订阅仍须在供应商处完成。</div>
-<div class="row"><div><h2>IBKR 参考行情</h2>
-<p>三源版通过只读 Gateway 接收指定合约。换源前版本仍使用原有股票名录，不支持扩展清单。</p>
-<p>在「双通道与停单」独立选择参考行情通道并核对只读登录状态。旧版独立行情网关仍在「连接与凭据」中管理。</p>
+
+<div class="row assetRow" id="assetPanelIndi">
+<div><h2>2. Indi（指数）<span id="assetIndiSourceBadge" class="state">未选来源</span></h2>
+<p>独立管理指数实时行情与 1 分钟历史回补；逐指数区分缺权限、未开市、未收到与已入库，不包含期货换月或成交量选项。停用指数不影响期货。</p>
+<p id="assetIndiCatalogSummary" class="catalogSummary"></p>
+</div>
+<div>
+<label>Indi 数据源<select name="asset_source_indi" id="assetSourceIndi">
+<option value="">不采集（未选择来源）</option>
+<option value="ibkr">IBKR（只读通道）</option>
+</select></label>
+<div id="providerIndiIbkr" class="providerPanel" hidden>
+<label class="check"><input type="checkbox" name="ib_indi_live">启用指数实时行情</label>
+<label class="check"><input type="checkbox" name="ib_indi_history">启用指数 1 分钟历史回补</label>
+<div class="pair">
+<label>指数历史起点<input type="date" name="ib_indi_start" min="2018-01-01"></label>
+<label>指数历史截止日（留空持续更新）<input type="date" name="ib_indi_end" min="2018-01-01"></label>
+</div>
+<pre id="ibIndiStatusList" class="miniPre"></pre>
+</div>
+</div></div>
+
+<div class="row assetRow" id="assetPanelEquity">
+<div><h2>3. Equity（股票及 ETF）<span id="assetEquitySourceBadge" class="state">未选来源</span></h2>
+<p>EQUS.MINI 分钟线与 EQUS.SUMMARY 日线完全独立配置；Tick 明确区分逐笔成交（Trades）与事件级一档盘口（MBP-1）。估价非零或无法核实时仅阻止对应历史回补，不影响已有实时流。</p>
+<div id="equityCatalogBox" class="catalogBox">
+<strong>统一股票/ETF 清单摘要（只读）</strong>
+<p id="equityCatalogSummary">尚未同步股票/ETF 统一名录。</p>
+<div class="actions">
+<button type="button" id="catalogRestoreBtn">从 Drive 恢复名录</button>
+<button type="button" id="catalogSyncBtn">同步待写回变更</button>
+</div>
+<details><summary>查看名录明细（在采与已退市）</summary><pre id="equityCatalogDetail"></pre></details>
+</div>
+<small id="directoryStatus"></small>
+</div>
+<div>
+<label>Equity 数据源<select name="asset_source_equity" id="assetSourceEquity">
+<option value="">不采集（未选择来源）</option>
+<option value="databento">Databento</option>
+</select></label>
+<div id="providerEquityDatabento" class="providerPanel" hidden>
+<label class="check"><input type="checkbox" name="databento">启用 Databento 美股与 ETF 采集</label>
+<label>许可标识<input name="databento_license" required maxlength="64"></label>
+<fieldset class="subPanel"><legend>EQUS.MINI 分钟线</legend>
+<label>MINI 采集模式<select name="eq_mini_mode" id="eqMiniMode">
+<option value="off">关闭</option>
+<option value="live_only">仅实时分钟（绝不请求历史分钟）</option>
+<option value="history_only">仅历史回补</option>
+<option value="live_and_history">实时及历史回补</option>
+</select></label>
+<div class="pair">
+<label>MINI 历史起点<input type="date" name="eq_mini_start" min="2023-03-28"></label>
+<label>MINI 历史截止方式<select name="eq_mini_end_mode" id="eqMiniEndMode">
+<option value="continuous">持续更新至最新可用日</option>
+<option value="fixed">固定截止日（含当天）</option>
+</select></label>
+</div>
+<label id="eqMiniEndRow" hidden>MINI 历史截止日（仅限回补，不关闭实时流）<input type="date" name="eq_mini_end" min="2023-03-28"></label>
+</fieldset>
+<fieldset class="subPanel"><legend>EQUS.SUMMARY 日线（独立于分钟线）</legend>
+<label class="check"><input type="checkbox" name="eq_daily">启用 SUMMARY 日线采集</label>
+<div class="pair">
+<label>SUMMARY 历史起点<input type="date" name="eq_daily_start" min="2018-01-01"></label>
+<label>SUMMARY 历史截止方式<select name="eq_daily_end_mode" id="eqDailyEndMode">
+<option value="continuous">持续更新至最新可用日</option>
+<option value="fixed">固定截止日（含当天）</option>
+</select></label>
+</div>
+<label id="eqDailyEndRow" hidden>SUMMARY 历史截止日（含当天）<input type="date" name="eq_daily_end" min="2018-01-01"></label>
+</fieldset>
+<fieldset class="subPanel"><legend>Tick 选项（Trades 与 MBP-1 严格分离，互不替代）</legend>
+<label>逐笔成交（Trades）<select name="eq_tick_trades_mode" id="eqTickTradesMode">
+<option value="off">关闭</option>
+<option value="live">仅实时 Trades</option>
+<option value="history">仅历史 Trades</option>
+<option value="live_and_history">实时及历史 Trades</option>
+</select></label>
+<label>事件级一档盘口（MBP-1，实时依赖 MINI 实时流）<select name="eq_tick_mbp1_mode" id="eqTickMbp1Mode">
+<option value="off">关闭</option>
+<option value="live">仅实时 MBP-1</option>
+<option value="history">仅历史 MBP-1</option>
+<option value="live_and_history">实时及历史 MBP-1</option>
+</select></label>
+</fieldset>
+<div class="planPreview" id="equityPlanPreview" aria-live="polite"></div>
+</div>
+</div></div>
+
+<div class="row assetRow" id="assetPanelFutures">
+<div><h2>4. Futures（期货）<span id="assetFuturesSourceBadge" class="state">未选来源</span></h2>
+<p>独立管理期货根的实时行情与 1 分钟历史回补；按既定规则自动解析定月合约并追踪最后交易日与下一换月。换月只切换行情订阅，绝不自动移动持仓。</p>
+<p id="assetFuturesCatalogSummary" class="catalogSummary"></p>
+</div>
+<div>
+<label>Futures 数据源<select name="asset_source_futures" id="assetSourceFutures">
+<option value="">不采集（未选择来源）</option>
+<option value="ibkr">IBKR（只读通道）</option>
+</select></label>
+<div id="providerFuturesIbkr" class="providerPanel" hidden>
+<label class="check"><input type="checkbox" name="ib_futures_live">启用期货实时行情</label>
+<label class="check"><input type="checkbox" name="ib_futures_history">启用期货 1 分钟历史回补</label>
+<div class="pair">
+<label>期货历史起点<input type="date" name="ib_futures_start" min="2018-01-01"></label>
+<label>期货历史截止日（留空持续更新）<input type="date" name="ib_futures_end" min="2018-01-01"></label>
+</div>
+<details><summary>展开实际定月合约、最后交易日、下一换月与回执</summary><pre id="ibFuturesContracts" class="miniPre"></pre></details>
+</div>
+</div></div>
+
+<div class="row" id="ibSharedBudgetPanel"><div><h2>IBKR 共享只读通道与行情线预算</h2>
+<p>Indi（指数）与 Futures（期货）共享同一条 IBKR 只读 Paper/Live 通道与单份总行情线额度（默认 100 条，系统最低预留 5 条，合并最多常驻 95 条，汇总计入换月重叠，绝不分别各算 95 条）。</p>
 <div id="ibCollectSummary" class="ibSummary" role="status"><p id="ibCollectSource"></p><p id="ibCollectStates"></p></div></div>
-<div><label class="check"><input type="checkbox" name="ib">启用 IBKR 只读行情采集</label>
+<div><label class="check"><input type="checkbox" name="ib">启用 IBKR 只读行情采集（总开关）</label>
 <small>请确认所选产品的显示、记录、名录和非展示计算许可。历史范围与可用行情以券商返回为准。</small>
 <div id="initialReferences" hidden>
 <p>迁移前的指数和 VX 来源。首次应用 Drive 清单后由清单接管，旧定月记录保留。</p>
 <div id="initialIndexes" class="indices"></div>
 <label class="check"><input type="checkbox" name="vx">CFE Enhanced · VX 标准月</label></div>
 <details><summary>迁移前的静态范围（只读）</summary><pre id="oldScope"></pre></details>
-<small>常驻上限 95 条。至少预留 5 条，按实测其他客户端峰值和换月余量收紧。市场宽度不使用 IBKR 订阅。</small>
-<label>行情线总额<input name="ib_lines" type="number" min="1" max="100" required></label>
-<label>其他客户端预留<input name="ib_reserve" type="number" min="0" max="99" required></label>
+<div class="pair">
+<label>总行情线（默认 100）<input name="ib_lines" type="number" min="1" max="100" required></label>
+<label>其他客户端预留（系统最低 5）<input name="ib_reserve" type="number" min="0" max="99" required></label>
+</div>
 <p id="ibUsage" role="status"></p>
+<p id="ibSharedBudgetDetail" class="smallNote"></p>
 <details><summary>IBKR 参考合约 · 最近七日周报</summary><pre id="ibReport"></pre></details>
 </div></div>
-<div class="row"><div><h2>期权与期权流</h2>
-<p>按 ThetaData 权限启动本机 Terminal，持续获取期权目录、持仓量和历史行情。IBKR 的 OPRA 订阅不代替 ThetaData 许可。</p></div>
-<div><label>已授权的 ThetaData Options 档位<select name="theta">
-<option value="off">不采集</option>
-<option value="value">Value · 合约、OI 与分钟 OHLCV</option>
-<option value="standard">Standard · 加历史成交、报价和日终 Greeks</option>
-<option value="pro">Pro · 加实时全市场逐笔和分钟 Greeks</option>
-</select></label><small>选择档位表示允许本机记录、显示和非展示计算。不会把没有返回的数据记为完整覆盖。</small></div></div>
-<div class="row"><div><h2>缓存与长期归档</h2>
-<p>本机留存近期和常用数据。选择云端归档时，先在「连接与凭据」授权 Google Drive，然后选择两个独立私有文件夹，均须与配置盘和策略库分开。</p>
-<p>两份加密副本都通过校验后，才可释放旧数据。首次保存后请创建加密快照，异机恢复需要其中的归档密钥。</p></div>
+
+<div class="row" id="externalSourcesPanel"><div><h2>宏观、日历、财报与新闻（Drive 自动发现）</h2>
+<p>复用同一 Drive 连接自动扫描 <code>data/fundamentals/</code> 与 <code>data/macro/</code> 下的已知外部来源，支持逐项暂停与恢复；未知目录或异常文件自动隔离，不影响行情采集。</p>
+<div id="externalAnomalies" class="smallNote"></div></div>
+<div>
+<div id="externalSourcesWrap">
+<table class="itemTable" id="externalSourcesTable">
+<thead><tr><th>来源</th><th>分类</th><th>状态</th><th>进度</th><th>操作</th></tr></thead>
+<tbody id="externalSourcesBody"><tr><td colspan="5">尚未扫描 Drive 外部来源，请点击上方「重新识别目录」。</td></tr></tbody>
+</table>
+</div>
+<details><summary>单来源许可与新闻正文选项</summary>
+<label>宏观来源标识<input name="macro_source" placeholder="填 auto 自动发现多来源，或填单个来源；留空停用"></label>
+<div class="pair"><label>归档许可标识<input name="macro_license"></label><label>有效至（UTC）<input name="macro_until" type="date"></label></div>
+<label class="check"><input type="checkbox" name="news_text">许可允许同时保留新闻正文</label>
+<p id="macroImportStatus" role="status"></p>
+</details>
+</div></div>
+
+<div class="row" id="storagePanel"><div><h2>缓存、明文存储与研究快照</h2>
+<p>历史行情主目录 <code>data/history</code> 与纯行情副本采用 Drive 明文存储（取消 rclone crypt 与应用层加密），研究端与 Colab 凭自身 Drive 权限即可直接读取、校验并重建快照，无需生产机在线或归档密钥。</p>
+<p>所有来源已取消 Fertile 额外的「跨机研究」「托管计算」复选框门限，保留实际供应商约束与 Drive 身份权限。</p>
+<p id="storageEncryptionStatus" role="status"></p></div>
 <div>
 <label>本地缓存预算（GiB）<input name="budget_gib" type="number" min="1" max="1048576" step="1" value="32" required></label>
 <label>存储位置<select name="location"><option value="">安装盘 · 默认</option><option value="keep" hidden>保留当前独立挂载盘</option><option value="mount">独立挂载盘</option></select></label>
 <label id="mountRow" hidden>挂载点<input name="cache" placeholder="/mnt/history"></label>
 <small>预算适用于可回收缓存。采集中的账本、数据库和未确认的原始数据需另留空间。</small>
-<fieldset class="permissions"><legend>允许双副本加密归档到个人 Drive</legend>
+<fieldset class="permissions"><legend>允许明文归档到个人 Drive</legend>
 <label class="check"><input name="archive_ib" type="checkbox">IBKR 行情和名录</label>
 <label class="check"><input name="archive_theta" type="checkbox">ThetaData 逐笔、期权链和研究明细</label>
 </fieldset>
 <div id="historyFolders"><label>历史主目录<input name="primary" placeholder="Google Drive 文件夹链接或 ID"></label>
 <label>历史副本目录<input name="backup" placeholder="另一个文件夹链接或 ID"></label>
-<details><summary>从旧版历史配置恢复</summary>
-<p>已有加密快照时请先到「备份与恢复」。没有快照的旧版部署可选择原来的两个文件，保留目录、密钥和数据版本。旧文件里的连接凭据和本机路径不会导入。</p>
+<details><summary>从旧版 v1.1.1 加密历史配置恢复 / 迁移</summary>
+<p>保留旧版 rclone crypt 密文只读恢复能力，支持逐分区校验迁移至明文存储并可随时回退，绝不向研究端传递归档密钥。</p>
 <label>原历史配置<input type="file" id="legacyHistory" accept=".json"></label>
 <label>原历史归档连接<input type="file" id="legacyRemotes" accept=".conf"></label></details></div>
-<p id="historySaved" hidden>已绑定两个历史目录。关闭归档会保留远端数据和密钥。</p>
-</div></div>
-<div class="row"><div><h2>宏观、日历和新闻</h2>
-<p>可选。配置盘指向共同根目录 fertile/ 时自动读取 data/（兼容旧 data/ 单目录绑定并提示迁移）。填单个已授权来源，或填 auto 自动发现 data/fundamentals/ 与 data/macro/ 下受支持的多个来源并校验包类型与来源标识。财报来源仅在目录不存在时回退到 macro/来源标识/，无权访问立即报错不回退。许可到期自动停止，保留可用时间和修订记录。</p></div>
-<div><label>宏观来源标识<input name="macro_source" placeholder="填 auto 自动发现多来源，或填单个来源；留空停用"></label>
-<div class="pair"><label>归档许可标识<input name="macro_license"></label><label>有效至（UTC）<input name="macro_until" type="date"></label></div>
-<label class="check"><input type="checkbox" name="news_text">许可允许同时保留新闻正文</label>
-<small>填写以上许可表示允许记录、计算和双副本云端归档。</small>
-<p id="macroImportStatus" role="status"></p></div></div>
-<div class="row"><div><h2>研究数据快照</h2>
-<p>可选。把已验证行情和事件增量发布为研究列式分区，物理隔离开发（dev）与留出（holdout）两个独立 Drive 文件夹，绝不导出归档解密密钥或与配置盘、历史目录、策略库、研究队列共用。</p></div>
-<div><label class="check"><input type="checkbox" name="research_snapshot">启用增量 Drive 研究数据快照</label>
+<p id="historySaved" hidden>已绑定历史主目录与副本目录。关闭归档会保留远端数据。</p>
+<div class="second">
+<label class="check"><input type="checkbox" name="research_snapshot">启用增量 Drive 研究数据快照（物理隔离 dev 与 holdout）</label>
 <div id="researchFolders"><label>研究开发目录（dev）<input name="research_dev" placeholder="独立 Google Drive 文件夹链接或 ID"></label>
 <label>独立留出目录（holdout）<input name="research_holdout" placeholder="另一个物理隔离文件夹链接或 ID"></label></div>
 <p id="researchSaved" hidden>已绑定物理隔离的 dev 与 holdout 研究目录。关闭快照会保留已发布分区。</p>
 <fieldset class="permissions"><legend>数据需求与补采</legend>
-<p>研究计划和纯数据请求共用采集器。按已保存的归档与跨机授权显示能力，实际权限和覆盖范围以各项回执为准。</p>
 <p id="marketCapabilities"></p>
 <label class="check"><input type="checkbox" name="market_requests_enabled">接收请求，优先补采缺少的交易日</label>
 <div class="pair"><label>默认优先级（0–9，8 以上紧急）<input type="number" name="market_requests_priority" min="0" max="9" required></label>
 <label>默认有效期（天）<input type="number" name="market_requests_ttl_days" min="1" max="7" required></label></div>
 <label class="check"><input type="checkbox" name="market_requests_new_history">允许将事先登记且从未收录的历史缺口划入开发区</label>
-<p>保留真实到达时间。既有留出不变，迟收数据不能用于当时的交易模拟。</p>
 <label class="check"><input type="checkbox" name="market_requests_feedback">将研究反馈与补采进度导入已配置的私有策略实验室</label>
 <div id="marketRequestsFolders"><label>请求目录（market-in）<input name="market_requests_in" placeholder="专用 Drive 文件夹链接或 ID"></label>
 <label>回执目录（market-out）<input name="market_requests_out" placeholder="另一独立文件夹链接或 ID"></label></div>
@@ -227,22 +367,16 @@
 <p id="marketRequestsStatus" role="status"></p>
 <div id="marketTasks"></div>
 </fieldset>
-<fieldset class="permissions"><legend>按数据源授权跨机研究与托管 Colab</legend>
-<label class="check"><input name="ib_cross_device" type="checkbox">IBKR 允许跨机研究</label>
-<label class="check"><input name="ib_hosted_colab" type="checkbox">IBKR 允许托管计算</label>
-<small>仅在供应商许可明确允许时勾选。参考合约还需逐数据集授权、双份归档回读和独立目标核验。不会写入旧股票数据集。</small>
-<label class="check"><input name="theta_cross_device" type="checkbox">ThetaData 允许跨机 24h 研究节点</label>
-<label class="check"><input name="theta_hosted_colab" type="checkbox">ThetaData 允许托管 Colab GPU 按需拉取 dev</label>
-<label class="check"><input name="macro_cross_device" type="checkbox">宏观事件允许跨机 24h 研究节点</label>
-<label class="check"><input name="macro_hosted_colab" type="checkbox">宏观事件允许托管 Colab GPU 按需拉取 dev</label>
-</fieldset></div></div>
+</div>
+</div></div>
+
 <div class="row"><div><h2>保存与启动</h2><p>不会启动交易或变更账户权限。后台可查看采集、缺口和归档进度。</p></div>
 <div><details><summary>已有账本的许可标识</summary><p>新安装可保留默认值。迁移时应与原始许可一致，勿填密钥或账号。</p>
 <div class="pair"><label>IBKR<input name="ib_license" value="private-underlying" required></label>
 <label>ThetaData<input name="theta_license" value="private-options" required></label></div></details>
 <div class="pausedHint" id="collectPausedHint" hidden role="status"></div>
 <aside class="formError" id="collectError" hidden role="alert"><strong id="collectErrorTitle">保存失败：本次修改未生效</strong><ul id="collectErrorFields"></ul><p id="collectErrorRunning"></p></aside>
-<button class="primary wide">保存许可与存储设置</button></div></div>
+<button class="primary wide">保存采集与存储设置</button></div></div>
 </form>
 </section>
 <section id="v4" class="panel" hidden>
@@ -266,15 +400,15 @@
 <button class="primary">启用隔离调度</button></form></div></div>
 </section>
 <section id="history" class="panel" hidden>
-<div class="row"><div><h2>恢复主机配置</h2>
-<p>先核对快照内容，再确认覆盖对应凭据。未包含的项目保持不变。恢复不会启动策略或授权委托。恢复采集设置后须重新授权 Colab 调度。</p>
+<div class="row"><div><h2>恢复主机配置快照</h2>
+<p>先核对主机配置快照内容，再确认覆盖对应凭据与采集设置。未包含的项目保持不变。历史行情主目录采用 Drive 明文存储，无需从本快照获取行情解密密钥。恢复不会启动策略或授权委托。</p>
 <button id="reload">重新查找快照</button></div>
 <form id="restore" method="post" autocomplete="off">
-<label>配置快照 · UTC<select name="name" id="snapshots" required><option value="">请先连接配置盘</option></select></label>
+<label>主机配置快照 · UTC<select name="name" id="snapshots" required><option value="">请先连接配置盘</option></select></label>
 <label>独立恢复口令<input name="password" type="password" autocomplete="off" minlength="16" required></label>
 <button class="primary">预览并确认恢复</button></form></div>
-<div class="row"><div><h2>创建加密快照</h2>
-<p>备份旧版独立 IBKR 行情凭据、Databento 和 ThetaData 密钥、SMTP 草稿，以及本机采集设置和历史归档密钥。恢复 SMTP 草稿后须重新测试并设为主账号。Paper 和 Live 通道凭据、行情通道选择、管理员密钥、云盘授权、策略、委托权限与账本均留在本机。</p><p>请单独保管恢复口令，遗失后无法解密。</p></div>
+<div class="row"><div><h2>创建主机配置快照</h2>
+<p>仅加密备份本机数据源凭据、SMTP 草稿与本机采集配置（不含明文历史行情目录密钥；旧版加密主盘迁移时另行保留原密钥）。Paper 和 Live 通道凭据、行情通道选择、管理员密钥、云盘授权、策略、委托权限与账本均留在本机。</p><p>请单独保管恢复口令，遗失后无法解密。</p></div>
 <form id="backup" method="post" autocomplete="off">
 <label>新恢复口令<input type="password" name="password" placeholder="至少 16 位，请勿复用管理员密钥" minlength="16" autocomplete="new-password" required></label>
 <label>重复恢复口令<input type="password" name="repeat" minlength="16" autocomplete="new-password" required></label>
@@ -321,10 +455,11 @@
 <button id="setMarketChannel" class="primary">保存参考行情来源</button>
 </form>
 <p>仅复用所选通道的只读连接。行情品种、许可与采集开关仍在「采集与存储」单独设置。</p></div></div>
-<div class="row"><div><h2>账户绑定</h2>
-<p>以下设置仅用于执行策略。建账后可在账户管理分配资金并绑定已审核的策略版本和参数。切换计划后须重新检查与授权。</p>
+<div class="row"><div><h2>账户绑定与策略派生可交易标的</h2>
+<p>可交易标的由账户当前绑定的策略版本与参数自动确定，无需手工维护交易白名单或导入 IBKR conId 对照表。单独新增行情标的不会扩大交易范围；合约无法唯一确认时仅阻断该标的新增委托。</p>
 </div><div><label>绑定该通道的实体别名<select id="channelTarget" name="target" form="channelGrant"></select></label>
-<p id="channelBindings" aria-live="polite"></p></div></div>
+<p id="channelBindings" aria-live="polite"></p>
+<div class="catalogBox" id="tradableTargetsBox"><strong>策略派生交易范围（只读核对）</strong><pre id="tradableTargetsView">暂无绑定策略派生的交易标的。</pre></div></div></div>
 <div class="row" id="routeRow" hidden><div><h2>交易合约</h2>
 <p id="routeInfo" aria-live="polite"></p>
 <p>导入已核对的标的与 IBKR conId 对照表。只填交易标的，不填参考输入。必须具备独立的本机 EQUS.MINI 一档非展示用途许可。</p>

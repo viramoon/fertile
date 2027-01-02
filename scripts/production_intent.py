@@ -57,6 +57,13 @@ class Manifest(TypedDict):
     files: dict[str, ObjectVersion]
 
 
+SOURCE_LABELS = {
+    "futures": "config/futures-roots.csv",
+    "indexes": "config/index-roots.csv",
+    "focus": "config/option-focus-underlyings.csv",
+}
+
+
 def _validate_manifest_files(rows: list, directory: str) -> Manifest:
     result: dict[str, ObjectVersion] = {}
     for key, name in FILES.items():
@@ -87,6 +94,7 @@ def _validate_manifest_files(rows: list, directory: str) -> Manifest:
 
 
 def _resolve_listing(drive) -> tuple[str, str, str | None, Manifest]:
+    """Resolve fertile/ standard root (setup:config/) or legacy single config/ folder (#316 compatible)."""
     root_id = folder_id(read(drive.path)).decode().split(" = ")[1]
     raw = drive.run(
         "lsjson", "setup:", "--max-depth", "1", "--hash", "--metadata", "--drive-skip-shortcuts"
@@ -147,6 +155,22 @@ def listing(drive) -> Manifest:
     return _resolve_listing(drive)[3]
 
 
+def _quarantine_reason(name: str, key: str, policy: dict) -> str:
+    if key == "futures":
+        if name in policy.get("futures", {}):
+            return "已退出常驻策略（depth=0）"
+        return "不在受支持的期货品种策略内"
+    if key == "indexes":
+        if name in policy.get("legacy_indexes", {}):
+            return "市场宽度分量已退出 IBKR 常驻订阅"
+        return "不在受支持的参考指数清单内"
+    if name in policy.get("futures", {}):
+        return "期货根代码请放入 futures-roots.csv"
+    if name in policy.get("aliases", {}):
+        return "期权衍生系列别名请填写对应底层根代码"
+    if name in policy.get("legacy_indexes", {}):
+        return "市场宽度分量不作为期权底层"
+    return "不符合受支持的期权底层规则"
 def parse(raw, key, policy):
     check(len(raw) <= LIMIT and b"\r" not in raw.replace(b"\r\n", b""), "intent_format")
     rows = raw.decode("utf-8").replace("\r\n", "\n").removesuffix("\n").split("\n")
@@ -275,7 +299,7 @@ class Intent:
             raise Refused("ib_version")
         policy, policy_id = value
         prefix, layout_kind, notice, first = _resolve_listing(self.drive)
-        rows, bad, checksums = {}, {}, {}
+        rows, bad, bad_reasons, checksums = {}, {}, {}, {}
         for key, name in FILES.items():
             # The only permitted remote object names are constants. Re-list
             # before commit to detect a rename, duplicate or concurrent edit.
@@ -294,6 +318,9 @@ class Intent:
                 "intent_changed",
             )
             rows[key], bad[key] = parse(raw, key, policy)
+            bad_reasons[key] = [
+                {"symbol": sym, "reason": _quarantine_reason(sym, key, policy)} for sym in bad[key]
+            ]
             checksums[key] = sha256(raw).hexdigest()
         second_prefix, second_kind, second_notice, second = _resolve_listing(self.drive)
         check(
@@ -305,8 +332,11 @@ class Intent:
         return (
             dict(
                 metadata=first,
+                layout=layout_kind,
+                root_notice=notice,
                 roots=rows,
                 quarantine=bad,
+                quarantine_details=bad_reasons,
                 sha256=checksums,
                 policy=policy_id,
                 focus=focus(policy, rows["focus"]),
@@ -407,7 +437,10 @@ class Intent:
             return reason
 
     def command(self, operation, version):
-        check(operation in ("preview", "activate", "rollback", "disable"), "intent_action")
+        check(
+            operation in ("preview", "cancel_preview", "activate", "rollback", "disable"),
+            "intent_action",
+        )
         check(self._load(create=operation == "preview"), "intent_changed")
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -415,6 +448,21 @@ class Intent:
             now = time.time_ns()
             if operation == "preview":
                 db.execute("UPDATE state SET checked=0,reason='intent_pending',approved=NULL")
+                return
+            if operation == "cancel_preview":
+                next_reason = (
+                    "ok"
+                    if old["mode"] == "active"
+                    else (
+                        "intent_" + old["mode"]
+                        if old["mode"] in ("paused", "disabled")
+                        else "intent_pending"
+                    )
+                )
+                db.execute(
+                    "UPDATE state SET preview=NULL,approved=NULL,reason=? WHERE id=1",
+                    (next_reason,),
+                )
                 return
             check(isinstance(version, str) and DIGEST.fullmatch(version), "intent_changed")
             if operation == "activate":
@@ -467,21 +515,76 @@ class Intent:
             _, notice = self.layout(db)
             current = self.fetch(db, state["active"])
             preview = self.fetch(db, state["preview"])
-        result = {
+        result: dict = {
             k: state[k] for k in ("mode", "reason", "active", "preview", "checked", "applied")
         }
         result["can_rollback"] = state["mode"] != "disabled" and bool(state["prior"])
         result["roots"] = current["roots"] if current else {}
         if notice:
             result["root_notice"] = notice
+        if current:
+            result["active_focus"] = current.get("focus", [])
+            if not notice and current.get("root_notice"):
+                result["root_notice"] = current["root_notice"]
         if preview:
+            now = time.time_ns()
+            checked_ns = int(state["checked"] or 0)
+            expired = bool(checked_ns and (now - checked_ns) >= 600 * 10**9)
             result["quarantine"] = preview["quarantine"]
             result["focus"] = preview["focus"]
+            result["preview_roots"] = preview["roots"]
+            result["preview_expired"] = expired
+            result["preview_expires_at"] = checked_ns + 600 * 10**9 if checked_ns else 0
+            result["is_first_apply"] = current is None
+            if preview.get("root_notice"):
+                result["root_notice"] = preview["root_notice"]
             result["diff"] = {}
+            groups = {}
+            any_diff = False
             for k in FILES:
-                old = set(result["roots"].get(k, []))
-                new = set(preview["roots"][k])
-                result["diff"][k] = {"add": sorted(new - old), "remove": sorted(old - new)}
+                old_list = list(result["roots"].get(k, []))
+                new_list = list(preview["roots"][k])
+                old_set = set(old_list)
+                new_set = set(new_list)
+                added = sorted(new_set - old_set)
+                removed = sorted(old_set - new_set)
+                unchanged_items = [sym for sym in new_list if sym in old_set]
+                if added or removed:
+                    any_diff = True
+                result["diff"][k] = {"add": added, "remove": removed}
+                q_details = (preview.get("quarantine_details") or {}).get(k) or [
+                    {"symbol": sym, "reason": "不在受支持策略范围内"}
+                    for sym in preview["quarantine"].get(k, [])
+                ]
+                groups[k] = {
+                    "source_file": SOURCE_LABELS[k]
+                    if preview.get("layout", "standard") == "standard"
+                    else FILES[k],
+                    "current_count": len(old_list),
+                    "current": old_list,
+                    "candidate_count": len(new_list),
+                    "candidate": new_list,
+                    "added": added,
+                    "removed": removed,
+                    "unchanged": unchanged_items,
+                    "quarantined": q_details,
+                }
+            result["preview_groups"] = groups
+            result["unchanged"] = bool(
+                current
+                and state["mode"] == "active"
+                and not any_diff
+                and state["preview"] == state["active"]
+            )
+            result["requires_confirmation"] = bool(
+                not expired
+                and (
+                    current is None
+                    or any(result["diff"][k]["remove"] for k in FILES)
+                    or state["mode"] in ("paused", "disabled")
+                    or (current is not None and current["policy"] != preview["policy"])
+                )
+            )
         return result
 
     def effective(self):
@@ -639,14 +742,20 @@ def schedule(owner, cfg, connection, private):
         return None
     check(not cfg["ib"] or cfg["references_only"], "ib_migrate")
     if connection and connection.allowed_account and cfg["ib"] and cfg["references_only"]:
+        from production_policy import effective_ib_classes
+
+        indi_on, futures_on = effective_ib_classes(cfg)
         roots = current["roots"]
+        selected_roots = (roots["futures"] if futures_on else []) + (
+            roots["indexes"] if indi_on else []
+        )
         payload = encode(
             dict(
                 schema="market-intent.v1",
                 policy=current["policy"],
                 generation=current["generation"],
-                disabled=current["disabled"],
-                roots=roots["futures"] + roots["indexes"],
+                disabled=current["disabled"] or not selected_roots,
+                roots=selected_roots,
                 license=cfg["ib_license"],
                 account=digest([connection.mode, connection.allowed_account]),
                 api="tws",

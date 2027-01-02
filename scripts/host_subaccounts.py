@@ -27,6 +27,7 @@ from ibkr_config import (
     load_dual_channels,
     load_ibkr,
 )
+from production_catalog import resolve_strategy_trade_targets
 
 AUTH_STORE_SCHEMA = "channel-trade-authorizations.v1"
 MAX_AUDIT_HISTORY = 64
@@ -1687,6 +1688,133 @@ class DualChannelSubAccountSupervisor:
             return ["worker_exited"]
         return []
 
+    def _load_strategy_specs(self) -> dict[str, dict[str, Any]]:
+        specs: dict[str, dict[str, Any]] = {}
+        candidates = (
+            self.path.parent / "strategy-specs.json",
+            self.data / "strategies/specs.json",
+            self.root / "data/strategies/specs.json",
+        )
+        for path in candidates:
+            if not path.is_file():
+                continue
+            try:
+                loaded = decode(read(path, 2 * 1024 * 1024))
+                if isinstance(loaded, dict):
+                    for key, value in loaded.items():
+                        if isinstance(key, str) and isinstance(value, dict):
+                            specs[key] = value
+            except (OSError, ValueError, Refused):
+                continue
+        session_dir = getattr(self.s, "session", None)
+        if isinstance(session_dir, Path) and session_dir.is_dir():
+            try:
+                for plan_file in session_dir.glob("*/plan.json"):
+                    if not plan_file.is_file():
+                        continue
+                    plan = decode(read(plan_file, 1024 * 1024))
+                    if isinstance(plan, dict) and isinstance(plan.get("instruments"), dict):
+                        digest_key = hashlib.sha256(read(plan_file, 1024 * 1024)).hexdigest()
+                        specs.setdefault(digest_key, plan)
+                        plan_id = plan.get("strategy_id") or plan.get("id")
+                        if isinstance(plan_id, str) and plan_id:
+                            specs.setdefault(plan_id, plan)
+            except (OSError, ValueError, Refused):
+                pass
+        return specs
+
+    def _load_contract_resolver(self, channel: str) -> dict[str, list[int]]:
+        resolved: dict[str, list[int]] = {}
+        for path in (
+            self.path.parent / "resolved-contracts.json",
+            self.data / "market-radar/resolved-contracts.json",
+            self.root / "data/market-radar/resolved-contracts.json",
+        ):
+            if not path.is_file():
+                continue
+            try:
+                raw = decode(read(path, 2 * 1024 * 1024))
+                if isinstance(raw, dict):
+                    for sym, val in raw.items():
+                        if not isinstance(sym, str):
+                            continue
+                        key = sym.strip().upper()
+                        if isinstance(val, int) and 0 < val < 2**31 - 1:
+                            resolved.setdefault(key, []).append(val)
+                        elif isinstance(val, list):
+                            for cid in val:
+                                if isinstance(cid, int) and 0 < cid < 2**31 - 1:
+                                    resolved.setdefault(key, []).append(cid)
+            except (OSError, ValueError, Refused):
+                continue
+        route_path = self.workers.routes.get(channel)
+        if isinstance(route_path, Path) and route_path.is_file():
+            try:
+                route_data = decode(read(route_path, 1024 * 1024))
+                contracts = route_data.get("contracts") if isinstance(route_data, dict) else None
+                if isinstance(contracts, dict):
+                    for sym, cid in contracts.items():
+                        if isinstance(sym, str) and isinstance(cid, int) and 0 < cid < 2**31 - 1:
+                            resolved.setdefault(sym.strip().upper(), []).append(cid)
+            except (OSError, ValueError, Refused):
+                pass
+        return {k: sorted(set(v)) for k, v in resolved.items()}
+
+    def resolve_tradable_targets(
+        self,
+        channel: str,
+        alias: str | None = None,
+        *,
+        strategy_specs: dict[str, dict[str, Any]] | None = None,
+        contract_resolver: dict[str, list[int]] | Any | None = None,
+    ) -> dict[str, Any]:
+        """Derive tradable targets and reference inputs purely from bound strategy versions."""
+        check(channel in PORTS, "account")
+        bindings: list[dict[str, Any]] = []
+        if self.path.exists():
+            path = self.ledger_path(channel)
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+                if alias is not None:
+                    rows = db.execute(
+                        """SELECT s.sub_account_id, b.strategy_id, b.strategy_version,
+                                  b.strategy_digest, b.binding_revision, b.switch_state
+                           FROM virtual_sub_accounts s
+                           JOIN entity_accounts e USING(account_id)
+                           LEFT JOIN subaccount_strategy_bindings b USING(account_id, sub_account_id)
+                           WHERE e.environment=? AND s.account_id=?
+                           ORDER BY s.sub_account_id""",
+                        (channel, alias),
+                    ).fetchall()
+                else:
+                    rows = db.execute(
+                        """SELECT s.sub_account_id, b.strategy_id, b.strategy_version,
+                                  b.strategy_digest, b.binding_revision, b.switch_state
+                           FROM virtual_sub_accounts s
+                           JOIN entity_accounts e USING(account_id)
+                           LEFT JOIN subaccount_strategy_bindings b USING(account_id, sub_account_id)
+                           WHERE e.environment=?
+                           ORDER BY s.account_id, s.sub_account_id""",
+                        (channel,),
+                    ).fetchall()
+                for sub_id, strat_id, strat_ver, strat_dig, rev, switch_state in rows:
+                    bindings.append(
+                        {
+                            "sub_account_id": sub_id,
+                            "strategy_id": strat_id,
+                            "strategy_version": strat_ver,
+                            "strategy_digest": strat_dig,
+                            "binding_revision": rev,
+                            "switch_state": switch_state,
+                        }
+                    )
+        specs = strategy_specs if strategy_specs is not None else self._load_strategy_specs()
+        resolver = (
+            contract_resolver
+            if contract_resolver is not None
+            else self._load_contract_resolver(channel)
+        )
+        return resolve_strategy_trade_targets(bindings, specs, resolver)
+
     def summary(self) -> dict[str, Any]:
         self.poll()
         self._detect_legacy_temporary_grants()
@@ -1695,10 +1823,14 @@ class DualChannelSubAccountSupervisor:
             dual = load_dual_channels(self.root, read=False)
         except GatewayError:
             dual = {}
+        strategy_specs = self._load_strategy_specs()
         result = {}
         for ch in PORTS:
             counts = (0, 0, 0)
             entities = []
+            entity_targets_map: dict[str, Any] = {}
+            channel_bindings: list[dict[str, Any]] = []
+            contract_resolver = self._load_contract_resolver(ch)
             if self.path.exists():
                 path = self.ledger_path(ch)
                 with closing(
@@ -1738,7 +1870,20 @@ class DualChannelSubAccountSupervisor:
                                 (alias,),
                             )
                         ]
-                        entities.append(dict(id=alias, enabled=bool(enabled), children=children))
+                        channel_bindings.extend(children)
+                        entity_targets_map[alias] = resolve_strategy_trade_targets(
+                            children, strategy_specs, contract_resolver
+                        )
+                        entities.append(
+                            dict(
+                                id=alias,
+                                enabled=bool(enabled),
+                                children=children,
+                            )
+                        )
+            channel_targets = resolve_strategy_trade_targets(
+                channel_bindings, strategy_specs, contract_resolver
+            )
             rec = store[ch]
             worker_status = self.workers.status(ch)
             auth_enabled = bool(not self._auth_store_error and rec["enabled"])
@@ -1758,6 +1903,8 @@ class DualChannelSubAccountSupervisor:
             updated_ns = rec["updated_ns"] if rec["updated_ns"] > 0 else None
             result[ch] = {
                 "entities": entities,
+                "tradableTargets": channel_targets,
+                "entityTradableTargets": entity_targets_map,
                 "worker": worker_status,
                 "probeTargetAccountId": self.probe_targets[ch][0]
                 if ch in self.probe_targets

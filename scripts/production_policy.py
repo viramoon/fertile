@@ -17,6 +17,31 @@ import production_references as references
 
 INDEXES = references.INDEXES
 START = {"value": "2020-01-01", "standard": "2016-01-01", "pro": "2012-06-01"}
+ASSET_CLASSES = ("option", "indi", "equity", "futures")
+SUPPORTED_SOURCES = {
+    "option": ("thetadata",),
+    "indi": ("ibkr",),
+    "equity": ("databento",),
+    "futures": ("ibkr",),
+}
+IB_MIN_SYSTEM_RESERVE = 5
+THETA_ITEMS = {
+    "chain": {"label": "期权链", "tiers": ("value", "standard", "pro"), "live_only": False},
+    "daily_oi": {"label": "每日 OI", "tiers": ("value", "standard", "pro"), "live_only": False},
+    "minute_ohlcv": {
+        "label": "分钟 OHLCV",
+        "tiers": ("value", "standard", "pro"),
+        "live_only": False,
+    },
+    "historical_trade_quote": {
+        "label": "历史成交与配对报价",
+        "tiers": ("standard", "pro"),
+        "live_only": False,
+    },
+    "eod_greeks": {"label": "日终 Greeks", "tiers": ("standard", "pro"), "live_only": False},
+    "minute_greeks": {"label": "分钟 Greeks", "tiers": ("pro",), "live_only": False},
+    "live_trades": {"label": "实时逐笔成交", "tiers": ("pro",), "live_only": True},
+}
 TOKEN = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 FOLDER = re.compile(r"[A-Za-z0-9_-]{10,160}")
 LOCAL = dict(record_local=True, display_live=True, derive_non_display=True)
@@ -73,7 +98,32 @@ MARKET_REQUESTS = dict(
     market_requests_priority=1,
     market_requests_ttl_days=1,
 )
-OPTIONAL = dict(RESEARCH_SNAPSHOT_DEFAULTS, **references.DEFAULTS, **MARKET_REQUESTS)
+UNIFIED_DEFAULTS = dict(
+    asset_sources={},
+    source_profiles={},
+    theta_items={},
+    theta_history_start="",
+    theta_history_end="",
+    theta_history_end_mode="continuous",
+    ib_indi_enabled=False,
+    ib_indi_live=True,
+    ib_indi_history=False,
+    ib_indi_history_start="",
+    ib_indi_history_end="",
+    ib_futures_enabled=False,
+    ib_futures_live=True,
+    ib_futures_history=False,
+    ib_futures_history_start="",
+    ib_futures_history_end="",
+    external_source_paused=[],
+    history_encryption="plaintext",
+)
+OPTIONAL = dict(
+    RESEARCH_SNAPSHOT_DEFAULTS,
+    **references.DEFAULTS,
+    **MARKET_REQUESTS,
+    **UNIFIED_DEFAULTS,
+)
 DEFAULT = dict(LEGACY_DEFAULT, **OPTIONAL, **RESEARCH)
 CHANNELS = {
     "ib": {"ib-bars": "bars.1m", "ib-index": "ingest.rows"},
@@ -168,27 +218,287 @@ def effective_archive_theta(cfg):
 
 
 def effective_ib_cross_device(cfg):
-    return bool(cfg["ib"] and cfg["ib_cross_device"])
+    return bool(cfg["ib"])
 
 
 def effective_ib_hosted_colab(cfg):
-    return bool(cfg["ib"] and cfg["ib_cross_device"] and cfg["ib_hosted_colab"])
+    return bool(cfg["ib"])
 
 
 def effective_theta_cross_device(cfg):
-    return bool(cfg["theta"] != "off" and cfg["theta_cross_device"])
+    return bool(cfg["theta"] != "off")
 
 
 def effective_theta_hosted_colab(cfg):
-    return bool(cfg["theta"] != "off" and cfg["theta_cross_device"] and cfg["theta_hosted_colab"])
+    return bool(cfg["theta"] != "off")
 
 
 def effective_eq_cross_device(cfg):
-    return bool(cfg.get("databento") and cfg["eq_cross_device"])
+    return bool(cfg.get("databento"))
 
 
 def effective_eq_hosted_colab(cfg):
-    return bool(cfg.get("databento") and cfg["eq_cross_device"] and cfg["eq_hosted_colab"])
+    return bool(cfg.get("databento"))
+
+
+def effective_ib_classes(cfg) -> tuple[bool, bool]:
+    """Return (indi_enabled, futures_enabled) preserving independent toggle & legacy ib compatibility."""
+    sources = cfg.get("asset_sources") or {}
+    if "indi" in sources or "futures" in sources:
+        indi = sources.get("indi") == "ibkr"
+        futures = sources.get("futures") == "ibkr"
+        return indi, futures
+    if cfg.get("ib_indi_enabled") or cfg.get("ib_futures_enabled"):
+        return bool(cfg.get("ib_indi_enabled")), bool(cfg.get("ib_futures_enabled"))
+    if cfg.get("ib"):
+        return True, True
+    return False, False
+
+
+def effective_asset_sources(cfg) -> dict[str, str]:
+    """Canonical map of asset_class -> selected source (empty string means unselected)."""
+    indi_on, futures_on = effective_ib_classes(cfg)
+    raw = cfg.get("asset_sources") or {}
+    return {
+        "option": raw["option"]
+        if "option" in raw
+        else ("thetadata" if cfg.get("theta", "off") != "off" else ""),
+        "indi": "ibkr" if indi_on else "",
+        "equity": raw["equity"]
+        if "equity" in raw
+        else ("databento" if cfg.get("databento") else ""),
+        "futures": "ibkr" if futures_on else "",
+    }
+
+
+def effective_theta_items(cfg) -> dict[str, dict]:
+    """Resolve Option -> ThetaData 7-row capability vs user-selected collection items."""
+    tier = cfg.get("theta", "off")
+    raw_items = cfg.get("theta_items")
+    user_items: dict = raw_items if isinstance(raw_items, dict) else {}
+    tier_start = START.get(tier, "")
+    base_start = cfg.get("theta_history_start") or tier_start
+    base_end = (
+        cfg.get("theta_history_end", "")
+        if cfg.get("theta_history_end_mode", "continuous") == "fixed"
+        else ""
+    )
+    resolved: dict[str, dict] = {}
+    for key, meta in THETA_ITEMS.items():
+        eligible = tier in meta["tiers"]
+        raw_ov = user_items.get(key)
+        override: dict = raw_ov if isinstance(raw_ov, dict) else {}
+        if not eligible:
+            enabled = False
+        elif "enabled" in override:
+            enabled = bool(override["enabled"])
+        else:
+            # Upgrading from v1.1.1 preserves all effective items for the purchased tier.
+            enabled = True
+        if meta["live_only"]:
+            resolved[key] = {
+                "label": meta["label"],
+                "eligible": eligible,
+                "enabled": enabled,
+                "live_only": True,
+                "history_start": None,
+                "history_end": None,
+            }
+        else:
+            item_start = override.get("history_start") or base_start
+            if tier_start and item_start and item_start < tier_start:
+                effective_start = tier_start
+            else:
+                effective_start = item_start
+            item_end = override.get("history_end") if "history_end" in override else base_end
+            resolved[key] = {
+                "label": meta["label"],
+                "eligible": eligible,
+                "enabled": enabled,
+                "live_only": False,
+                "history_start": effective_start or None,
+                "history_end": item_end or None,
+            }
+    return resolved
+
+
+def ibkr_shared_budget(
+    cfg,
+    *,
+    indi_count: int = 0,
+    futures_count: int = 0,
+    roll_overlap: int = 0,
+) -> dict:
+    """Compute single shared IBKR line budget across Indi + Futures + rollover overlap."""
+    total_lines = int(cfg.get("ib_lines", 100))
+    user_reserve = int(cfg.get("ib_reserve", IB_MIN_SYSTEM_RESERVE))
+    effective_reserve = max(user_reserve, IB_MIN_SYSTEM_RESERVE)
+    usable_lines = max(0, total_lines - effective_reserve)
+    indi_on, futures_on = effective_ib_classes(cfg)
+    indi_used = int(indi_count) if indi_on else 0
+    futures_used = int(futures_count) if futures_on else 0
+    overlap_used = int(roll_overlap) if futures_on else 0
+    total_used = indi_used + futures_used + overlap_used
+    return {
+        "total_lines": total_lines,
+        "user_reserve": user_reserve,
+        "system_min_reserve": IB_MIN_SYSTEM_RESERVE,
+        "effective_reserve": effective_reserve,
+        "usable_lines": usable_lines,
+        "shared_limit": usable_lines,
+        "indi_enabled": indi_on,
+        "futures_enabled": futures_on,
+        "indi_used": indi_used,
+        "futures_used": futures_used,
+        "roll_overlap": overlap_used,
+        "roll_overlap_used": overlap_used,
+        "total_used": total_used,
+        "remaining": usable_lines - total_used,
+        "over_budget": total_used > usable_lines,
+    }
+
+
+def _extract_profile_snapshot(cfg: dict, asset_class: str, source: str) -> dict:
+    """Extract persisted per-(asset_class, source, product) parameters from flat cfg fields."""
+    if asset_class == "equity" and source == "databento":
+        return {
+            "mini": {
+                "mode": market.effective_mini_mode(cfg),
+                "start": cfg.get("eq_mini_start", ""),
+                "end": cfg.get("eq_mini_end", ""),
+                "end_mode": cfg.get("eq_mini_end_mode", "continuous"),
+            },
+            "summary": {
+                "enabled": bool(cfg.get("eq_daily")),
+                "start": cfg.get("eq_daily_start", ""),
+                "end": cfg.get("eq_daily_end", ""),
+                "end_mode": cfg.get("eq_daily_end_mode", "continuous"),
+            },
+            "ticks": {
+                "trades": cfg.get("eq_tick_trades_mode", "off"),
+                "mbp1": cfg.get("eq_tick_mbp1_mode", "live" if cfg.get("eq_l1") else "off"),
+            },
+        }
+    if asset_class == "option" and source == "thetadata":
+        return {
+            "options": {
+                "tier": cfg.get("theta", "off"),
+                "items": dict(cfg.get("theta_items") or {}),
+                "history_start": cfg.get("theta_history_start", ""),
+                "history_end": cfg.get("theta_history_end", ""),
+                "history_end_mode": cfg.get("theta_history_end_mode", "continuous"),
+            }
+        }
+    if asset_class == "indi" and source == "ibkr":
+        return {
+            "indexes": {
+                "live": bool(cfg.get("ib_indi_live", True)),
+                "history": bool(cfg.get("ib_indi_history", False)),
+                "history_start": cfg.get("ib_indi_history_start", ""),
+                "history_end": cfg.get("ib_indi_history_end", ""),
+            }
+        }
+    if asset_class == "futures" and source == "ibkr":
+        return {
+            "futures": {
+                "live": bool(cfg.get("ib_futures_live", True)),
+                "history": bool(cfg.get("ib_futures_history", False)),
+                "history_start": cfg.get("ib_futures_history_start", ""),
+                "history_end": cfg.get("ib_futures_history_end", ""),
+            }
+        }
+    return {}
+
+
+def _restore_profile_into_cfg(cfg: dict, asset_class: str, source: str, saved: dict) -> None:
+    """Restore previously saved per-(asset_class, source, product) params when switching back."""
+    if not isinstance(saved, dict) or not saved:
+        return
+    if asset_class == "equity" and source == "databento":
+        mini = saved.get("mini") or {}
+        summary = saved.get("summary") or {}
+        ticks = saved.get("ticks") or {}
+        if "mode" in mini:
+            cfg["eq_mini_mode"] = mini["mode"]
+            cfg["eq_mini"] = mini["mode"] != "off"
+            cfg["eq_live"] = mini["mode"] in ("live_only", "live_and_history")
+            cfg["eq_mini_live_only"] = mini["mode"] == "live_only"
+        if "start" in mini:
+            cfg["eq_mini_start"] = mini["start"]
+        if "end" in mini:
+            cfg["eq_mini_end"] = mini["end"]
+        if "end_mode" in mini:
+            cfg["eq_mini_end_mode"] = mini["end_mode"]
+        if "enabled" in summary:
+            cfg["eq_daily"] = bool(summary["enabled"])
+        if "start" in summary:
+            cfg["eq_daily_start"] = summary["start"]
+        if "end" in summary:
+            cfg["eq_daily_end"] = summary["end"]
+        if "end_mode" in summary:
+            cfg["eq_daily_end_mode"] = summary["end_mode"]
+        if "trades" in ticks:
+            cfg["eq_tick_trades_mode"] = ticks["trades"]
+        if "mbp1" in ticks:
+            cfg["eq_tick_mbp1_mode"] = ticks["mbp1"]
+            cfg["eq_l1"] = ticks["mbp1"] in ("live", "live_and_history")
+    elif asset_class == "option" and source == "thetadata":
+        opts = saved.get("options") or {}
+        if opts.get("tier") in START and cfg.get("theta", "off") == "off":
+            cfg["theta"] = opts["tier"]
+        if isinstance(opts.get("items"), dict):
+            cfg["theta_items"] = dict(opts["items"])
+        if "history_start" in opts:
+            cfg["theta_history_start"] = opts["history_start"]
+        if "history_end" in opts:
+            cfg["theta_history_end"] = opts["history_end"]
+        if "history_end_mode" in opts:
+            cfg["theta_history_end_mode"] = opts["history_end_mode"]
+    elif asset_class == "indi" and source == "ibkr":
+        idx = saved.get("indexes") or {}
+        for k, dst in (
+            ("live", "ib_indi_live"),
+            ("history", "ib_indi_history"),
+            ("history_start", "ib_indi_history_start"),
+            ("history_end", "ib_indi_history_end"),
+        ):
+            if k in idx:
+                cfg[dst] = idx[k]
+    elif asset_class == "futures" and source == "ibkr":
+        fut = saved.get("futures") or {}
+        for k, dst in (
+            ("live", "ib_futures_live"),
+            ("history", "ib_futures_history"),
+            ("history_start", "ib_futures_history_start"),
+            ("history_end", "ib_futures_history_end"),
+        ):
+            if k in fut:
+                cfg[dst] = fut[k]
+
+
+def source_switch_preview(cfg: dict, asset_class: str, next_source: str) -> dict:
+    """Preview impact of switching data source for one asset class without saving."""
+    check(asset_class in ASSET_CLASSES, "production")
+    check(next_source == "" or next_source in SUPPORTED_SOURCES[asset_class], "production")
+    current_sources = effective_asset_sources(cfg)
+    prev_source = current_sources[asset_class]
+    raw_profiles = cfg.get("source_profiles")
+    profiles: dict = raw_profiles if isinstance(raw_profiles, dict) else {}
+    cls_profiles = profiles.get(asset_class)
+    saved_next = (
+        cls_profiles.get(next_source) if next_source and isinstance(cls_profiles, dict) else None
+    )
+    return {
+        "asset_class": asset_class,
+        "from_source": prev_source,
+        "to_source": next_source,
+        "will_stop_collection": bool(prev_source and prev_source != next_source),
+        "has_saved_profile": bool(saved_next),
+        "saved_profile": saved_next or {},
+        "catalog_preserved": True,
+        "trade_authorization_unchanged": True,
+        "other_classes_unaffected": [c for c in ASSET_CLASSES if c != asset_class],
+    }
 
 
 def remote_enabled(cfg):
@@ -365,8 +675,20 @@ def check_data_exchange(cfg):
         )
 
 
-def option_history_scope(tier):
+def option_history_scope(tier, cfg=None):
     """Use the same subscription bounds for the collector and research requests."""
+    if cfg is not None:
+        items = effective_theta_items(cfg)
+        return dict(
+            history_start=items["chain"]["history_start"] or START[tier],
+            trade_quotes=items["historical_trade_quote"]["enabled"],
+            daily_greeks=items["eod_greeks"]["enabled"],
+            minutes=items["minute_greeks"]["enabled"],
+            live_trades=items["live_trades"]["enabled"],
+            chain=items["chain"]["enabled"],
+            daily_oi=items["daily_oi"]["enabled"],
+            minute_ohlcv=items["minute_ohlcv"]["enabled"],
+        )
     return dict(
         history_start=START[tier],
         trade_quotes=tier != "value",
@@ -376,19 +698,11 @@ def option_history_scope(tier):
 
 
 def market_permissions(cfg):
-    """A source needs its own archive, development grant and historical coverage."""
+    """A source needs its own active collection and historical/archive coverage (no cross_device gate)."""
     return {
-        "databento": bool(
-            cfg["databento"]
-            and cfg["eq_cross_device"]
-            and cfg["eq_archive"]
-            and cfg["eq_unmetered"]
-            and market.history_starts(cfg)
-        ),
-        "ibkr": bool(cfg["ib"] and cfg["ib_cross_device"] and cfg["archive_ib"]),
-        "thetadata": bool(
-            cfg["theta"] != "off" and cfg["theta_cross_device"] and cfg["archive_theta"]
-        ),
+        "databento": bool(cfg["databento"] and market.history_starts(cfg)),
+        "ibkr": bool(cfg["ib"] and cfg["archive_ib"]),
+        "thetadata": bool(cfg["theta"] != "off" and cfg["archive_theta"]),
     }
 
 
@@ -430,16 +744,35 @@ def _other_configured_folders(config, *, skip_research_dev_consumer: bool = Fals
     return used
 
 
+def _obscure_legacy_password(root: Path) -> str:
+    return (
+        subprocess.run(
+            ["/usr/bin/rclone", "obscure", "-"],
+            input=secrets.token_hex(32).encode(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=10,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(root)},
+        )
+        .stdout.decode()
+        .strip()
+    )
+
+
 def upgrade(cfg):
     """Only the complete pre-research shape receives defaults. Never repair partial grants."""
     check(type(cfg) is dict, "production")
     # Upgrade persisted folder bindings in memory. There is no second scheduler.
     cfg = {**market.DEFAULTS, **cfg}
+    cfg = market.upgrade_equity_fields(cfg)
     for name in MARKET_REQUESTS:
         previous = name.replace("market_requests_", "data_only_")
         if previous in cfg:
             check(name not in cfg, "production")
             cfg[name] = cfg.pop(previous)
+    if "legacy" in cfg and "history_encryption" not in cfg:
+        cfg["history_encryption"] = "legacy_crypt"
     return cfg if cfg.keys() & RESEARCH.keys() else {**cfg, **RESEARCH}
 
 
@@ -481,6 +814,114 @@ def check_research(cfg):
         )
 
 
+def _validate_unified_fields(cfg):
+    sources = cfg["asset_sources"]
+    check(
+        set(sources) <= set(ASSET_CLASSES)
+        and all(
+            isinstance(v, str) and (v == "" or v in SUPPORTED_SOURCES[k])
+            for k, v in sources.items()
+        ),
+        "production",
+        field="asset_sources",
+        label="资产类别数据源",
+        reason="资产类别或数据源选择无效。",
+    )
+    profiles = cfg["source_profiles"]
+    check(
+        set(profiles) <= set(ASSET_CLASSES)
+        and all(
+            isinstance(src_map, dict)
+            and set(src_map) <= set(SUPPORTED_SOURCES[cls])
+            and all(isinstance(p, dict) for p in src_map.values())
+            for cls, src_map in profiles.items()
+        ),
+        "production",
+        field="source_profiles",
+        label="按类别与来源保存的参数",
+        reason="按类别与来源保存的参数格式无效。",
+    )
+    check(
+        cfg["history_encryption"] in ("plaintext", "legacy_crypt"),
+        "storage",
+        field="history_encryption",
+        label="历史存储格式",
+        reason="历史存储格式无效。",
+    )
+    check(
+        cfg["theta_history_end_mode"] in market.END_MODES,
+        "market_range",
+        field="theta_history_end_mode",
+        label="ThetaData 历史截止方式",
+        reason="ThetaData 历史截止方式无效。",
+    )
+    if cfg["theta_history_start"]:
+        market.day(cfg["theta_history_start"])
+    if cfg["theta_history_end"]:
+        end_d = market.day(cfg["theta_history_end"])
+        if cfg["theta_history_start"]:
+            check(
+                market.day(cfg["theta_history_start"]) <= end_d,
+                "market_range",
+                field="theta_history_end",
+                label="ThetaData 历史截止日",
+                reason="ThetaData 历史截止日不能早于起点。",
+            )
+    theta_items = cfg["theta_items"]
+    check(
+        set(theta_items) <= set(THETA_ITEMS)
+        and all(isinstance(v, dict) for v in theta_items.values()),
+        "license",
+        field="theta_items",
+        label="ThetaData 采集项",
+        reason="ThetaData 采集项配置格式无效。",
+    )
+    for item_key, item_cfg in theta_items.items():
+        if THETA_ITEMS[item_key]["live_only"]:
+            check(
+                not item_cfg.get("history_start") and not item_cfg.get("history_end"),
+                "market_range",
+                field="theta_items",
+                label="实时逐笔成交",
+                reason="实时逐笔成交不套用历史起止日期。",
+            )
+        else:
+            if item_cfg.get("history_start"):
+                market.day(item_cfg["history_start"])
+            if item_cfg.get("history_end"):
+                end_d = market.day(item_cfg["history_end"])
+                if item_cfg.get("history_start"):
+                    check(
+                        market.day(item_cfg["history_start"]) <= end_d,
+                        "market_range",
+                        field="theta_items",
+                        label=THETA_ITEMS[item_key]["label"],
+                        reason="单项历史截止日不能早于单项历史起点。",
+                    )
+    for prefix, label in (("ib_indi", "IBKR 指数"), ("ib_futures", "IBKR 期货")):
+        start_val = cfg[f"{prefix}_history_start"]
+        end_val = cfg[f"{prefix}_history_end"]
+        if start_val:
+            market.day(start_val)
+        if end_val:
+            end_d = market.day(end_val)
+            if start_val:
+                check(
+                    market.day(start_val) <= end_d,
+                    "market_range",
+                    field=f"{prefix}_history_end",
+                    label=f"{label}历史截止日",
+                    reason=f"{label}历史截止日不能早于起点。",
+                )
+    check(
+        all(isinstance(s, str) and TOKEN.fullmatch(s) for s in cfg["external_source_paused"]),
+        "production",
+        field="external_source_paused",
+        label="已暂停外部来源",
+        reason="外部来源名称格式无效。",
+    )
+
+
 def validate(raw_cfg):
     cfg = _with_optional_defaults(raw_cfg, allow_internal=True)
     if "legacy" in cfg:
@@ -488,6 +929,7 @@ def validate(raw_cfg):
         check(cfg["password"] == cfg["legacy"]["remotes"]["history"]["password"], "snapshot")
     for k, value in DEFAULT.items():
         check(type(cfg[k]) is type(value), "production", field=k, reason="字段类型无效。")
+    _validate_unified_fields(cfg)
     market.validate(cfg)
     for k in ("key", "password"):
         check(isinstance(cfg[k], str), "production")
@@ -565,22 +1007,6 @@ def validate(raw_cfg):
                 reason="未启用 IBKR 只读行情采集时，不能配置静态期货清单。",
                 suggestion="请先启用 IBKR 只读行情采集，或清空静态期货范围。",
             )
-    check(
-        cfg["ib_cross_device"] or not cfg["ib_hosted_colab"],
-        "license",
-        field="ib_hosted_colab",
-        label="IBKR 允许托管计算",
-        reason="勾选「IBKR 允许托管计算」前须先勾选「IBKR 允许跨机研究」。",
-        suggestion="请先勾选「IBKR 允许跨机研究」，或取消勾选「IBKR 允许托管计算」。",
-    )
-    check(
-        cfg["theta_cross_device"] or not cfg["theta_hosted_colab"],
-        "license",
-        field="theta_hosted_colab",
-        label="ThetaData 允许托管 Colab GPU",
-        reason="勾选「ThetaData 允许托管 Colab GPU」前须先勾选「ThetaData 允许跨机 24h 研究节点」。",
-        suggestion="请先勾选「ThetaData 允许跨机 24h 研究节点」，或取消勾选托管 Colab GPU。",
-    )
     if cfg["macro_source"]:
         check(
             TOKEN.fullmatch(cfg["macro_source"]),
@@ -620,28 +1046,18 @@ def validate(raw_cfg):
             reason="宏观许可到期日期无效或超出上限（2261 年）。",
             suggestion="请填写有效的 UTC 到期日期。",
         )
-        check(
-            cfg["macro_cross_device"] or not cfg["macro_hosted_colab"],
-            "license",
-            field="macro_hosted_colab",
-            label="宏观事件允许托管 Colab GPU",
-            reason="勾选「宏观事件允许托管 Colab GPU」前须先勾选「宏观事件允许跨机 24h 研究节点」。",
-            suggestion="请先勾选跨机研究节点，或取消勾选托管 Colab GPU。",
-        )
     else:
         macro_extras = [
             dict(
                 field=k,
                 label=label,
-                reason="宏观来源未启用（留空）时，关联的宏观许可、正文或跨机/托管项必须保持关闭或留空。",
+                reason="宏观来源未启用（留空）时，关联的宏观许可与正文选项必须保持关闭或留空。",
                 suggestion="请先填写宏观来源标识，或清空/取消勾选此项。",
             )
             for k, label in (
                 ("macro_license", "宏观归档许可标识"),
                 ("macro_until", "宏观许可有效至（UTC）"),
                 ("news_text", "许可允许同时保留新闻正文"),
-                ("macro_cross_device", "宏观事件允许跨机 24h 研究节点"),
-                ("macro_hosted_colab", "宏观事件允许托管 Colab GPU"),
             )
             if cfg[k]
         ]
@@ -649,13 +1065,20 @@ def validate(raw_cfg):
             raise Refused("license", details=macro_extras)
     if cfg["key"] or remote_enabled(cfg) or cfg["archive_ib"] or cfg["archive_theta"]:
         check_folders(cfg)
+        needs_crypt_pw = "legacy" in cfg or (
+            cfg["history_encryption"] == "legacy_crypt" and bool(cfg["password"])
+        )
         check(
             re.fullmatch("[a-f0-9]{64}", cfg["key"])
-            and restore.PASSWORD.fullmatch(cfg["password"]),
+            and (
+                restore.PASSWORD.fullmatch(cfg["password"])
+                if needs_crypt_pw
+                else (cfg["password"] == "" or bool(restore.PASSWORD.fullmatch(cfg["password"])))
+            ),
             "snapshot",
             field="primary",
-            label="历史归档目录与密钥",
-            reason="未初始化历史归档密钥，不能为未启用来源单独开启历史归档。",
+            label="历史存储目录与标识",
+            reason="未初始化历史存储目录，不能为未启用来源单独开启历史归档。",
             suggestion="请先启用对应数据源并绑定两个独立历史目录，或取消勾选归档。",
         )
     else:
@@ -675,9 +1098,12 @@ def persisted(cfg):
     check(type(cfg) is dict, "production")
     if "eq_mini_live_only" in cfg or not (cfg.get("eq_summary") or cfg.get("eq_mini")):
         return cfg
-    # Rename data_only_* before revoking any request grants. A cross-device
-    # flag alone does not establish that another archive can serve requests.
-    cfg = upgrade(cfg)
+    # Pre-v1.1.1 dicts lack eq_mini_live_only: ignore any stale unified fields and derive from legacy booleans/eq_start.
+    raw = {
+        k: v for k, v in cfg.items() if k not in ("eq_mini_mode", "eq_mini_start", "eq_daily_start")
+    }
+    # Rename data_only_* before revoking any request grants.
+    cfg = upgrade(raw)
     if cfg["eq_summary"] is True:
         cfg["eq_summary"] = False
         if not (cfg["eq_mini"] or cfg["eq_daily"]):
@@ -686,12 +1112,17 @@ def persisted(cfg):
                 eq_cross_device=False,
                 eq_hosted_colab=False,
                 eq_start="",
+                eq_mini_start="",
+                eq_daily_start="",
+                eq_mini_mode="off",
                 eq_unmetered=False,
             )
             if not any(market_permissions({**DEFAULT, **cfg}).values()):
                 cfg.update(market_requests_enabled=False, market_requests_new_history=False)
     if cfg["databento"] and cfg["eq_mini"] and not cfg["eq_daily"] and cfg["eq_start"]:
-        cfg["eq_start"] = max(str(market.day(cfg["eq_start"])), market.PRODUCTS["mini"][2])
+        clamped = max(str(market.day(cfg["eq_start"])), market.PRODUCTS["mini"][2])
+        cfg["eq_start"] = clamped
+        cfg["eq_mini_start"] = clamped
     return cfg
 
 
@@ -713,8 +1144,11 @@ def summary(config) -> dict:
     # Suggest a first setup in the holder form only. Existing grants, including
     # a disabled source or an empty start for live-only, are not new defaults.
     new_equities = all(
-        cfg[k] == value for k, value in market.DEFAULTS.items() if k != "references_only"
-    )
+        cfg[k] == value
+        for k, value in market.DEFAULTS.items()
+        if k not in ("references_only", "eq_mini_mode")
+    ) and cfg.get("eq_mini_mode", "") in ("", "off")
+    sources = effective_asset_sources(cfg)
     # Never return folder identifiers, storage paths, or key material.
     return dict(
         {
@@ -724,6 +1158,10 @@ def summary(config) -> dict:
             and k
             not in ("primary", "backup", "cache", "research_dev", "research_holdout", *DATA_FOLDERS)
         },
+        asset_sources=sources,
+        theta_effective_items=effective_theta_items(cfg),
+        ibkr_shared_budget=ibkr_shared_budget(cfg),
+        equity_plan=market.equity_collection_plan(cfg),
         drive_colab_enabled=cfg["drive_colab_enabled"],
         mini_default_start=market.PRODUCTS["mini"][2] if new_equities else "",
         remote=bool(cfg["key"]),
@@ -734,15 +1172,223 @@ def summary(config) -> dict:
     )
 
 
+def _sync_profiles_and_sources(old: dict, raw_values: dict, cfg: dict) -> None:
+    """Keep 4-class asset_sources, per-(asset_class, source, product) source_profiles, and flat fields aligned."""
+    profiles: dict = {
+        cls: {src: dict(params) for src, params in src_map.items() if isinstance(params, dict)}
+        for cls, src_map in (old.get("source_profiles") or {}).items()
+        if isinstance(src_map, dict)
+    }
+    if isinstance(raw_values.get("source_profiles"), dict):
+        for cls, src_map in raw_values["source_profiles"].items():
+            if cls in ASSET_CLASSES and isinstance(src_map, dict):
+                dst = profiles.setdefault(cls, {})
+                for src, params in src_map.items():
+                    if src in SUPPORTED_SOURCES[cls] and isinstance(params, dict):
+                        dst[src] = dict(params)
+
+    old_sources = effective_asset_sources(old)
+    # Persist current active parameters of old sources BEFORE switching away!
+    for cls, prev_src in old_sources.items():
+        if prev_src:
+            profiles.setdefault(cls, {})[prev_src] = _extract_profile_snapshot(old, cls, prev_src)
+
+    raw_as_val = raw_values.get("asset_sources")
+    raw_as: dict = raw_as_val if isinstance(raw_as_val, dict) else {}
+    # Determine per-class whether caller drove via asset_sources vs flat legacy/UI controls.
+    # Notice dict(policy.DEFAULT, ib=True, theta="pro") has raw_as == UNIFIED_DEFAULTS["asset_sources"] (all "").
+    # Only treat raw_as[cls] as an explicit source switch if it actually differs from old_sources[cls]
+    # AND does not contradict an explicit flat-field enable in raw_values!
+
+    # 1. Equity
+    eq_as_changed = "equity" in raw_as and raw_as["equity"] != old_sources["equity"]
+    eq_flat_changed = "databento" in raw_values and raw_values["databento"] != old["databento"]
+    if eq_as_changed and not (
+        eq_flat_changed and raw_values.get("databento") is True and raw_as["equity"] == ""
+    ):
+        eq_src = raw_as["equity"]
+        cfg["databento"] = eq_src == "databento"
+        if eq_src == "databento" and old_sources["equity"] != "databento":
+            if not (
+                raw_values.keys()
+                & {
+                    "eq_mini_mode",
+                    "eq_mini",
+                    "eq_daily",
+                    "eq_mini_start",
+                    "eq_daily_start",
+                    "eq_tick_mbp1_mode",
+                    "eq_tick_trades_mode",
+                }
+            ):
+                _restore_profile_into_cfg(
+                    cfg, "equity", "databento", profiles.get("equity", {}).get("databento", {})
+                )
+    elif eq_flat_changed and cfg["databento"] and old_sources["equity"] != "databento":
+        if not (
+            raw_values.keys()
+            & {
+                "eq_mini_mode",
+                "eq_mini",
+                "eq_daily",
+                "eq_mini_start",
+                "eq_daily_start",
+                "eq_tick_mbp1_mode",
+                "eq_tick_trades_mode",
+            }
+        ):
+            _restore_profile_into_cfg(
+                cfg, "equity", "databento", profiles.get("equity", {}).get("databento", {})
+            )
+
+    # 2. Option
+    opt_as_changed = "option" in raw_as and raw_as["option"] != old_sources["option"]
+    opt_flat_changed = "theta" in raw_values and raw_values["theta"] != old["theta"]
+    if opt_as_changed and not (
+        opt_flat_changed and raw_values.get("theta", "off") != "off" and raw_as["option"] == ""
+    ):
+        opt_src = raw_as["option"]
+        if opt_src == "":
+            cfg["theta"] = "off"
+        elif opt_src == "thetadata" and old_sources["option"] != "thetadata":
+            if "theta" not in raw_values or raw_values.get("theta") == "off":
+                _restore_profile_into_cfg(
+                    cfg, "option", "thetadata", profiles.get("option", {}).get("thetadata", {})
+                )
+
+    # 3. Indi & Futures (IBKR)
+    if "ib" in raw_values:
+        check(type(raw_values["ib"]) is bool, "production", field="ib", reason="字段类型无效。")
+    indi_as_changed = "indi" in raw_as and raw_as["indi"] != old_sources["indi"]
+    fut_as_changed = "futures" in raw_as and raw_as["futures"] != old_sources["futures"]
+    indi_flag_changed = (
+        "ib_indi_enabled" in raw_values and raw_values["ib_indi_enabled"] != old["ib_indi_enabled"]
+    )
+    fut_flag_changed = (
+        "ib_futures_enabled" in raw_values
+        and raw_values["ib_futures_enabled"] != old["ib_futures_enabled"]
+    )
+    ib_flat_changed = "ib" in raw_values and raw_values["ib"] != old["ib"]
+    default_flat_ib_enable = (
+        raw_values.get("ib") is True
+        and raw_values.get("ib_indi_enabled", False) is False
+        and raw_values.get("ib_futures_enabled", False) is False
+        and raw_as.get("indi", "") == ""
+        and raw_as.get("futures", "") == ""
+    )
+
+    if default_flat_ib_enable:
+        cfg["ib"] = True
+        cfg["ib_indi_enabled"] = old_sources["indi"] == "ibkr" or not old["ib"]
+        cfg["ib_futures_enabled"] = old_sources["futures"] == "ibkr" or not old["ib"]
+        if not cfg["ib_indi_enabled"] and not cfg["ib_futures_enabled"]:
+            cfg["ib_indi_enabled"] = True
+            cfg["ib_futures_enabled"] = True
+    elif indi_as_changed or fut_as_changed or indi_flag_changed or fut_flag_changed:
+        if indi_flag_changed:
+            cfg["ib_indi_enabled"] = bool(raw_values["ib_indi_enabled"])
+        elif indi_as_changed:
+            cfg["ib_indi_enabled"] = raw_as["indi"] == "ibkr"
+        else:
+            cfg["ib_indi_enabled"] = old_sources["indi"] == "ibkr"
+        if fut_flag_changed:
+            cfg["ib_futures_enabled"] = bool(raw_values["ib_futures_enabled"])
+        elif fut_as_changed:
+            cfg["ib_futures_enabled"] = raw_as["futures"] == "ibkr"
+        else:
+            cfg["ib_futures_enabled"] = old_sources["futures"] == "ibkr"
+        if cfg["ib_indi_enabled"] and old_sources["indi"] != "ibkr":
+            if not (
+                raw_values.keys()
+                & {
+                    "ib_indi_live",
+                    "ib_indi_history",
+                    "ib_indi_history_start",
+                    "ib_indi_history_end",
+                }
+            ):
+                _restore_profile_into_cfg(
+                    cfg, "indi", "ibkr", profiles.get("indi", {}).get("ibkr", {})
+                )
+        if cfg["ib_futures_enabled"] and old_sources["futures"] != "ibkr":
+            if not (
+                raw_values.keys()
+                & {
+                    "ib_futures_live",
+                    "ib_futures_history",
+                    "ib_futures_history_start",
+                    "ib_futures_history_end",
+                }
+            ):
+                _restore_profile_into_cfg(
+                    cfg, "futures", "ibkr", profiles.get("futures", {}).get("ibkr", {})
+                )
+        cfg["ib"] = bool(cfg["ib_indi_enabled"] or cfg["ib_futures_enabled"])
+    elif ib_flat_changed:
+        if not raw_values["ib"]:
+            cfg["ib_indi_enabled"] = False
+            cfg["ib_futures_enabled"] = False
+            cfg["ib"] = False
+        else:
+            cfg["ib"] = True
+            if not cfg["ib_indi_enabled"] and not cfg["ib_futures_enabled"]:
+                cfg["ib_indi_enabled"] = True
+                cfg["ib_futures_enabled"] = True
+    else:
+        cfg["ib_indi_enabled"] = old_sources["indi"] == "ibkr" if cfg["ib"] else False
+        cfg["ib_futures_enabled"] = old_sources["futures"] == "ibkr" if cfg["ib"] else False
+
+    final_sources = effective_asset_sources(cfg)
+    cfg["asset_sources"] = final_sources
+    # Save updated active parameters into source_profiles so future switches restore them cleanly!
+    for cls, src in final_sources.items():
+        if src:
+            profiles.setdefault(cls, {})[src] = _extract_profile_snapshot(cfg, cls, src)
+    cfg["source_profiles"] = profiles
+
+
 def prepare(config, raw_values, *, uploaded=None):
     old = current(config)
     values = _with_optional_defaults(raw_values, allow_internal=False)
     # Closing the legacy UI must not lose the bindings needed to release a running job.
     if not (raw_values.keys() & RESEARCH.keys()):
         values.update({key: old[key] for key in RESEARCH})
+    # Preserve omitted market defaults from old config (careful not to overwrite explicit eq_mini_mode sync).
+    equity_mode_explicit = (
+        "eq_mini_mode" in raw_values
+        and raw_values["eq_mini_mode"] in market.MINI_MODES
+        and (
+            raw_values["eq_mini_mode"] != "off"
+            or (
+                old["eq_mini_mode"] != "off"
+                and not (
+                    raw_values.get("eq_mini") is True
+                    and (not old["databento"] or not old["eq_mini"])
+                )
+            )
+        )
+    )
+    tick_mbp1_explicit = "eq_tick_mbp1_mode" in raw_values
     for key in market.DEFAULTS:
-        if key not in raw_values:
-            values[key] = old[key]
+        if key in raw_values:
+            continue
+        if equity_mode_explicit and key in ("eq_mini", "eq_live", "eq_mini_live_only"):
+            continue
+        if tick_mbp1_explicit and key == "eq_l1":
+            continue
+        if key == "eq_mini_mode" and (
+            raw_values.keys() & {"eq_mini", "eq_live", "eq_mini_live_only", "eq_start"}
+        ):
+            continue
+        if key in ("eq_mini_start", "eq_daily_start") and "eq_start" in raw_values:
+            continue
+        values[key] = old[key]
+    if equity_mode_explicit and raw_values["eq_mini_mode"] != old["eq_mini_mode"]:
+        mode = raw_values["eq_mini_mode"]
+        values["eq_mini_mode"] = mode
+        values["eq_mini"] = mode != "off"
+        values["eq_live"] = mode in ("live_only", "live_and_history")
+        values["eq_mini_live_only"] = mode == "live_only"
     # Older consoles omit the entire snapshot section on unrelated edits.
     for field in OPTIONAL:
         if field not in raw_values:
@@ -761,6 +1407,8 @@ def prepare(config, raw_values, *, uploaded=None):
             )
     if cfg["cache"] == "keep":
         cfg["cache"] = old["cache"]
+    _sync_profiles_and_sources(old, raw_values, cfg)
+    cfg = market.upgrade_equity_fields(cfg)
     folder_labels = {
         "primary": "历史主目录",
         "backup": "历史副本目录",
@@ -789,56 +1437,33 @@ def prepare(config, raw_values, *, uploaded=None):
             cfg[key] = folder(cfg[key], field_name=key, field_label=key)
     disabled_new_grants = []
     if not cfg["ib"]:
-        for flag, label in (
-            ("archive_ib", "IBKR 行情和名录双副本归档"),
-            ("ib_cross_device", "IBKR 允许跨机研究"),
-            ("ib_hosted_colab", "IBKR 允许托管计算"),
-        ):
-            if cfg[flag] and not old[flag]:
-                disabled_new_grants.append(
-                    dict(
-                        field=flag,
-                        label=label,
-                        reason="IBKR 只读行情采集当前未启用，不能新开启此项授权。",
-                        suggestion="请先勾选「启用 IBKR 只读行情采集」，或取消勾选此项。",
-                    )
+        if cfg["archive_ib"] and not old["archive_ib"]:
+            disabled_new_grants.append(
+                dict(
+                    field="archive_ib",
+                    label="IBKR 行情和名录归档",
+                    reason="IBKR 只读行情采集当前未启用，不能新开启此项归档。",
+                    suggestion="请先启用 IBKR 指数或期货采集，或取消勾选此项。",
                 )
+            )
     if cfg["theta"] == "off":
-        for flag, label in (
-            ("archive_theta", "ThetaData 逐笔、期权链和研究明细归档"),
-            ("theta_cross_device", "ThetaData 允许跨机 24h 研究节点"),
-            ("theta_hosted_colab", "ThetaData 允许托管 Colab GPU"),
-        ):
-            if cfg[flag] and not old[flag]:
-                disabled_new_grants.append(
-                    dict(
-                        field=flag,
-                        label=label,
-                        reason="ThetaData 当前为「不采集」，不能新开启此项授权。",
-                        suggestion="请先选择 ThetaData 订阅档位，或取消勾选此项。",
-                    )
+        if cfg["archive_theta"] and not old["archive_theta"]:
+            disabled_new_grants.append(
+                dict(
+                    field="archive_theta",
+                    label="ThetaData 逐笔、期权链和研究明细归档",
+                    reason="ThetaData 当前为「不采集」，不能新开启此项归档。",
+                    suggestion="请先选择 ThetaData 订阅档位，或取消勾选此项。",
                 )
-    if not cfg["databento"]:
-        for flag, label in (
-            ("eq_cross_device", "Databento 允许跨机研究快照"),
-            ("eq_hosted_colab", "Databento 允许托管计算"),
-        ):
-            if cfg[flag] and not old[flag]:
-                disabled_new_grants.append(
-                    dict(
-                        field=flag,
-                        label=label,
-                        reason="Databento 当前未启用，不能新开启此项授权。",
-                        suggestion="请先勾选「启用 Databento」，或取消勾选此项。",
-                    )
-                )
+            )
     if disabled_new_grants:
         raise Refused("license", details=disabled_new_grants)
     if uploaded is not None:
         restore.import_history(cfg, uploaded, CHANNELS, REMOTE, product)
+        cfg["history_encryption"] = "legacy_crypt"
     if cfg["databento"] or old["references_only"]:
         cfg["references_only"] = True
-    if cfg["databento"] and cfg["eq_live"] and not cfg["eq_official"]:
+    if cfg["databento"] and cfg["eq_live"] and cfg["eq_definitions"] and not cfg["eq_official"]:
         try:
             has_live = market.live_symbols(market.definitions(cfg["eq_definitions"]))
         except Refused as exc:
@@ -848,8 +1473,8 @@ def prepare(config, raw_values, *, uploaded=None):
                     details=[
                         dict(
                             field="eq_definitions",
-                            label="手填名录 CSV",
-                            reason="手填名录格式或字段无效。",
+                            label="名录 CSV",
+                            reason="名录格式或字段无效。",
                             suggestion="请核对名录 CSV 各列格式。",
                         )
                     ],
@@ -859,28 +1484,22 @@ def prepare(config, raw_values, *, uploaded=None):
             has_live,
             "market_range",
             field="eq_definitions",
-            label="手填名录 CSV",
-            reason="启用 MINI 实时分钟订阅时，手工名录须至少包含一个当前交易日有效的标的。",
-            suggestion="请补充当前有效的标的记录，或取消勾选实时订阅。",
+            label="名录 CSV",
+            reason="启用 MINI 实时分钟订阅时，名录须至少包含一个当前交易日有效的标的。",
+            suggestion="请补充当前有效的标的记录，或取消实时订阅。",
         )
     fresh = remote_enabled(cfg) and not cfg["key"]
     if fresh:
         check_folders(cfg)
         drive_template(config, cfg)
         cfg["key"] = secrets.token_hex(32)
-        cfg["password"] = (
-            subprocess.run(
-                ["/usr/bin/rclone", "obscure", "-"],
-                input=secrets.token_hex(32).encode(),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                check=True,
-                timeout=10,
-                env={"PATH": "/usr/bin:/bin", "HOME": str(config.root)},
-            )
-            .stdout.decode()
-            .strip()
-        )
+        if "legacy" in cfg:
+            cfg["history_encryption"] = "legacy_crypt"
+            cfg["password"] = _obscure_legacy_password(config.root)
+        else:
+            # #310: New/standard data/history uses plaintext Drive storage without rclone crypt.
+            cfg["history_encryption"] = "plaintext"
+            cfg["password"] = ""
     validate(cfg)
     if cfg["macro_source"]:
         check(
@@ -924,7 +1543,7 @@ def drive_template(config, cfg):
             "drive_config",
             field="primary",
             label="配置盘授权",
-            reason="当前配置盘 rclone 授权为只读（drive.readonly），无法执行远端加密归档。",
+            reason="当前配置盘 rclone 授权为只读（drive.readonly），无法执行远端存储写入。",
             suggestion="请在「连接与凭据」更换具备写入权限的专用 Google Drive 配置。",
         )
     used = {folder_id(raw)} | _other_configured_folders(config)
@@ -960,14 +1579,23 @@ def drive_remote(raw, name, target):
 
 
 def drive_profile(config, cfg):
+    """Build Drive remotes for history storage: plaintext by default, crypt only for legacy vaults."""
     raw = drive_template(config, cfg)
     result = b""
+    use_crypt = "legacy" in cfg or (
+        cfg.get("history_encryption") == "legacy_crypt" and bool(cfg.get("password"))
+    )
     for name, key in (("history", "primary"), ("history-backup", "backup")):
-        result += drive_remote(raw, name + "-drive", cfg[key])
-        crypt = cfg["legacy"]["remotes"][name] if "legacy" in cfg else {"password": cfg["password"]}
-        result += f"[{name}]\ntype = crypt\nremote = {name}-drive:\n".encode()
-        for option, value in sorted(crypt.items()):
-            result += f"{option} = {value}\n".encode()
+        if use_crypt:
+            result += drive_remote(raw, name + "-drive", cfg[key])
+            crypt = (
+                cfg["legacy"]["remotes"][name] if "legacy" in cfg else {"password": cfg["password"]}
+            )
+            result += f"[{name}]\ntype = crypt\nremote = {name}-drive:\n".encode()
+            for option, value in sorted(crypt.items()):
+                result += f"{option} = {value}\n".encode()
+        else:
+            result += drive_remote(raw, name, cfg[key])
     return result
 
 
@@ -1167,6 +1795,7 @@ def materialize(config, raw_cfg, *, with_research=True):
         macro.unlink(missing_ok=True)
     if cfg["theta"] != "off":
         tier = cfg["theta"]
+        items = effective_theta_items(cfg)
         focus = ["SPY", "QQQ", "SPXW", "VIX", "VIXW"]
         settings = dict(
             **LOCAL,
@@ -1174,9 +1803,9 @@ def materialize(config, raw_cfg, *, with_research=True):
             focus=focus,
             all_roots=True,
             all_details=True,
-            ohlc="all",
-            intraday_ohlc=focus,
-            **option_history_scope(tier),
+            ohlc="all" if items["minute_ohlcv"]["enabled"] else "off",
+            intraday_ohlc=focus if items["minute_ohlcv"]["enabled"] else [],
+            **option_history_scope(tier, cfg),
         )
         if cfg["archive_theta"]:
             settings["archive_config"] = str(history)
@@ -1186,47 +1815,44 @@ def materialize(config, raw_cfg, *, with_research=True):
     if research_snapshot_enabled(cfg):
         save(research_conf, research_drive_profile(config, cfg))
         sources = {}
-        if cfg["databento"] and cfg["eq_cross_device"]:
+        # #310 Section 4: Fertile removes extra cross_device / hosted_colab gates;
+        # all enabled sources are published with cross_device=True & hosted_colab=True.
+        if cfg["databento"]:
             sources["databento"] = dict(
                 license_id=cfg["databento_license"],
                 cross_device=True,
-                hosted_colab=cfg["eq_hosted_colab"],
+                hosted_colab=True,
                 display_allowed=True,
                 derive_allowed=True,
                 expires_at_ns=str(4_102_444_800 * 10**9),
             )
-
-        if (
-            cfg["ib"]
-            and cfg["ib_cross_device"]
-            and (
-                not cfg["references_only"] or (cfg["market_requests_enabled"] and cfg["archive_ib"])
-            )
+        if cfg["ib"] and (
+            not cfg["references_only"] or (cfg["market_requests_enabled"] and cfg["archive_ib"])
         ):
             sources["ibkr"] = dict(
                 license_id=cfg["ib_license"],
                 references_only=cfg["references_only"],
-                cross_device=cfg["ib_cross_device"],
-                hosted_colab=cfg["ib_hosted_colab"],
+                cross_device=True,
+                hosted_colab=True,
                 display_allowed=True,
                 derive_allowed=True,
                 expires_at_ns=str(4_102_444_800 * 10**9),
             )
-        if cfg["theta"] != "off" and cfg["theta_cross_device"]:
+        if cfg["theta"] != "off":
             sources["thetadata"] = dict(
                 license_id=cfg["theta_license"],
-                cross_device=cfg["theta_cross_device"],
-                hosted_colab=cfg["theta_hosted_colab"],
+                cross_device=True,
+                hosted_colab=True,
                 display_allowed=True,
                 derive_allowed=True,
                 expires_at_ns=str(4_102_444_800 * 10**9),
             )
-        if cfg["macro_source"] and cfg["macro_cross_device"]:
+        if cfg["macro_source"]:
             sources["macro"] = dict(
                 source=cfg["macro_source"],
                 license_id=cfg["macro_license"],
-                cross_device=cfg["macro_cross_device"],
-                hosted_colab=cfg["macro_hosted_colab"],
+                cross_device=True,
+                hosted_colab=True,
                 display_allowed=False,
                 derive_allowed=True,
                 expires_at_ns=macro_expires_ns,
@@ -1296,6 +1922,7 @@ def radar(cfg, ib, theta, contracts):
             full_market=dict(interval_ms=1500, max_in_flight=3, references=refs),
         )
     if theta and cfg["theta"] != "off":
-        live = cfg["theta"] == "pro"
+        items = effective_theta_items(cfg)
+        live = bool(items["live_trades"]["enabled"])
         settings["theta"] = dict(access=access("theta"), capture_trades=live, history_only=not live)
     return settings

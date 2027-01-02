@@ -45,7 +45,13 @@ RESEARCH = {
 class DisableSourcePreservationTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        for name in ("run", "config", "cache", "data/replay", "data/research/research-v2"):
+        for name in (
+            "run",
+            "config",
+            "cache",
+            "data/replay",
+            "data/research/research-v2",
+        ):
             (self.root / name).mkdir(parents=True)
         (self.root / "run/control.lock").touch(mode=0o600)
         (self.root / "config/runtime.env").write_text(
@@ -62,7 +68,9 @@ class DisableSourcePreservationTest(unittest.TestCase):
         self.addCleanup(self.owner.close)
 
     def invoke(self, action, **args):
-        return self.app.dispatch(action, args, self.cfg.revision(), self.session)["status"]
+        return self.app.dispatch(action, args, self.cfg.revision(), self.session)[
+            "status"
+        ]
 
     def update(self, **kw):
         cfg = policy.current(self.cfg)
@@ -83,7 +91,9 @@ class DisableSourcePreservationTest(unittest.TestCase):
         self.invoke("databento", value="synthetic-databento-key")
         write(self.app.drive.path, DRIVE)
         with (
-            patch("production_policy.subprocess.run", return_value=Mock(stdout=b"a" * 45)),
+            patch(
+                "production_policy.subprocess.run", return_value=Mock(stdout=b"a" * 45)
+            ),
             patch.object(Drive, "run", return_value=b""),
         ):
             self.invoke(
@@ -118,9 +128,21 @@ class DisableSourcePreservationTest(unittest.TestCase):
             )
         # Seed synthetic local SQLite ledgers to verify disabling never deletes historical data.
         for name, ddl, row in (
-            ("minutes-v1.sqlite", "CREATE TABLE handoff(id INTEGER, ib_license TEXT)", (1, "private-underlying")),
-            ("options-v1.sqlite", "CREATE TABLE option_owner(id INTEGER, license TEXT)", (1, "private-options")),
-            ("tape-v1.sqlite", "CREATE TABLE tape_owner(id INTEGER, license TEXT)", (1, "private-options")),
+            (
+                "minutes-v1.sqlite",
+                "CREATE TABLE handoff(id INTEGER, ib_license TEXT)",
+                (1, "private-underlying"),
+            ),
+            (
+                "options-v1.sqlite",
+                "CREATE TABLE option_owner(id INTEGER, license TEXT)",
+                (1, "private-options"),
+            ),
+            (
+                "tape-v1.sqlite",
+                "CREATE TABLE tape_owner(id INTEGER, license TEXT)",
+                (1, "private-options"),
+            ),
             (
                 "databento-v1.sqlite",
                 (
@@ -133,10 +155,14 @@ class DisableSourcePreservationTest(unittest.TestCase):
             with sqlite3.connect(self.owner.ledger / name) as db:
                 db.executescript(ddl)
                 if row is not None:
-                    db.execute(f"INSERT INTO {ddl.split()[2].split('(')[0]} VALUES (?, ?)", row)
+                    db.execute(
+                        f"INSERT INTO {ddl.split()[2].split('(')[0]} VALUES (?, ?)", row
+                    )
         return policy.current(self.cfg)
 
-    def test_disable_theta_with_archive_and_legacy_cross_hosted_preserves_and_pauses(self):
+    def test_disable_theta_with_archive_and_legacy_cross_hosted_preserves_and_pauses(
+        self,
+    ):
         before = self.seed_all_sources()
 
         # Disable ONLY ThetaData while keeping archive_theta, theta_cross_device, theta_hosted_colab True.
@@ -195,7 +221,11 @@ class DisableSourcePreservationTest(unittest.TestCase):
             states = self.owner.schedule(after, private, self.root / "cache/history")
         self.assertEqual(states["theta"], "unconfigured")
         self.assertEqual(states["options"], "unconfigured")
-        self.assertFalse(any("theta" in name or name in ("terminal", "options") for name in scheduled))
+        self.assertFalse(
+            any(
+                "theta" in name or name in ("terminal", "options") for name in scheduled
+            )
+        )
         self.assertIn("archive-ib", scheduled)
         self.assertIn("equities", scheduled)
 
@@ -215,7 +245,9 @@ class DisableSourcePreservationTest(unittest.TestCase):
         snapshot2 = json.loads(read(private2 / "research-snapshot.json"))
         self.assertIn("thetadata", snapshot2["sources"])
 
-    def test_disable_ibkr_with_archive_and_legacy_cross_hosted_preserves_and_pauses(self):
+    def test_disable_ibkr_with_archive_and_legacy_cross_hosted_preserves_and_pauses(
+        self,
+    ):
         before = self.seed_all_sources()
 
         # Disable ONLY IBKR while keeping archive_ib, ib_cross_device, ib_hosted_colab True.
@@ -263,17 +295,26 @@ class DisableSourcePreservationTest(unittest.TestCase):
         ):
             states = self.owner.schedule(after, private, self.root / "cache/history")
         self.assertEqual(states["ibkr"], "unconfigured")
-        self.assertFalse(any(name in ("resume-ib", "checkpoint-ib", "archive-ib", "universe") for name in scheduled))
+        self.assertFalse(
+            any(
+                name in ("resume-ib", "checkpoint-ib", "archive-ib", "universe")
+                for name in scheduled
+            )
+        )
         self.assertIn("archive-theta", scheduled)
 
         # Re-enabling IBKR restores archiving seamlessly.
         self.update(ib=True)
         resumed = policy.current(self.cfg)
         self.assertTrue(policy.effective_archive_ib(resumed))
-        history2 = json.loads(read(policy.materialize(self.cfg, resumed) / "history.json"))
+        history2 = json.loads(
+            read(policy.materialize(self.cfg, resumed) / "history.json")
+        )
         self.assertIn("ib-bars", history2["series"])
 
-    def test_disable_databento_and_disable_all_sources_preserves_vault_and_reenables(self):
+    def test_disable_databento_and_disable_all_sources_preserves_vault_and_reenables(
+        self,
+    ):
         before = self.seed_all_sources()
 
         # Disable Databento while keeping eq_archive, eq_cross_device, eq_definitions.
@@ -285,8 +326,13 @@ class DisableSourcePreservationTest(unittest.TestCase):
         self.assertTrue(self.cfg.databento.exists())
         private_eq = policy.materialize(self.cfg, after_eq)
         self.assertFalse((private_eq / "equities.json").exists())
-        self.assertNotIn("mini", json.loads(read(private_eq / "history.json"))["series"])
-        self.assertNotIn("databento", json.loads(read(private_eq / "research-snapshot.json"))["sources"])
+        self.assertNotIn(
+            "mini", json.loads(read(private_eq / "history.json"))["series"]
+        )
+        self.assertNotIn(
+            "databento",
+            json.loads(read(private_eq / "research-snapshot.json"))["sources"],
+        )
 
         # Now disable IBKR and ThetaData too while keeping archive_ib and archive_theta True.
         self.update(ib=False, theta="off")
@@ -308,7 +354,9 @@ class DisableSourcePreservationTest(unittest.TestCase):
         self.assertIn("theta-index", history_back["series"])
         self.assertFalse(any(k.startswith("ib-") for k in history_back["series"]))
 
-    def test_consistency_checks_remain_strict_for_enabled_and_newly_granted_disabled_flags(self):
+    def test_consistency_checks_remain_strict_for_enabled_and_newly_granted_disabled_flags(
+        self,
+    ):
         self.seed_all_sources()
         # Turn off ThetaData and uncheck its archive/cross-device/hosted flags.
         self.update(
@@ -323,12 +371,10 @@ class DisableSourcePreservationTest(unittest.TestCase):
         )
         before_bytes = read(self.cfg.production)
 
-        # Newly enabling archive/cross-device/hosted on a disabled source MUST be refused with exact field.
+        # Newly enabling archive on a disabled source MUST be refused with exact field.
         for bad_field in (
             "archive_theta",
-            "theta_cross_device",
             "archive_ib",
-            "ib_cross_device",
         ):
             with self.subTest(bad_field=bad_field):
                 with self.assertRaises(Refused) as ctx:
@@ -339,17 +385,24 @@ class DisableSourcePreservationTest(unittest.TestCase):
                 self.assertFalse(ctx.exception.current_state["saved"])
         self.assertEqual(read(self.cfg.production), before_bytes)
 
-        # Hosted colab without cross-device on an enabled source MUST fail with exact field.
+        # Live MBP-1 without MINI live on an enabled Databento source MUST fail with exact field.
         with self.assertRaises(Refused) as ctx:
-            self.update(ib=True, ib_cross_device=False, ib_hosted_colab=True)
+            self.update(
+                databento=True,
+                eq_mini_mode="history_only",
+                eq_mini_start="2024-01-01",
+                eq_tick_mbp1_mode="live",
+            )
         self.assertEqual(str(ctx.exception), "license")
-        self.assertEqual([d["field"] for d in ctx.exception.details], ["ib_hosted_colab"])
+        self.assertEqual(
+            [d["field"] for d in ctx.exception.details], ["eq_tick_mbp1_mode"]
+        )
 
-        # Databento enabled without eq_archive MUST fail with exact field.
+        # Databento enabled without any product (neither MINI nor SUMMARY) MUST fail with exact field.
         with self.assertRaises(Refused) as ctx:
-            self.update(databento=True, eq_archive=False)
+            self.update(databento=True, eq_mini_mode="off", eq_daily=False)
         self.assertEqual(str(ctx.exception), "market_grant")
-        self.assertEqual([d["field"] for d in ctx.exception.details], ["eq_archive"])
+        self.assertEqual([d["field"] for d in ctx.exception.details], ["eq_mini_mode"])
 
         # Disabling the ONLY source backing market_requests_enabled MUST fail with exact field & running state.
         self.update(
@@ -360,7 +413,9 @@ class DisableSourcePreservationTest(unittest.TestCase):
         with self.assertRaises(Refused) as ctx:
             self.update(databento=False)
         self.assertEqual(str(ctx.exception), "market_requests_market")
-        self.assertEqual([d["field"] for d in ctx.exception.details], ["market_requests_enabled"])
+        self.assertEqual(
+            [d["field"] for d in ctx.exception.details], ["market_requests_enabled"]
+        )
         self.assertTrue(ctx.exception.current_state["databento"])
 
         # Disabling the ONLY archived source backing drive_colab_enabled MUST fail with exact field.
@@ -373,16 +428,28 @@ class DisableSourcePreservationTest(unittest.TestCase):
         with self.assertRaises(Refused) as ctx:
             self.update(theta="off")
         self.assertEqual(str(ctx.exception), "research_grant")
-        self.assertEqual([d["field"] for d in ctx.exception.details], ["drive_colab_enabled"])
+        self.assertEqual(
+            [d["field"] for d in ctx.exception.details], ["drive_colab_enabled"]
+        )
         self.assertEqual(ctx.exception.current_state["theta"], "pro")
 
-    def test_http_and_holder_sock_return_pinpointed_fields_and_current_running_state(self):
+    def test_http_and_holder_sock_return_pinpointed_fields_and_current_running_state(
+        self,
+    ):
         self.seed_all_sources()
-        self.owner.source_states = {"databento": "running", "ib": "running", "theta": "running"}
+        self.owner.source_states = {
+            "databento": "running",
+            "ib": "running",
+            "theta": "running",
+        }
         before_bytes = read(self.cfg.production)
         cfg = policy.current(self.cfg)
         invalid_value = {k: cfg[k] for k in policy.DEFAULT}
-        invalid_value.update(ib_cross_device=False, ib_hosted_colab=True)
+        invalid_value.update(
+            eq_mini_mode="history_only",
+            eq_mini_start="2024-01-01",
+            eq_tick_mbp1_mode="live",
+        )
 
         # 1. Loopback HTTP :8091
         server = Server(self.app, 0)
@@ -414,15 +481,21 @@ class DisableSourcePreservationTest(unittest.TestCase):
         self.assertEqual(http_err.exception.code, 400)
         body = json.loads(http_err.exception.read().decode())
         self.assertEqual(body["error"], "license")
-        self.assertEqual(body["fields"], ["ib_hosted_colab"])
-        self.assertEqual(body["details"][0]["field"], "ib_hosted_colab")
-        self.assertIn("IBKR", body["details"][0]["label"])
+        self.assertEqual(body["fields"], ["eq_tick_mbp1_mode"])
+        self.assertEqual(body["details"][0]["field"], "eq_tick_mbp1_mode")
+        self.assertIn("MBP-1", body["details"][0]["label"])
         self.assertFalse(body["current_state"]["saved"])
         active_keys = {s["key"] for s in body["current_state"]["active_sources"]}
         self.assertEqual(active_keys, {"databento", "ib", "theta"})
         # Never leak secrets, paths, or Drive folder IDs in error payload.
         serialized = json.dumps(body, ensure_ascii=False)
-        for forbidden in (cfg["key"], cfg["primary"], cfg["backup"], str(self.root), self.key):
+        for forbidden in (
+            cfg["key"],
+            cfg["primary"],
+            cfg["backup"],
+            str(self.root),
+            self.key,
+        ):
             self.assertNotIn(forbidden, serialized)
 
         # 2. Same-origin holder.sock RPC
@@ -433,7 +506,18 @@ class DisableSourcePreservationTest(unittest.TestCase):
                 payload = {
                     "binding": sha256(b"synthetic-holder-session").hexdigest(),
                     "action": "production",
-                    "args": {"value": {k: cfg[k] for k in policy.DEFAULT if k not in policy.RESEARCH} | {"macro_source": "events", "macro_license": "licensed", "macro_until": ""}},
+                    "args": {
+                        "value": {
+                            k: cfg[k]
+                            for k in policy.DEFAULT
+                            if k not in policy.RESEARCH
+                        }
+                        | {
+                            "macro_source": "events",
+                            "macro_license": "licensed",
+                            "macro_until": "",
+                        }
+                    },
                     "revision": self.cfg.revision(),
                     "confirmation": self.key,
                 }
@@ -446,7 +530,10 @@ class DisableSourcePreservationTest(unittest.TestCase):
         self.assertEqual(holder_reply["error"], "license")
         self.assertEqual(holder_reply["fields"], ["macro_until"])
         self.assertFalse(holder_reply["current_state"]["saved"])
-        self.assertEqual({s["key"] for s in holder_reply["current_state"]["active_sources"]}, {"databento", "ib", "theta"})
+        self.assertEqual(
+            {s["key"] for s in holder_reply["current_state"]["active_sources"]},
+            {"databento", "ib", "theta"},
+        )
         self.assertEqual(read(self.cfg.production), before_bytes)
 
     def test_js_disable_source_and_error_pinpointing_suite(self):

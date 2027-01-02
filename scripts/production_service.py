@@ -16,6 +16,7 @@ from ibkr_config import load_ibkr
 import production_backfill as health
 from production_backfill import Backfill, LIFETIME
 from production_jobs import colab_environment, has_coordinator
+import production_catalog as catalog
 import production_market as market
 import production_policy as policy
 import production_macro
@@ -345,6 +346,250 @@ class Production:
                         result["ib_problem"] = "ib_pending"
                 except Refused as error:
                     result["ib_problem"] = str(error)
+            result["equity_plan"] = market.equity_collection_plan(result, ledger=None)
+            cat_db = self.data / "universe/catalog-v1.sqlite"
+            if cat_db.is_file():
+                with suppress(OSError, ValueError, sqlite3.Error, Refused):
+                    result["equity_catalog"] = catalog.UnifiedEquityCatalog(self.root).summary()
+            if "equity_catalog" not in result:
+                result["equity_catalog"] = {
+                    "active_count": 0,
+                    "delisted_count": 0,
+                    "pending_sync_count": 0,
+                    "synced_count": 0,
+                    "total_count": 0,
+                    "last_sync_ns": 0,
+                    "last_sync_at": "",
+                    "restore_state": "uninitialized",
+                    "last_error": "",
+                    "remote_revision": "",
+                    "active_symbols": [],
+                    "delisted_symbols": [],
+                    "symbols": [],
+                }
+            layout_path = self.run / "drive-layout.json"
+            if layout_path.is_file():
+                with suppress(OSError, ValueError):
+                    result["drive_layout"] = decode(read(layout_path, 2 * 1024 * 1024))
+            else:
+                result["drive_layout"] = None
+            mig_path = self.run / "plaintext-migration.json"
+            if mig_path.is_file():
+                with suppress(OSError, ValueError):
+                    mig_state = decode(read(mig_path, 4 * 1024 * 1024))
+            else:
+                mig_state = {
+                    "schema": "plaintext-migration.v1",
+                    "state": "idle",
+                    "legacy_preserved": True,
+                    "partitions": {},
+                }
+            drive_ok = self.app.drive.path.exists()
+            archive_state = self.source_states.get("archive") or (
+                result.get("history", {}).get("state")
+                if isinstance(result.get("history"), dict)
+                else ""
+            )
+            if not drive_ok or not policy.remote_enabled(result):
+                store_state = "not_uploaded"
+            elif archive_state in ("running", "ok", "ready"):
+                store_state = "recoverable"
+            else:
+                store_state = "uploaded"
+            result["storage_status"] = {
+                "encryption": (
+                    "legacy_crypt"
+                    if result.get("legacy") or result.get("history_encryption") == "legacy_crypt"
+                    else "plaintext"
+                ),
+                "history_path": "data/history",
+                "state": store_state,
+                "cross_device_gate_removed": True,
+                "hosted_colab_gate_removed": True,
+                "migration": mig_state,
+            }
+            indi_count = 0
+            futures_count = 0
+            roll_overlap = 0
+            ref_status = result.get("reference_status") or {}
+            indi_enabled, futures_enabled = policy.effective_ib_classes(result)
+            if isinstance(ref_status, dict) and ref_status.get("targets"):
+                fut_by_root: dict[str, int] = {}
+                for row in ref_status.get("targets", []):
+                    if not isinstance(row, dict):
+                        continue
+                    asset = row.get("asset") or row.get("kind") or ""
+                    if asset == "index":
+                        if indi_enabled:
+                            indi_count += 1
+                    elif asset == "future":
+                        if futures_enabled:
+                            futures_count += 1
+                            root_sym = str(
+                                row.get("root") or str(row.get("name", "")).partition("-")[0]
+                            )
+                            if root_sym:
+                                fut_by_root[root_sym] = fut_by_root.get(root_sym, 0) + 1
+                roll_overlap = sum(max(0, cnt - 1) for cnt in fut_by_root.values())
+            elif result.get("ib"):
+                if indi_enabled:
+                    indi_count = len(result.get("indexes") or [])
+                if futures_enabled:
+                    futures_count = len(result.get("ib_futures") or []) + (
+                        2 if result.get("vx") else 0
+                    )
+                    roll_overlap = 1 if result.get("vx") else 0
+            result["ibkr_shared_budget"] = policy.ibkr_shared_budget(
+                result,
+                indi_count=indi_count,
+                futures_count=futures_count,
+                roll_overlap=roll_overlap,
+            )
+            mi = result.get("market_intent") or {}
+            if not drive_ok:
+                drive_track = {
+                    "state": "unconfigured",
+                    "detail": "尚未连接 Google Drive",
+                    "next_step": "请先在「账户与凭据」中连接指向 fertile/ 的 rclone 配置。",
+                }
+            elif mi.get("sync_state") == "failed":
+                drive_track = {
+                    "state": "failed",
+                    "detail": mi.get("sync_error") or "Drive 同步失败",
+                    "next_step": "请检查网络与 rclone 权限后重新点击「从 Drive 读取并预览」。",
+                }
+            elif result["drive_layout"] and result["drive_layout"].get("layout_mode") in (
+                "permission_denied",
+                "read_failed",
+            ):
+                drive_track = {
+                    "state": "failed",
+                    "detail": result["drive_layout"]["layout_mode"],
+                    "next_step": "请检查 Drive 根目录读写权限或网络连通性。",
+                }
+            elif (
+                mi.get("preview")
+                or mi.get("active")
+                or result["equity_catalog"]["last_sync_ns"] > 0
+            ):
+                drive_track = {
+                    "state": "synced",
+                    "detail": "Drive 连接正常，目录已读取",
+                    "next_step": "",
+                }
+            else:
+                drive_track = {
+                    "state": "ready",
+                    "detail": "已连接 Drive，尚未读取清单",
+                    "next_step": "点击「从 Drive 读取并预览」拉取最新清单。",
+                }
+            if mi.get("active"):
+                act_val = mi["active"]
+                effective_track = {
+                    "state": "active",
+                    "generation": act_val
+                    if isinstance(act_val, str)
+                    else act_val.get("generation", ""),
+                    "detail": "统一标的清单已生效",
+                    "next_step": "若 Drive 文件已更新，可重新读取并预览变更。"
+                    if not mi.get("preview")
+                    else "检测到新候选预览，请核对后点击「确认应用变更」。",
+                }
+            elif mi.get("preview"):
+                prev_val = mi["preview"]
+                effective_track = {
+                    "state": "preview_pending",
+                    "generation": prev_val
+                    if isinstance(prev_val, str)
+                    else prev_val.get("generation", ""),
+                    "detail": "已读取候选清单，尚未应用生效",
+                    "next_step": "核对预览内容与接管范围后点击「确认应用变更」。",
+                }
+            else:
+                effective_track = {
+                    "state": "uninitialized",
+                    "generation": "",
+                    "detail": "尚未应用 Drive 清单",
+                    "next_step": "点击「从 Drive 读取并预览」查看候选清单并确认应用。",
+                }
+            active_collect_states = {
+                k: v for k, v in self.source_states.items() if v not in ("unconfigured", "disabled")
+            }
+            if not active_collect_states:
+                collect_track = {
+                    "state": "idle",
+                    "detail": "尚未启用实时或历史采集来源",
+                    "next_step": "在下方四类资产中选择数据源并保存设置。",
+                }
+            elif any(v == "attention" for v in active_collect_states.values()):
+                collect_track = {
+                    "state": "attention",
+                    "detail": "部分数据源需要处理",
+                    "next_step": "请检查对应数据源的凭据、Gateway/Terminal 状态或错误详情。",
+                }
+            elif all(v == "running" for v in active_collect_states.values()):
+                collect_track = {
+                    "state": "running",
+                    "detail": "已启用的数据源均在采集中",
+                    "next_step": "",
+                }
+            else:
+                collect_track = {
+                    "state": "waiting",
+                    "detail": "数据源正在启动或等待就绪",
+                    "next_step": "等待本地组件就绪或检查上游连接状态。",
+                }
+            ib_rep = result.get("ib_report") or []
+            if not result.get("ib"):
+                receipt_track = {
+                    "state": "not_applicable",
+                    "detail": "未启用 IBKR 订阅",
+                    "next_step": "",
+                }
+            elif result.get("ib_problem"):
+                receipt_track = {
+                    "state": "failed",
+                    "detail": f"订阅未就绪（{result['ib_problem']}）",
+                    "next_step": "请先解决 IBKR 通道、版本或清单问题后再核验回执。",
+                }
+            elif isinstance(ib_rep, list) and ib_rep:
+                if any(
+                    isinstance(r, dict)
+                    and r.get("status") in ("no_permission", "missing_permission", "denied")
+                    for r in ib_rep
+                ):
+                    receipt_track = {
+                        "state": "missing_permission",
+                        "detail": "部分标的缺少 IBKR 行情权限",
+                        "next_step": "请在 IBKR 账户管理页核对对应交易所行情订阅。",
+                    }
+                elif any(
+                    isinstance(r, dict) and r.get("status") in ("ok", "stored", "ingested", "ready")
+                    for r in ib_rep
+                ):
+                    receipt_track = {
+                        "state": "verified",
+                        "detail": "已收到行情订阅回执并入库",
+                        "next_step": "",
+                    }
+                else:
+                    receipt_track = {
+                        "state": "pending_verification",
+                        "detail": "待核验（尚未收到确定回执，可能未开市或仍在排队）",
+                        "next_step": "若处于非交易时段请等待开市；开市后仍无回执请检查 Gateway 日志与订阅权限。",
+                    }
+            else:
+                receipt_track = {
+                    "state": "pending_verification",
+                    "detail": "待核验",
+                    "next_step": "尚未收到订阅回执；请确认只读通道已就绪并处于可接收时段。",
+                }
+            result["catalog_tracks"] = {
+                "drive_sync": drive_track,
+                "catalog_effective": effective_track,
+                "market_collection": collect_track,
+                "subscription_receipt": receipt_track,
+            }
             return result
         except Exception:
             return {"invalid": True}
@@ -962,6 +1207,8 @@ class Production:
         )
         if ib_blocked:
             states["ibkr"] = "attention"
+        theta_items = policy.effective_theta_items(cfg)
+        theta_live_trades = bool(theta_items["live_trades"]["enabled"])
         states["theta"] = (
             "unconfigured"
             if not theta
@@ -969,7 +1216,7 @@ class Production:
             if not restored["theta"]
             else (
                 states["terminal"]
-                if cfg["theta"] != "pro" or states["terminal"] != "running"
+                if not theta_live_trades or states["terminal"] != "running"
                 else states["radar"]
             )
         )
@@ -988,7 +1235,7 @@ class Production:
                 ],
                 env=self.market_environment(cfg),
             )
-            if (self.ledger / "tape-v1.sqlite").exists() and cfg["theta"] == "pro":
+            if (self.ledger / "tape-v1.sqlite").exists() and theta_live_trades:
                 result = self.job(
                     "snapshots",
                     [*ingest, "snapshots", "--follow"],
