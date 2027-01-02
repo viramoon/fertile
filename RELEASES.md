@@ -2,6 +2,44 @@
 
 由 `scripts/release.sh --write` 生成。版本标签只在总仓创建，组件由完整提交号锁定。
 
+## v1.1.2
+
+[总仓源码](https://github.com/viramoon/fertile/tree/v1.1.2) · [构建](deploy/build.md) · [兼容性与回退](docs/release.md)
+比较基线 v1.1.1
+
+### finance · `f8ab9ce72f90181c731a8ee6113e22bd07aeb819`
+
+- https://github.com/viramoon/finance/pull/453 (merged) · https://github.com/viramoon/finance/issues/297
+- https://github.com/viramoon/finance/pull/455 (merged) · https://github.com/viramoon/finance/issues/454
+- https://github.com/viramoon/finance/pull/457 (merged) · https://github.com/viramoon/finance/issues/456
+- https://github.com/viramoon/finance/pull/459 (merged) · https://github.com/viramoon/finance/issues/458
+- https://github.com/viramoon/finance/pull/461 (merged) · https://github.com/viramoon/finance/issues/460
+
+### web · `c1f6d791144d8ec8510cd2e00ba706e9cec64662`
+
+- https://github.com/viramoon/web/pull/256 (merged) · https://github.com/viramoon/web/issues/255
+- https://github.com/viramoon/web/pull/258 (merged) · https://github.com/viramoon/web/issues/257
+- https://github.com/viramoon/web/pull/260 (merged) · https://github.com/viramoon/web/issues/259
+- https://github.com/viramoon/web/pull/262 (merged) · https://github.com/viramoon/web/issues/261
+
+### frontend · `4b3bbb5bd71d41d4966ce615e3eb31aa7e0f0bb4`
+
+- https://github.com/viramoon/frontend/pull/279 (merged) · https://github.com/viramoon/frontend/issues/278
+- https://github.com/viramoon/frontend/pull/281 (merged) · https://github.com/viramoon/frontend/issues/280
+- https://github.com/viramoon/frontend/pull/283 (merged) · https://github.com/viramoon/frontend/issues/268, https://github.com/viramoon/frontend/issues/282
+- https://github.com/viramoon/frontend/pull/284 (merged) · https://github.com/viramoon/frontend/issues/265
+- https://github.com/viramoon/frontend/pull/287 (merged) · https://github.com/viramoon/frontend/issues/286
+- https://github.com/viramoon/frontend/pull/289 (merged) · https://github.com/viramoon/frontend/issues/288
+- https://github.com/viramoon/frontend/pull/291 (merged) · https://github.com/viramoon/frontend/issues/290
+- https://github.com/viramoon/frontend/pull/293 (merged) · https://github.com/viramoon/frontend/issues/292
+- https://github.com/viramoon/frontend/pull/295 (merged) · https://github.com/viramoon/frontend/issues/285, https://github.com/viramoon/frontend/issues/294
+- https://github.com/viramoon/frontend/pull/298 (merged) · https://github.com/viramoon/frontend/issues/296
+- https://github.com/viramoon/frontend/pull/299 (merged) · https://github.com/viramoon/frontend/issues/297
+- https://github.com/viramoon/frontend/pull/301 (merged) · https://github.com/viramoon/frontend/issues/300
+- https://github.com/viramoon/frontend/pull/303 (merged) · https://github.com/viramoon/frontend/issues/302
+- https://github.com/viramoon/frontend/pull/305 (merged) · https://github.com/viramoon/frontend/issues/304
+- https://github.com/viramoon/frontend/pull/307 (merged) · https://github.com/viramoon/frontend/issues/306
+
 ## v1.1.1
 
 [总仓源码](https://github.com/viramoon/fertile/tree/v1.1.1) · [构建](deploy/build.md) · [兼容性与回退](docs/release.md)
