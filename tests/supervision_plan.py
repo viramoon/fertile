@@ -177,7 +177,8 @@ class FinanceReleaseArtifacts(unittest.TestCase):
                          "research_admission.py", "research_managed.py", "research.js", "production_service.py",
                          "production_policy.py", "production_market.py", "production_backfill.py",
                          "production_status.py", "research_signals.py", "production_jobs.py",
-                         "production_market_requests.py", "production_references.py", "host_holder.py"):
+                         "production_market_requests.py", "production_references.py", "host_holder.py",
+                         "host_migration.py", "drive_migration.py"):
                 missing(name)
                 if name == "research.js":
                     (deploy / "setup" / name).touch()
