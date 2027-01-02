@@ -35,6 +35,7 @@ let activeSubmittingForm = null;
 const dirtyForms = new Map();
 const conflictedForms = new Map();
 let collectBaseline = new Map();
+let firstMiniDraft = null;
 let marketChannelBaseline = "";
 let pendingUnlockTicket = null;
 const UNKNOWN_ERROR_FALLBACK = "操作未能完成，请刷新状态后重试";
@@ -780,6 +781,7 @@ function clearConsole() {
   dirtyForms.clear();
   conflictedForms.clear();
   collectBaseline = new Map();
+  firstMiniDraft = null;
   marketChannelBaseline = "";
   renderConflictBanner();
   clearCollectErrors($("collectForm"));
@@ -2007,6 +2009,27 @@ function updateSourceSwitchPreview(form, cfg) {
   box.textContent = notes.join(" ");
   box.hidden = !notes.length;
 }
+// A first-use suggestion belongs to the unsaved form, never to the grant.
+// Status polls reinstall the change handler, so keep edits until a clean render.
+function suggestMini(form, target) {
+  const draft = firstMiniDraft;
+  if (!draft || !target?.name) return;
+  const mode = form.elements.namedItem("eq_mini_mode");
+  const start = form.elements.namedItem("eq_mini_start");
+  if (!mode || !start) return;
+  if (target.name === "asset_source_equity" || target.name === "databento") {
+    if (draft.edited) return;
+    const on = form.elements.namedItem("asset_source_equity")?.value === "databento";
+    mode.value = on ? "live_and_history" : "off";
+    start.value = on ? draft.start : "";
+  } else if (target.name.startsWith("eq_")) {
+    draft.edited = true;
+    if (target === start) draft.manualDate = true;
+    if (target === mode && !draft.manualDate) {
+      start.value = ["history_only", "live_and_history"].includes(mode.value) ? draft.start : "";
+    }
+  }
+}
 function renderCollection(s) {
   const cfg=s.production;
   $("collectionTab").hidden=!cfg;
@@ -2201,6 +2224,7 @@ function renderCollection(s) {
         if(futSel) futSel.value="ibkr";
       }
     }
+    suggestMini(form, t);
     syncCollectUi();
   };
   if(form.dataset.revision===s.revision) {
@@ -2212,6 +2236,7 @@ function renderCollection(s) {
     form.dataset.revision=s.revision;
     form.reset();
     for(const input of form.elements) applyCollectControl(input);
+    firstMiniDraft=cfg.mini_default_start ? {start:cfg.mini_default_start} : null;
     collectBaseline=computeCollectBaseline(form,cfg);
     syncCollectUi();
   } else {
